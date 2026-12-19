@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { mergeCatalog } from "../src/hooks/useCatalog";
+import { findDraft, mergeCatalog } from "../src/hooks/useCatalog";
 import { readArchive, readSessions, saveSession, setArchived } from "../src/lib/acp";
 import { sessionKey } from "../src/lib/store";
 
@@ -36,8 +36,13 @@ test("archive survives recent-session eviction and restores without duplicates",
     setArchived(session, true);
     setArchived(session, true);
     expect(readSessions()).toEqual([session]);
+    const draft = { ...session, sessionId: "blank", draft: true, title: undefined };
+    saveSession(draft);
     for (let i = 0; i < 50; i++) saveSession({ ...session, sessionId: String(i) });
     expect(readSessions()).not.toContainEqual(session);
+    expect(findDraft(readSessions(), session)?.sessionId).toBe("blank");
+    saveSession({ ...draft, draft: false, title: "First prompt" });
+    expect(findDraft(readSessions(), session)).toBeUndefined();
     expect(readArchive()).toEqual([session]);
     saveSession(session);
     setArchived(session, false);
@@ -47,4 +52,25 @@ test("archive survives recent-session eviction and restores without duplicates",
     if (previous) Object.defineProperty(globalThis, "localStorage", previous);
     else Reflect.deleteProperty(globalThis, "localStorage");
   }
+});
+
+test("only a matching workspace's unprompted Kernel session is reusable", () => {
+  const blank = { ...session, draft: true, title: undefined };
+  const legacy = { ...session, sessionId: "old", title: undefined };
+  const other = { ...blank, cwd: "/two" };
+  const refs = [legacy, other, blank];
+  expect(findDraft(refs, session)).toBe(blank);
+  expect(findDraft(refs, other)).toBe(other);
+  expect(findDraft(refs, { ...session, args: ["other"] })).toBeUndefined();
+  expect(findDraft(refs, { ...session, executable: "kit" })).toBeUndefined();
+  expect(findDraft([legacy], session)).toBeUndefined();
+});
+
+test("drafts and old untitled references stay hidden until a prompt gives them a title", () => {
+  const blank = { ...session, draft: true, title: undefined };
+  const legacy = { ...session, sessionId: "old", title: undefined };
+  const listed = { "/one": [{ ...session, title: "New session" }, legacy] };
+  expect(mergeCatalog([blank, legacy], listed, new Set())).toEqual([]);
+  const prompted = { ...blank, draft: false, title: "First prompt" };
+  expect(mergeCatalog([prompted, legacy], {}, new Set())).toEqual([prompted]);
 });

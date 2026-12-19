@@ -196,11 +196,9 @@ function SessionRow({
             <Icon name="fork" size={14} />
           </button>
         )}
-        {!on && (
-          <button className="tool" title="Archive" aria-label={`Archive ${title}`} disabled={disabled} onClick={onArchive}>
-            <Icon name="archive" size={14} />
-          </button>
-        )}
+        <button className="tool" title="Archive" aria-label={`Archive ${title}`} disabled={disabled} onClick={onArchive}>
+          <Icon name="archive" size={14} />
+        </button>
       </div>
     </div>
   );
@@ -221,6 +219,7 @@ function readFolded(): string[] {
 
 export function Sidebar({
   sessions,
+  workspaces,
   active,
   stateOf,
   disabled,
@@ -238,6 +237,7 @@ export function Sidebar({
   onArchive,
 }: {
   sessions: SessionReference[];
+  workspaces: ReadonlyMap<string, SessionReference>;
   active: SessionReference | null;
   /** Live sessions report their own state; the rest are idle. */
   stateOf: (session: SessionReference) => SessionState;
@@ -259,8 +259,8 @@ export function Sidebar({
   const [folded, setFolded] = useState(readFolded);
   const [expanded, setExpanded] = useState<string[]>([]);
   const groups = new Map<string, SessionReference[]>();
-  for (const session of sessions)
-    groups.set(session.cwd, [...(groups.get(session.cwd) ?? []), session]);
+  for (const cwd of workspaces.keys()) groups.set(cwd, []);
+  for (const session of sessions) groups.get(session.cwd)?.push(session);
   // Whatever is running or waiting, across every workspace, most urgent first.
   const rank: Record<SessionState, number> = { attention: 0, unread: 1, working: 2, ready: 3, idle: 3 };
   const busy = sessions
@@ -323,7 +323,7 @@ export function Sidebar({
         </button>
       </div>
       <nav className="sessions" aria-label="Recent sessions">
-        {sessions.length === 0 && (
+        {workspaces.size === 0 && (
           <p className="hint pad">
             Sessions you start appear here. Kit keeps the conversation.
           </p>
@@ -337,7 +337,8 @@ export function Sidebar({
             {busy.map((session) => row(session, workspaceName(session.cwd)))}
           </section>
         )}
-        {[...groups].map(([cwd, list]) => {
+        {[...workspaces].map(([cwd, template]) => {
+          const list = groups.get(cwd) ?? [];
           const closed = folded.includes(cwd);
           const hasActive = list.some((session) => sameSession(session, active));
           const limit = expanded.includes(cwd) ? list.length : shownPerWorkspace;
@@ -364,7 +365,7 @@ export function Sidebar({
                   title={`New session in ${workspaceName(cwd)}`}
                   aria-label={`New session in ${workspaceName(cwd)}`}
                   disabled={disabled}
-                  onClick={() => onNewIn(list[0])}
+                  onClick={() => onNewIn(template)}
                 >
                   <Icon name="plus" size={14} />
                 </button>

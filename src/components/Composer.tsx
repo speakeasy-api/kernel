@@ -69,15 +69,20 @@ function readHistory(cwd?: string): string[] {
   }
 }
 
-function draftKey(sessionId: string) {
-  return `kernel.draft.v1:${sessionId}`;
-}
-
-function readDraft(sessionId: string) {
+function readDraft(key: string) {
   try {
-    return localStorage.getItem(draftKey(sessionId)) ?? "";
+    return localStorage.getItem(key) ?? "";
   } catch {
     return "";
+  }
+}
+
+function saveDraft(key: string, text: string) {
+  try {
+    if (text) localStorage.setItem(key, text);
+    else localStorage.removeItem(key);
+  } catch {
+    // Text remains available in the composer if storage is unavailable.
   }
 }
 
@@ -130,6 +135,7 @@ function UsageMeter({ usage }: { usage: Usage }) {
 
 export function Composer({
   connection,
+  draftKey,
   cwd,
   status,
   locked,
@@ -152,6 +158,7 @@ export function Composer({
   onError,
 }: {
   connection: Connection;
+  draftKey: string;
   cwd?: string;
   status: string;
   locked: boolean;
@@ -174,7 +181,7 @@ export function Composer({
   searchFiles: (query: string, activation: number) => Promise<string[]>;
   onError: (message: string) => void;
 }) {
-  const [draft, setDraft] = useState(() => readDraft(connection.sessionId));
+  const [draft, setDraft] = useState(() => readDraft(draftKey));
   const [attachments, setAttachments] = useState<Attachment[]>([]);
   const [mentions, setMentions] = useState<string[]>([]);
   const [files, setFiles] = useState<string[]>([]);
@@ -194,20 +201,10 @@ export function Composer({
   const working = status === "working";
   const known = completionCommands(commands);
 
-  // An unsent draft survives switching sessions and restarting the app.
-  const editingNow = !!editing;
+  // A switch can unmount the composer immediately after the last keystroke.
   useEffect(() => {
-    if (editingNow) return;
-    const timer = setTimeout(() => {
-      try {
-        if (draft) localStorage.setItem(draftKey(connection.sessionId), draft);
-        else localStorage.removeItem(draftKey(connection.sessionId));
-      } catch {
-        // The draft still lives in this window.
-      }
-    }, 300);
-    return () => clearTimeout(timer);
-  }, [draft, editingNow, connection.sessionId]);
+    if (!editing && parked.current === null) saveDraft(draftKey, draft);
+  }, [draft, editing, draftKey]);
 
   useEffect(() => {
     inputRef.current?.focus();
@@ -441,6 +438,7 @@ export function Composer({
       }
     }
     recall.current = -1;
+    saveDraft(draftKey, "");
     setDraft("");
     setCaret(0);
     setAttachments([]);

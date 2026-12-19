@@ -611,6 +611,7 @@ export function modelSwitchWarning(error: unknown): ModelSwitchWarning | null {
 }
 
 export interface SessionReference extends Harness {
+  draft?: boolean;
   sessionId: string;
   savedAt: string;
   title?: string;
@@ -630,7 +631,7 @@ function migrateLegacy(): unknown {
 const archiveKey = "kernel.acp.archive.v1";
 
 export function readSessions(): SessionReference[] {
-  return readReferences(storageKey).slice(0, 50);
+  return readReferences(storageKey);
 }
 
 // Keep archived references even when they age out of the recent-session cache.
@@ -658,6 +659,7 @@ function readReferences(key: string): SessionReference[] {
         typeof s.executable === "string" &&
         typeof s.cwd === "string" &&
         typeof s.savedAt === "string" &&
+        (s.draft === undefined || typeof s.draft === "boolean") &&
         (s.title === undefined || typeof s.title === "string") &&
         Array.isArray(s.args) &&
         s.args.every((arg: unknown) => typeof arg === "string"),
@@ -676,12 +678,11 @@ function sameSession(a: SessionReference, b: SessionReference) {
 export function saveSession(session: SessionReference): SessionReference[] {
   const previous = readSessions();
   const title = session.title ?? previous.find((s) => sameSession(s, session))?.title;
-  return writeSessions(
-    [
-      title ? { ...session, title } : session,
-      ...previous.filter((s) => !sameSession(s, session)),
-    ].slice(0, 50),
-  );
+  const next = title ? { ...session, title } : session;
+  const remaining = previous.filter((s) => !sameSession(s, session));
+  // A workspace's unused session must survive churn in the recent conversation list.
+  let recent = 0;
+  return writeSessions([next, ...remaining].filter((s) => s.draft || ++recent <= 50));
 }
 export function forgetSession(session: SessionReference): SessionReference[] {
   return writeSessions(readSessions().filter((s) => !sameSession(s, session)));

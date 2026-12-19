@@ -3,7 +3,7 @@ import { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { useAcp, type Attach, type PendingSteer } from "./hooks/useAcp";
 import { useArrivals } from "./hooks/useArrivals";
-import { useCatalog } from "./hooks/useCatalog";
+import { findDraft, useCatalog } from "./hooks/useCatalog";
 import { useSettings } from "./hooks/useSettings";
 import {
   emptySession,
@@ -178,16 +178,24 @@ function App() {
   // Prefer the agent's title (Kit sends session_info_update); otherwise name the
   // session after its first prompt so the sidebar is readable.
   useEffect(() => {
-    const next = acp.root.title ?? (active?.title ? undefined : firstPromptText);
-    if (!active || !next || next === active.title) return;
-    const named = { ...active, title: next };
+    if (!active || active.sessionId !== acp.connection?.sessionId) return;
+    if (active.draft && !firstPrompt) return;
+    const fallback = firstPrompt ? firstPromptText || "Attachment" : undefined;
+    const next = acp.root.title?.trim() || active.title || fallback;
+    if (!next || (next === active.title && !active.draft)) return;
+    const named = {
+      ...active,
+      draft: false,
+      title: next,
+      savedAt: active.draft ? new Date().toISOString() : active.savedAt,
+    };
     setActive(named);
     try {
       setReferences(saveSession(named));
     } catch {
       // The title is cosmetic; keep the in-memory name.
     }
-  }, [active, acp.root.title, firstPromptText]);
+  }, [active, acp.connection, acp.root.title, firstPrompt, firstPromptText]);
 
   async function run(action: () => Promise<unknown>) {
     try {
@@ -251,6 +259,10 @@ function App() {
       cwd: harness.cwd,
       additionalDirectories: harness.additionalDirectories,
       sessionId: connection.sessionId,
+      draft: attach === "new" || references.some((s) =>
+        s.draft && s.sessionId === connection.sessionId &&
+        s.cwd === harness.cwd && s.executable === harness.executable,
+      ),
       savedAt: new Date().toISOString(),
     };
     const shown = viewRef.current === opened.id;
@@ -303,18 +315,33 @@ function App() {
     });
   }
 
+  async function startSession(harness: Harness) {
+    const draft = findDraft(references, harness);
+    if (draft) {
+      const live = store.find(draft);
+      if (live?.connection) {
+        showLive(live.id, draft);
+        return live.connection;
+      }
+      try {
+        return await connect(draft, "resume", draft.sessionId);
+      } catch {
+        // The harness may not persist empty sessions or support resume.
+        setReferences(forgetSession(draft));
+      }
+    }
+    return connect(harness);
+  }
+
   function newIn(template: SessionReference) {
-    void run(() =>
-      connect(
-        {
-          executable: template.executable,
-          args: template.args,
-          cwd: template.cwd,
-          additionalDirectories: template.additionalDirectories,
-        },
-        "new",
-      ),
-    );
+    void run(() => startSession(template));
+  }
+
+  function archiveSession(session: SessionReference) {
+    void run(async () => {
+      setArchive(setArchived(session, true));
+      if (isActive(session)) await startSession(session);
+    });
   }
 
   function send(blocks: PromptBlock[]) {
@@ -377,7 +404,7 @@ function App() {
     switch (command.name) {
       case "new":
         void run(async () => {
-          const connection = await connect(active, "new");
+          const connection = await startSession(active);
           if (command.prompt)
             void store.prompt(connection.connectionId, [{ type: "text", text: command.prompt }]);
         });
@@ -671,9 +698,7 @@ function App() {
   }
 
   function paletteItems(): PaletteItem[] {
-    const workspaces = new Map<string, SessionReference>();
-    for (const session of catalog.sessions)
-      if (!workspaces.has(session.cwd)) workspaces.set(session.cwd, session);
+    const { workspaces } = catalog;
     const action = (label: string, run: () => void, hint?: string): PaletteItem => ({
       id: `action:${label}`,
       group: "Actions",
@@ -754,9 +779,10 @@ function App() {
         {!settings.sidebarHidden && (
           <Sidebar
             sessions={catalog.sessions}
+            workspaces={catalog.workspaces}
             active={connected || opening ? active : null}
             stateOf={stateOf}
-            disabled={!acp.ready}
+            disabled={!acp.ready || opening}
             footer={`${agent ? `${agent.name} ${agent.version}` : "acp v2"} · ${acp.liveCount} live`}
             settings={settings}
             onSettings={updateSettings}
@@ -768,7 +794,7 @@ function App() {
             onRename={rename}
             onFork={fork}
             onShowArchive={() => setArchiveOpen(true)}
-            onArchive={(session) => void run(async () => setArchive(setArchived(session, true)))}
+            onArchive={archiveSession}
           />
         )}
 
@@ -811,11 +837,11 @@ function App() {
             <ConnectPanel
               key={active?.cwd ?? references[0]?.cwd ?? ""}
               defaultCwd={active?.cwd ?? references[0]?.cwd ?? ""}
-              recent={[...new Set(catalog.sessions.map((session) => session.cwd))].slice(0, 6)}
+              recent={[...catalog.workspaces.keys()].slice(0, 6)}
               locked={false}
               ready={acp.ready}
               connecting={false}
-              onStart={(harness) => connect(harness)}
+              onStart={startSession}
               onClose={connected || opening ? () => setStarting(false) : undefined}
               run={run}
             />
@@ -997,9 +1023,12 @@ function App() {
                     onSummary={() => setPanel((p) => (p === "agents" ? "tool" : "agents"))}
                   />
                   {inline && panel === "agents" && rosterView}
-                  {acp.connection && (
+                  {acp.connection && active && active.sessionId === acp.connection.sessionId && (
                     <Composer
-                      key={acp.connection.sessionId}
+                      key={sessionKey(active)}
+                      draftKey={active.draft
+                        ? `kernel.workspace-draft.v1:${JSON.stringify([active.executable, active.cwd])}`
+                        : `kernel.draft.v1:${active.sessionId}`}
                       connection={acp.connection}
                       cwd={active?.cwd}
                       status={acp.status}
