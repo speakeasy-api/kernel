@@ -229,6 +229,7 @@ function App() {
   }
 
   function resetView() {
+    setPickerSignal(undefined);
     setPreview(undefined);
     setStarting(false);
     setPick(null);
@@ -380,6 +381,17 @@ function App() {
       }
     }
     return connect(harness);
+  }
+
+  function switchHarness(target: Harness) {
+    void run(async () => {
+      const connection = await startSession(target);
+      // The user may have navigated away while the new harness started.
+      const live = store.get(viewRef.current ?? "");
+      const shown = live && referenceOf(live);
+      if (shown && sessionKey(shown) === sessionKey({ ...target, sessionId: connection.sessionId }))
+        setPickerSignal({ category: "model", nonce: Date.now() });
+    });
   }
 
   function newIn(template: SessionReference) {
@@ -1116,7 +1128,8 @@ function App() {
                         ? `kernel.workspace-draft.v1:${JSON.stringify([active.executable, active.cwd])}`
                         : `kernel.draft.v1:${active.harnessId ? sessionKey(active) : active.sessionId}`}
                       connection={kernel.connection}
-                      cwd={active?.cwd}
+                      harness={active}
+                      onSwitchHarness={switchHarness}
                       status={kernel.status}
                       locked={locked}
                       localCommands={commands}

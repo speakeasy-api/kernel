@@ -2,7 +2,7 @@ import { useEffect, useLayoutEffect, useRef, useState, type FormEvent } from "re
 import { invoke } from "@tauri-apps/api/core";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { open } from "@tauri-apps/plugin-dialog";
-import type { Command, Content, PromptBlock, Usage } from "../lib/acp";
+import type { Command, Content, Harness, PromptBlock, Usage } from "../lib/acp";
 import type { KernelSession } from "../lib/kernel";
 import { completionCommands } from "../lib/commands";
 import { formatCost, formatTokens, sessionPickers, type Picker } from "../lib/config";
@@ -149,7 +149,8 @@ export function Composer({
   connection,
   draftKey,
   preview,
-  cwd,
+  harness,
+  onSwitchHarness,
   status,
   locked,
   localCommands,
@@ -172,7 +173,8 @@ export function Composer({
   connection: KernelSession;
   draftKey: string;
   preview?: Content[];
-  cwd?: string;
+  harness: Harness;
+  onSwitchHarness: (target: Harness) => void;
   status: string;
   locked: boolean;
   localCommands: Command[];
@@ -193,6 +195,7 @@ export function Composer({
   searchFiles: (query: string, activation: number) => Promise<string[]>;
   onError: (message: string) => void;
 }) {
+  const { cwd } = harness;
   const [draft, setDraft] = useState(() => readDraft(draftKey));
   const [attachments, setAttachments] = useState<Attachment[]>([]);
   const original = useRef<{ draft: string; attachments: Attachment[]; mentions: string[] } | null>(null);
@@ -714,6 +717,14 @@ export function Composer({
         >
           <Icon name="plus" />
         </button>
+        {!pickers.some((p) => p.category === "model" && p.type === "select") && (
+          <ConfigPicker
+            harness={harness}
+            onSwitchHarness={onSwitchHarness}
+            disabled={locked || working || !!editing || attachments.length > 0}
+            canSaveDefault={false}
+          />
+        )}
         {pickers.map((picker) => picker.type === "boolean" ? (
           <button
             key={picker.configId}
@@ -732,6 +743,8 @@ export function Composer({
           <ConfigPicker
             key={picker.configId}
             picker={picker}
+            harness={picker.category === "model" ? harness : undefined}
+            onSwitchHarness={!editing && !attachments.length ? onSwitchHarness : undefined}
             disabled={locked || working}
             openSignal={pickerSignal?.category === picker.category ? pickerSignal?.nonce : undefined}
             canSaveDefault={caps.saveDefaults}

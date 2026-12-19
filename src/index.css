@@ -1812,6 +1812,77 @@ code {
   box-shadow: 0 24px 48px -24px rgba(0, 0, 0, 0.6);
   z-index: 20;
 }
+.picker-menu:has(.picker-harnesses[data-layout="four"]) {
+  width: min(380px, 100cqw - 36px);
+}
+.picker-menu:has(.picker-harnesses[data-layout="rail"]):has(.picker-list) {
+  display: grid;
+  width: min(476px, 100cqw - 36px);
+  grid-template-columns: min(40%, 156px) minmax(0, 1fr);
+  grid-template-rows: auto minmax(0, 1fr) auto;
+}
+.picker-menu:has([data-layout="rail"]) .picker-search {
+  grid-area: 1 / 1 / 2 / -1;
+}
+.picker-menu:has(.picker-list) .picker-harnesses[data-layout="rail"] {
+  grid-area: 2 / 1 / 4 / 2;
+  max-height: none;
+  border-bottom: none;
+  border-right: 1px solid var(--line);
+  padding: 6px;
+}
+.picker-harnesses[data-layout="rail"] > div {
+  flex-direction: column;
+  gap: 2px;
+}
+.picker-harnesses[data-layout="rail"] > div > * {
+  gap: 8px;
+  padding: 8px;
+  text-align: left;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.picker-menu:has([data-layout="rail"]) .picker-default {
+  grid-column: 2;
+}
+.picker-harnesses {
+  padding: 8px 10px;
+  border-bottom: 1px solid var(--line);
+  max-height: 45vh;
+  overflow-y: auto;
+  flex: none;
+}
+.picker-harnesses > div {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+.picker-harnesses span,
+.picker-harnesses button {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 5px 6px;
+  border: 0;
+  font: 12px var(--sans);
+  color: var(--tx2);
+}
+.picker-harnesses .harness-state,
+.picker-trigger .harness-state {
+  color: inherit;
+  opacity: 1;
+}
+.picker-harnesses span,
+.picker-harnesses button:hover:not(:disabled) {
+  color: var(--tx);
+  background: var(--bg3);
+}
+.picker-harnesses small {
+  display: block;
+  margin: 6px 4px 0;
+  color: var(--tx3);
+  font: 11px var(--sans);
+}
 .picker-search {
   flex: none;
   padding: 10px 14px;

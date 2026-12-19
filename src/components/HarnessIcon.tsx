@@ -19,22 +19,12 @@ const fallbackMark: HarnessMark = {
 /** Monochrome SVG marks for registered ACP harnesses (sourced from agentclientprotocol/registry). */
 const harnessMarks: Record<string, HarnessMark> = {
   kit: {
-    viewBox: "25 25 250 250",
-    fill: "currentColor",
+    // Kit’s k and block cursor, without the app icon’s window chrome.
+    viewBox: "38 33 51 51",
     body: (
       <>
-        <path
-          fillRule="evenodd"
-          d="M149.8 29.4C99.2 29.4 62 50.6 62 97.7c0 15.9 3.8 38.6 7.1 57.7 6.8 37.5 9 55.6 24.2 72.8 8.6 9.8 17.8 14.8 27.8 18.2 7.5 14.4 8.8 24.2 28.7 24.2s21.2-9.8 28.7-24.2c10-3.4 19.2-8.4 27.8-18.2 15.2-17.5 16.7-34.1 24.2-72.8 3.8-19.8 7.1-42.3 7.1-57.7 0-42.5-28.9-68.3-87.8-68.3zM150 105a44 44 0 1 0 0 88 44 44 0 1 0 0-88z"
-        />
-        <path
-          d="M126 149h9l7-18 8 36 7-18h17"
-          fill="none"
-          stroke="currentColor"
-          strokeWidth="15"
-          strokeLinecap="round"
-          strokeLinejoin="round"
-        />
+        <path d="M40 39h3.5v24L56 50h5L49 62l14 14h-5L46.5 64.5l-3 3V76H40z" />
+        <rect x="71" y="44" width="16" height="32" />
       </>
     ),
   },
