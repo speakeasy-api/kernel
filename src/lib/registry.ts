@@ -84,11 +84,27 @@ export function launchPreset(choice: HarnessChoice, cwd: string): Harness {
   };
 }
 
+function findPreset(harness: Harness): Preset | undefined {
+  const file = harness.executable.split(/[\\/]/).pop() || harness.executable;
+  const binary = file.replace(/\.(exe|cmd|bat)$/i, "");
+  return presets.find((p) => p.id === harness.harnessId)
+    ?? presets.find((p) => p.binaries.includes(binary));
+}
+
+/** Resolves a Harness or raw harness label/binary to its registered preset ID. */
+export function harnessId(harness: Harness | string | null | undefined): string | null {
+  if (!harness) return null;
+  if (typeof harness !== "string") return findPreset(harness)?.id ?? null;
+  const key = harness.trim().toLowerCase().replace(/\.(exe|cmd|bat)$/i, "");
+  if (!key) return null;
+  const preset = presets.find(
+    (p) => p.id === key || p.requires === key || p.binaries.includes(key) || p.name.toLowerCase() === key,
+  );
+  return preset?.id ?? null;
+}
+
 /** Old references and custom commands may not have an ID. */
 export function harnessName(harness: Harness): string {
   const file = harness.executable.split(/[\\/]/).pop() || harness.executable;
-  const binary = file.replace(/\.(exe|cmd|bat)$/i, "");
-  const preset = presets.find((p) => p.id === harness.harnessId)
-    ?? presets.find((p) => p.binaries.includes(binary));
-  return preset?.name ?? file;
+  return findPreset(harness)?.name ?? file;
 }

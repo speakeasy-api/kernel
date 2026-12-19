@@ -1,8 +1,10 @@
 import { expect, test } from "bun:test";
+import { harnessIconIds } from "../src/components/HarnessIcon";
 import {
   checkHarnesses,
   defaultHarnesses,
   harnessBinaries,
+  harnessId,
   harnessName,
   launchPreset,
 } from "../src/lib/registry";
@@ -40,6 +42,14 @@ test("all registered names resolve through the discovery list and retain a stabl
     const harness = launchPreset(choice, "/");
     expect(harnessName(harness)).toBe(choice.name);
     expect(harnessName({ ...harness, harnessId: undefined })).toBe(choice.name);
+    expect(harnessId(harness)).toBe(choice.id);
+    expect(harnessId({ ...harness, harnessId: undefined })).toBe(choice.id);
+    expect(harnessIconIds).toContain(choice.id);
   }
   expect(harnessName({ executable: "C:\\bin\\custom.exe", args: [], cwd: "/" })).toBe("custom.exe");
+  expect(harnessId({ executable: "C:\\bin\\custom.exe", args: [], cwd: "/" })).toBeNull();
+  expect(harnessId("kit")).toBe("kit");
+  expect(harnessId("claude")).toBe("claude");
+  expect(harnessId("agy")).toBe("antigravity");
+  expect(harnessId("unknown-harness")).toBeNull();
 });

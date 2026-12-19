@@ -1,6 +1,7 @@
 import { agentSummary, agentTree, type Agent, type Agents } from "../lib/agents";
 import { formatCost, formatTokens } from "../lib/config";
 import { formatDuration } from "../lib/tools";
+import { HarnessIcon } from "./HarnessIcon";
 
 function statusLabel(agent: Agent) {
   if (agent.status === "working" || agent.status === "starting") return agent.status;
@@ -40,7 +41,10 @@ export function AgentRoster({
             style={{ paddingLeft: 28 + depth * 14 }}
             onClick={() => onSelect(agent.id)}
           >
-            <i className={`state ${running ? "working" : agent.outcome === "failed" ? "failed" : "ready"}`} />
+            <HarnessIcon
+              harness={agent.harness}
+              state={running ? "working" : agent.outcome === "failed" ? "failed" : "ready"}
+            />
             <span className="agent-name">
               {agent.name}
               {agent.parentName && !agents[agent.parentId ?? ""] && ` · via ${agent.parentName}`}

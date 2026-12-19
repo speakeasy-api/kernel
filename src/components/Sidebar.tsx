@@ -4,6 +4,7 @@ import { sessionKey } from "../lib/store";
 import { useEffect, useRef, useState } from "react";
 import type { SessionReference } from "../lib/acp";
 import type { Settings } from "../hooks/useSettings";
+import { HarnessIcon } from "./HarnessIcon";
 import { Icon } from "./Icon";
 
 export type SessionState = "attention" | "working" | "unread" | "ready" | "idle";
@@ -170,7 +171,7 @@ function SessionRow({
         onClick={onResume}
         onDoubleClick={canRename && on ? () => setRenaming(true) : undefined}
       >
-        <i className={`state ${state}`} />
+        <HarnessIcon harness={session} state={state} />
         <span>{title}</span>
         <small>{note ?? harnessName(session)}</small>
       </button>
@@ -346,7 +347,7 @@ export function Sidebar({
                   <Icon name="chevron" size={10} />
                   <span>{workspaceName(cwd)}</span>
                   {closed && (hasActive || live) && (
-                    <i className={`state ${stateOf(live ?? list[0])}`} />
+                    <HarnessIcon harness={live ?? list[0]} state={stateOf(live ?? list[0])} size={12} />
                   )}
                 </button>
                 <button

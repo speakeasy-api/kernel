@@ -350,7 +350,7 @@ button.tool.on {
 }
 .session-open {
   display: grid;
-  grid-template-columns: 6px minmax(0, 1fr) auto;
+  grid-template-columns: 14px minmax(0, 1fr) auto;
   align-items: center;
   gap: 10px;
   width: 100%;
@@ -415,32 +415,55 @@ button.tool.on {
   font-size: 13px;
 }
 .show-more {
-  padding: 6px 26px;
+  padding: 6px 34px;
 }
-.state {
+.harness-state {
   flex: none;
-  width: 6px;
-  height: 6px;
-  background: var(--line2);
+  display: block;
+  width: 14px;
+  height: 14px;
+  color: var(--tx3);
+  opacity: 0.6;
 }
-.state.attention {
-  background: var(--amber);
+.workspace .harness-state {
+  width: 12px;
+  height: 12px;
 }
-.state.working {
-  background: var(--tx);
-  animation: blink 1.2s steps(2, jump-none) infinite;
+.harness-state.attention {
+  color: var(--amber);
+  opacity: 1;
 }
-.state.ready {
-  background: var(--tx3);
+.harness-state.working {
+  color: var(--tx);
+  opacity: 1;
+  animation: state-pulse 1.4s ease-in-out infinite;
 }
-.state.unread {
-  background: var(--grn);
+.harness-state.ready {
+  color: var(--tx3);
+  opacity: 1;
+}
+.harness-state.unread {
+  color: var(--grn);
+  opacity: 1;
+}
+.harness-state.failed {
+  color: var(--red);
+  opacity: 1;
 }
 .workspace-label {
   padding: 4px 10px;
 }
 .sessions h2 .count {
   padding-right: 8px;
+}
+@keyframes state-pulse {
+  0%,
+  100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.25;
+  }
 }
 @keyframes blink {
   50% {
@@ -1436,7 +1459,7 @@ code {
 }
 .agent {
   display: grid;
-  grid-template-columns: 6px minmax(0, 1fr);
+  grid-template-columns: 14px minmax(0, 1fr);
   gap: 2px 10px;
   width: 100%;
   border: 0;
@@ -1448,11 +1471,8 @@ code {
 .agent.on {
   background: var(--bg3);
 }
-.agent .state {
-  margin-top: 6px;
-}
-.agent .state.failed {
-  background: var(--red);
+.agent .harness-state {
+  margin-top: 2px;
 }
 .agent-name {
   font-size: 13px;
