@@ -16,6 +16,7 @@ import {
   toolIsBackgrounded,
   toolIsRunning,
   toolParent,
+  type Content,
   type Harness,
   type PromptBlock,
   type SessionReference,
@@ -114,6 +115,7 @@ function App() {
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [expandThoughts, setExpandThoughts] = useState(false);
   const [selectedBackground, setSelectedBackground] = useState<string | null>(null);
+  const [rewound, setRewound] = useState<{ sessionId: string; content: Content[] }>();
   const [editingSteer, setEditingSteer] = useState<PendingSteer | null>(null);
   const [pickerSignal, setPickerSignal] = useState<{ category: string; nonce: number }>();
   const [now, setNow] = useState(Date.now());
@@ -235,7 +237,12 @@ function App() {
   }
 
   /** Starts another agent beside the ones already running, and shows it. */
-  async function connect(harness: Harness, attach: Attach = "new", sessionId?: string) {
+  async function connect(
+    harness: Harness,
+    attach: Attach = "new",
+    sessionId?: string,
+    content?: Content[],
+  ) {
     const before = { viewId: viewRef.current, active };
     const opened = store.open(harness, attach, sessionId);
     viewRef.current = opened.id;
@@ -253,6 +260,7 @@ function App() {
       }
       throw e;
     }
+    if (content) setRewound({ sessionId: connection.sessionId, content });
     const reference: SessionReference = {
       executable: harness.executable,
       args: harness.args,
@@ -939,6 +947,14 @@ function App() {
                   )}
                   <Timeline
                     state={shown}
+                    onRewind={
+                      !child && !locked && acp.status === "ready" && active &&
+                      active.sessionId === acp.connection?.sessionId &&
+                      acp.connection.capabilities?.session?.fork &&
+                      acp.connection.capabilities._meta?.["kit/fork/replay"]
+                        ? (rewind, content) => void run(() => connect(active, { rewind }, active.sessionId, content))
+                        : undefined
+                    }
                     cwd={active?.cwd}
                     selectedId={selectedId}
                     inline={inline}
@@ -1025,6 +1041,8 @@ function App() {
                   {acp.connection && active && active.sessionId === acp.connection.sessionId && (
                     <Composer
                       key={sessionKey(active)}
+                      initialContent={rewound?.sessionId === active.sessionId ? rewound.content : undefined}
+                      onRestored={() => setRewound(undefined)}
                       draftKey={active.draft
                         ? `kernel.workspace-draft.v1:${JSON.stringify([active.executable, active.cwd])}`
                         : `kernel.draft.v1:${active.sessionId}`}

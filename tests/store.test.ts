@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { emptySession } from "../src/lib/acp";
-import { hibernationCandidates, isDormant, liveState, type Live } from "../src/lib/store";
+import { SessionStore, hibernationCandidates, isDormant, liveState, type Live } from "../src/lib/store";
 
 function live(id: string, patch: Partial<Live> = {}): Live {
   return {
@@ -23,6 +23,37 @@ function live(id: string, patch: Partial<Live> = {}): Live {
     ...patch,
   };
 }
+
+test("steers appear before acknowledgement and keep submission order", async () => {
+  const original = Object.getOwnPropertyDescriptor(globalThis, "window");
+  const replies: ((value: { messageId: string }) => void)[] = [];
+  const invoke = (cmd: string) => cmd === "acp_connect"
+    ? Promise.resolve({ sessionId: "s", capabilities: { session: { prompt: { delivery: { steer: {} } } } } })
+    : new Promise((resolve) => replies.push(resolve));
+  Object.defineProperty(globalThis, "window", {
+    configurable: true, value: { __TAURI_INTERNALS__: { invoke } },
+  });
+  try {
+    const store = new SessionStore();
+    const { id, connection } = store.open(live("a").harness);
+    await connection;
+    const send = (text: string) => store.steer(id, [{ type: "text", text }]);
+    const first = send("first");
+    const second = send("second");
+    const queue = () => store.get(id)!.steers;
+    expect(queue().map((s) => s.text)).toEqual(["first", "second"]);
+    expect(queue().every((s) => s.sending)).toBe(true);
+    replies[1]({ messageId: "b" });
+    await second;
+    expect(queue()[0].sending).toBe(true);
+    replies[0]({ messageId: "a" });
+    await first;
+    expect(queue().map((s) => s.id)).toEqual(["a", "b"]);
+  } finally {
+    if (original) Object.defineProperty(globalThis, "window", original);
+    else Reflect.deleteProperty(globalThis, "window");
+  }
+});
 
 test("a session waiting on the user outranks one that is working", () => {
   const running = { ...emptySession(), activity: "running" as const };

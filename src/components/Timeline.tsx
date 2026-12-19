@@ -302,6 +302,7 @@ export function Timeline({
   expandThoughts,
   now,
   arrival,
+  onRewind,
   onSelect,
 }: {
   state: SessionState;
@@ -311,8 +312,16 @@ export function Timeline({
   expandThoughts: boolean;
   now: number;
   arrival: (key: string) => Date;
+  onRewind?: (cursor: string, content: Content[]) => void;
   onSelect: (toolCallId: string | null) => void;
 }) {
+  const rewindPoints = useMemo(() => {
+    const points = new Map<string, string>();
+    for (const [id, cursor] of state.cursors) {
+      if (cursor.before && cursor.forkable) points.set(cursor.before, id);
+    }
+    return points;
+  }, [state.cursors]);
   const { groups, nested } = useMemo(() => groupItems(state.items), [state.items]);
   const [toggled, setToggled] = useState<Record<string, boolean>>({});
   return (
@@ -389,6 +398,7 @@ export function Timeline({
               <Thought contents={item.content} expanded={expandThoughts} />
             </div>
           );
+        const cursor = item.role === "user" && rewindPoints.get(item.id);
         return (
           <div className={`event ${item.role}`} key={group.key}>
             <div className="event-body">
@@ -398,6 +408,16 @@ export function Timeline({
             </div>
             <div className="event-meta">
               <time>{when}</time>
+              {cursor && onRewind && (
+                <button
+                  className="tool"
+                  title="Rewind to before this message in a new session. Files stay unchanged."
+                  aria-label="Rewind to before this message"
+                  onClick={() => onRewind(cursor, item.content)}
+                >
+                  <Icon name="fork" size={14} />
+                </button>
+              )}
               <CopyButton text={() => item.content.map(contentText).join("\n\n")} />
             </div>
           </div>

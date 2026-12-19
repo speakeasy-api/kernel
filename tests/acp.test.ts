@@ -17,6 +17,18 @@ const message = (state: SessionState, index = 0) => {
   return item;
 };
 
+test("rewind cursors retain anchors across capability revocation and reissue", () => {
+  const cursor = { sessionUpdate: "cursor_update", cursorId: "c" };
+  const anchor = { type: "user_message", position: "before", messageId: "m" };
+  const capabilities = { fork: {} };
+  const state = fold([{ ...cursor, anchor }, { ...cursor, capabilities }, cursor]);
+  expect(state.cursors.get("c")).toEqual({ before: "m", forkable: true });
+  const revoked = applyUpdate(state, { ...cursor, capabilities: null });
+  expect(revoked.cursors.get("c")?.forkable).toBe(false);
+  expect(applyUpdate(revoked, { ...cursor, capabilities }).cursors.get("c")?.before).toBe("m");
+  expect(applyUpdate(state, { ...cursor, anchor: null }).cursors.get("c")?.before).toBeUndefined();
+});
+
 test("chunks append by message id and upserts replace", () => {
   const text = (t: string) => ({ type: "text", text: t });
   let state = fold([

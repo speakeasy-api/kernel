@@ -27,9 +27,10 @@ import {
   type Agents,
 } from "./agents";
 
-export type Attach = "new" | "resume" | "fork";
+export type Attach = "new" | "resume" | "fork" | { rewind: string };
 
 export interface PendingSteer {
+  sending?: boolean;
   id: string;
   text: string;
   /** Replacement is text-only, so media steers can only be removed. */
@@ -575,7 +576,7 @@ export class SessionStore {
   /** Queues input for the running turn's next safe boundary. */
   async steer(id: string, blocks: PromptBlock[]) {
     const current = this.connected(id);
-    if (!current) return;
+    if (!current) throw new Error("No session is connected.");
     const method = steeringMethod(current);
     if (!method) throw new Error("This agent does not support active steering.");
     const { sessionId } = current;
@@ -583,26 +584,35 @@ export class SessionStore {
     const params = legacy
       ? { sessionId, mode: "steer", content: blocks }
       : { sessionId, delivery: "steer", prompt: blocks };
-    const { messageId } = await this.request<{ messageId: string }>(id, method, params);
-    // Delivery can overtake the response on a busy connection.
-    const live = this.lives.get(id);
-    if (!live || isDelivered(live.root, messageId)) return;
-    const text = blocks.flatMap((b) => (b.type === "text" ? [b.text] : [])).join("\n");
-    this.patch(id, (previous) => ({
-      ...previous,
-      steers: [
-        ...previous.steers,
-        {
-          id: messageId,
-          text: text || "(attachments)",
-          removable: legacy,
-          editable:
-            legacy &&
-            !!current.capabilities?.session?.inject?.pending?.replace &&
-            blocks.every((b) => b.type === "text"),
-        },
-      ],
-    }));
+    // Kit may not acknowledge the prompt until the next model boundary.
+    const pending: PendingSteer = {
+      id: crypto.randomUUID(),
+      text: blocks.flatMap((b) => b.type === "text" ? [b.text] : []).join("\n") || "(attachments)",
+      sending: true,
+      editable: false,
+      removable: false,
+    };
+    this.patch(id, (live) => ({ ...live, steers: [...live.steers, pending] }));
+    try {
+      const { messageId } = await this.request<{ messageId: string }>(id, method, params);
+      const queued: PendingSteer = {
+        id: messageId,
+        text: pending.text,
+        removable: legacy,
+        editable: legacy && !!current.capabilities?.session?.inject?.pending?.replace &&
+          blocks.every((b) => b.type === "text"),
+      };
+      // Delivery can overtake the response. Never resurrect an inserted prompt.
+      this.patch(id, (live) => ({
+        ...live,
+        steers: isDelivered(live.root, messageId)
+          ? live.steers.filter((s) => s !== pending)
+          : live.steers.map((s) => s === pending ? queued : s),
+      }));
+    } catch (error) {
+      this.patch(id, (live) => ({ ...live, steers: live.steers.filter((s) => s !== pending) }));
+      throw error;
+    }
   }
 
   async replaceSteer(id: string, steerId: string, text: string) {

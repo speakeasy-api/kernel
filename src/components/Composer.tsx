@@ -2,7 +2,7 @@ import { useEffect, useLayoutEffect, useRef, useState, type FormEvent } from "re
 import { invoke } from "@tauri-apps/api/core";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { open } from "@tauri-apps/plugin-dialog";
-import type { Command, Connection, PromptBlock, Usage } from "../lib/acp";
+import type { Command, Connection, Content, PromptBlock, Usage } from "../lib/acp";
 import { completionCommands, localCommands } from "../lib/commands";
 import { formatCost, formatTokens, sessionPickers, type Picker } from "../lib/config";
 import type { PendingSteer } from "../hooks/useAcp";
@@ -133,9 +133,22 @@ function UsageMeter({ usage }: { usage: Usage }) {
   );
 }
 
+function restoredAttachments(content: Content[]): Attachment[] {
+  return content.flatMap<Attachment>(({ type, uri, name, data, mimeType }, index) => {
+    const key = "restored:" + index;
+    if (type === "resource_link" && uri)
+      return [{ kind: "file", key, uri, name: name ?? uri }];
+    if ((type === "image" || type === "audio") && data && mimeType)
+      return [{ kind: type, key, uri, name: name ?? type, data, mimeType, size: Math.ceil(data.length * 0.75) }];
+    return [];
+  });
+}
+
 export function Composer({
   connection,
   draftKey,
+  initialContent,
+  onRestored,
   cwd,
   status,
   locked,
@@ -159,6 +172,8 @@ export function Composer({
 }: {
   connection: Connection;
   draftKey: string;
+  initialContent?: Content[];
+  onRestored: () => void;
   cwd?: string;
   status: string;
   locked: boolean;
@@ -181,8 +196,10 @@ export function Composer({
   searchFiles: (query: string, activation: number) => Promise<string[]>;
   onError: (message: string) => void;
 }) {
-  const [draft, setDraft] = useState(() => readDraft(draftKey));
-  const [attachments, setAttachments] = useState<Attachment[]>([]);
+  const [draft, setDraft] = useState(() => initialContent
+    ? initialContent.filter((block) => block.type === "text").map((block) => block.text).join("\n")
+    : readDraft(draftKey));
+  const [attachments, setAttachments] = useState(() => restoredAttachments(initialContent ?? []));
   const [mentions, setMentions] = useState<string[]>([]);
   const [files, setFiles] = useState<string[]>([]);
   const [index, setIndex] = useState(0);
@@ -194,6 +211,8 @@ export function Composer({
   const recall = useRef(-1);
   const activation = useRef(0);
   const parked = useRef<string | null>(null);
+  const composerBusy = useRef(false);
+  composerBusy.current = !!editing || !!draft || attachments.length > 0;
   const search = useRef(searchFiles);
   search.current = searchFiles;
   const caps = connection.capabilities?.session?.prompt ?? {};
@@ -207,6 +226,7 @@ export function Composer({
   }, [draft, editing, draftKey]);
 
   useEffect(() => {
+    if (initialContent) onRestored();
     inputRef.current?.focus();
   }, []);
 
@@ -472,7 +492,19 @@ export function Composer({
         return;
       }
       const sending = blocks();
-      void onSteer(sending).then(clear).catch((e) => onError(String(e)));
+      // Consume this draft before another Enter can submit it. Acknowledgement
+      // can arrive after the user has already started typing the next message.
+      clear();
+      void onSteer(sending).catch((e) => {
+        // Never mix a rejected message's attachments into another draft.
+        if (!composerBusy.current) {
+          composerBusy.current = true;
+          setDraft(draft);
+          setAttachments(attachments);
+          setMentions(mentions);
+        }
+        onError(String(e));
+      });
       return;
     }
     if (status !== "ready" || locked) return;
@@ -514,7 +546,7 @@ export function Composer({
     }
     if (event.key === "Enter" && !event.shiftKey && !event.altKey) {
       event.preventDefault();
-      submit();
+      if (!event.repeat) submit();
       return;
     }
     if (event.key === "Escape") {

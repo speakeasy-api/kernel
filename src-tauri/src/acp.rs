@@ -537,12 +537,13 @@ async fn spawn(
 }
 
 /// What `acp_connect` should attach to once the agent is initialized.
-#[derive(serde::Deserialize, Clone, Copy, PartialEq, Debug)]
+#[derive(serde::Deserialize, Clone, PartialEq, Debug)]
 #[serde(rename_all = "lowercase")]
 pub enum Attach {
     New,
     Resume,
     Fork,
+    Rewind(String),
 }
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
@@ -635,11 +636,28 @@ async fn initialize(
                 json!({"sessionId":id,"cwd":cwd,"additionalDirectories":additional_directories,"replayFrom":{"type":"start"}}),
             )
         }
+        Attach::Rewind(ref cursor) => {
+            if cursor.is_empty()
+                || !session["fork"].is_object()
+                || !init["capabilities"]["_meta"]["kit/fork/replay"].is_object()
+            {
+                return Err("This agent does not support rewinding messages".into());
+            }
+            // Kit can fork a durable cursor across processes. Leave the source open.
+            (
+                "session/fork",
+                json!({
+                    "sessionId": source?, "cursorId": cursor, "cwd": cwd,
+                    "additionalDirectories": additional_directories,
+                    "_meta": {"kit/fork/replay": true}
+                }),
+            )
+        }
         Attach::Fork => {
             if !session["fork"].is_object() {
                 return Err("This agent does not support forking sessions".into());
             }
-            // Kit only forks a session live in this process, and closes it afterwards.
+            // Older Kit versions need the source live in this process.
             let id = source?;
             c.request(
                 "session/resume",
@@ -739,13 +757,14 @@ pub async fn acp_request(
 ) -> Result<Value, String> {
     let c = state.get(&connection_id)?;
     validate_request(&c, &method, &params)?;
-    // A model switch can compact the transcript before it answers.
-    let timeout = if method == "session/set_config_option" {
-        Duration::from_secs(600)
-    } else {
-        REQUEST_TIMEOUT
+    let timeout = match method.as_str() {
+        // A steer is acknowledged at insertion, potentially after a long tool call.
+        "session/prompt" if params["delivery"] == "steer" => None,
+        // A model switch can compact the transcript before it answers.
+        "session/set_config_option" => Some(Duration::from_secs(600)),
+        _ => Some(REQUEST_TIMEOUT),
     };
-    c.request(&method, params, Some(timeout)).await
+    c.request(&method, params, timeout).await
 }
 /// Lists a workspace's sessions without disturbing the active connection.
 #[tauri::command]
@@ -1217,6 +1236,27 @@ read line
             .unwrap();
         assert_eq!(init["sessionId"], "existing");
         assert_eq!(events_of(&events, "update").len(), 1);
+        c.stop();
+    }
+    #[tokio::test]
+    async fn rewind_requests_a_cursor_and_prefix_replay_without_resuming_the_source() {
+        let init = INIT.replace(
+            r#""capabilities":{"session""#,
+            r#""capabilities":{"_meta":{"kit/fork/replay":{}},"session""#,
+        );
+        let (c, _) = fake(&format!(
+            r#"{init}read line
+case "$line" in *session/fork*'"sessionId":"old"'*) ;; *) exit 1;; esac
+case "$line" in *'"cursorId":"cur-1"'*) ;; *) exit 1;; esac
+case "$line" in *'"kit/fork/replay":true'*) ;; *) exit 1;; esac
+echo '{{"jsonrpc":"2.0","id":2,"result":{{"sessionId":"branch"}}}}'
+read line
+"#
+        ))
+        .await;
+        let attach = serde_json::from_value(json!({"rewind":"cur-1"})).unwrap();
+        let result = initialize(&c, "/tmp", attach, Some("old".into()), &[]).await.unwrap();
+        assert_eq!(result["sessionId"], "branch");
         c.stop();
     }
     #[tokio::test]

@@ -164,7 +164,12 @@ export type Item =
   | { kind: "landed"; id: string; title: string; ms: number; failed: boolean }
   | { kind: "local"; id: string; title: string; text: string; failed?: boolean };
 export type SessionUpdate = { sessionUpdate: string } & Record<string, unknown>;
+interface ForkCursor {
+  before?: string;
+  forkable: boolean;
+}
 export interface SessionState {
+  cursors: Map<string, ForkCursor>;
   items: Item[];
   plans: Plan[];
   terminals: Record<string, Terminal>;
@@ -203,6 +208,7 @@ export type RuntimeEvent = { event: string } & Record<string, unknown>;
 
 export function emptySession(): SessionState {
   return {
+    cursors: new Map(),
     items: [],
     plans: [],
     terminals: {},
@@ -486,6 +492,22 @@ export function applyUpdate(
   now = Date.now(),
 ): SessionState {
   switch (update.sessionUpdate) {
+    case "cursor_update": {
+      const { cursorId, anchor, capabilities } = update as {
+        cursorId?: string;
+        anchor?: { type: string; position: string; messageId: string } | null;
+        capabilities?: { fork?: object } | null;
+      };
+      if (!cursorId) return state;
+      // Cursor updates are patches: omitted fields survive, null revokes them.
+      const previous = state.cursors.get(cursorId);
+      const before = anchor === undefined ? previous?.before :
+        anchor?.type === "user_message" && anchor.position === "before" ? anchor.messageId : undefined;
+      const forkable = capabilities === undefined ? previous?.forkable ?? false : !!capabilities?.fork;
+      const cursors = new Map(state.cursors);
+      cursors.set(cursorId, { before, forkable });
+      return { ...state, cursors };
+    }
     case "user_message":
     case "user_message_chunk":
     case "agent_message":

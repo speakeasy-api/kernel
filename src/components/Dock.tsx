@@ -103,7 +103,7 @@ export function Dock({
             }
           }}
         >
-          <span className="dock-kind">⇥ steer</span>
+          <span className="dock-kind">⇥ {steer.sending ? "Sending" : "Queued"}</span>
           <span className="dock-text" title={steer.text}>
             {steer.text}
           </span>
