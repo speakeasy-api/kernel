@@ -40,7 +40,7 @@ export function mergeCatalog(
       }
       merged.set(key, {
         ...known,
-        title: session.title?.trim() || known.title,
+        title: known.branch ? known.title : session.title?.trim() || known.title,
         savedAt: session.updatedAt ?? known.savedAt,
       });
     }

@@ -1,7 +1,8 @@
 import { availableCommands, catalogFeatures } from "./lib/kernel";
 import { harnessName } from "./lib/registry";
 import { TimelineViewport } from "./components/TimelineViewport";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { branchPoints, conversationKey, conversations, newBranch } from "./lib/branches";
 import { deleteRemote, providerAction, renameRemote, savePreference } from "./lib/harnessActions";
 import { useKernel, type Attach, type PendingSteer } from "./hooks/useKernel";
 import { useArrivals } from "./hooks/useArrivals";
@@ -92,8 +93,12 @@ function App() {
   const [references, setReferences] = useState(readSessions);
   const [archive, setArchive] = useState(readArchive);
   const [archiveOpen, setArchiveOpen] = useState(false);
+  const archivedConversations = new Set(archive.map(conversationKey));
   const archivedKeys = new Set(archive.map(sessionKey));
-  const catalog = useCatalog(references.filter((s) =>
+  for (const session of references) {
+    if (archivedConversations.has(conversationKey(session))) archivedKeys.add(sessionKey(session));
+  }
+  const catalog = useCatalog(conversations(references).filter((s) =>
     catalogFeatures(s).resume || !!store.find(s),
   ), archivedKeys);
   const [active, setActive] = useState<SessionReference | null>(null);
@@ -106,7 +111,15 @@ function App() {
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [expandThoughts, setExpandThoughts] = useState(false);
   const [selectedBackground, setSelectedBackground] = useState<string | null>(null);
-  const [rewound, setRewound] = useState<{ sessionId: string; content: Content[] }>();
+  const [preview, setPreview] = useState<{
+    cursor: string;
+    content: Content[];
+    turn: number;
+    position: number;
+  }>();
+  const [branching, setBranching] = useState(false);
+  const jump = useRef<{ key: string; turn: number } | null>(null);
+  const branches = useMemo(() => active ? branchPoints(active, references) : undefined, [active, references]);
   const [editingSteer, setEditingSteer] = useState<PendingSteer | null>(null);
   const [pickerSignal, setPickerSignal] = useState<{ category: string; nonce: number }>();
   const [now, setNow] = useState(Date.now());
@@ -119,12 +132,26 @@ function App() {
   const connected = !!kernel.connection;
   const working = kernel.status === "working";
   const opening = kernel.status === "connecting";
-  const locked = opening || kernel.changing;
+  const locked = opening || kernel.changing || branching;
   const showConnect = (!connected && !opening) || starting;
   const error = appError || kernel.error;
   const inline = diffPlacement === "inline";
   const child = viewing ? kernel.agents[viewing] : undefined;
-  const shown = child ? (kernel.children[child.id] ?? emptySession()) : kernel.root;
+  const shown = useMemo(() => {
+    if (child) return kernel.children[child.id] ?? emptySession();
+    if (preview) return { ...kernel.root, items: kernel.root.items.slice(0, preview.position) };
+    return kernel.root;
+  }, [child, kernel.children, kernel.root, preview]);
+  const canBranch = !child && !preview && !locked && !editingSteer && !kernel.steers.length &&
+    kernel.status === "ready" && active && active.sessionId === kernel.connection?.sessionId;
+
+  useLayoutEffect(() => {
+    if (!active || !jump.current || jump.current.key !== sessionKey(active)) return;
+    const node = timeline.current?.querySelector<HTMLElement>(`[data-turn="${jump.current.turn}"]`);
+    if (!node) return;
+    node.scrollIntoView({ block: "center" });
+    jump.current = null;
+  }, [active, shown.items]);
   const summary = agentSummary(kernel.agents);
   const features = kernel.connection?.features;
   const hasRoster = features?.roster || summary.total > 0;
@@ -143,7 +170,7 @@ function App() {
   const firstPromptText =
     firstPrompt?.kind === "message" ? firstUserLine(firstPrompt.content) : undefined;
   const title =
-    kernel.root.title ??
+    (active?.branch ? active.title : kernel.root.title) ??
     active?.title ??
     firstPromptText ??
     "New session";
@@ -175,7 +202,7 @@ function App() {
   // session after its first prompt so the sidebar is readable.
   useEffect(() => {
     if (!active || active.sessionId !== kernel.connection?.sessionId) return;
-    if (active.draft && !firstPrompt) return;
+    if (active.branch || (active.draft && !firstPrompt)) return;
     const fallback = firstPrompt ? firstPromptText || "Attachment" : undefined;
     const next = kernel.root.title?.trim() || active.title || fallback;
     if (!next || (next === active.title && !active.draft)) return;
@@ -202,6 +229,7 @@ function App() {
   }
 
   function resetView() {
+    setPreview(undefined);
     setStarting(false);
     setPick(null);
     setViewing(null);
@@ -222,7 +250,7 @@ function App() {
     if (!sessionId) return undefined;
     const key = sessionKey({ ...live.harness, sessionId });
     return (
-      catalog.sessions.find((session) => sessionKey(session) === key) ?? {
+      references.find((session) => sessionKey(session) === key) ?? {
         ...live.harness,
         sessionId,
         savedAt: new Date().toISOString(),
@@ -235,7 +263,6 @@ function App() {
     harness: Harness,
     attach: Attach = "new",
     sessionId?: string,
-    content?: Content[],
   ) {
     const before = { viewId: viewRef.current, active };
     const opened = store.open(harness, attach, sessionId);
@@ -254,7 +281,6 @@ function App() {
       }
       throw e;
     }
-    if (content) setRewound({ sessionId: connection.sessionId, content });
     const reference: SessionReference = {
       harnessId: harness.harnessId,
       features: {
@@ -302,6 +328,14 @@ function App() {
     setSessionsOpen(false);
     const live = store.find(session);
     if (live) {
+      if (session.branch) {
+        try {
+          setReferences(saveSession(session));
+        } catch {
+          setError("Could not save the selected version.");
+          return;
+        }
+      }
       showLive(live.id, session);
       return;
     }
@@ -309,7 +343,6 @@ function App() {
       setError(`${harnessName(session)} cannot reopen closed sessions.`);
       return;
     }
-    setActive(session);
     void run(() => connect(session, "resume", session.sessionId));
   }
 
@@ -361,8 +394,48 @@ function App() {
     });
   }
 
+  function cancelPreview() {
+    if (!active || !preview || branching) return;
+    jump.current = { key: sessionKey(active), turn: preview.turn };
+    setPreview(undefined);
+  }
+
   function send(blocks: PromptBlock[]) {
-    void kernel.prompt(blocks);
+    if (!preview) {
+      void kernel.prompt(blocks);
+      return;
+    }
+    if (!active || locked || kernel.status !== "ready") return;
+    const cursor = kernel.root.cursors.get(preview.cursor);
+    const source = kernel.root.items[preview.position];
+    if (!cursor?.forkable || source?.kind !== "message" || source.id !== cursor.before) {
+      setError("That rewind point is no longer available. Cancel and choose another message.");
+      return;
+    }
+    setError("");
+    setBranching(true);
+    void run(async () => {
+      // Keep the original composer mounted until the fork succeeds, so a rejected
+      // cursor or failed connection leaves the proposed edit intact.
+      const opened = store.open(active, { rewind: preview.cursor }, active.sessionId);
+      const connection = await opened.connection;
+      const next = {
+        ...active,
+        sessionId: connection.sessionId,
+        title,
+        draft: false,
+        savedAt: new Date().toISOString(),
+        branch: newBranch(active, preview.turn, references),
+      };
+      try {
+        setReferences(saveSession(next));
+      } catch (error) {
+        await store.disconnect(opened.id);
+        throw error;
+      }
+      if (viewRef.current === viewId) showLive(opened.id, next);
+      void store.prompt(opened.id, blocks);
+    }).finally(() => setBranching(false));
   }
 
   function choose(picker: Picker, value: string | boolean, saveDefault: boolean) {
@@ -469,9 +542,13 @@ function App() {
     const live = store.find(session);
     if (live) await store.disconnect(live.id);
     if (catalogFeatures(session).delete) await deleteRemote(session);
-    setReferences(forgetSession(session));
+    const remaining = forgetSession(session);
+    setReferences(remaining);
     catalog.drop(session);
-    setArchive(setArchived(session, false));
+    // Delete only the confirmed session. Keep its other versions archived.
+    const sibling = remaining.find((s) => conversationKey(s) === conversationKey(session));
+    const rest = setArchived(session, false);
+    setArchive(sibling ? setArchived(sibling, true) : rest);
   }
 
   async function respond(requestId: string, optionId?: string) {
@@ -553,6 +630,11 @@ function App() {
     if (command && key === "n") {
       event.preventDefault();
       setStarting(true);
+      return;
+    }
+    if (event.key === "Escape" && preview && !child && !starting && !paletteOpen && !sessionsOpen) {
+      event.preventDefault();
+      cancelPreview();
       return;
     }
     if (event.key === "Escape" && child) {
@@ -659,7 +741,7 @@ function App() {
             : "Ready";
   const agent = kernel.connection?.info;
   const showInspector = connected && !showConnect && !inline;
-  const plan = shown.plans[shown.plans.length - 1];
+  const plan = preview ? undefined : shown.plans[shown.plans.length - 1];
   const question = kernel.elicitations[0];
   const agentName = (sessionId: string) => kernel.agents[sessionId]?.name ?? sessionId;
   const gates = child ? kernel.permissions.filter((p) => p.sessionId === child.id) : kernel.permissions;
@@ -765,7 +847,7 @@ function App() {
             workspaces={catalog.workspaces}
             active={connected || opening ? active : null}
             stateOf={stateOf}
-            disabled={!kernel.ready || opening}
+            disabled={!kernel.ready || opening || branching}
             footer={`${agent ? `${agent.name} ${agent.version}` : "kernel v2"} · ${kernel.liveCount} live`}
             settings={settings}
             onSettings={updateSettings}
@@ -892,12 +974,12 @@ function App() {
               )}
 
               <TimelineViewport
-                key={JSON.stringify([kernel.connection?.sessionId, viewing])}
+                key={JSON.stringify([kernel.connection?.sessionId, viewing, preview?.cursor])}
                 viewport={timeline}
                 items={shown.items}
               >
                 <div className="column">
-                  {shown.items.length === 0 && kernel.permissions.length === 0 && (
+                  {!preview && shown.items.length === 0 && kernel.permissions.length === 0 && (
                     <div className="empty">
                       <h2>{child ? "No activity yet" : "What are we working on?"}</h2>
                       <p className="hint">
@@ -923,13 +1005,15 @@ function App() {
                   )}
                   <Timeline
                     state={shown}
-                    onRewind={
-                      !child && !locked && kernel.status === "ready" && active &&
-                      active.sessionId === kernel.connection?.sessionId &&
-                      features?.rewind
-                        ? (rewind, content) => void run(() => connect(active, { rewind }, active.sessionId, content))
-                        : undefined
-                    }
+                    branches={child || preview ? undefined : branches}
+                    onBranch={canBranch ? (session, turn) => {
+                      jump.current = { key: sessionKey(session), turn };
+                      resume(session);
+                    } : undefined}
+                    onRewind={canBranch && features?.rewind ? (cursor, content, turn, position) => {
+                      setPick(null);
+                      setPreview({ cursor, content, turn, position });
+                    } : undefined}
                     cwd={active?.cwd}
                     selectedId={selectedId}
                     inline={inline}
@@ -994,6 +1078,17 @@ function App() {
                       }
                     />
                   )}
+                  {preview && (
+                    <div className="dock">
+                      <div className="dock-row">
+                        <Icon name="fork" size={14} />
+                        <span className="dock-text" role="status">
+                          {branching ? "Creating branch…" : "Rewound · Send to create a branch"}
+                        </span>
+                        <button className="quiet" disabled={branching} onClick={cancelPreview}>Cancel · Esc</button>
+                      </div>
+                    </div>
+                  )}
                   <Dock
                     background={background}
                     selectedBackground={selectedBackground}
@@ -1016,8 +1111,7 @@ function App() {
                   {kernel.connection && active && active.sessionId === kernel.connection.sessionId && (
                     <Composer
                       key={sessionKey(active)}
-                      initialContent={rewound?.sessionId === active.sessionId ? rewound.content : undefined}
-                      onRestored={() => setRewound(undefined)}
+                      preview={preview?.content}
                       draftKey={active.draft
                         ? `kernel.workspace-draft.v1:${JSON.stringify([active.executable, active.cwd])}`
                         : `kernel.draft.v1:${active.harnessId ? sessionKey(active) : active.sessionId}`}

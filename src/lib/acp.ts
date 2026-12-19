@@ -638,6 +638,8 @@ export function modelSwitchWarning(error: unknown): ModelSwitchWarning | null {
 }
 
 export interface SessionReference extends Harness {
+  // Only edited turns appear in the path. An omitted turn is its original version.
+  branch?: { root: string; path: [turn: number, version: number][] };
   features?: import("./kernel").CatalogFeatures;
   draft?: boolean;
   sessionId: string;
@@ -689,6 +691,9 @@ function readReferences(key: string): SessionReference[] {
         typeof s.cwd === "string" &&
         typeof s.savedAt === "string" &&
         (s.draft === undefined || typeof s.draft === "boolean") &&
+        (s.branch === undefined || (typeof s.branch?.root === "string" &&
+          Array.isArray(s.branch.path) && s.branch.path.every((pair: unknown) =>
+            Array.isArray(pair) && pair.length === 2 && pair.every(Number.isSafeInteger)))) &&
         (s.title === undefined || typeof s.title === "string") &&
         Array.isArray(s.args) &&
         s.args.every((arg: unknown) => typeof arg === "string"),
@@ -707,9 +712,22 @@ function sameSession(a: SessionReference, b: SessionReference) {
 }
 export function saveSession(session: SessionReference): SessionReference[] {
   const previous = readSessions();
-  const title = session.title ?? previous.find((s) => sameSession(s, session))?.title;
-  const next = title ? { ...session, title } : session;
+  const existing = previous.find((s) => sameSession(s, session));
+  const title = session.title ?? existing?.title;
+  const next = { ...session };
+  if (title) next.title = title;
+  if (existing?.branch) next.branch = existing.branch;
   const remaining = previous.filter((s) => !sameSession(s, session));
+  // Keep one local conversation title, including on the unedited root. A
+  // branch's agent-generated session title must not rename its siblings.
+  if (next.branch) {
+    for (const sibling of remaining) {
+      if (sibling.cwd !== next.cwd || sibling.executable !== next.executable ||
+          (sibling.branch?.root ?? sibling.sessionId) !== next.branch.root) continue;
+      sibling.branch ??= { root: next.branch.root, path: [] };
+      sibling.title = title;
+    }
+  }
   // The catalog needs every reference to identify sessions started in Kernel.
   return writeSessions([next, ...remaining]);
 }

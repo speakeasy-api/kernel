@@ -148,8 +148,7 @@ function restoredAttachments(content: Content[]): Attachment[] {
 export function Composer({
   connection,
   draftKey,
-  initialContent,
-  onRestored,
+  preview,
   cwd,
   status,
   locked,
@@ -172,8 +171,7 @@ export function Composer({
 }: {
   connection: KernelSession;
   draftKey: string;
-  initialContent?: Content[];
-  onRestored: () => void;
+  preview?: Content[];
   cwd?: string;
   status: string;
   locked: boolean;
@@ -195,10 +193,9 @@ export function Composer({
   searchFiles: (query: string, activation: number) => Promise<string[]>;
   onError: (message: string) => void;
 }) {
-  const [draft, setDraft] = useState(() => initialContent
-    ? initialContent.filter((block) => block.type === "text").map((block) => block.text).join("\n")
-    : readDraft(draftKey));
-  const [attachments, setAttachments] = useState(() => restoredAttachments(initialContent ?? []));
+  const [draft, setDraft] = useState(() => readDraft(draftKey));
+  const [attachments, setAttachments] = useState<Attachment[]>([]);
+  const original = useRef<{ draft: string; attachments: Attachment[]; mentions: string[] } | null>(null);
   const [mentions, setMentions] = useState<string[]>([]);
   const [files, setFiles] = useState<string[]>([]);
   const [index, setIndex] = useState(0);
@@ -222,13 +219,25 @@ export function Composer({
 
   // A switch can unmount the composer immediately after the last keystroke.
   useEffect(() => {
-    if (!editing && parked.current === null) saveDraft(draftKey, draft);
+    if (!preview && !editing && parked.current === null && !original.current) saveDraft(draftKey, draft);
   }, [draft, editing, draftKey]);
 
-  useEffect(() => {
-    if (initialContent) onRestored();
+  // Borrow the composer without persisting the proposed edit over the real draft.
+  useLayoutEffect(() => {
+    if (preview) {
+      original.current ??= { draft, attachments, mentions };
+      setDraft(preview.filter((block) => block.type === "text").map((block) => block.text).join("\n"));
+      setAttachments(restoredAttachments(preview));
+      setMentions([]);
+    } else if (original.current) {
+      setDraft(original.current.draft);
+      setAttachments(original.current.attachments);
+      setMentions(original.current.mentions);
+      original.current = null;
+    }
+    recall.current = -1;
     inputRef.current?.focus();
-  }, []);
+  }, [preview]);
 
   // Older WebKit lacks `field-sizing`, so the box is grown by hand there.
   useLayoutEffect(() => {
@@ -477,6 +486,10 @@ export function Composer({
     }
     const text = draft.trim();
     if (!text && !attachments.length) return;
+    if (preview) {
+      if (status === "ready" && !locked) onSend(blocks());
+      return;
+    }
     const token = /^\/(\S+)/.exec(text)?.[1];
     if (working) {
       if (token === "usage" && caps.providerCommands && onLocal(text)) {
@@ -565,7 +578,7 @@ export function Composer({
       if (event.key === "c" && target.selectionStart === target.selectionEnd) {
         event.preventDefault();
         if (working) onCancel();
-        else if (!editing) clear();
+        else if (!editing && !preview) clear();
         return;
       }
       if (event.key === "w") {
@@ -601,7 +614,7 @@ export function Composer({
   return (
     <form className={dragging ? "composer dragging" : "composer"} onSubmit={submit}>
       <div
-        className={editing ? "composer-card editing" : working ? "composer-card steering" : "composer-card"}
+        className={editing || preview ? "composer-card editing" : working ? "composer-card steering" : "composer-card"}
         onClick={(event) => {
           if (event.target === event.currentTarget) inputRef.current?.focus();
         }}
@@ -667,7 +680,7 @@ export function Composer({
           ref={inputRef}
           aria-label="Prompt"
           value={draft}
-          disabled={status === "connecting"}
+          disabled={status === "connecting" || (!!preview && locked)}
           onChange={(event) => {
             setDraft(event.target.value);
             setCaret(event.target.selectionStart);
@@ -746,7 +759,7 @@ export function Composer({
         {(!working || hasInput) && (
           <button
             className="send"
-            title={working ? "Steer this turn (↵)" : "Send (↵)"}
+            title={preview ? "Send as a new branch (↵)" : working ? "Steer this turn (↵)" : "Send (↵)"}
             aria-label={working ? "Steer" : "Send"}
             disabled={!canSend}
           >

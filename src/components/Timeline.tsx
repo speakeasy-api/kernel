@@ -4,6 +4,7 @@ import {
   toolIsRunning,
   toolParent,
   type Content,
+  type SessionReference,
   type Item,
   type Permission,
   type SessionState,
@@ -22,6 +23,7 @@ import {
 import { AcpContent, contentText } from "./prompt/AcpContent";
 import { CopyButton } from "./CopyButton";
 import { Icon } from "./Icon";
+import type { Versions } from "../lib/branches";
 import { ToolDetail } from "./ToolDetail";
 
 type Group =
@@ -303,6 +305,8 @@ export function Timeline({
   now,
   arrival,
   onRewind,
+  branches,
+  onBranch,
   onSelect,
 }: {
   state: SessionState;
@@ -312,7 +316,9 @@ export function Timeline({
   expandThoughts: boolean;
   now: number;
   arrival: (key: string) => Date;
-  onRewind?: (cursor: string, content: Content[]) => void;
+  onRewind?: (cursor: string, content: Content[], turn: number, position: number) => void;
+  branches?: Map<number, Versions>;
+  onBranch?: (session: SessionReference, turn: number) => void;
   onSelect: (toolCallId: string | null) => void;
 }) {
   const rewindPoints = useMemo(() => {
@@ -324,6 +330,7 @@ export function Timeline({
   }, [state.cursors]);
   const { groups, nested } = useMemo(() => groupItems(state.items), [state.items]);
   const [toggled, setToggled] = useState<Record<string, boolean>>({});
+  let userTurn = 0;
   return (
     <>
       {groups.map((group) => {
@@ -398,22 +405,48 @@ export function Timeline({
               <Thought contents={item.content} expanded={expandThoughts} />
             </div>
           );
-        const cursor = item.role === "user" && rewindPoints.get(item.id);
+        const turn = item.role === "user" ? userTurn++ : undefined;
+        const cursor = turn !== undefined && rewindPoints.get(item.id);
+        const versions = turn === undefined ? undefined : branches?.get(turn);
         return (
-          <div className={`event ${item.role}`} key={group.key}>
+          <div className={`event ${item.role}`} key={group.key} data-turn={turn}>
             <div className="event-body">
               {item.content.map((content, i) => (
                 <AcpContent key={i} content={content} role={item.role === "user" ? "user" : "assistant"} cwd={cwd} />
               ))}
             </div>
-            <div className="event-meta">
+            <div className="event-meta" style={versions ? { opacity: 1 } : undefined}>
+              {versions && turn !== undefined && (
+                <>
+                  <button
+                    className="tool"
+                    aria-label="Previous version"
+                    title="Previous version"
+                    style={{ transform: "rotate(180deg)" }}
+                    disabled={!onBranch || versions.index === 0}
+                    onClick={() => onBranch?.(versions.sessions[versions.index - 1], turn)}
+                  >
+                    <Icon name="chevron" size={13} />
+                  </button>
+                  <span>{versions.index + 1}/{versions.sessions.length}</span>
+                  <button
+                    className="tool"
+                    aria-label="Next version"
+                    title="Next version"
+                    disabled={!onBranch || versions.index === versions.sessions.length - 1}
+                    onClick={() => onBranch?.(versions.sessions[versions.index + 1], turn)}
+                  >
+                    <Icon name="chevron" size={13} />
+                  </button>
+                </>
+              )}
               <time>{when}</time>
               {cursor && onRewind && (
                 <button
                   className="tool"
-                  title="Rewind to before this message in a new session. Files stay unchanged."
+                  title="Edit from here. Sending creates a branch. Files stay unchanged."
                   aria-label="Rewind to before this message"
-                  onClick={() => onRewind(cursor, item.content)}
+                  onClick={() => onRewind(cursor, item.content, turn, state.items.indexOf(item))}
                 >
                   <Icon name="fork" size={14} />
                 </button>
