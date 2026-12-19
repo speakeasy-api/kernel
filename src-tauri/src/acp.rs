@@ -12,7 +12,7 @@ use std::{
     },
     time::Duration,
 };
-use tauri::Emitter;
+use tauri::{Emitter, Manager};
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     process::{ChildStdin, Command},
@@ -41,26 +41,78 @@ const SESSION_METHODS: &[&str] = &[
 ];
 const CATALOG_METHODS: &[&str] = &["kit/files/search"];
 
+/// Events from every connection leave in one batch per interval, so hundreds of
+/// streaming sessions cost the webview a bounded number of messages.
+const FLUSH_INTERVAL: Duration = Duration::from_millis(16);
+
+#[derive(Default)]
+struct Outbox {
+    queue: Mutex<Vec<Value>>,
+    wake: tokio::sync::Notify,
+    started: AtomicBool,
+}
+impl Outbox {
+    fn push(&self, event: Value) {
+        self.queue.lock().unwrap().push(event);
+        self.wake.notify_one();
+    }
+    fn take(&self) -> Vec<Value> {
+        std::mem::take(&mut *self.queue.lock().unwrap())
+    }
+}
+
+/// Every live session is its own agent process, keyed by connection ID.
 #[derive(Default)]
 pub struct Backend {
-    active: Mutex<Option<Arc<Connection>>>,
-    connecting: AsyncMutex<()>,
+    connections: Mutex<HashMap<String, Arc<Connection>>>,
+    outbox: Arc<Outbox>,
 }
 impl Backend {
     pub async fn shutdown(&self) {
-        let active = self.active.lock().unwrap().take();
-        if let Some(c) = active {
-            c.stop_and_wait().await;
+        let all: Vec<_> = self
+            .connections
+            .lock()
+            .unwrap()
+            .drain()
+            .map(|(_, c)| c)
+            .collect();
+        let stops: Vec<_> = all
+            .into_iter()
+            .map(|c| tokio::spawn(async move { c.stop_and_wait().await }))
+            .collect();
+        for stop in stops {
+            let _ = stop.await;
         }
     }
     fn get(&self, id: &str) -> Result<Arc<Connection>, String> {
-        self.active
+        self.connections
             .lock()
             .unwrap()
-            .as_ref()
-            .filter(|c| c.id == id && !c.closed.load(Ordering::SeqCst))
+            .get(id)
+            .filter(|c| !c.closed.load(Ordering::SeqCst))
             .cloned()
             .ok_or_else(|| "Connection is closed or unknown. Reconnect to the agent.".into())
+    }
+    fn remove(&self, id: &str) {
+        self.connections.lock().unwrap().remove(id);
+    }
+    /// Starts the single task that forwards queued events to the webview.
+    fn start_outbox(&self, app: &tauri::AppHandle) {
+        if self.outbox.started.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let outbox = self.outbox.clone();
+        let app = app.clone();
+        tauri::async_runtime::spawn(async move {
+            loop {
+                outbox.wake.notified().await;
+                tokio::time::sleep(FLUSH_INTERVAL).await;
+                let batch = outbox.take();
+                if !batch.is_empty() {
+                    let _ = app.emit("acp-events", batch);
+                }
+            }
+        });
     }
 }
 struct Permission {
@@ -503,22 +555,28 @@ pub async fn acp_connect(
     attach: Attach,
     session_id: Option<String>,
     additional_directories: Vec<String>,
+    connection_id: String,
 ) -> Result<Value, String> {
-    let _guard = state.connecting.lock().await;
-    let previous = state.active.lock().unwrap().take();
-    if let Some(previous) = previous {
-        previous.stop_and_wait().await;
+    // The frontend names the connection so it can route replayed updates that
+    // arrive before this command returns.
+    if connection_id.is_empty() || state.connections.lock().unwrap().contains_key(&connection_id) {
+        return Err("Connection ID is missing or already in use".into());
     }
-    let id = uuid::Uuid::new_v4().to_string();
-    let event_id = id.clone();
+    state.start_outbox(&app);
+    let outbox = state.outbox.clone();
+    let event_id = connection_id.clone();
     let emit: Emit = Arc::new(move |kind, data| {
-        let _ = app.emit(
-            "acp-event",
-            json!({"connectionId":event_id,"kind":kind,"data":data}),
-        );
+        if kind == "exit" {
+            app.state::<Backend>().remove(&event_id);
+        }
+        outbox.push(json!({"connectionId":event_id,"kind":kind,"data":data}));
     });
-    let c = spawn(id, &executable, &args, &cwd, emit).await?;
-    *state.active.lock().unwrap() = Some(c.clone());
+    let c = spawn(connection_id.clone(), &executable, &args, &cwd, emit).await?;
+    state
+        .connections
+        .lock()
+        .unwrap()
+        .insert(connection_id, c.clone());
     let result = initialize(&c, &cwd, attach, session_id, &additional_directories).await;
     if result.is_err() {
         c.stop();

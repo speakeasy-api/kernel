@@ -1,0 +1,754 @@
+import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
+import {
+  applyUpdate,
+  confirmUserMessage,
+  emptySession,
+  modelSwitchWarning,
+  toolIsBackgrounded,
+  toolIsRunning,
+  toolParent,
+  type AcpEvent,
+  type Connection,
+  type ElicitationRequest,
+  type Harness,
+  type Item,
+  type ModelSwitchWarning,
+  type Permission,
+  type PromptBlock,
+  type SessionState,
+} from "./acp";
+import {
+  applyChildState,
+  applyRuntimeEvent,
+  applySubagentUpdate,
+  type Agent,
+  type Agents,
+} from "./agents";
+
+export type Attach = "new" | "resume" | "fork";
+
+export interface PendingSteer {
+  id: string;
+  text: string;
+  /** Replacement is text-only, so media steers can only be removed. */
+  editable: boolean;
+}
+
+export interface ModelSwitch {
+  configId: string;
+  value: string;
+  warning: ModelSwitchWarning;
+}
+
+/** One live session: an agent process and everything it has reported. */
+export interface Live {
+  id: string;
+  harness: Harness;
+  /** Known up front for a resume; otherwise set once the agent answers. */
+  sessionId?: string;
+  lifecycle: "connecting" | "connected" | "closing";
+  connection: Connection | null;
+  root: SessionState;
+  children: Record<string, SessionState>;
+  agents: Agents;
+  permissions: Permission[];
+  elicitations: ElicitationRequest[];
+  steers: PendingSteer[];
+  modelSwitch: ModelSwitch | null;
+  storage: { pending: boolean; exhausted: boolean };
+  compacting: boolean;
+  changing: boolean;
+  error: string;
+  /** Last time it was looked at or did something; the oldest idle ones hibernate. */
+  touchedAt: number;
+}
+
+export type RowState = "attention" | "working" | "unread" | "ready" | "idle";
+
+/** Something a session did that its owner may want to hear about. */
+export interface Attention {
+  kind: "done" | "failed" | "permission" | "question" | "exit";
+  live: Live;
+  text: string;
+}
+
+interface Extras {
+  backlog: AcpEvent[];
+  fileSearch: boolean | null;
+  localIds: number;
+}
+
+// Idle sessions beyond this many give their process back; opening one resumes it.
+export const maxIdleLive = 12;
+const hibernateEvery = 30_000;
+
+export function sessionKey(session: { executable: string; cwd: string; sessionId: string }) {
+  return `${session.executable}\n${session.cwd}\n${session.sessionId}`;
+}
+
+function liveKey(live: Live) {
+  const sessionId = live.connection?.sessionId ?? live.sessionId;
+  return sessionId ? sessionKey({ ...live.harness, sessionId }) : null;
+}
+
+function isWorking(live: Live) {
+  return (
+    live.lifecycle === "connecting" ||
+    live.compacting ||
+    live.root.activity === "running" ||
+    live.root.activity === "requires_action"
+  );
+}
+
+export function liveState(live: Live): RowState {
+  if (live.permissions.length || live.elicitations.length) return "attention";
+  return isWorking(live) ? "working" : "ready";
+}
+
+/** Nothing running, queued, or waiting on the user: safe to disconnect and resume later. */
+export function isDormant(live: Live) {
+  return (
+    live.lifecycle === "connected" &&
+    liveState(live) === "ready" &&
+    !live.steers.length &&
+    !live.modelSwitch &&
+    !live.changing &&
+    !live.error &&
+    !Object.values(live.agents).some((a) => a.status === "working" || a.status === "starting") &&
+    !live.root.items.some(
+      (item) =>
+        item.kind === "tool" &&
+        toolIsRunning(item.tool) &&
+        toolIsBackgrounded(item.tool) &&
+        !toolParent(item.tool),
+    )
+  );
+}
+
+/** The idle sessions to disconnect, least recently touched first out. */
+export function hibernationCandidates(lives: Live[], viewed: string | null, keep = maxIdleLive) {
+  return lives
+    .filter((live) => live.id !== viewed && isDormant(live))
+    .sort((a, b) => b.touchedAt - a.touchedAt)
+    .slice(keep);
+}
+
+function isDelivered(state: SessionState, id: string) {
+  return state.items.some((item) => item.kind === "message" && item.id === id);
+}
+
+function lastReply(state: SessionState) {
+  for (let i = state.items.length - 1; i >= 0; i--) {
+    const item = state.items[i];
+    if (item.kind === "message" && item.role === "assistant") {
+      const text = item.content.find((c) => c.type === "text")?.text?.trim() ?? "";
+      return text.length > 140 ? `${text.slice(0, 139).trimEnd()}…` : text;
+    }
+    if (item.kind === "message" && item.role === "user") break;
+  }
+  return "";
+}
+
+function permissionText(permission: Permission) {
+  const subject = permission.subject as { type?: string; command?: string } | null | undefined;
+  return (subject?.type === "command" && subject.command) || permission.title || "Requested action";
+}
+
+/**
+ * Every live session at once. Events from all of them arrive in batches; each
+ * is folded into its own record, and React is told at most once per frame, so
+ * sessions nobody is looking at cost a reducer call and no rendering.
+ */
+export class SessionStore {
+  ready = false;
+  /** Bumps when any session's sidebar state changes. */
+  summaryVersion = 0;
+  viewed: string | null = null;
+  onAttention?: (attention: Attention) => void;
+  private lives = new Map<string, Live>();
+  private extras = new Map<string, Extras>();
+  private unread = new Set<string>();
+  private listeners = new Set<() => void>();
+  private scheduled = false;
+  private summaryCache: { version: number; value: Map<string, RowState> } | null = null;
+
+  subscribe = (listener: () => void) => {
+    this.listeners.add(listener);
+    return () => {
+      this.listeners.delete(listener);
+    };
+  };
+
+  /** Attaches to the backend's event stream; returns the detach function. */
+  start() {
+    let disposed = false;
+    const unsubscribe = listen<AcpEvent[]>("acp-events", ({ payload }) => {
+      if (disposed) return;
+      for (const event of payload) this.receive(event);
+    });
+    unsubscribe
+      .then((unlisten) => {
+        if (disposed) unlisten();
+        else {
+          this.ready = true;
+          this.schedule();
+        }
+      })
+      .catch(() => {});
+    const timer = setInterval(() => this.hibernate(), hibernateEvery);
+    return () => {
+      disposed = true;
+      clearInterval(timer);
+      void unsubscribe.then((unlisten) => unlisten()).catch(() => {});
+    };
+  }
+
+  get(id: string) {
+    return this.lives.get(id);
+  }
+
+  all() {
+    return [...this.lives.values()];
+  }
+
+  find(session: { executable: string; cwd: string; sessionId: string }) {
+    const key = sessionKey(session);
+    for (const live of this.lives.values())
+      if (live.lifecycle !== "closing" && liveKey(live) === key) return live;
+    return undefined;
+  }
+
+  /** Sidebar state for every session that is live or has unseen results. */
+  summaries() {
+    if (this.summaryCache?.version !== this.summaryVersion) {
+      const value = new Map<string, RowState>();
+      for (const key of this.unread) value.set(key, "unread");
+      for (const live of this.lives.values()) {
+        const key = liveKey(live);
+        if (!key || live.lifecycle === "closing") continue;
+        const state = liveState(live);
+        value.set(key, state === "ready" && this.unread.has(key) ? "unread" : state);
+      }
+      this.summaryCache = { version: this.summaryVersion, value };
+    }
+    return this.summaryCache.value;
+  }
+
+  /** Marks which session is on screen; looking at one clears its unread mark. */
+  view(id: string | null) {
+    this.viewed = id;
+    const live = id ? this.lives.get(id) : undefined;
+    if (!live) return;
+    this.patch(live.id, (previous) => ({ ...previous, touchedAt: Date.now() }));
+    this.seen(live);
+  }
+
+  private seen(live: Live) {
+    const key = liveKey(live);
+    if (key && this.unread.delete(key)) {
+      this.summaryVersion++;
+      this.schedule();
+    }
+  }
+
+  private schedule() {
+    if (this.scheduled) return;
+    this.scheduled = true;
+    // A timer, not an animation frame: hidden windows still need their state.
+    setTimeout(() => {
+      this.scheduled = false;
+      for (const listener of [...this.listeners]) listener();
+    }, 16);
+  }
+
+  private patch(id: string, update: (live: Live) => Live) {
+    const live = this.lives.get(id);
+    if (!live) return;
+    const next = update(live);
+    if (next === live) return;
+    this.lives.set(id, next);
+    if (liveState(next) !== liveState(live) || liveKey(next) !== liveKey(live)) this.summaryVersion++;
+    this.schedule();
+  }
+
+  private patchRoot(id: string, update: (root: SessionState) => SessionState) {
+    this.patch(id, (live) => ({ ...live, root: update(live.root) }));
+  }
+
+  private drop(id: string) {
+    if (!this.lives.delete(id)) return;
+    this.extras.delete(id);
+    this.summaryVersion++;
+    this.schedule();
+  }
+
+  private attend(kind: Attention["kind"], id: string, text: string) {
+    const live = this.lives.get(id);
+    if (!live) return;
+    const key = liveKey(live);
+    if (key && this.viewed !== id && kind !== "exit" && !this.unread.has(key)) {
+      this.unread.add(key);
+      this.summaryVersion++;
+      this.schedule();
+    }
+    this.onAttention?.({ kind, live, text });
+  }
+
+  private receive(event: AcpEvent) {
+    const live = this.lives.get(event.connectionId);
+    const extras = this.extras.get(event.connectionId);
+    if (!live || !extras) return;
+    // Until the agent answers, the session these updates belong to is unknown.
+    if (live.lifecycle === "connecting") {
+      extras.backlog.push(event);
+      return;
+    }
+    this.apply(live.id, event, false);
+  }
+
+  private apply(id: string, event: AcpEvent, replaying: boolean) {
+    const current = this.lives.get(id)?.connection;
+    if (!current) return;
+    switch (event.kind) {
+      case "update": {
+        const { sessionId, update } = event.data;
+        if (update.sessionUpdate === "subagent_update") {
+          this.patch(id, (live) => ({ ...live, agents: applySubagentUpdate(live.agents, update) }));
+          return;
+        }
+        if (sessionId !== current.sessionId) {
+          this.patch(id, (live) => ({
+            ...live,
+            children: {
+              ...live.children,
+              [sessionId]: applyUpdate(live.children[sessionId] ?? emptySession(), update),
+            },
+            agents:
+              update.sessionUpdate === "state_update"
+                ? applyChildState(live.agents, sessionId, update.state)
+                : live.agents,
+          }));
+          return;
+        }
+        if (update.sessionUpdate === "config_option_update") {
+          this.patch(id, (live) =>
+            live.connection
+              ? {
+                  ...live,
+                  connection: {
+                    ...live.connection,
+                    configOptions: update.configOptions as Connection["configOptions"],
+                  },
+                }
+              : live,
+          );
+          return;
+        }
+        const before = this.lives.get(id)?.root;
+        this.patch(id, (live) => {
+          const root = applyUpdate(live.root, update);
+          const delivered =
+            update.sessionUpdate === "user_message" || update.sessionUpdate === "user_message_chunk";
+          return {
+            ...live,
+            root,
+            error: root.stopError && root.stopError !== live.root.stopError ? root.stopError : live.error,
+            steers: delivered
+              ? live.steers.filter((steer) => steer.id !== update.messageId)
+              : live.steers,
+          };
+        });
+        const after = this.lives.get(id)?.root;
+        // A turn just ended: the one moment a background session wants attention.
+        if (!replaying && before && after && before.activity !== "idle" && after.activity === "idle") {
+          this.patch(id, (live) => ({ ...live, touchedAt: Date.now() }));
+          if (update.stopReason !== "cancelled")
+            this.attend(
+              after.stopError ? "failed" : "done",
+              id,
+              after.stopError ?? lastReply(after),
+            );
+        }
+        return;
+      }
+      case "permission":
+        this.patch(id, (live) => ({
+          ...live,
+          permissions: [
+            ...live.permissions.filter((p) => p.requestId !== event.data.requestId),
+            event.data,
+          ],
+        }));
+        if (!replaying) this.attend("permission", id, permissionText(event.data));
+        return;
+      case "elicitation":
+        this.patch(id, (live) => ({ ...live, elicitations: [...live.elicitations, event.data] }));
+        if (!replaying) this.attend("question", id, event.data.message);
+        return;
+      case "elicitation-complete":
+        return;
+      case "turn-state":
+        this.patch(id, (live) => ({
+          ...live,
+          error: event.data.error ?? live.error,
+          root:
+            event.data.active && live.root.activity === "idle"
+              ? applyUpdate(live.root, { sessionUpdate: "state_update", state: "running" })
+              : live.root,
+        }));
+        return;
+      case "runtime": {
+        const runtime = event.data;
+        if (runtime.event === "storage_status") {
+          this.patch(id, (live) => ({
+            ...live,
+            storage: { pending: runtime.pending === true, exhausted: runtime.exhausted === true },
+          }));
+          return;
+        }
+        if (runtime.event === "compaction_started") {
+          this.patch(id, (live) => ({ ...live, compacting: true }));
+          return;
+        }
+        if (runtime.event === "compaction_finished") {
+          this.patch(id, (live) => ({
+            ...live,
+            compacting: false,
+            root:
+              runtime.ok === true && runtime.compacted === true
+                ? // Reported occupancy described the replaced transcript.
+                  { ...live.root, usage: { ...live.root.usage, used: undefined, size: undefined } }
+                : live.root,
+          }));
+          return;
+        }
+        this.patch(id, (live) => ({ ...live, agents: applyRuntimeEvent(live.agents, runtime) }));
+        return;
+      }
+      case "error":
+        this.patch(id, (live) => ({ ...live, error: event.data.message }));
+        return;
+      case "exit": {
+        const live = this.lives.get(id);
+        // A disconnect we asked for is tidied up by `disconnect` itself.
+        if (!live || live.lifecycle === "closing") return;
+        this.attend("exit", id, event.data.message);
+        this.drop(id);
+      }
+    }
+  }
+
+  /**
+   * Starts a session's agent. The record exists at once, so the caller can
+   * show it connecting; `connection` settles when the agent has answered.
+   */
+  open(harness: Harness, attach: Attach = "new", sessionId?: string) {
+    const id = crypto.randomUUID();
+    this.lives.set(id, {
+      id,
+      harness,
+      sessionId: attach === "resume" ? sessionId : undefined,
+      lifecycle: "connecting",
+      connection: null,
+      root: emptySession(),
+      children: {},
+      agents: {},
+      permissions: [],
+      elicitations: [],
+      steers: [],
+      modelSwitch: null,
+      storage: { pending: false, exhausted: false },
+      compacting: false,
+      changing: false,
+      error: "",
+      touchedAt: Date.now(),
+    });
+    this.extras.set(id, { backlog: [], fileSearch: null, localIds: 0 });
+    this.summaryVersion++;
+    this.schedule();
+    return { id, connection: this.handshake(id, harness, attach, sessionId) };
+  }
+
+  private async handshake(id: string, harness: Harness, attach: Attach, sessionId?: string) {
+    try {
+      const connection = await invoke<Connection>("acp_connect", {
+        executable: harness.executable,
+        args: harness.args,
+        cwd: harness.cwd,
+        attach,
+        sessionId: sessionId ?? null,
+        additionalDirectories: harness.additionalDirectories ?? [],
+        connectionId: id,
+      });
+      const live = this.lives.get(id);
+      if (!live || live.lifecycle === "closing") {
+        await invoke("acp_disconnect", { connectionId: id }).catch(() => {});
+        throw new Error("The session was closed while it was connecting.");
+      }
+      this.patch(id, (previous) => ({ ...previous, connection, lifecycle: "connected" }));
+      const backlog = this.extras.get(id)?.backlog.splice(0) ?? [];
+      for (const event of backlog) this.apply(id, event, true);
+      return connection;
+    } catch (e) {
+      this.drop(id);
+      throw e;
+    }
+  }
+
+  async disconnect(id: string) {
+    const live = this.lives.get(id);
+    if (!live || live.lifecycle === "closing") return;
+    this.patch(id, (previous) => ({
+      ...previous,
+      lifecycle: "closing",
+      permissions: [],
+      elicitations: [],
+    }));
+    try {
+      await invoke("acp_disconnect", { connectionId: id });
+    } finally {
+      this.drop(id);
+    }
+  }
+
+  /** Gives idle sessions' processes back once there are more than a few. */
+  hibernate() {
+    for (const live of hibernationCandidates(this.all(), this.viewed))
+      void this.disconnect(live.id).catch(() => {});
+  }
+
+  private connected(id: string) {
+    const live = this.lives.get(id);
+    return live?.lifecycle === "connected" ? live.connection : null;
+  }
+
+  private request<T>(id: string, method: string, params: object) {
+    if (!this.connected(id)) return Promise.reject(new Error("No session is connected."));
+    return invoke<T>("acp_request", { connectionId: id, method, params });
+  }
+
+  setError(id: string, error: string) {
+    this.patch(id, (live) => ({ ...live, error }));
+  }
+
+  async prompt(id: string, blocks: PromptBlock[]) {
+    const current = this.connected(id);
+    const extras = this.extras.get(id);
+    if (!current || !extras) return;
+    const localId = `local:${++extras.localIds}`;
+    this.patch(id, (live) => {
+      const shown = applyUpdate(live.root, {
+        sessionUpdate: "user_message",
+        messageId: localId,
+        content: blocks,
+      });
+      return {
+        ...live,
+        error: "",
+        touchedAt: Date.now(),
+        root: applyUpdate(
+          { ...shown, turnStartedAt: Date.now() },
+          { sessionUpdate: "state_update", state: "running" },
+        ),
+      };
+    });
+    try {
+      const result = await invoke<{ messageId?: string } | null>("acp_request", {
+        connectionId: id,
+        method: "session/prompt",
+        params: { sessionId: current.sessionId, prompt: blocks },
+      });
+      const messageId = result?.messageId;
+      if (messageId) this.patchRoot(id, (root) => confirmUserMessage(root, localId, messageId));
+    } catch (e) {
+      this.patch(id, (live) => ({
+        ...live,
+        error: String(e),
+        root: { ...live.root, activity: "idle", turnStartedAt: undefined },
+      }));
+    }
+  }
+
+  /** Queues input for the running turn's next safe boundary. */
+  async steer(id: string, blocks: PromptBlock[]) {
+    const current = this.connected(id);
+    if (!current) return;
+    const { messageId } = await this.request<{ messageId: string }>(id, "session/inject", {
+      sessionId: current.sessionId,
+      mode: "steer",
+      content: blocks,
+    });
+    // Delivery can overtake the response on a busy connection.
+    const live = this.lives.get(id);
+    if (!live || isDelivered(live.root, messageId)) return;
+    const text = blocks.flatMap((b) => (b.type === "text" ? [b.text] : [])).join("\n");
+    this.patch(id, (previous) => ({
+      ...previous,
+      steers: [
+        ...previous.steers,
+        {
+          id: messageId,
+          text: text || "(attachments)",
+          editable:
+            !!current.capabilities?.session?.inject?.pending?.replace &&
+            blocks.every((b) => b.type === "text"),
+        },
+      ],
+    }));
+  }
+
+  async replaceSteer(id: string, steerId: string, text: string) {
+    const current = this.connected(id);
+    if (!current) return;
+    await this.request(id, "session/replace_inject", {
+      sessionId: current.sessionId,
+      messageId: steerId,
+      content: [{ type: "text", text }],
+    });
+    this.patch(id, (live) => ({
+      ...live,
+      steers: live.steers.map((s) => (s.id === steerId ? { ...s, text } : s)),
+    }));
+  }
+
+  async revokeSteer(id: string, steerId: string) {
+    const current = this.connected(id);
+    if (!current) return;
+    try {
+      await this.request(id, "session/revoke_inject", {
+        sessionId: current.sessionId,
+        messageId: steerId,
+      });
+    } finally {
+      // A failure means it was already delivered, so the entry is stale either way.
+      this.patch(id, (live) => ({ ...live, steers: live.steers.filter((s) => s.id !== steerId) }));
+    }
+  }
+
+  async cancel(id: string) {
+    const current = this.connected(id);
+    if (!current) return;
+    await invoke("acp_cancel", { connectionId: id, sessionId: current.sessionId });
+    this.patch(id, (live) => ({ ...live, permissions: [], elicitations: [] }));
+  }
+
+  async permission(id: string, requestId: string, optionId?: string) {
+    if (!this.connected(id)) return;
+    await invoke("acp_permission", { connectionId: id, requestId, optionId: optionId ?? null });
+    this.patch(id, (live) => ({
+      ...live,
+      permissions: live.permissions.filter((p) => p.requestId !== requestId),
+    }));
+  }
+
+  async answerElicitation(id: string, requestId: string, response: object) {
+    if (!this.connected(id)) return;
+    try {
+      await invoke("acp_elicitation", { connectionId: id, requestId, response });
+    } finally {
+      this.patch(id, (live) => ({
+        ...live,
+        elicitations: live.elicitations.filter((e) => e.requestId !== requestId),
+      }));
+    }
+  }
+
+  async setConfigOption(
+    id: string,
+    configId: string,
+    value: string,
+    decision?: { token: number; action: "continue" | "compact" },
+  ) {
+    const current = this.connected(id);
+    if (!current) return;
+    this.patch(id, (live) => ({ ...live, changing: true }));
+    try {
+      const result = await this.request<{ configOptions?: Connection["configOptions"] }>(
+        id,
+        "session/set_config_option",
+        {
+          sessionId: current.sessionId,
+          configId,
+          type: "id",
+          value,
+          ...(decision ? { _meta: { "kit.model_switch": decision } } : {}),
+        },
+      );
+      this.patch(id, (live) => ({
+        ...live,
+        modelSwitch: null,
+        connection:
+          live.connection && result?.configOptions
+            ? { ...live.connection, configOptions: result.configOptions }
+            : live.connection,
+      }));
+    } catch (e) {
+      const warning = modelSwitchWarning(e);
+      if (!warning) throw e;
+      this.patch(id, (live) => ({ ...live, modelSwitch: { configId, value, warning } }));
+    } finally {
+      this.patch(id, (live) => ({ ...live, changing: false }));
+    }
+  }
+
+  async resolveModelSwitch(id: string, action: "continue" | "compact" | "cancel") {
+    const pending = this.lives.get(id)?.modelSwitch;
+    if (!pending) return;
+    if (action === "cancel") {
+      this.patch(id, (live) => ({ ...live, modelSwitch: null }));
+      return;
+    }
+    await this.setConfigOption(id, pending.configId, pending.value, {
+      token: pending.warning.token,
+      action,
+    });
+  }
+
+  /** Kit-only workspace search for `@` mentions; [] once the agent declines. */
+  async searchFiles(id: string, query: string, activation: number) {
+    const extras = this.extras.get(id);
+    if (!extras || extras.fileSearch === false) return [];
+    try {
+      const result = await this.request<{ matches?: { relative_path: string }[] }>(
+        id,
+        "kit/files/search",
+        { query, activation },
+      );
+      extras.fileSearch = true;
+      return (result?.matches ?? []).map((match) => match.relative_path);
+    } catch (e) {
+      if (String(e).includes("-32601")) extras.fileSearch = false;
+      return [];
+    }
+  }
+
+  backgroundCall(id: string, method: string, callId: string) {
+    const current = this.connected(id);
+    if (!current) return Promise.resolve();
+    return this.request(id, method, { session_id: current.sessionId, call_id: callId });
+  }
+
+  steerAgent(id: string, agent: Agent, text: string) {
+    const current = this.connected(id);
+    if (!current) return Promise.resolve();
+    return this.request(id, "kit/subagent/steer", {
+      session_id: current.sessionId,
+      id: agent.id,
+      generation: agent.generation,
+      prompt: text,
+    });
+  }
+
+  addLocal(id: string, item: Extract<Item, { kind: "local" }>) {
+    this.patchRoot(id, (root) => {
+      const index = root.items.findIndex((i) => i.kind === "local" && i.id === item.id);
+      const items = root.items.slice();
+      if (index >= 0) items[index] = item;
+      else items.push(item);
+      return { ...root, items };
+    });
+  }
+}
+
+export const store = new SessionStore();

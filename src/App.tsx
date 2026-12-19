@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { useAcp, type PendingSteer } from "./hooks/useAcp";
+import { useAcp, type Attach, type PendingSteer } from "./hooks/useAcp";
 import { useArrivals } from "./hooks/useArrivals";
 import { useCatalog } from "./hooks/useCatalog";
 import { useSettings } from "./hooks/useSettings";
@@ -19,6 +19,8 @@ import {
   type ToolCall,
 } from "./lib/acp";
 import { agentSummary } from "./lib/agents";
+import { ensureNotifications, notify, setBadge } from "./lib/notify";
+import { liveState, sessionKey, store, type Attention, type Live } from "./lib/store";
 import { parseLocalCommand, type LocalCommand } from "./lib/commands";
 import { defaultCommand, sessionPickers, type Picker } from "./lib/config";
 import { contentText } from "./components/prompt/AcpContent";
@@ -63,8 +65,35 @@ function firstUserLine(blocks: { type: string; text?: string }[] | undefined) {
   return line && line.length > 80 ? `${line.slice(0, 79).trimEnd()}…` : line;
 }
 
+function workspaceOf(cwd: string) {
+  return cwd.split(/[\\/]/).filter(Boolean).pop() ?? cwd;
+}
+
+const attentionLabels: Record<Attention["kind"], string> = {
+  done: "Finished",
+  failed: "Failed",
+  permission: "Needs approval",
+  question: "Has a question",
+  exit: "Stopped",
+};
+
+interface Toast {
+  id: number;
+  liveId: string;
+  kind: Attention["kind"];
+  title: string;
+  text: string;
+}
+
 function App() {
-  const acp = useAcp();
+  // Which live session is on screen; the others keep running behind it.
+  const [viewId, setViewId] = useState<string | null>(null);
+  const viewRef = useRef(viewId);
+  viewRef.current = viewId;
+  const acp = useAcp(viewId);
+  const [appError, setError] = useState("");
+  const [toasts, setToasts] = useState<Toast[]>([]);
+  const toastIds = useRef(0);
   const { settings, update: updateSettings, diffPlacement, narrow } = useSettings();
   const [references, setReferences] = useState(readSessions);
   const catalog = useCatalog(references);
@@ -93,8 +122,10 @@ function App() {
   const arrival = useArrivals(`${acp.connection?.sessionId}:${viewing ?? ""}`);
   const connected = !!acp.connection;
   const working = acp.status === "working";
-  const locked = acp.status === "connecting" || acp.changing;
-  const showConnect = !connected || starting;
+  const opening = acp.status === "connecting";
+  const locked = opening || acp.changing;
+  const showConnect = (!connected && !opening) || starting;
+  const error = appError || acp.error;
   const inline = diffPlacement === "inline";
   const child = viewing ? acp.agents[viewing] : undefined;
   const shown = child ? (acp.children[child.id] ?? emptySession()) : acp.root;
@@ -177,12 +208,60 @@ function App() {
     try {
       await action();
     } catch (e) {
-      acp.setError(String(e));
+      setError(String(e));
     }
   }
 
-  async function connect(harness: Harness, attach: "new" | "resume" | "fork" = "new", sessionId?: string) {
-    const connection = await acp.connect(harness, attach, sessionId);
+  function resetView() {
+    setStarting(false);
+    setPick(undefined);
+    setViewing(null);
+    setPanel("tool");
+    setEditingSteer(null);
+    setAway(false);
+    follow.current = true;
+  }
+
+  /** Puts a session that is already live on screen. */
+  function showLive(id: string, reference: SessionReference) {
+    viewRef.current = id;
+    setViewId(id);
+    setActive(reference);
+    resetView();
+  }
+
+  function referenceOf(live: Live): SessionReference | undefined {
+    const sessionId = live.connection?.sessionId ?? live.sessionId;
+    if (!sessionId) return undefined;
+    const key = sessionKey({ ...live.harness, sessionId });
+    return (
+      catalog.sessions.find((session) => sessionKey(session) === key) ?? {
+        ...live.harness,
+        sessionId,
+        savedAt: new Date().toISOString(),
+      }
+    );
+  }
+
+  /** Starts another agent beside the ones already running, and shows it. */
+  async function connect(harness: Harness, attach: Attach = "new", sessionId?: string) {
+    const before = { viewId: viewRef.current, active };
+    const opened = store.open(harness, attach, sessionId);
+    viewRef.current = opened.id;
+    setViewId(opened.id);
+    resetView();
+    let connection;
+    try {
+      connection = await opened.connection;
+    } catch (e) {
+      // Fall back to what was on screen, unless the user has moved on since.
+      if (viewRef.current === opened.id) {
+        viewRef.current = before.viewId;
+        setViewId(before.viewId);
+        setActive(before.active);
+      }
+      throw e;
+    }
     const reference: SessionReference = {
       executable: harness.executable,
       args: harness.args,
@@ -191,27 +270,23 @@ function App() {
       sessionId: connection.sessionId,
       savedAt: new Date().toISOString(),
     };
-    setStarting(false);
-    setPick(undefined);
-    setViewing(null);
-    setPanel("tool");
-    setEditingSteer(null);
-    follow.current = true;
+    const shown = viewRef.current === opened.id;
     try {
       const saved = saveSession(reference);
       setReferences(saved);
-      setActive(saved[0]);
+      if (shown) setActive(saved[0]);
     } catch {
-      setActive(reference);
-      acp.setError("Connected, but the session reference could not be saved in local storage.");
+      if (shown) setActive(reference);
+      setError("Connected, but the session reference could not be saved in local storage.");
     }
     catalog.refresh();
+    void ensureNotifications();
     return connection;
   }
 
   function isActive(session: SessionReference) {
     return (
-      connected &&
+      (connected || opening) &&
       active?.sessionId === session.sessionId &&
       active.cwd === session.cwd &&
       active.executable === session.executable
@@ -220,24 +295,32 @@ function App() {
 
   function resume(session: SessionReference) {
     setSessionsOpen(false);
-    if (isActive(session)) {
-      setStarting(false);
-      setViewing(null);
+    const live = store.find(session);
+    if (live) {
+      showLive(live.id, session);
       return;
     }
+    setActive(session);
     void run(() => connect(session, "resume", session.sessionId));
   }
 
   function fork(session: SessionReference) {
     void run(async () => {
-      const forked = await connect(session, "fork", session.sessionId);
+      // Kit locks a session to one process, so a live copy has to let go first.
+      const live = store.find(session);
+      if (live) {
+        if (liveState(live) !== "ready")
+          throw new Error("Wait for this session to finish before forking it.");
+        await store.disconnect(live.id);
+      }
+      const forked = await store.open(session, "fork", session.sessionId).connection;
       // A fork opens with no replay; resuming it shows the inherited transcript.
+      await store.disconnect(forked.connectionId);
       await connect(session, "resume", forked.sessionId);
     });
   }
 
   function newIn(template: SessionReference) {
-    if (locked || working) return;
     void run(() =>
       connect(
         {
@@ -321,14 +404,20 @@ function App() {
     switch (command.name) {
       case "new":
         void run(async () => {
-          await connect(active, "new");
-          if (command.prompt) send([{ type: "text", text: command.prompt }]);
+          const connection = await connect(active, "new");
+          if (command.prompt)
+            void store.prompt(connection.connectionId, [{ type: "text", text: command.prompt }]);
         });
         return;
       case "resume":
         if (!command.sessionId) setSessionsOpen(true);
         else if (command.sessionId !== active.sessionId)
-          void run(() => connect(active, "resume", command.sessionId));
+          resume({
+            ...active,
+            sessionId: command.sessionId,
+            title: undefined,
+            savedAt: new Date().toISOString(),
+          });
         return;
       case "sessions":
         catalog.refresh();
@@ -385,6 +474,8 @@ function App() {
 
   function remove(session: SessionReference) {
     void run(async () => {
+      const live = store.find(session);
+      if (live) await store.disconnect(live.id);
       await invoke("acp_delete_session", {
         executable: session.executable,
         args: session.args,
@@ -428,6 +519,34 @@ function App() {
     if (compose) void run(() => acp.detachCompose(compose.toolCallId));
   }
 
+  // Sessions report from the background; how loudly depends on where the user is.
+  const onAttention = useRef<(event: Attention) => void>(() => {});
+  onAttention.current = (event) => {
+    const reference = referenceOf(event.live);
+    const name = reference?.title ?? workspaceOf(event.live.harness.cwd);
+    const viewed = event.live.id === viewRef.current;
+    if (event.kind === "exit" && viewed) setError(event.text);
+    const focused = document.hasFocus();
+    if (focused && viewed) return;
+    if (!focused) {
+      if (settings.notifications)
+        void notify(`${attentionLabels[event.kind]} · ${name}`, event.text);
+      return;
+    }
+    const id = ++toastIds.current;
+    setToasts((previous) => [
+      ...previous.slice(-3),
+      { id, liveId: event.live.id, kind: event.kind, title: name, text: event.text },
+    ]);
+    setTimeout(() => setToasts((previous) => previous.filter((t) => t.id !== id)), 8000);
+  };
+  useEffect(() => {
+    store.onAttention = (event) => onAttention.current(event);
+    return () => {
+      store.onAttention = undefined;
+    };
+  }, []);
+
   const shortcuts = useRef<(event: KeyboardEvent) => void>(() => {});
   shortcuts.current = (event) => {
     const command = event.metaKey || event.ctrlKey;
@@ -444,14 +563,19 @@ function App() {
     }
     if (command && key === "n") {
       event.preventDefault();
-      if (!locked && !working) setStarting(true);
+      setStarting(true);
       return;
     }
     if (event.key === "Escape" && child) {
       setViewing(null);
       return;
     }
-    if (event.key === "Escape" && starting && connected) {
+    if (command && key === "j") {
+      event.preventDefault();
+      nextWaiting();
+      return;
+    }
+    if (event.key === "Escape" && starting && (connected || opening)) {
       setStarting(false);
       return;
     }
@@ -550,8 +674,21 @@ function App() {
   const question = acp.elicitations[0];
   const agentName = (sessionId: string) => acp.agents[sessionId]?.name ?? sessionId;
   const gates = child ? acp.permissions.filter((p) => p.sessionId === child.id) : acp.permissions;
-  const busy = locked || !acp.ready || working;
-  const workspaceOf = (cwd: string) => cwd.split(/[\\/]/).filter(Boolean).pop() ?? cwd;
+  const stateOf = (session: SessionReference): RowState =>
+    acp.summaries.get(sessionKey(session)) ?? "idle";
+  const waiting = [...acp.summaries.values()].filter(
+    (state) => state === "attention" || state === "unread",
+  ).length;
+
+  useEffect(() => setBadge(waiting), [waiting]);
+
+  /** Jumps to a session that wants the user: approvals first, then finished work. */
+  function nextWaiting() {
+    const pick = (wanted: RowState) =>
+      catalog.sessions.find((session) => stateOf(session) === wanted && !isActive(session));
+    const next = pick("attention") ?? pick("unread");
+    if (next) resume(next);
+  }
 
   function paletteItems(): PaletteItem[] {
     const workspaces = new Map<string, SessionReference>();
@@ -582,6 +719,7 @@ function App() {
             action("Disconnect", () => void run(acp.disconnect)),
           ]
         : []),
+      ...(waiting ? [action("Next session waiting on you", nextWaiting, "⌘J")] : []),
       action(settings.sidebarHidden ? "Show sidebar" : "Hide sidebar", () => updateSettings({ sidebarHidden: !settings.sidebarHidden }), "⌘\\"),
       ...(narrow
         ? []
@@ -598,12 +736,12 @@ function App() {
         group: workspaceOf(session.cwd),
         label: session.title ?? `Session ${session.sessionId.slice(0, 8)}`,
         detail: session.cwd,
-        hint: isActive(session) ? "active" : formatAge(session.savedAt),
-        run: () => {
-          if (busy && !isActive(session))
-            acp.setError("Stop the running turn before switching sessions.");
-          else resume(session);
-        },
+        hint: isActive(session)
+          ? "open"
+          : stateOf(session) === "idle"
+            ? formatAge(session.savedAt)
+            : stateOf(session),
+        run: () => resume(session),
       })),
     ];
   }
@@ -636,10 +774,10 @@ function App() {
         {!settings.sidebarHidden && (
           <Sidebar
             sessions={catalog.sessions}
-            active={connected ? active : null}
-            activeState={activeState}
-            disabled={busy}
-            footer={agent ? `${agent.name} ${agent.version} — acp v2` : "acp v2 · stdio"}
+            active={connected || opening ? active : null}
+            stateOf={stateOf}
+            disabled={!acp.ready}
+            footer={`${agent ? `${agent.name} ${agent.version}` : "acp v2"} · ${acp.liveCount} live`}
             settings={settings}
             onSettings={updateSettings}
             onNew={() => setStarting(true)}
@@ -672,10 +810,17 @@ function App() {
               </span>
             </div>
           )}
-          {acp.error && (
+          {error && (
             <div className="client-error" role="alert">
-              <span>{acp.error}</span>
-              <button className="quiet" aria-label="Dismiss error" onClick={() => acp.setError("")}>
+              <span>{error}</span>
+              <button
+                className="quiet"
+                aria-label="Dismiss error"
+                onClick={() => {
+                  setError("");
+                  acp.setError("");
+                }}
+              >
                 Dismiss
               </button>
             </div>
@@ -686,13 +831,23 @@ function App() {
               key={active?.cwd ?? references[0]?.cwd ?? ""}
               defaultCwd={active?.cwd ?? references[0]?.cwd ?? ""}
               recent={[...new Set(catalog.sessions.map((session) => session.cwd))].slice(0, 6)}
-              locked={locked}
+              locked={false}
               ready={acp.ready}
-              connecting={acp.status === "connecting"}
+              connecting={false}
               onStart={(harness) => connect(harness)}
-              onClose={connected ? () => setStarting(false) : undefined}
+              onClose={connected || opening ? () => setStarting(false) : undefined}
               run={run}
             />
+          ) : opening ? (
+            <div className="opening" role="status" data-tauri-drag-region>
+              <span className="spin" />
+              <span>
+                {active && store.get(viewId ?? "")?.sessionId === active.sessionId
+                  ? `Resuming ${active.title ?? "session"}`
+                  : "Starting a session"}
+              </span>
+              <small>{store.get(viewId ?? "")?.harness.cwd}</small>
+            </div>
           ) : (
             <>
               {child ? (
@@ -896,7 +1051,7 @@ function App() {
                       onSaveEdit={acp.replaceSteer}
                       onEndEdit={() => setEditingSteer(null)}
                       searchFiles={acp.searchFiles}
-                      onError={acp.setError}
+                      onError={setError}
                     />
                   )}
                 </>
@@ -943,6 +1098,26 @@ function App() {
           </aside>
         )}
 
+        {toasts.length > 0 && (
+          <div className="toasts">
+            {toasts.map((toast) => (
+              <button
+                key={toast.id}
+                className={`toast ${toast.kind}`}
+                onClick={() => {
+                  setToasts((previous) => previous.filter((t) => t.id !== toast.id));
+                  const live = store.get(toast.liveId);
+                  const reference = live && referenceOf(live);
+                  if (live && reference) showLive(live.id, reference);
+                }}
+              >
+                <span className="cap">{attentionLabels[toast.kind]}</span>
+                <strong>{toast.title}</strong>
+                {toast.text && <span>{toast.text}</span>}
+              </button>
+            ))}
+          </div>
+        )}
         {paletteOpen && (
           <CommandPalette items={paletteItems()} onClose={() => setPaletteOpen(false)} />
         )}

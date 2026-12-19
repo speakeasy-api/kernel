@@ -431,7 +431,16 @@ button.tool.on {
   animation: blink 1.2s steps(2, jump-none) infinite;
 }
 .state.ready {
+  background: var(--tx3);
+}
+.state.unread {
   background: var(--grn);
+}
+.workspace-label {
+  padding: 4px 10px;
+}
+.sessions h2 .count {
+  padding-right: 8px;
 }
 @keyframes blink {
   50% {
@@ -742,6 +751,67 @@ button.tool.on {
   background: var(--bg2);
   color: var(--tx);
   box-shadow: 0 8px 20px -10px rgba(0, 0, 0, 0.5);
+}
+.opening {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  font-size: 13.5px;
+  color: var(--tx2);
+}
+.opening small {
+  font: 11px var(--mono);
+  color: var(--tx3);
+}
+.toasts {
+  position: fixed;
+  right: 16px;
+  bottom: 16px;
+  z-index: 25;
+  display: grid;
+  gap: 8px;
+  width: 300px;
+}
+.toast {
+  display: grid;
+  gap: 2px;
+  padding: 10px 14px;
+  background: var(--bg2);
+  border-color: var(--line2);
+  text-align: left;
+  white-space: normal;
+  box-shadow: 0 16px 32px -16px rgba(0, 0, 0, 0.6);
+  animation: rise 0.16s ease-out;
+}
+.toast strong {
+  font-weight: 500;
+  color: var(--tx);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.toast > span:last-child {
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  font-size: 12.5px;
+  color: var(--tx2);
+}
+.toast.permission,
+.toast.question {
+  border-color: var(--amber);
+}
+.toast.permission .cap,
+.toast.question .cap {
+  color: var(--amber);
+}
+.toast.failed .cap,
+.toast.exit .cap {
+  color: var(--red);
 }
 .pending {
   flex: none;

@@ -4,7 +4,7 @@ import { formatAge } from "../lib/tools";
 import type { Settings } from "../hooks/useSettings";
 import { Icon } from "./Icon";
 
-export type SessionState = "attention" | "working" | "ready" | "idle";
+export type SessionState = "attention" | "working" | "unread" | "ready" | "idle";
 
 function sameSession(a: SessionReference, b: SessionReference | null) {
   return (
@@ -100,6 +100,16 @@ function SettingsMenu({
             onChange={(diffPlacement) => onChange({ diffPlacement })}
           />
           <p className="hint">Narrow windows always show diffs inline.</p>
+          <Segmented
+            label="Notifications"
+            value={settings.notifications ? "on" : "off"}
+            options={[
+              ["on", "On"],
+              ["off", "Off"],
+            ]}
+            onChange={(value) => onChange({ notifications: value === "on" })}
+          />
+          <p className="hint">Sent when a session finishes or needs you and Kernel is in the background.</p>
         </div>
       )}
       <button
@@ -116,7 +126,8 @@ function SettingsMenu({
 function SessionRow({
   session,
   on,
-  activeState,
+  state,
+  note,
   disabled,
   canRename,
   canFork,
@@ -127,7 +138,9 @@ function SessionRow({
 }: {
   session: SessionReference;
   on: boolean;
-  activeState: SessionState;
+  state: SessionState;
+  /** Shown in place of the age, e.g. the workspace in the cross-workspace list. */
+  note?: string;
   disabled: boolean;
   canRename: boolean;
   canFork: boolean;
@@ -165,17 +178,13 @@ function SessionRow({
         className="session-open"
         disabled={disabled && !on}
         aria-current={on ? "true" : undefined}
-        title={
-          disabled && !on
-            ? "Stop the running turn before switching sessions"
-            : `${title}\n${session.cwd}\n${session.sessionId}`
-        }
+        title={`${title}\n${session.cwd}\n${session.sessionId}`}
         onClick={onResume}
         onDoubleClick={canRename && on ? () => setRenaming(true) : undefined}
       >
-        <i className={`state ${on ? activeState : "idle"}`} />
+        <i className={`state ${state}`} />
         <span>{title}</span>
-        <small>{formatAge(session.savedAt)}</small>
+        <small>{note ?? formatAge(session.savedAt)}</small>
       </button>
       <div className="session-tools">
         {confirming ? (
@@ -222,7 +231,7 @@ function readFolded(): string[] {
 export function Sidebar({
   sessions,
   active,
-  activeState,
+  stateOf,
   disabled,
   footer,
   settings,
@@ -238,7 +247,8 @@ export function Sidebar({
 }: {
   sessions: SessionReference[];
   active: SessionReference | null;
-  activeState: SessionState;
+  /** Live sessions report their own state; the rest are idle. */
+  stateOf: (session: SessionReference) => SessionState;
   disabled: boolean;
   footer: string;
   settings: Settings;
@@ -258,6 +268,27 @@ export function Sidebar({
   const groups = new Map<string, SessionReference[]>();
   for (const session of sessions)
     groups.set(session.cwd, [...(groups.get(session.cwd) ?? []), session]);
+  // Whatever is running or waiting, across every workspace, most urgent first.
+  const rank: Record<SessionState, number> = { attention: 0, unread: 1, working: 2, ready: 3, idle: 3 };
+  const busy = sessions
+    .filter((session) => rank[stateOf(session)] < 3)
+    .sort((a, b) => rank[stateOf(a)] - rank[stateOf(b)]);
+  const row = (session: SessionReference, note?: string) => (
+    <SessionRow
+      key={`${session.executable}:${session.sessionId}`}
+      session={session}
+      on={sameSession(session, active)}
+      state={stateOf(session)}
+      note={note}
+      disabled={disabled}
+      canRename={baseName(session.executable) === "kit"}
+      canFork={baseName(session.executable) === "kit"}
+      onResume={() => onResume(session)}
+      onRename={(name) => onRename(session, name)}
+      onFork={() => onFork(session)}
+      onDelete={() => onDelete(session)}
+    />
+  );
 
   function fold(cwd: string) {
     setFolded((previous) => {
@@ -300,10 +331,20 @@ export function Sidebar({
             Sessions you start appear here. Kit keeps the conversation.
           </p>
         )}
+        {busy.length > 0 && (
+          <section>
+            <h2 className="cap">
+              <span className="workspace-label">Active</span>
+              <span className="count">{busy.length}</span>
+            </h2>
+            {busy.map((session) => row(session, workspaceName(session.cwd)))}
+          </section>
+        )}
         {[...groups].map(([cwd, list]) => {
           const closed = folded.includes(cwd);
           const hasActive = list.some((session) => sameSession(session, active));
           const limit = expanded.includes(cwd) ? list.length : shownPerWorkspace;
+          const live = list.find((session) => stateOf(session) !== "idle");
           const shown = list.filter(
             (session, i) => i < limit || sameSession(session, active),
           );
@@ -317,7 +358,9 @@ export function Sidebar({
                 >
                   <Icon name="chevron" size={10} />
                   <span>{workspaceName(cwd)}</span>
-                  {closed && hasActive && <i className={`state ${activeState}`} />}
+                  {closed && (hasActive || live) && (
+                    <i className={`state ${stateOf(live ?? list[0])}`} />
+                  )}
                 </button>
                 <button
                   className="tool"
@@ -329,22 +372,7 @@ export function Sidebar({
                   <Icon name="plus" size={14} />
                 </button>
               </h2>
-              {!closed &&
-                shown.map((session) => (
-                  <SessionRow
-                    key={`${session.executable}:${session.sessionId}`}
-                    session={session}
-                    on={sameSession(session, active)}
-                    activeState={activeState}
-                    disabled={disabled}
-                    canRename={baseName(session.executable) === "kit"}
-                    canFork={baseName(session.executable) === "kit"}
-                    onResume={() => onResume(session)}
-                    onRename={(name) => onRename(session, name)}
-                    onFork={() => onFork(session)}
-                    onDelete={() => onDelete(session)}
-                  />
-                ))}
+              {!closed && shown.map((session) => row(session))}
               {!closed && list.length > shown.length && (
                 <button
                   className="quiet show-more"
