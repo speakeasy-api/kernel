@@ -1,0 +1,416 @@
+import { Fragment, useMemo, useState } from "react";
+import {
+  toolIsBackgrounded,
+  toolIsRunning,
+  toolParent,
+  type Content,
+  type Item,
+  type Permission,
+  type SessionState,
+  type ToolCall,
+} from "../lib/acp";
+import {
+  formatDuration,
+  formatTime,
+  hasToolDetail,
+  thoughtHeading,
+  toolDiffs,
+  toolKind,
+  toolStats,
+  toolTitle,
+} from "../lib/tools";
+import { AcpContent, contentText } from "./prompt/AcpContent";
+import { CopyButton } from "./CopyButton";
+import { Icon } from "./Icon";
+import { ToolDetail } from "./ToolDetail";
+
+type Group =
+  | { kind: "tools"; key: string; tools: ToolCall[] }
+  | { kind: "item"; key: string; item: Exclude<Item, { kind: "tool" }> };
+
+/** Consecutive top-level calls share one table; nested calls render under their parent. */
+function groupItems(items: Item[]) {
+  const groups: Group[] = [];
+  const nested = new Map<string, ToolCall[]>();
+  items.forEach((item, position) => {
+    if (item.kind === "tool") {
+      const parent = toolParent(item.tool);
+      if (parent) {
+        nested.set(parent, [...(nested.get(parent) ?? []), item.tool]);
+        return;
+      }
+      const last = groups[groups.length - 1];
+      if (last?.kind === "tools") last.tools.push(item.tool);
+      else groups.push({ kind: "tools", key: `tools:${item.tool.toolCallId}`, tools: [item.tool] });
+      return;
+    }
+    groups.push({ kind: "item", key: `${item.kind}:${item.id}:${position}`, item });
+  });
+  return { groups, nested };
+}
+
+const statusGlyph: Record<string, string> = {
+  pending: "·",
+  in_progress: "…",
+  completed: "✓",
+  failed: "✕",
+};
+
+function ToolRow({
+  tool,
+  cwd,
+  calls,
+  selected,
+  onSelect,
+}: {
+  tool: ToolCall;
+  cwd?: string;
+  calls: number;
+  selected: boolean;
+  onSelect: () => void;
+}) {
+  const stats = useMemo(() => toolStats(toolDiffs(tool)), [tool]);
+  const status = tool.status ?? "pending";
+  const changed = stats.added + stats.removed > 0;
+  const selectable = hasToolDetail(tool);
+  const background = toolIsBackgrounded(tool) && toolIsRunning(tool);
+  const took = tool.finishedAt && tool.startedAt ? tool.finishedAt - tool.startedAt : 0;
+  return (
+    <tr
+      className={[selected && "sel", selectable && "selectable"].filter(Boolean).join(" ")}
+      tabIndex={selectable ? 0 : undefined}
+      aria-selected={selected}
+      onClick={selectable ? onSelect : undefined}
+      onKeyDown={(event) => {
+        if (selectable && (event.key === "Enter" || event.key === " ")) {
+          event.preventDefault();
+          onSelect();
+        }
+      }}
+    >
+      <td className="op">{toolKind(tool)}</td>
+      <td className="title">{toolTitle(tool, cwd)}</td>
+      <td className="delta">
+        {background ? (
+          "◔ background"
+        ) : changed ? (
+          <>
+            <i>+{stats.added}</i> <u>−{stats.removed}</u>
+          </>
+        ) : calls > 0 ? (
+          `${calls} call${calls === 1 ? "" : "s"}`
+        ) : took >= 1000 ? (
+          formatDuration(took)
+        ) : null}
+      </td>
+      <td className={`state ${status}`} title={status.split("_").join(" ")}>
+        {status === "in_progress" ? <span className="spin" /> : (statusGlyph[status] ?? "·")}
+      </td>
+    </tr>
+  );
+}
+
+/** A program's nested calls, as bars on the program's own clock. */
+function Lanes({ parent, calls, now }: { parent: ToolCall; calls: ToolCall[]; now: number }) {
+  const start = parent.startedAt ?? now;
+  const span = Math.max(1, (parent.finishedAt ?? now) - start);
+  return (
+    <tr className="lanes">
+      <td colSpan={4}>
+        {calls.map((call) => {
+          const from = (call.startedAt ?? start) - start;
+          const to = (call.finishedAt ?? now) - start;
+          return (
+            <div className="lane" key={call.toolCallId}>
+              <span className="lane-kind">{call.name ?? toolKind(call)}</span>
+              <span className="lane-track">
+                <i
+                  className={call.status === "failed" ? "failed" : toolIsRunning(call) ? "running" : undefined}
+                  style={{
+                    left: `${Math.min(100, (from / span) * 100)}%`,
+                    width: `${Math.max(1, ((to - from) / span) * 100)}%`,
+                  }}
+                />
+              </span>
+              <span className="lane-time">{formatDuration(to - from)}</span>
+            </div>
+          );
+        })}
+      </td>
+    </tr>
+  );
+}
+
+const shortcut: Record<string, string> = {
+  allow_once: "Y",
+  allow_always: "A",
+  reject_once: "N",
+};
+
+export function permissionShortcuts(permission: Permission) {
+  const used = new Set<string>();
+  return permission.options.map((option) => {
+    const key = shortcut[option.kind];
+    if (!key || used.has(key)) return undefined;
+    used.add(key);
+    return key;
+  });
+}
+
+function permissionTarget(permission: Permission, cwd?: string) {
+  const subject = permission.subject;
+  if (subject?.type === "command") return (subject as { command: string }).command;
+  if (subject?.type === "tool_call")
+    return toolTitle((subject as { toolCall: ToolCall }).toolCall, cwd);
+  return permission.title ?? "Requested action";
+}
+
+export function PermissionGate({
+  permission,
+  cwd,
+  from,
+  disabled,
+  onRespond,
+}: {
+  permission: Permission;
+  cwd?: string;
+  from?: string;
+  disabled: boolean;
+  onRespond: (optionId?: string) => void;
+}) {
+  const keys = permissionShortcuts(permission);
+  const primary = permission.options.findIndex((option) => option.kind.startsWith("allow"));
+  const target = permissionTarget(permission, cwd);
+  return (
+    <div className="gate" role="group" aria-label="Permission required">
+      <span className="cap">
+        Permission{from ? ` — ${from}` : ""}
+        {permission.title && permission.title !== target ? ` — ${permission.title}` : ""}
+      </span>
+      <span className="cmd" title={target}>
+        {target}
+      </span>
+      <div className="gate-actions">
+        {permission.options.map((option, i) => (
+          <button
+            key={option.optionId}
+            disabled={disabled}
+            className={i === primary ? "primary" : undefined}
+            onClick={() => onRespond(option.optionId)}
+          >
+            {option.name}
+            {keys[i] && <kbd>{keys[i]}</kbd>}
+          </button>
+        ))}
+        <button disabled={disabled} onClick={() => onRespond()}>
+          Dismiss
+        </button>
+      </div>
+    </div>
+  );
+}
+
+function Thought({ contents, expanded }: { contents: Content[]; expanded: boolean }) {
+  const text = contents.map(contentText).join("\n");
+  return (
+    <details className="thought" open={expanded || undefined}>
+      <summary>{thoughtHeading(text) ?? "Thought"}</summary>
+      {contents.map((content, i) => (
+        <AcpContent key={i} content={content} />
+      ))}
+    </details>
+  );
+}
+
+function Marker({ item, when }: { item: Exclude<Item, { kind: "tool" | "message" }>; when: string }) {
+  switch (item.kind) {
+    case "turn":
+      return (
+        <div className="turn-end">
+          <span>
+          {item.background > 0
+            ? `◔ ${item.background} in background · ${formatDuration(item.ms)} so far`
+            : `Worked for ${formatDuration(item.ms)}`}
+          {item.stopReason && !["end_turn", "cancelled"].includes(item.stopReason) && ` · ${item.stopReason.split("_").join(" ")}`}
+          {item.stopReason === "cancelled" && " · turn interrupted"}
+          </span>
+        </div>
+      );
+    case "landed":
+      return (
+        <div className={item.failed ? "turn-end failed" : "turn-end"}>
+          <span>
+            ↩ {item.title} {item.failed ? "failed" : "finished"} after {formatDuration(item.ms)}
+          </span>
+        </div>
+      );
+    case "notice":
+      return (
+        <div className={`event notice ${item.severity}`} title={when}>
+          <div>
+            <strong>{item.title}</strong>
+            {item.description && <p>{item.description}</p>}
+          </div>
+        </div>
+      );
+    case "compaction": {
+      const failed = item.status === "failed" || !!item.error;
+      const done = item.status !== "in_progress";
+      return (
+        <div className={failed ? "event notice error" : "event notice"} title={when}>
+          <details>
+            <summary>
+              ⇅{" "}
+              {!done
+                ? "Compacting context…"
+                : failed
+                  ? `Compaction failed${item.error ? `: ${item.error}` : ""}`
+                  : "Compacted context"}
+              {done && item.finishedAt ? ` · ${formatDuration(item.finishedAt - item.startedAt)}` : ""}
+            </summary>
+            {item.summary.map((content, i) => (
+              <AcpContent key={i} content={content} />
+            ))}
+          </details>
+        </div>
+      );
+    }
+    case "local":
+      return (
+        <div className={item.failed ? "event notice error" : "event notice"} title={when}>
+          <div>
+            <strong>{item.title}</strong>
+            {item.text && <pre className="raw">{item.text}</pre>}
+          </div>
+        </div>
+      );
+  }
+}
+
+/** What a folded run did, e.g. "read 3 · search 2 · run 1". */
+function runSummary(tools: ToolCall[]) {
+  const counts = new Map<string, number>();
+  for (const tool of tools) counts.set(toolKind(tool), (counts.get(toolKind(tool)) ?? 0) + 1);
+  return [...counts].map(([kind, count]) => `${kind} ${count}`).join(" · ");
+}
+
+// Runs longer than this fold to one line once every call in them has finished.
+const foldAbove = 4;
+
+export function Timeline({
+  state,
+  cwd,
+  selectedId,
+  inline,
+  expandThoughts,
+  live,
+  now,
+  arrival,
+  onSelect,
+}: {
+  state: SessionState;
+  cwd?: string;
+  selectedId: string | null;
+  inline: boolean;
+  expandThoughts: boolean;
+  /** A turn is running, so the newest run of tool calls stays open. */
+  live: boolean;
+  now: number;
+  arrival: (key: string) => Date;
+  onSelect: (toolCallId: string) => void;
+}) {
+  const { groups, nested } = useMemo(() => groupItems(state.items), [state.items]);
+  const [toggled, setToggled] = useState<Record<string, boolean>>({});
+  return (
+    <>
+      {groups.map((group, position) => {
+        if (group.kind === "tools") {
+          const when = formatTime(arrival(group.key));
+          const foldable =
+            group.tools.length > foldAbove &&
+            !group.tools.some(toolIsRunning) &&
+            !(live && position === groups.length - 1);
+          const open = toggled[group.key] ?? !foldable;
+          const stats = foldable && !open ? toolStats(group.tools.flatMap(toolDiffs)) : null;
+          const failed = group.tools.filter((tool) => tool.status === "failed").length;
+          return (
+            <div className="event tools" key={group.key} title={when}>
+              {foldable && (
+                <button
+                  type="button"
+                  className={open ? "run-fold open" : "run-fold"}
+                  aria-expanded={open}
+                  onClick={() => setToggled((previous) => ({ ...previous, [group.key]: !open }))}
+                >
+                  <Icon name="chevron" size={12} />
+                  <span>{group.tools.length} tool calls</span>
+                  <small>{runSummary(group.tools)}</small>
+                  {stats && stats.added + stats.removed > 0 && (
+                    <small className="stat">
+                      <i>+{stats.added}</i> <u>−{stats.removed}</u>
+                    </small>
+                  )}
+                  {failed > 0 && <small className="failed">{failed} failed</small>}
+                </button>
+              )}
+              {open && (
+                <table className="tool-table">
+                  <tbody>
+                    {group.tools.map((tool) => {
+                      const selected = tool.toolCallId === selectedId;
+                      const calls = nested.get(tool.toolCallId) ?? [];
+                      return (
+                        <Fragment key={tool.toolCallId}>
+                          <ToolRow
+                            tool={tool}
+                            cwd={cwd}
+                            calls={calls.length}
+                            selected={selected}
+                            onSelect={() => onSelect(tool.toolCallId)}
+                          />
+                          {calls.length > 0 && (toolIsRunning(tool) || selected) && (
+                            <Lanes parent={tool} calls={calls} now={now} />
+                          )}
+                          {inline && selected && (
+                            <tr className="inline-detail">
+                              <td colSpan={4}>
+                                <ToolDetail tool={tool} cwd={cwd} variant="inline" />
+                              </td>
+                            </tr>
+                          )}
+                        </Fragment>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              )}
+            </div>
+          );
+        }
+        const { item } = group;
+        const when = formatTime(arrival(group.key));
+        if (item.kind !== "message")
+          return <Marker key={group.key} item={item} when={when} />;
+        if (item.role === "thought")
+          return (
+            <div className="event thought-row" key={group.key} title={when}>
+              <Thought contents={item.content} expanded={expandThoughts} />
+            </div>
+          );
+        return (
+          <div className={`event ${item.role}`} key={group.key}>
+            <div className="event-body">
+              {item.content.map((content, i) => (
+                <AcpContent key={i} content={content} role={item.role === "user" ? "user" : "assistant"} cwd={cwd} />
+              ))}
+            </div>
+            <div className="event-meta">
+              <time>{when}</time>
+              <CopyButton text={() => item.content.map(contentText).join("\n\n")} />
+            </div>
+          </div>
+        );
+      })}
+    </>
+  );
+}

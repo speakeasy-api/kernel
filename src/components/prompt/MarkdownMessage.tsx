@@ -1,97 +1,99 @@
+import { isValidElement, useEffect, useState, type ReactNode } from "react";
+import { invoke } from "@tauri-apps/api/core";
+import { openUrl } from "@tauri-apps/plugin-opener";
 import ReactMarkdown from "react-markdown";
+import rehypeHighlight from "rehype-highlight";
 import remarkGfm from "remark-gfm";
 import type { Components } from "react-markdown";
+import { CopyButton } from "../CopyButton";
 
 interface MarkdownMessageProps {
   content: string;
   role: "user" | "assistant";
+  cwd?: string;
 }
 
-const userComponents: Components = {
-  p: ({ children }) => <p className="mb-2 last:mb-0">{children}</p>,
-  strong: ({ children }) => <strong className="font-semibold text-text-primary">{children}</strong>,
-  em: ({ children }) => <em className="italic">{children}</em>,
-  code: ({ children, className }) => {
-    const isBlock = className?.startsWith("language-");
-    if (isBlock) {
-      return (
-        <code className="block w-full rounded-md bg-surface-0 px-3 py-2 font-mono text-[12px] text-text-secondary whitespace-pre overflow-x-auto">
-          {children}
-        </code>
-      );
-    }
-    return (
-      <code className="rounded bg-surface-0 px-1 py-0.5 font-mono text-[12px] text-text-secondary">
-        {children}
-      </code>
-    );
-  },
-  pre: ({ children }) => (
-    <pre className="mb-2 last:mb-0 overflow-x-auto rounded-md bg-surface-0 p-3 font-mono text-[12px] text-text-secondary">
-      {children}
-    </pre>
-  ),
-  ul: ({ children }) => <ul className="mb-2 last:mb-0 list-disc pl-4 space-y-0.5">{children}</ul>,
-  ol: ({ children }) => <ol className="mb-2 last:mb-0 list-decimal pl-4 space-y-0.5">{children}</ol>,
-  li: ({ children }) => <li>{children}</li>,
-  blockquote: ({ children }) => (
-    <blockquote className="mb-2 last:mb-0 border-l-2 border-border-default pl-3 text-text-tertiary italic">
-      {children}
-    </blockquote>
-  ),
-  h1: ({ children }) => <h1 className="mb-1 text-[15px] font-semibold text-text-primary">{children}</h1>,
-  h2: ({ children }) => <h2 className="mb-1 text-[14px] font-semibold text-text-primary">{children}</h2>,
-  h3: ({ children }) => <h3 className="mb-1 text-[13px] font-semibold text-text-primary">{children}</h3>,
-  a: ({ href, children }) => (
-    <a
-      href={href}
-      target="_blank"
-      rel="noopener noreferrer"
-      className="underline underline-offset-2 text-text-secondary hover:text-text-primary transition-colors"
-    >
-      {children}
-    </a>
-  ),
-  hr: () => <hr className="my-2 border-border-subtle" />,
-  table: ({ children }) => (
-    <div className="mb-2 last:mb-0 overflow-x-auto">
-      <table className="w-full text-left text-[13px] border-collapse">{children}</table>
-    </div>
-  ),
-  thead: ({ children }) => <thead className="border-b border-border-default">{children}</thead>,
-  th: ({ children }) => <th className="py-1 pr-4 font-semibold text-text-primary">{children}</th>,
-  td: ({ children }) => <td className="py-1 pr-4 text-text-secondary border-t border-border-subtle">{children}</td>,
-};
+function nodeText(node: ReactNode): string {
+  if (typeof node === "string") return node;
+  if (Array.isArray(node)) return node.map(nodeText).join("");
+  if (node && typeof node === "object" && "props" in node)
+    return nodeText((node.props as { children?: ReactNode }).children);
+  return "";
+}
 
-const assistantComponents: Components = {
-  ...userComponents,
-  code: ({ children, className }) => {
-    const isBlock = className?.startsWith("language-");
-    if (isBlock) {
-      return (
-        <code className="block w-full rounded-md bg-surface-1 px-3 py-2 font-mono text-[12px] text-text-secondary whitespace-pre overflow-x-auto">
-          {children}
-        </code>
-      );
-    }
-    return (
-      <code className="rounded bg-surface-1 px-1 py-0.5 font-mono text-[12px] text-text-tertiary">
-        {children}
-      </code>
-    );
-  },
-  pre: ({ children }) => (
-    <pre className="mb-2 last:mb-0 overflow-x-auto rounded-md bg-surface-1 p-3 font-mono text-[12px] text-text-secondary">
-      {children}
-    </pre>
-  ),
-};
-
-export function MarkdownMessage({ content, role }: MarkdownMessageProps) {
-  const components = role === "user" ? userComponents : assistantComponents;
+/** Local and remote previews, matching the TUI: failures fall back to the label. */
+function AgentImage({ src, alt, cwd }: { src?: string; alt?: string; cwd?: string }) {
+  const [local, setLocal] = useState<string>();
+  const [failed, setFailed] = useState(false);
+  const remote = !!src && /^https?:\/\//i.test(src);
+  useEffect(() => {
+    if (!src || remote) return;
+    const path = src.startsWith("file://")
+      ? decodeURIComponent(src.slice("file://".length))
+      : src.startsWith("/") || !cwd
+        ? src
+        : `${cwd.replace(/\/$/, "")}/${src}`;
+    let cancelled = false;
+    invoke<{ mimeType: string; data: string }>("acp_read_media", { path })
+      .then(({ mimeType, data }) => {
+        if (!cancelled && mimeType.startsWith("image/")) setLocal(`data:${mimeType};base64,${data}`);
+        else if (!cancelled) setFailed(true);
+      })
+      .catch(() => {
+        if (!cancelled) setFailed(true);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [src, remote, cwd]);
+  const shown = remote ? src : local;
+  if (failed || !shown) return <span className="muted">{alt || src}</span>;
   return (
-    <ReactMarkdown remarkPlugins={[remarkGfm]} components={components}>
-      {content}
-    </ReactMarkdown>
+    <img className="content-image" src={shown} alt={alt ?? ""} onError={() => setFailed(true)} />
+  );
+}
+
+// Unlabelled fences stay plain; guessing a language miscolours shell output.
+const highlight = [[rehypeHighlight, { detect: false, ignoreMissing: true }]] as never;
+
+export function MarkdownMessage({ content, role, cwd }: MarkdownMessageProps) {
+  const components: Components = {
+    a: ({ href, children }) => (
+      <a
+        href={href}
+        onClick={(event) => {
+          event.preventDefault();
+          if (href && /^(https?|mailto):/i.test(href)) void openUrl(href);
+        }}
+      >
+        {children}
+      </a>
+    ),
+    pre: ({ children }) => {
+      const code = Array.isArray(children) ? children[0] : children;
+      const className = isValidElement<{ className?: string }>(code) ? code.props.className : "";
+      const language = /language-([\w+#-]+)/.exec(className ?? "")?.[1];
+      return (
+        <div className="code-block">
+          <header>
+            <span>{language ?? "text"}</span>
+            <CopyButton text={() => nodeText(children).replace(/\n$/, "")} />
+          </header>
+          <pre>{children}</pre>
+        </div>
+      );
+    },
+    img: ({ src, alt }) => <AgentImage src={typeof src === "string" ? src : undefined} alt={alt} cwd={cwd} />,
+  };
+  return (
+    <div className={`markdown ${role}`}>
+      <ReactMarkdown
+        remarkPlugins={[remarkGfm]}
+        rehypePlugins={role === "assistant" ? highlight : undefined}
+        components={components}
+      >
+        {content}
+      </ReactMarkdown>
+    </div>
   );
 }

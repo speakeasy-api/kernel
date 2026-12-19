@@ -1,0 +1,342 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Kernel — Hairline variants</title>
+<link rel="preconnect" href="https://fonts.googleapis.com" />
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+<link href="https://fonts.googleapis.com/css2?family=Instrument+Serif:ital@0;1&family=Instrument+Sans:wght@400;500&family=Geist+Mono:wght@400;500&family=Schibsted+Grotesk:wght@400;500;600&family=Fragment+Mono&display=swap" rel="stylesheet" />
+<style>
+  /* ───────────── page shell ───────────── */
+  * { box-sizing:border-box; }
+  html,body { margin:0; }
+  body { background:#0e0e0f; color:#e7e5e1; font:15px/1.65 "Instrument Sans",sans-serif; }
+  .page { max-width:1400px; margin:0 auto; padding:72px 48px 140px; }
+  .eyebrow { font:12px "Geist Mono",monospace; color:#7d7a74; letter-spacing:.08em; text-transform:uppercase; }
+  h1.title { font:400 60px/1.04 "Instrument Serif",serif; margin:14px 0 20px; letter-spacing:-.01em; }
+  h1.title em { color:#f5b450; font-style:normal; }
+  .lede { max-width:760px; color:#b9b5ad; font-size:17px; margin:0; }
+  .matrix { margin-top:40px; border:1px solid #232220; border-radius:12px; overflow:hidden; font-size:14px; }
+  .matrix div { display:grid; grid-template-columns:150px repeat(4,1fr); border-top:1px solid #232220; }
+  .matrix div:first-child { border-top:0; }
+  .matrix span { padding:12px 16px; color:#b9b5ad; border-left:1px solid #232220; }
+  .matrix span:first-child { border-left:0; font:11px/1.9 "Geist Mono",monospace; color:#7d7a74; text-transform:uppercase; letter-spacing:.06em; }
+  .matrix .hd span { color:#e7e5e1; font-weight:500; }
+  .matrix .hd a { color:inherit; text-decoration:none; }
+  section.v { margin-top:130px; scroll-margin-top:30px; }
+  .vhead { display:grid; grid-template-columns:1fr 1.2fr; gap:56px; align-items:end; margin-bottom:32px; }
+  .vhead h2 { font:400 50px/1 "Instrument Serif",serif; margin:10px 0 0; }
+  .vhead p { margin:0; color:#b9b5ad; }
+  .frame { border-radius:16px; overflow:hidden; box-shadow:0 50px 100px -40px rgba(0,0,0,.8), 0 0 0 1px rgba(255,255,255,.06); }
+  .below { display:grid; grid-template-columns:1.1fr 1fr; gap:40px; margin-top:32px; align-items:start; }
+  .spec .sw { display:flex; gap:8px; margin-bottom:18px; }
+  .spec .sw div { width:58px; } .spec .sw i { display:block; height:58px; border-radius:8px; border:1px solid rgba(255,255,255,.07); }
+  .spec .sw b { display:block; font:400 10px "Geist Mono",monospace; color:#7d7a74; margin-top:6px; }
+  .spec .ty { font:12px/1.9 "Geist Mono",monospace; color:#7d7a74; } .spec .ty b { color:#e7e5e1; font-weight:500; }
+  .changes { margin:0; padding:0; list-style:none; }
+  .changes li { padding:12px 0; border-top:1px solid #232220; font-size:14px; color:#b9b5ad; display:grid; grid-template-columns:120px 1fr; gap:16px; }
+  .changes li b { font:500 11px/2 "Geist Mono",monospace; color:#e7e5e1; text-transform:uppercase; letter-spacing:.06em; }
+
+  /* ═════════════ HAIRLINE BASE (= original 2C) ═════════════ */
+  .h { --bg:#0b0b0b; --bg2:#111111; --line:#1f1f1f; --line2:#2b2b2b;
+       --tx:#ebebea; --tx2:#9a9a97; --tx3:#5f5f5c; --ln:#3d3d3b;
+       --amber:#f5b450; --on-amber:#1a1102; --grn:#8ed49e; --red:#ef8b8b;
+       --add-bg:rgba(142,212,158,.05); --add-tx:#c6eccd; --del-bg:rgba(239,139,139,.05); --del-tx:#f2c4c4;
+       --sans:"Schibsted Grotesk",sans-serif; --mono:"Fragment Mono",monospace; --prompt:var(--sans);
+       --prompt-size:18px; --gutter:112px;
+       display:grid; height:820px; grid-template-columns:240px minmax(0,1fr) 380px;
+       background:var(--bg); color:var(--tx); font:14px/1.6 var(--sans); }
+  .h * { box-sizing:border-box; }
+  .h .lights { display:flex; gap:8px; padding:18px 20px; } .h .lights i { width:12px; height:12px; border-radius:50%; background:#ff5f57; }
+  .h .lights i:nth-child(2){background:#febc2e} .h .lights i:nth-child(3){background:#28c840}
+  .h .col { display:flex; flex-direction:column; min-width:0; min-height:0; }
+  .h .grow { flex:1; min-height:0; overflow:hidden; }
+  .h .cap { font:500 10.5px var(--sans); letter-spacing:.14em; text-transform:uppercase; color:var(--tx3); }
+  .h .side { border-right:1px solid var(--line); display:flex; flex-direction:column; }
+  .h .wm { padding:20px 20px 28px; border-bottom:1px solid var(--line); }
+  .h .wm b { font-weight:600; font-size:20px; letter-spacing:-.02em; display:flex; align-items:center; gap:8px; }
+  .h .wm b i { width:7px; height:7px; background:var(--amber); display:inline-block; }
+  .h .wm small { font:11px var(--mono); color:var(--tx3); }
+  .h .act { padding:14px 20px; border-bottom:1px solid var(--line); display:flex; justify-content:space-between; font-size:13.5px; }
+  .h .act kbd { font:11px var(--mono); color:var(--tx3); }
+  .h .grp { padding:22px 20px 10px; display:flex; justify-content:space-between; }
+  .h .row { padding:10px 20px; display:grid; grid-template-columns:auto 1fr auto; gap:2px 10px; align-items:center; position:relative; }
+  .h .row b { font-weight:400; font-size:13.5px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; color:var(--tx2); }
+  .h .row small { font:11px var(--mono); color:var(--tx3); }
+  .h .row .num { display:none; }
+  .h .row.on b { color:var(--tx); font-weight:500; }
+  .h .row.on::before { content:""; position:absolute; left:0; top:10px; bottom:10px; width:2px; background:var(--tx); }
+  .h .sq { width:6px; height:6px; display:inline-block; background:var(--line2); order:-1; }
+  .h .sq.busy { background:var(--amber); } .h .sq.idle { background:var(--grn); }
+  .h .side .foot { margin-top:auto; border-top:1px solid var(--line); padding:14px 20px; font:11px var(--mono); color:var(--tx3); }
+  .h header { min-height:76px; border-bottom:1px solid var(--line); display:grid; grid-template-columns:1fr auto; align-items:center; padding:0 40px 0 var(--gutter); }
+  .h header .t { font-size:17px; font-weight:500; letter-spacing:-.01em; }
+  .h header .p { font:11px var(--mono); color:var(--tx3); display:block; margin-top:2px; }
+  .h header .right { display:flex; gap:22px; align-items:center; font:11px var(--mono); color:var(--tx3); }
+  .h header .st { color:var(--amber); display:flex; gap:8px; align-items:center; } .h header .st i { width:6px; height:6px; background:var(--amber); }
+  .h .steps { display:none; }
+  .h .tl { padding:8px 40px 0 0; }
+  .h .ev { display:grid; grid-template-columns:var(--gutter) minmax(0,1fr); padding:20px 0; border-bottom:1px solid var(--line); }
+  .h .ev:last-child { border-bottom:0; }
+  .h .ev .when { padding-left:40px; font:11px/22px var(--mono); color:var(--tx3); }
+  .h .ev.you .when { color:var(--tx); }
+  .h .you .body { font:var(--prompt-size)/1.45 var(--prompt); letter-spacing:-.01em; }
+  .h .think { color:var(--tx3); font-size:13.5px; }
+  .h table { width:100%; border-collapse:collapse; font:12.5px var(--mono); }
+  .h td { padding:8px 0; border-top:1px solid var(--line); color:var(--tx2); }
+  .h tr:first-child td { border-top:0; padding-top:0; }
+  .h td.op { width:64px; color:var(--tx3); } .h td.r { text-align:right; color:var(--tx3); width:90px; }
+  .h td.r i { color:var(--grn); font-style:normal; } .h td.r u { color:var(--red); text-decoration:none; }
+  .h td.s { width:28px; text-align:right; color:var(--grn); }
+  .h tr.sel td { color:var(--tx); } .h tr.sel td.op { color:var(--amber); }
+  .h tr.sel td:first-child { box-shadow:inset 2px 0 0 var(--amber); padding-left:10px; }
+  .h tr.inline { display:none; }
+  .h tr.inline td { padding:0 0 10px; border-top:0; }
+  .h .prose { color:var(--tx2); line-height:1.75; font-size:14.5px; }
+  .h .prose code { font:12.5px var(--mono); color:var(--tx); }
+  .h .gate { border:1px solid var(--amber); padding:18px 20px; display:grid; grid-template-columns:1fr auto; gap:14px 20px; align-items:center; }
+  .h .gate .cap { color:var(--amber); grid-column:1/-1; }
+  .h .gate .cmd { font:15px var(--mono); }
+  .h .btns { display:flex; border:1px solid var(--line2); }
+  .h .b { padding:7px 14px; font-size:13px; color:var(--tx2); border-left:1px solid var(--line2); display:flex; gap:10px; align-items:center; }
+  .h .b:first-child { border-left:0; background:var(--amber); color:var(--on-amber); font-weight:500; }
+  .h .b kbd { font:11px var(--mono); opacity:.6; }
+  .h .comp { border-top:1px solid var(--line); display:grid; grid-template-columns:var(--gutter) 1fr; }
+  .h .comp .when { padding:20px 0 0 40px; font:11px var(--mono); color:var(--tx3); }
+  .h .comp .in { padding:18px 40px 22px 0; color:var(--tx3); font-size:15px; }
+  .h .comp .bar { grid-column:2; display:flex; gap:22px; padding:0 40px 22px 0; font:11px var(--mono); color:var(--tx3); align-items:center; }
+  .h .comp .bar b { color:var(--tx); font-weight:400; }
+  .h .comp .bar span { white-space:nowrap; }
+  .h .comp .bar .sp { margin-left:auto; }
+  .h .comp .bar .go { color:var(--tx); border:1px solid var(--line2); padding:5px 12px; }
+  .h .insp { border-left:1px solid var(--line); display:flex; flex-direction:column; background:var(--bg2); }
+  .h .tabs { min-height:76px; display:flex; align-items:end; gap:26px; padding:0 28px; border-bottom:1px solid var(--line); }
+  .h .tabs span { padding-bottom:14px; font-size:13px; color:var(--tx3); } .h .tabs .on { color:var(--tx); box-shadow:inset 0 -1px 0 var(--tx); }
+  .h .fh { padding:20px 28px 14px; display:flex; justify-content:space-between; font:11.5px var(--mono); color:var(--tx2); }
+  .h .code { font:12px/1.9 var(--mono); }
+  .h .code div { display:grid; grid-template-columns:52px 16px 1fr; white-space:pre; color:var(--tx3); }
+  .h .code em { font-style:normal; text-align:right; padding-right:16px; color:var(--ln); }
+  .h .code .a { color:var(--add-tx); background:var(--add-bg); } .h .code .a b { color:var(--grn); font-weight:400; }
+  .h .code .d { color:var(--del-tx); background:var(--del-bg); } .h .code .d b { color:var(--red); font-weight:400; }
+  .h .plan { margin-top:auto; border-top:1px solid var(--line); padding:22px 28px 26px; }
+  .h .plan .cap { display:flex; justify-content:space-between; margin-bottom:14px; }
+  .h .plan .i { display:grid; grid-template-columns:28px 1fr; font-size:13.5px; padding:5px 0; color:var(--tx3); }
+  .h .plan .i span { font:11px/21px var(--mono); }
+  .h .plan .ok { color:var(--tx2); text-decoration:line-through; text-decoration-color:var(--tx3); }
+  .h .plan .run { color:var(--tx); } .h .plan .run span { color:var(--amber); }
+
+  /* ═════════════ C1 — PAPER (light) ═════════════ */
+  .h.paper { --bg:#f5f4f0; --bg2:#eeede8; --line:#e0ded7; --line2:#cbc8bf;
+             --tx:#151514; --tx2:#57554f; --tx3:#97948c; --ln:#c2bfb6;
+             --amber:#c8660a; --on-amber:#fff; --grn:#2d7a45; --red:#b8413b;
+             --add-bg:#e6f0e3; --add-tx:#1f4f2e; --del-bg:#f6e2de; --del-tx:#6e2420; }
+  .h.paper .row.on::before { background:var(--amber); }
+  .h.paper .gate { background:#fbf3ea; }
+  .h.paper .wm b i { border-radius:50%; }
+
+  /* ═════════════ C2 — INLINE (two columns) ═════════════ */
+  .h.inline { grid-template-columns:240px minmax(0,1fr); --gutter:120px; }
+  .h.inline .insp { display:none; }
+  .h.inline header { grid-template-rows:auto auto; padding-top:18px; }
+  .h.inline .steps { display:flex; grid-column:1/-1; margin-top:16px; border-top:1px solid var(--line); font-size:12.5px; }
+  .h.inline .steps span { flex:1; padding:10px 0 12px; color:var(--tx3); display:flex; gap:10px; }
+  .h.inline .steps span + span { padding-left:18px; border-left:1px solid var(--line); }
+  .h.inline .steps em { font:11px/19px var(--mono); font-style:normal; }
+  .h.inline .steps .ok { color:var(--tx2); } .h.inline .steps .ok em { color:var(--grn); }
+  .h.inline .steps .run { color:var(--tx); box-shadow:inset 0 2px 0 var(--amber); } .h.inline .steps .run em { color:var(--amber); }
+  .h.inline .tl { padding-right:56px; }
+  .h.inline .comp .in, .h.inline .comp .bar { padding-right:56px; }
+  .h.inline header { padding-right:56px; }
+  .h.inline tr.inline { display:table-row; }
+  .h.inline .code { border:1px solid var(--line); background:var(--bg2); margin-top:2px; }
+  .h.inline .code .fh2 { display:flex; justify-content:space-between; padding:8px 16px; border-bottom:1px solid var(--line); font:11px var(--mono); color:var(--tx3); }
+  .h.inline .code .fh2 span:last-child { display:flex; gap:18px; } .h.inline .code .fh2 .on { color:var(--tx); }
+  .h.inline .ev.think-ev { display:none; }
+
+  /* ═════════════ C3 — FOLIO (editorial) ═════════════ */
+  .h.folio { --bg:#0e0d0c; --bg2:#141311; --line:#23211e; --line2:#34312c;
+             --tx:#efebe4; --tx2:#a39e95; --tx3:#6a665e; --ln:#3f3b35;
+             --amber:#f2b35b; --prompt:"Instrument Serif",serif; --prompt-size:27px; --gutter:128px; }
+  .h.folio .wm b { font:400 30px/1 "Instrument Serif",serif; letter-spacing:-.01em; }
+  .h.folio .wm b i { display:none; }
+  .h.folio .wm b::after { content:"."; color:var(--amber); margin-left:-8px; }
+  .h.folio header .t { font:400 26px/1.1 "Instrument Serif",serif; letter-spacing:0; }
+  .h.folio .row { grid-template-columns:24px 1fr auto 6px; }
+  .h.folio .row .num { display:block; font:11px var(--mono); color:var(--tx3); }
+  .h.folio .row .sq { order:3; }
+  .h.folio .row.on .num { color:var(--amber); }
+  .h.folio .row.on::before { display:none; }
+  .h.folio .ev .when { font-size:10.5px; }
+  .h.folio .ev .when::before { content:attr(data-n); display:block; font:400 22px/1 "Instrument Serif",serif; color:var(--tx3); margin-bottom:6px; }
+  .h.folio .ev.you .when::before { color:var(--amber); }
+  .h.folio .you .body { line-height:1.2; }
+  .h.folio .think { font:italic 15px "Instrument Serif",serif; color:var(--tx2); }
+  .h.folio .plan .i { font:400 17px/1.4 "Instrument Serif",serif; }
+  .h.folio .gate .cmd { font-size:16px; }
+</style>
+</head>
+<body>
+<div class="page">
+  <div class="eyebrow">Direction 2C · variants</div>
+  <h1 class="title">Hairline, <em>four ways.</em></h1>
+  <p class="lede">Hairline is unchanged as C0. Each variant changes one main thing and keeps the rest: the time column, the tool table, 1px rules, square corners, and amber only when Kit is waiting on you.</p>
+  <div class="matrix">
+    <div class="hd"><span></span><span><a href="#c0">C0 Original</a></span><span><a href="#c1">C1 Paper</a></span><span><a href="#c2">C2 Inline</a></span><span><a href="#c3">C3 Folio</a></span></div>
+    <div><span>Changes</span><span>Nothing (baseline)</span><span>Light theme</span><span>Layout: no inspector</span><span>Typography: serif display</span></div>
+    <div><span>Columns</span><span>3</span><span>3</span><span>2</span><span>3</span></div>
+    <div><span>Diff shown</span><span>Right inspector</span><span>Right inspector</span><span>Inline, under its row</span><span>Right inspector</span></div>
+    <div><span>Plan shown</span><span>Inspector footer</span><span>Inspector footer</span><span>Step strip in header</span><span>Inspector footer</span></div>
+    <div><span>Best at</span><span>Precision, density</span><span>Daylight, reading</span><span>Narrow windows (720px)</span><span>Character, calm</span></div>
+  </div>
+
+  <section class="v" id="c0">
+    <div class="vhead"><div><div class="eyebrow">C0 · baseline</div><h2>Hairline</h2></div>
+      <p>The original: near-black with pure neutrals, Schibsted Grotesk and Fragment Mono, three columns. It's included unchanged so you can compare against it.</p></div>
+    <div class="frame"><div class="h" data-mock></div></div>
+    <div class="below">
+      <div class="spec"><div class="sw">
+        <div><i style="background:#0b0b0b"></i><b>bg</b></div><div><i style="background:#1f1f1f"></i><b>line</b></div>
+        <div><i style="background:#ebebea"></i><b>tx</b></div><div><i style="background:#f5b450"></i><b>amber</b></div>
+        <div><i style="background:#8ed49e"></i><b>green</b></div><div><i style="background:#ef8b8b"></i><b>red</b></div></div>
+        <div class="ty"><b>Schibsted Grotesk</b>: UI · <b>Fragment Mono</b>: machine<br/>112px time column · 1px rules · 0 radius</div></div>
+      <ul class="changes"><li><b>Keep if</b>You want the densest, most "instrument"-like option.</li></ul>
+    </div>
+  </section>
+
+  <section class="v" id="c1">
+    <div class="vhead"><div><div class="eyebrow">C1 · light</div><h2>Paper</h2></div>
+      <p>The same grid on <b>warm off-white</b>. Hairlines become pale stone, amber deepens to burnt orange so it still passes contrast on light backgrounds, and diffs use soft tinted fills. This can ship as the light theme for C0, so you'd get both from one set of tokens.</p></div>
+    <div class="frame"><div class="h paper" data-mock></div></div>
+    <div class="below">
+      <div class="spec"><div class="sw">
+        <div><i style="background:#f5f4f0"></i><b>bg</b></div><div><i style="background:#e0ded7"></i><b>line</b></div>
+        <div><i style="background:#151514"></i><b>tx</b></div><div><i style="background:#c8660a"></i><b>amber</b></div>
+        <div><i style="background:#2d7a45"></i><b>green</b></div><div><i style="background:#b8413b"></i><b>red</b></div></div>
+        <div class="ty">Same fonts and grid as C0 · only the colour tokens change</div></div>
+      <ul class="changes">
+        <li><b>Accent</b>Burnt orange #c8660a, 4.6:1 contrast on the background. Plain amber would fail.</li>
+        <li><b>Active</b>The active session's marker turns orange instead of ink, so "which session am I in" pops.</li>
+        <li><b>Pairing</b>Ship C0 + C1 together and follow the system appearance setting.</li>
+      </ul>
+    </div>
+  </section>
+
+  <section class="v" id="c2">
+    <div class="vhead"><div><div class="eyebrow">C2 · two columns</div><h2>Inline</h2></div>
+      <p><b>No inspector.</b> The selected tool row opens its diff right underneath it in the table, and the plan becomes a step strip under the title. You get one reading column with nothing to look across to, and it fits the 720px default window without collapsing anything.</p></div>
+    <div class="frame"><div class="h inline" data-mock></div></div>
+    <div class="below">
+      <div class="spec"><div class="sw">
+        <div><i style="background:#0b0b0b"></i><b>bg</b></div><div><i style="background:#111111"></i><b>bg2</b></div>
+        <div><i style="background:#ebebea"></i><b>tx</b></div><div><i style="background:#f5b450"></i><b>amber</b></div></div>
+        <div class="ty">Same colours and fonts as C0 · 120px gutter · 56px right margin</div></div>
+      <ul class="changes">
+        <li><b>Diff</b>Opens in place; ↵ toggles it, and Diff / Input / Output switch inside the box.</li>
+        <li><b>Plan</b>A step strip: done steps in green, the current step underlined in amber, then what's next.</li>
+        <li><b>Trade-off</b>Long diffs push the timeline down. Over 40 lines, the diff opens in a full-height sheet instead.</li>
+      </ul>
+    </div>
+  </section>
+
+  <section class="v" id="c3">
+    <div class="vhead"><div><div class="eyebrow">C3 · editorial</div><h2>Folio</h2></div>
+      <p>The same structure with an <b>editorial</b> voice. Your prompts and the session title are set in Instrument Serif at display size, and events are numbered like sections of a document. The neutrals are warmer and sessions are numbered in the sidebar. The grid stays strict, but it reads more like a manuscript than a console.</p></div>
+    <div class="frame"><div class="h folio" data-mock></div></div>
+    <div class="below">
+      <div class="spec"><div class="sw">
+        <div><i style="background:#0e0d0c"></i><b>bg</b></div><div><i style="background:#23211e"></i><b>line</b></div>
+        <div><i style="background:#efebe4"></i><b>tx</b></div><div><i style="background:#f2b35b"></i><b>amber</b></div></div>
+        <div class="ty"><b>Instrument Serif</b>: your prompts (27px), titles, plan, thoughts<br/><b>Schibsted Grotesk</b>: agent prose, UI · <b>Fragment Mono</b>: machine</div></div>
+      <ul class="changes">
+        <li><b>Voices</b>Serif for you, sans for Kit, mono for tools. You can tell who's speaking from the type.</li>
+        <li><b>Numbering</b>§ numbers in the time column. "See §3" becomes a natural way to refer to a step.</li>
+        <li><b>Risk</b>The display serif takes space; long prompts need clamping after 3 lines.</li>
+      </ul>
+    </div>
+  </section>
+</div>
+
+<template id="mock">
+  <aside class="side">
+    <div class="lights"><i></i><i></i><i></i></div>
+    <div class="wm"><b><i></i>kernel</b><small>console for kit</small></div>
+    <div class="act"><span>New session</span><kbd>⌘N</kbd></div>
+    <div class="act"><span>Search</span><kbd>⌘K</kbd></div>
+    <div class="grp cap"><span>kernel</span><span>3</span></div>
+    <div class="row on"><span class="num">01</span><b>Cost readout in composer</b><small>2m</small><span class="sq busy"></span></div>
+    <div class="row"><span class="num">02</span><b>Fix compaction cancel</b><small>1d</small><span class="sq idle"></span></div>
+    <div class="row"><span class="num">03</span><b>Pinned messages</b><small>3d</small><span class="sq"></span></div>
+    <div class="grp cap"><span>agentkit</span><span>2</span></div>
+    <div class="row"><span class="num">04</span><b>ACP session/load</b><small>now</small><span class="sq busy"></span></div>
+    <div class="row"><span class="num">05</span><b>Bridge plan updates</b><small>1w</small><span class="sq"></span></div>
+    <div class="foot">kit 0.14.2 — acp v1</div>
+  </aside>
+  <div class="col">
+    <header>
+      <div><span class="t">Cost readout in composer</span><span class="p">~/projects/kernel · a3f9e21c</span></div>
+      <div class="right"><span class="st"><i></i>Awaiting approval</span><span>Disconnect</span></div>
+      <div class="steps"><span class="ok"><em>✓</em>Locate usage in ACP updates</span><span class="run"><em>02</em>Fold usage into reducer</span><span><em>03</em>Render in composer footer</span></div>
+    </header>
+    <div class="tl grow">
+      <div class="ev you"><div class="when" data-n="§1">14:02</div><div class="body">Add a cost readout to the composer footer: tokens in / out and dollars for the session.</div></div>
+      <div class="ev think-ev"><div class="when" data-n="§2">14:02</div><div class="think">Thought for 3s: usage arrives on prompt responses; the reducer needs a running total.</div></div>
+      <div class="ev"><div class="when" data-n="§3">14:03</div><div>
+        <table>
+          <tr><td class="op">read</td><td>src/lib/acp.ts</td><td class="r">212 ln</td><td class="s">✓</td></tr>
+          <tr><td class="op">read</td><td>src/hooks/useAcp.ts</td><td class="r">148 ln</td><td class="s">✓</td></tr>
+          <tr class="sel"><td class="op">edit</td><td>src/lib/acp.ts</td><td class="r"><i>+6</i> <u>−1</u></td><td class="s">✓</td></tr>
+          <tr class="inline"><td colspan="4"><div class="code">
+            <div class="fh2"><span>src/lib/acp.ts @@ 64</span><span><span class="on">Diff</span><span>Input</span><span>Output</span></span></div>
+            <div><em>64</em><span></span>export type Item =</div>
+            <div class="d"><em>65</em><b>−</b>  | { kind: "tool"; tool: ToolCall }</div>
+            <div class="a"><em>65</em><b>+</b>  | { kind: "tool"; tool: ToolCall }</div>
+            <div class="a"><em>66</em><b>+</b>  | { kind: "usage"; input: number; output: number; cost: number }</div>
+            <div><em>67</em><span></span>  | { kind: "plan"; entries: PlanEntry[] }</div>
+          </div></td></tr>
+        </table>
+      </div></div>
+      <div class="ev prose-ev"><div class="when" data-n="§4">14:04</div><div class="prose">Usage is now folded into the reducer as a <code>usage</code> item. Next I'll render the running total in the composer footer, then run the tests.</div></div>
+      <div class="ev"><div class="when" data-n="§5">14:04</div><div class="gate">
+        <span class="cap">Permission — run command</span>
+        <span class="cmd">bun test tests</span>
+        <div class="btns"><span class="b">Allow <kbd>Y</kbd></span><span class="b">Always <kbd>A</kbd></span><span class="b">Reject <kbd>N</kbd></span></div>
+      </div></div>
+    </div>
+    <div class="comp">
+      <div class="when">you</div>
+      <div class="in">Reply to Kit, or / for commands</div>
+      <div class="bar"><span>Mode <b>implement</b></span><span>Model <b>opus 5.5</b></span><span>Context <b>51.3k</b></span><span>Cost <b>$0.41</b></span><span class="sp"></span><span class="go">Send ⌘↵</span></div>
+    </div>
+  </div>
+  <aside class="insp">
+    <div class="tabs"><span class="on">Diff</span><span>Input</span><span>Output</span></div>
+    <div class="fh"><span>src/lib/acp.ts</span><span>+6 −1</span></div>
+    <div class="code">
+      <div><em>62</em><span></span>}</div>
+      <div><em>63</em><span></span></div>
+      <div><em>64</em><span></span>export type Item =</div>
+      <div class="d"><em>65</em><b>−</b>  | { kind: "tool"; tool: ToolCall }</div>
+      <div class="a"><em>65</em><b>+</b>  | { kind: "tool";</div>
+      <div class="a"><em>66</em><b>+</b>      tool: ToolCall }</div>
+      <div class="a"><em>67</em><b>+</b>  | { kind: "usage";</div>
+      <div class="a"><em>68</em><b>+</b>      input: number;</div>
+      <div class="a"><em>69</em><b>+</b>      output: number;</div>
+      <div class="a"><em>70</em><b>+</b>      cost: number }</div>
+      <div><em>71</em><span></span>  | { kind: "plan";</div>
+    </div>
+    <div class="plan">
+      <div class="cap"><span>Plan</span><span>1 / 3</span></div>
+      <div class="i ok"><span>01</span>Locate usage in ACP updates</div>
+      <div class="i run"><span>02</span>Fold usage into reducer</div>
+      <div class="i"><span>03</span>Render in composer footer</div>
+    </div>
+  </aside>
+</template>
+<script>
+  // One mock, four skins: every [data-mock] gets the same session markup.
+  const tpl = document.getElementById("mock");
+  document.querySelectorAll("[data-mock]").forEach((el) => el.append(tpl.content.cloneNode(true)));
+</script>
+</body>
+</html>

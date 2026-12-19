@@ -1,143 +1,625 @@
+/** ACP v2 as spoken by the patched `agentkit-acp-schema` fork. */
 export interface Harness {
   executable: string;
   args: string[];
   cwd: string;
+  additionalDirectories?: string[];
+}
+export interface AgentCapabilities {
+  session?: {
+    prompt?: { image?: object; audio?: object; embeddedContext?: object };
+    inject?: {
+      modes?: string[];
+      steerInStream?: string[];
+      pending?: { replace?: boolean };
+    };
+    fork?: object;
+    delete?: object;
+  };
+  _meta?: Record<string, unknown>;
+}
+export interface AuthMethod {
+  type?: string;
+  methodId: string;
+  name: string;
+  description?: string | null;
 }
 export interface Connection {
   connectionId: string;
   sessionId: string;
-  agentInfo?: { name: string; title?: string; version: string };
-  agentCapabilities?: { loadSession?: boolean };
-  modes?: {
-    currentModeId: string;
-    availableModes: { id: string; name: string; description?: string }[];
-  } | null;
-  models?: {
-    currentModelId: string;
-    availableModels: { modelId: string; name: string; description?: string }[];
-  } | null;
+  info?: { name: string; title?: string | null; version: string };
+  capabilities?: AgentCapabilities;
+  authMethods?: AuthMethod[] | null;
+  configOptions?: ConfigOption[] | null;
 }
+export interface ConfigValue {
+  value: string;
+  name: string;
+  description?: string | null;
+}
+export interface ConfigGroup {
+  groupId: string;
+  name: string;
+  options: ConfigValue[];
+}
+export interface ConfigOption {
+  configId: string;
+  name: string;
+  description?: string | null;
+  category?: string | null;
+  type: string;
+  currentValue: string | boolean;
+  options?: (ConfigValue | ConfigGroup)[];
+}
+export interface Cost {
+  amount: number;
+  currency: string;
+}
+export interface Usage {
+  used?: number;
+  size?: number;
+  cost?: Cost | null;
+  totalTokens?: number;
+}
+export interface Command {
+  name: string;
+  description: string;
+  input?: { hint?: string } | null;
+}
+export type PromptBlock =
+  | { type: "text"; text: string }
+  | { type: "resource_link"; uri: string; name: string }
+  | { type: "image"; mimeType: string; data: string; uri?: string }
+  | { type: "audio"; mimeType: string; data: string };
 export interface Content {
   type: string;
   text?: string;
   path?: string;
   oldText?: string | null;
   newText?: string;
+  changes?: { operation?: string; path?: string; oldPath?: string }[];
+  patch?: { format?: string; text?: string } | null;
   content?: Content;
   resource?: { uri?: string; text?: string };
   uri?: string;
   name?: string;
+  mimeType?: string;
+  data?: string;
+  terminalId?: string;
 }
 export interface ToolCall {
   toolCallId: string;
-  title?: string;
-  status?: string;
-  content?: Content[];
+  name?: string | null;
+  title?: string | null;
+  kind?: string | null;
+  status?: string | null;
+  locations?: { path: string; line?: number | null }[] | null;
+  content?: Content[] | null;
   rawInput?: unknown;
   rawOutput?: unknown;
+  _meta?: Record<string, unknown> | null;
+  startedAt?: number;
+  finishedAt?: number;
+}
+export interface PermissionOption {
+  optionId: string;
+  name: string;
+  kind: string;
 }
 export interface Permission {
   requestId: string;
   sessionId: string;
-  toolCall: ToolCall;
-  options: { optionId: string; name: string; kind: string }[];
+  title?: string;
+  subject?:
+    | { type: "tool_call"; toolCall: ToolCall }
+    | { type: "command"; command: string; cwd: string }
+    | { type: string }
+    | null;
+  options: PermissionOption[];
 }
-export type SessionUpdate =
-  | { sessionUpdate: "current_mode_update"; currentModeId: string }
-  | {
-      sessionUpdate:
-        "agent_message_chunk" | "user_message_chunk" | "agent_thought_chunk";
-      content: Content;
-    }
-  | ({ sessionUpdate: "tool_call" | "tool_call_update" } & ToolCall)
-  | {
-      sessionUpdate: "plan";
-      entries: { content: string; status: string; priority: string }[];
-    }
-  | {
-      sessionUpdate: "available_commands_update";
-      availableCommands: { name: string; description: string }[];
-    };
-export type AcpEvent = {
-  connectionId: string;
-} & (
-  | { kind: "update"; data: { sessionId: string; update: SessionUpdate } }
-  | { kind: "permission"; data: Permission }
-  | { kind: "exit" | "error"; data: { message: string } }
-);
+export interface PlanEntry {
+  content: string;
+  status: string;
+  priority?: string;
+}
+export type Plan =
+  | { type: "items"; planId: string; entries: PlanEntry[] }
+  | { type: "file"; planId: string; uri: string }
+  | { type: "markdown"; planId: string; content: string }
+  | { type: string; planId: string };
+export interface Terminal {
+  terminalId: string;
+  command?: string | null;
+  cwd?: string | null;
+  output: string;
+  exitStatus?: { exitCode?: number | null; signal?: string | null } | null;
+}
+export type Activity = "idle" | "running" | "requires_action" | "unknown";
+export type Role = "user" | "assistant" | "thought";
 export type Item =
-  | {
-      kind: "message";
-      role: "user" | "assistant" | "thought";
-      content: Content;
-    }
+  | { kind: "message"; id: string; role: Role; content: Content[] }
   | { kind: "tool"; tool: ToolCall }
   | {
-      kind: "plan";
-      entries: { content: string; status: string; priority: string }[];
-    };
+      kind: "notice";
+      id: string;
+      severity: string;
+      title: string;
+      description?: string | null;
+    }
+  | {
+      kind: "compaction";
+      id: string;
+      status: string;
+      summary: Content[];
+      error?: string | null;
+      startedAt: number;
+      finishedAt?: number;
+    }
+  | { kind: "turn"; id: string; ms: number; background: number; stopReason?: string }
+  | { kind: "landed"; id: string; title: string; ms: number; failed: boolean }
+  | { kind: "local"; id: string; title: string; text: string; failed?: boolean };
+export type SessionUpdate = { sessionUpdate: string } & Record<string, unknown>;
+export interface SessionState {
+  items: Item[];
+  plans: Plan[];
+  terminals: Record<string, Terminal>;
+  activity: Activity;
+  usage: Usage;
+  title: string | null;
+  commands: Command[];
+  turnStartedAt?: number;
+  stopError?: string;
+}
+export type AcpEvent = { connectionId: string } & (
+  | { kind: "update"; data: { sessionId: string; update: SessionUpdate } }
+  | { kind: "permission"; data: Permission }
+  | { kind: "elicitation"; data: ElicitationRequest }
+  | { kind: "elicitation-complete"; data: { elicitationId?: string } }
+  | {
+      kind: "turn-state";
+      data: { turn_id?: number; active?: boolean; error?: string | null };
+    }
+  | { kind: "runtime"; data: RuntimeEvent }
+  | { kind: "exit" | "error"; data: { message: string } }
+);
+export interface ElicitationRequest {
+  requestId: string;
+  sessionId?: string;
+  toolCallId?: string | null;
+  mode: "form";
+  message: string;
+  requestedSchema: {
+    properties?: Record<string, unknown>;
+    required?: string[] | null;
+    _meta?: Record<string, unknown> | null;
+  };
+}
+export type RuntimeEvent = { event: string } & Record<string, unknown>;
 
-export function applyUpdate(items: Item[], update: SessionUpdate): Item[] {
-  switch (update.sessionUpdate) {
-    case "agent_message_chunk":
-    case "user_message_chunk":
-    case "agent_thought_chunk": {
-      const role =
-        update.sessionUpdate === "user_message_chunk"
-          ? "user"
-          : update.sessionUpdate === "agent_thought_chunk"
-            ? "thought"
-            : "assistant";
-      const last = items[items.length - 1];
-      if (
-        update.content.type === "text" &&
-        last?.kind === "message" &&
-        last.role === role &&
-        last.content.type === "text"
-      ) {
-        return [
-          ...items.slice(0, -1),
-          {
-            ...last,
-            content: {
-              type: "text",
-              text: (last.content.text ?? "") + (update.content.text ?? ""),
-            },
-          },
-        ];
-      }
-      return [...items, { kind: "message", role, content: update.content }];
+export function emptySession(): SessionState {
+  return {
+    items: [],
+    plans: [],
+    terminals: {},
+    activity: "idle",
+    usage: {},
+    title: null,
+    commands: [],
+  };
+}
+
+function replaceItem(items: Item[], index: number, item: Item) {
+  const next = items.slice();
+  next[index] = item;
+  return next;
+}
+
+const messageRoles: Record<string, Role> = {
+  user_message: "user",
+  user_message_chunk: "user",
+  agent_message: "assistant",
+  agent_message_chunk: "assistant",
+  agent_thought: "thought",
+  agent_thought_chunk: "thought",
+};
+
+function applyMessage(items: Item[], update: SessionUpdate): Item[] {
+  const role = messageRoles[update.sessionUpdate];
+  const id = String(update.messageId ?? "");
+  const chunk = update.sessionUpdate.endsWith("_chunk");
+  let index = -1;
+  for (let i = items.length - 1; i >= 0; i--) {
+    const item = items[i];
+    if (item.kind === "message" && item.id === id && item.role === role) {
+      index = i;
+      break;
     }
-    case "tool_call":
-    case "tool_call_update": {
-      const index = items.findIndex(
-        (item) =>
-          item.kind === "tool" && item.tool.toolCallId === update.toolCallId,
-      );
-      if (index < 0) return [...items, { kind: "tool", tool: update }];
-      return items.map((item, i) =>
-        i === index && item.kind === "tool"
-          ? { kind: "tool", tool: { ...item.tool, ...update } }
-          : item,
-      );
-    }
-    case "plan": {
-      const withoutPlan = items.filter((item) => item.kind !== "plan");
-      return [...withoutPlan, { kind: "plan", entries: update.entries }];
-    }
-    default:
-      return items;
   }
+  const existing = index >= 0 ? (items[index] as Extract<Item, { kind: "message" }>) : null;
+  let content: Content[];
+  if (chunk) {
+    const block = update.content as Content;
+    const previous = existing?.content ?? [];
+    const last = previous[previous.length - 1];
+    content =
+      block?.type === "text" && last?.type === "text"
+        ? [
+            ...previous.slice(0, -1),
+            { ...last, text: (last.text ?? "") + (block.text ?? "") },
+          ]
+        : [...previous, block];
+  } else if ("content" in update) {
+    // An upsert replaces; explicit null clears; omission preserves.
+    content = (update.content as Content[] | null) ?? [];
+  } else content = existing?.content ?? [];
+  const next: Item = { kind: "message", id, role, content };
+  return existing ? replaceItem(items, index, next) : [...items, next];
+}
+
+function isBackgrounded(tool: ToolCall) {
+  const input = tool.rawInput as { background?: unknown } | null | undefined;
+  if (input && typeof input === "object" && input.background === true) return true;
+  return JSON.stringify(tool.rawOutput ?? tool.content ?? "").includes(
+    "is now running in the background",
+  );
+}
+
+export function toolIsBackgrounded(tool: ToolCall) {
+  return isBackgrounded(tool);
+}
+
+export function toolIsRunning(tool: ToolCall) {
+  return tool.status === "pending" || tool.status === "in_progress" || !tool.status;
+}
+
+export function toolParent(tool: ToolCall) {
+  const parent = tool._meta?.["kit/parentToolCallId"];
+  return typeof parent === "string" ? parent : null;
+}
+
+function applyTool(state: SessionState, update: SessionUpdate, now: number): SessionState {
+  const { sessionUpdate: _kind, ...patch } = update;
+  const id = String(patch.toolCallId ?? "");
+  const items = state.items;
+  const index = items.findIndex(
+    (item) => item.kind === "tool" && item.tool.toolCallId === id,
+  );
+  const previous = index >= 0 ? (items[index] as Extract<Item, { kind: "tool" }>).tool : null;
+  // Omitted fields preserve state; explicit null clears them.
+  const merged = { ...(previous ?? { startedAt: now }), ...patch } as ToolCall;
+  const wasRunning = previous ? toolIsRunning(previous) : true;
+  if (wasRunning && !toolIsRunning(merged)) merged.finishedAt = now;
+  const toolItem: Item = { kind: "tool", tool: merged };
+  let nextItems = previous ? replaceItem(items, index, toolItem) : [...items, toolItem];
+  // A detached program's result landing after its turn ended gets its own marker.
+  if (
+    previous &&
+    wasRunning &&
+    !toolIsRunning(merged) &&
+    isBackgrounded(merged) &&
+    !toolParent(merged) &&
+    nextItems.slice(index + 1).some((item) => item.kind === "turn")
+  )
+    nextItems = [
+      ...nextItems,
+      {
+        kind: "landed",
+        id: `landed:${id}`,
+        title: merged.title ?? merged.name ?? "Background program",
+        ms: now - (merged.startedAt ?? now),
+        failed: merged.status === "failed",
+      },
+    ];
+  return { ...state, items: nextItems };
+}
+
+function applyToolContent(state: SessionState, update: SessionUpdate, now: number) {
+  const id = String(update.toolCallId ?? "");
+  const item = state.items.find(
+    (entry) => entry.kind === "tool" && entry.tool.toolCallId === id,
+  );
+  const previous = item?.kind === "tool" ? (item.tool.content ?? []) : [];
+  const block = update.content as Content;
+  const last = previous[previous.length - 1];
+  const appendable =
+    block?.type === "content" &&
+    block.content?.type === "text" &&
+    last?.type === "content" &&
+    last.content?.type === "text";
+  const content = appendable
+    ? [
+        ...previous.slice(0, -1),
+        {
+          ...last,
+          content: {
+            type: "text",
+            text: (last.content?.text ?? "") + (block.content?.text ?? ""),
+          },
+        },
+      ]
+    : [...previous, block];
+  return applyTool(
+    state,
+    { sessionUpdate: "tool_call_update", toolCallId: id, content },
+    now,
+  );
+}
+
+function decodeBase64(data: unknown) {
+  if (typeof data !== "string") return "";
+  try {
+    const bytes = Uint8Array.from(atob(data), (c) => c.charCodeAt(0));
+    return new TextDecoder().decode(bytes);
+  } catch {
+    return "";
+  }
+}
+
+const maxTerminalOutput = 256 * 1024;
+
+function applyTerminal(state: SessionState, update: SessionUpdate): SessionState {
+  const id = String(update.terminalId ?? "");
+  const previous = state.terminals[id] ?? { terminalId: id, output: "" };
+  const next: Terminal = { ...previous };
+  if (update.sessionUpdate === "terminal_output_chunk")
+    next.output = previous.output + decodeBase64(update.data);
+  else {
+    if ("command" in update) next.command = update.command as string | null;
+    if ("cwd" in update) next.cwd = update.cwd as string | null;
+    if ("exitStatus" in update) next.exitStatus = update.exitStatus as Terminal["exitStatus"];
+    if ("output" in update)
+      next.output = decodeBase64((update.output as { data?: string } | null)?.data);
+  }
+  next.output = next.output.slice(-maxTerminalOutput);
+  return { ...state, terminals: { ...state.terminals, [id]: next } };
+}
+
+function runningBackground(items: Item[]) {
+  return items.filter(
+    (item) =>
+      item.kind === "tool" &&
+      toolIsRunning(item.tool) &&
+      isBackgrounded(item.tool) &&
+      !toolParent(item.tool),
+  ).length;
+}
+
+function applyState(state: SessionState, update: SessionUpdate, now: number): SessionState {
+  const activity = update.state as Activity;
+  if (activity !== "idle") {
+    return {
+      ...state,
+      activity: ["running", "requires_action"].includes(activity) ? activity : "unknown",
+      turnStartedAt: state.turnStartedAt ?? (activity === "running" ? now : undefined),
+    };
+  }
+  const usage = update.usage as { totalTokens?: number } | null | undefined;
+  const failure = update.error as { message?: string; data?: unknown } | null | undefined;
+  const stopReason = update.stopReason as string | undefined;
+  const wasActive = state.activity !== "idle";
+  const started = state.turnStartedAt;
+  return {
+    ...state,
+    activity: "idle",
+    turnStartedAt: undefined,
+    stopError:
+      stopReason === "error"
+        ? (failure?.message ?? "The turn ended with an error")
+        : undefined,
+    usage:
+      typeof usage?.totalTokens === "number"
+        ? { ...state.usage, totalTokens: usage.totalTokens }
+        : state.usage,
+    items:
+      wasActive && started !== undefined
+        ? [
+            ...state.items,
+            {
+              kind: "turn",
+              id: `turn:${state.items.length}:${now}`,
+              ms: now - started,
+              background: runningBackground(state.items),
+              stopReason,
+            },
+          ]
+        : state.items,
+  };
+}
+
+function applyCompaction(state: SessionState, update: SessionUpdate, now: number): SessionState {
+  const id = String(update.compactionId ?? "");
+  const index = state.items.findIndex((item) => item.kind === "compaction" && item.id === id);
+  const previous: Extract<Item, { kind: "compaction" }> =
+    index >= 0
+      ? (state.items[index] as Extract<Item, { kind: "compaction" }>)
+      : { kind: "compaction", id, status: "in_progress", summary: [], startedAt: now };
+  const next: Item =
+    update.sessionUpdate === "compaction_summary_chunk"
+      ? { ...previous, summary: [...previous.summary, update.content as Content] }
+      : {
+          ...previous,
+          status: String(update.status ?? previous.status),
+          error: (update.error as string | null | undefined) ?? previous.error,
+          summary: (update.summary as Content[] | null | undefined) ?? previous.summary,
+          finishedAt: update.status === "in_progress" ? undefined : now,
+        };
+  return {
+    ...state,
+    items: index >= 0 ? replaceItem(state.items, index, next) : [...state.items, next],
+  };
+}
+
+/** Messages between sessions are shown as their own labelled block. */
+function applyDirected(state: SessionState, update: SessionUpdate): SessionState {
+  const id = `directed:${String(update.messageId ?? "")}`;
+  const index = state.items.findIndex((item) => item.kind === "local" && item.id === id);
+  const previous = index >= 0 ? (state.items[index] as Extract<Item, { kind: "local" }>) : null;
+  const text = (block: Content | undefined) => block?.text ?? "[Non-text session content]";
+  const body =
+    update.sessionUpdate === "session_message_chunk"
+      ? (previous?.text ?? "") + text(update.content as Content)
+      : "content" in update
+        ? ((update.content as Content[] | null) ?? []).map(text).join("")
+        : (previous?.text ?? "");
+  const sender = update.senderSessionId as string | null | undefined;
+  const next: Item = {
+    kind: "local",
+    id,
+    title: previous?.title ?? (sender ? `From ${sender}` : "Session message"),
+    text: body,
+  };
+  return {
+    ...state,
+    items: previous ? replaceItem(state.items, index, next) : [...state.items, next],
+  };
+}
+
+/** Folds one `session/update` into a session's state. Unknown variants are ignored. */
+export function applyUpdate(
+  state: SessionState,
+  update: SessionUpdate,
+  now = Date.now(),
+): SessionState {
+  switch (update.sessionUpdate) {
+    case "user_message":
+    case "user_message_chunk":
+    case "agent_message":
+    case "agent_message_chunk":
+    case "agent_thought":
+    case "agent_thought_chunk":
+      return { ...state, items: applyMessage(state.items, update) };
+    case "tool_call":
+    case "tool_call_update":
+      return applyTool(state, update, now);
+    case "tool_call_content_chunk":
+      return applyToolContent(state, update, now);
+    case "terminal_update":
+    case "terminal_output_chunk":
+      return applyTerminal(state, update);
+    case "plan_update": {
+      const plan = update.plan as Plan;
+      const index = state.plans.findIndex((p) => p.planId === plan.planId);
+      const plans = state.plans.slice();
+      if (index >= 0) plans[index] = plan;
+      else plans.push(plan);
+      return { ...state, plans };
+    }
+    case "plan_removed":
+      return { ...state, plans: state.plans.filter((p) => p.planId !== update.planId) };
+    case "state_update":
+      return applyState(state, update, now);
+    case "usage_update":
+      return {
+        ...state,
+        usage: {
+          ...state.usage,
+          used: update.used as number,
+          size: update.size as number,
+          // Omitted cost keeps the last known total; null clears it.
+          cost: "cost" in update ? (update.cost as Cost | null) : state.usage.cost,
+        },
+      };
+    case "session_info_update":
+      return "title" in update ? { ...state, title: (update.title as string | null) ?? null } : state;
+    case "available_commands_update":
+      return { ...state, commands: (update.availableCommands as Command[]) ?? [] };
+    case "notice":
+      return {
+        ...state,
+        items: [
+          ...state.items,
+          {
+            kind: "notice",
+            id: `notice:${now}:${state.items.length}`,
+            severity: String(update.severity ?? "info"),
+            title: String(update.title ?? ""),
+            description: update.description as string | null | undefined,
+          },
+        ],
+      };
+    case "compaction_update":
+    case "compaction_summary_chunk":
+      return applyCompaction(state, update, now);
+    case "session_message":
+    case "session_message_chunk":
+      return applyDirected(state, update);
+    default:
+      return state;
+  }
+}
+
+/**
+ * Swaps a prompt's optimistic message for the agent's id. If the agent's own
+ * echo already arrived, the optimistic copy is dropped instead.
+ */
+export function confirmUserMessage(state: SessionState, localId: string, messageId: string) {
+  const echoed = state.items.some(
+    (item) => item.kind === "message" && item.id === messageId,
+  );
+  return {
+    ...state,
+    items: echoed
+      ? state.items.filter((item) => !(item.kind === "message" && item.id === localId))
+      : state.items.map((item) =>
+          item.kind === "message" && item.id === localId ? { ...item, id: messageId } : item,
+        ),
+  };
+}
+
+export function injectionSupported(connection: Connection | null) {
+  const inject = connection?.capabilities?.session?.inject;
+  return !!inject?.modes?.includes("steer") && !!inject.steerInStream?.includes("finish");
+}
+
+/** Kit's model-switch confirmation, carried in a JSON-RPC error's data. */
+export interface ModelSwitchWarning {
+  token: number;
+  guarded_tokens: string;
+  target_window: number;
+}
+
+export function parseAgentError(error: unknown) {
+  const text = String(error);
+  const start = text.indexOf("{");
+  if (!text.includes("Agent error:") || start < 0) return null;
+  try {
+    return JSON.parse(text.slice(start)) as {
+      code?: number;
+      message?: string;
+      data?: unknown;
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function modelSwitchWarning(error: unknown): ModelSwitchWarning | null {
+  const data = parseAgentError(error)?.data as Record<string, unknown> | null | undefined;
+  const warning = data && typeof data === "object" ? data["kit.model_switch"] : null;
+  return warning && typeof warning === "object" ? (warning as ModelSwitchWarning) : null;
 }
 
 export interface SessionReference extends Harness {
   sessionId: string;
   savedAt: string;
+  title?: string;
 }
-const storageKey = "kernel.acp.sessions.v1";
+const storageKey = "kernel.acp.sessions.v2";
+const legacyStorageKey = "kernel.acp.sessions.v1";
+/** v1 references launched Kit without a protocol flag; the sessions themselves carry over. */
+function migrateLegacy(): unknown {
+  const legacy: unknown = JSON.parse(localStorage.getItem(legacyStorageKey) ?? "[]");
+  if (!Array.isArray(legacy)) return [];
+  return legacy.map((s) =>
+    s?.executable === "kit" && typeof s.cwd === "string"
+      ? { ...s, args: ["acp", "--protocol-version", "2", "--root", s.cwd] }
+      : s,
+  );
+}
 export function readSessions(): SessionReference[] {
   try {
-    const value: unknown = JSON.parse(localStorage.getItem(storageKey) ?? "[]");
+    const stored = localStorage.getItem(storageKey);
+    const value: unknown = stored === null ? migrateLegacy() : JSON.parse(stored);
     if (!Array.isArray(value)) return [];
     return value
       .filter(
@@ -148,26 +630,32 @@ export function readSessions(): SessionReference[] {
           typeof s.executable === "string" &&
           typeof s.cwd === "string" &&
           typeof s.savedAt === "string" &&
+          (s.title === undefined || typeof s.title === "string") &&
           Array.isArray(s.args) &&
           s.args.every((arg: unknown) => typeof arg === "string"),
       )
-      .slice(0, 20);
+      .slice(0, 50);
   } catch {
     return [];
   }
 }
-export function saveSession(session: SessionReference): SessionReference[] {
-  const sessions = [
-    session,
-    ...readSessions().filter(
-      (s) =>
-        !(
-          s.sessionId === session.sessionId &&
-          s.cwd === session.cwd &&
-          s.executable === session.executable
-        ),
-    ),
-  ].slice(0, 20);
+function writeSessions(sessions: SessionReference[]) {
   localStorage.setItem(storageKey, JSON.stringify(sessions));
   return sessions;
+}
+function sameSession(a: SessionReference, b: SessionReference) {
+  return a.sessionId === b.sessionId && a.cwd === b.cwd && a.executable === b.executable;
+}
+export function saveSession(session: SessionReference): SessionReference[] {
+  const previous = readSessions();
+  const title = session.title ?? previous.find((s) => sameSession(s, session))?.title;
+  return writeSessions(
+    [
+      title ? { ...session, title } : session,
+      ...previous.filter((s) => !sameSession(s, session)),
+    ].slice(0, 50),
+  );
+}
+export function forgetSession(session: SessionReference): SessionReference[] {
+  return writeSessions(readSessions().filter((s) => !sameSession(s, session)));
 }

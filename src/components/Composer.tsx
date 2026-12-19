@@ -1,0 +1,716 @@
+import { useEffect, useLayoutEffect, useRef, useState, type FormEvent } from "react";
+import { invoke } from "@tauri-apps/api/core";
+import { getCurrentWebview } from "@tauri-apps/api/webview";
+import { open } from "@tauri-apps/plugin-dialog";
+import type { Command, Connection, PromptBlock, Usage } from "../lib/acp";
+import { completionCommands, localCommands } from "../lib/commands";
+import { formatCost, formatTokens, sessionPickers, type Picker } from "../lib/config";
+import type { PendingSteer } from "../hooks/useAcp";
+import { ConfigPicker } from "./ConfigPicker";
+import { Icon } from "./Icon";
+
+type Attachment =
+  | {
+      kind: "image" | "audio";
+      key: string;
+      name: string;
+      mimeType: string;
+      data: string;
+      size: number;
+      uri?: string;
+    }
+  | { kind: "file"; key: string; name: string; uri: string };
+
+interface Suggestion {
+  key: string;
+  label: string;
+  detail?: string;
+  apply: () => void;
+}
+
+const imagePattern = /\.(png|jpe?g|gif|webp)$/i;
+const audioPattern = /\.(wav|mp3)$/i;
+const maxAttachments = 8;
+const maxTotalBytes = 20 * 1024 * 1024;
+const historyLimit = 100;
+
+function fileUri(path: string) {
+  return `file://${path.split("/").map(encodeURIComponent).join("/")}`;
+}
+
+function baseName(path: string) {
+  return path.split(/[\\/]/).filter(Boolean).pop() ?? path;
+}
+
+function readBlob(blob: Blob) {
+  return new Promise<string>((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result).split(",")[1] ?? "");
+    reader.onerror = () => reject(reader.error);
+    reader.readAsDataURL(blob);
+  });
+}
+
+function elapsed(ms: number) {
+  const seconds = Math.floor(ms / 1000);
+  return `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, "0")}`;
+}
+
+function historyKey(cwd?: string) {
+  return `kernel.history.v1:${cwd ?? ""}`;
+}
+
+function readHistory(cwd?: string): string[] {
+  try {
+    const value: unknown = JSON.parse(localStorage.getItem(historyKey(cwd)) ?? "[]");
+    return Array.isArray(value) ? value.filter((h) => typeof h === "string") : [];
+  } catch {
+    return [];
+  }
+}
+
+function draftKey(sessionId: string) {
+  return `kernel.draft.v1:${sessionId}`;
+}
+
+function readDraft(sessionId: string) {
+  try {
+    return localStorage.getItem(draftKey(sessionId)) ?? "";
+  } catch {
+    return "";
+  }
+}
+
+function UsageMeter({ usage }: { usage: Usage }) {
+  const fraction =
+    usage.used !== undefined && usage.size ? Math.min(1, usage.used / usage.size) : undefined;
+  if (fraction === undefined && usage.totalTokens === undefined && !usage.cost) return null;
+  const radius = 6;
+  const circumference = 2 * Math.PI * radius;
+  const title = [
+    usage.used !== undefined && usage.size
+      ? `Context ${usage.used.toLocaleString()} of ${usage.size.toLocaleString()} tokens (${Math.round((fraction ?? 0) * 100)}%)`
+      : undefined,
+    usage.totalTokens !== undefined
+      ? `${usage.totalTokens.toLocaleString()} tokens this session`
+      : undefined,
+    usage.cost ? `Cost ${formatCost(usage.cost)}` : undefined,
+  ]
+    .filter(Boolean)
+    .join("\n");
+  return (
+    <span
+      className={fraction !== undefined && fraction > 0.85 ? "usage high" : "usage"}
+      title={title}
+    >
+      {fraction !== undefined && (
+        <svg width="16" height="16" viewBox="0 0 16 16" aria-hidden>
+          <circle cx="8" cy="8" r={radius} className="track" />
+          <circle
+            cx="8"
+            cy="8"
+            r={radius}
+            className="fill"
+            strokeDasharray={circumference}
+            strokeDashoffset={circumference * (1 - fraction)}
+          />
+        </svg>
+      )}
+      <span>
+        {usage.used !== undefined && usage.size
+          ? `${formatTokens(usage.used)} / ${formatTokens(usage.size)}`
+          : usage.totalTokens !== undefined
+            ? `${formatTokens(usage.totalTokens)} tokens`
+            : null}
+      </span>
+      {usage.cost && <span>{formatCost(usage.cost)}</span>}
+    </span>
+  );
+}
+
+export function Composer({
+  connection,
+  cwd,
+  status,
+  locked,
+  steering,
+  commands,
+  usage,
+  turnStartedAt,
+  pickerSignal,
+  canSaveDefault,
+  editing,
+  inputRef,
+  onSend,
+  onSteer,
+  onLocal,
+  onCancel,
+  onPick,
+  onSaveEdit,
+  onEndEdit,
+  searchFiles,
+  onError,
+}: {
+  connection: Connection;
+  cwd?: string;
+  status: string;
+  locked: boolean;
+  steering: boolean;
+  commands: Command[];
+  usage: Usage;
+  turnStartedAt?: number;
+  pickerSignal?: { category: string; nonce: number };
+  canSaveDefault: boolean;
+  editing: PendingSteer | null;
+  inputRef: React.RefObject<HTMLTextAreaElement | null>;
+  onSend: (blocks: PromptBlock[]) => void;
+  onSteer: (blocks: PromptBlock[]) => Promise<unknown>;
+  /** Returns true when the text was a client command and has been handled. */
+  onLocal: (text: string) => boolean;
+  onCancel: () => void;
+  onPick: (picker: Picker, value: string, saveDefault: boolean) => void;
+  onSaveEdit: (id: string, text: string) => Promise<unknown>;
+  onEndEdit: () => void;
+  searchFiles: (query: string, activation: number) => Promise<string[]>;
+  onError: (message: string) => void;
+}) {
+  const [draft, setDraft] = useState(() => readDraft(connection.sessionId));
+  const [attachments, setAttachments] = useState<Attachment[]>([]);
+  const [mentions, setMentions] = useState<string[]>([]);
+  const [files, setFiles] = useState<string[]>([]);
+  const [index, setIndex] = useState(0);
+  const [dismissed, setDismissed] = useState<string | null>(null);
+  const [caret, setCaret] = useState(0);
+  const [dragging, setDragging] = useState(false);
+  const [now, setNow] = useState(Date.now());
+  const history = useRef(readHistory(cwd));
+  const recall = useRef(-1);
+  const activation = useRef(0);
+  const parked = useRef<string | null>(null);
+  const search = useRef(searchFiles);
+  search.current = searchFiles;
+  const caps = connection.capabilities?.session?.prompt ?? {};
+  const pickers = sessionPickers(connection);
+  const working = status === "working";
+  const known = completionCommands(commands);
+
+  // An unsent draft survives switching sessions and restarting the app.
+  const editingNow = !!editing;
+  useEffect(() => {
+    if (editingNow) return;
+    const timer = setTimeout(() => {
+      try {
+        if (draft) localStorage.setItem(draftKey(connection.sessionId), draft);
+        else localStorage.removeItem(draftKey(connection.sessionId));
+      } catch {
+        // The draft still lives in this window.
+      }
+    }, 300);
+    return () => clearTimeout(timer);
+  }, [draft, editingNow, connection.sessionId]);
+
+  useEffect(() => {
+    inputRef.current?.focus();
+  }, []);
+
+  // Older WebKit lacks `field-sizing`, so the box is grown by hand there.
+  useLayoutEffect(() => {
+    const node = inputRef.current;
+    if (!node || CSS.supports("field-sizing", "content")) return;
+    node.style.height = "auto";
+    node.style.height = `${Math.min(240, node.scrollHeight)}px`;
+  }, [draft]);
+
+  // Editing a queued steer borrows the composer; the draft comes back afterwards.
+  useEffect(() => {
+    if (editing) {
+      parked.current = draft;
+      setDraft(editing.text);
+      inputRef.current?.focus();
+    } else if (parked.current !== null) {
+      setDraft(parked.current);
+      parked.current = null;
+    }
+    // Only the steer being edited drives this; the draft is read once, to park it.
+  }, [editing?.id]);
+
+  // `/name` at the very start, or `@path` ending at the caret.
+  const beforeCaret = draft.slice(0, caret);
+  const commandQuery = editing ? undefined : /^\/(\S*)$/.exec(draft)?.[1];
+  const mention = editing ? null : /(^|\s)@([^\s@]*)$/.exec(beforeCaret);
+  const mentionQuery = mention?.[2];
+  const trigger =
+    commandQuery !== undefined
+      ? `/${commandQuery}`
+      : mentionQuery !== undefined
+        ? `@${mentionQuery}:${caret}`
+        : null;
+
+  useEffect(() => {
+    if (mentionQuery === undefined) {
+      setFiles([]);
+      return;
+    }
+    let cancelled = false;
+    const timer = setTimeout(() => {
+      void search.current(mentionQuery, activation.current).then((paths) => {
+        if (!cancelled) setFiles(paths.slice(0, 8));
+      });
+    }, 100);
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [mentionQuery]);
+
+  // Each new `@` token is a fresh picker activation, so Kit rescans the workspace.
+  const mentioning = mention !== null;
+  useEffect(() => {
+    if (mentioning) activation.current += 1;
+  }, [mentioning]);
+
+  useEffect(() => {
+    if (turnStartedAt === undefined) return;
+    setNow(Date.now());
+    const timer = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(timer);
+  }, [turnStartedAt]);
+
+  useEffect(() => {
+    let unlisten: (() => void) | undefined;
+    let disposed = false;
+    try {
+      void getCurrentWebview()
+        .onDragDropEvent(({ payload }) => {
+          if (payload.type === "enter" || payload.type === "over") setDragging(true);
+          else setDragging(false);
+          if (payload.type === "drop") void addPaths(payload.paths);
+        })
+        .then((fn) => (disposed ? fn() : (unlisten = fn)))
+        .catch(() => {});
+    } catch {
+      // Not running inside Tauri (for example, a plain browser preview).
+    }
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+    // addPaths only reads capabilities, which are fixed for a connection.
+  }, []);
+
+  const suggestions: Suggestion[] =
+    trigger === dismissed
+      ? []
+      : commandQuery !== undefined
+        ? known
+            .filter((command) => command.name.startsWith(commandQuery))
+            .slice(0, 12)
+            .map((command) => ({
+              key: command.name,
+              label: `/${command.name}`,
+              detail: command.description,
+              apply: () => {
+                setDraft(`/${command.name} `);
+                setCaret(command.name.length + 2);
+              },
+            }))
+        : mention
+          ? files.map((path) => ({
+              key: path,
+              label: `@${path}`,
+              apply: () => {
+                const start = beforeCaret.length - (mentionQuery?.length ?? 0) - 1;
+                const next = `${draft.slice(0, start)}@${path} ${draft.slice(caret)}`;
+                setDraft(next);
+                setCaret(start + path.length + 2);
+                setMentions((previous) => (previous.includes(path) ? previous : [...previous, path]));
+                requestAnimationFrame(() =>
+                  inputRef.current?.setSelectionRange(start + path.length + 2, start + path.length + 2),
+                );
+              },
+            }))
+          : [];
+  const activeIndex = Math.min(index, Math.max(0, suggestions.length - 1));
+  const selectedCommand = known.find((command) => draft === `/${command.name} `);
+
+  function attach(next: Attachment) {
+    setAttachments((previous) => {
+      if (previous.some((a) => a.key === next.key)) return previous;
+      if (previous.length >= maxAttachments) {
+        onError(`At most ${maxAttachments} attachments can be pending.`);
+        return previous;
+      }
+      const size = (a: Attachment) => (a.kind === "file" ? 0 : a.size);
+      if (previous.reduce((sum, a) => sum + size(a), size(next)) > maxTotalBytes) {
+        onError("Attachments can total at most 20 MiB.");
+        return previous;
+      }
+      return [...previous, next];
+    });
+  }
+
+  async function addPaths(paths: string[]) {
+    for (const path of paths) {
+      const kind = imagePattern.test(path) && caps.image
+        ? "image"
+        : audioPattern.test(path) && caps.audio
+          ? "audio"
+          : "file";
+      if (kind === "file") {
+        attach({ kind, key: path, name: baseName(path), uri: fileUri(path) });
+        continue;
+      }
+      try {
+        const media = await invoke<{ mimeType: string; data: string; size: number }>(
+          "acp_read_media",
+          { path },
+        );
+        attach({ kind, key: path, name: baseName(path), uri: fileUri(path), ...media });
+      } catch (e) {
+        onError(String(e));
+      }
+    }
+  }
+
+  async function choose() {
+    try {
+      const picked = await open({ multiple: true, directory: false, defaultPath: cwd });
+      if (picked) await addPaths(Array.isArray(picked) ? picked : [picked]);
+    } catch (e) {
+      onError(String(e));
+    }
+  }
+
+  async function paste(event: React.ClipboardEvent) {
+    const images = [...event.clipboardData.files].filter((file) => file.type.startsWith("image/"));
+    if (!images.length || editing) return;
+    event.preventDefault();
+    if (!caps.image) {
+      onError("This agent does not accept image attachments.");
+      return;
+    }
+    for (const file of images) {
+      if (file.size > 10 * 1024 * 1024) {
+        onError("Files larger than 10 MiB cannot be attached.");
+        continue;
+      }
+      const data = await readBlob(file);
+      attach({
+        kind: "image",
+        key: `paste:${Date.now()}:${file.name}`,
+        name: file.name || "Pasted image",
+        mimeType: file.type,
+        data,
+        size: file.size,
+      });
+    }
+  }
+
+  function blocks(): PromptBlock[] {
+    const out: PromptBlock[] = [];
+    if (draft.trim()) out.push({ type: "text", text: draft });
+    for (const path of mentions)
+      if (draft.includes(`@${path}`) && cwd)
+        out.push({
+          type: "resource_link",
+          uri: fileUri(`${cwd.replace(/\/$/, "")}/${path}`),
+          name: path,
+        });
+    for (const attachment of attachments) {
+      if (attachment.kind === "file")
+        out.push({ type: "resource_link", uri: attachment.uri, name: attachment.name });
+      else if (attachment.kind === "image")
+        out.push({
+          type: "image",
+          mimeType: attachment.mimeType,
+          data: attachment.data,
+          ...(attachment.uri ? { uri: attachment.uri } : {}),
+        });
+      else out.push({ type: "audio", mimeType: attachment.mimeType, data: attachment.data });
+    }
+    return out;
+  }
+
+  function clear() {
+    if (draft.trim()) {
+      history.current = [draft, ...history.current.filter((h) => h !== draft)].slice(0, historyLimit);
+      try {
+        localStorage.setItem(historyKey(cwd), JSON.stringify(history.current));
+      } catch {
+        // History is a convenience; it still works in memory for this session.
+      }
+    }
+    recall.current = -1;
+    setDraft("");
+    setCaret(0);
+    setAttachments([]);
+    setMentions([]);
+  }
+
+  function submit(event?: FormEvent) {
+    event?.preventDefault();
+    if (editing) {
+      const text = draft.trim();
+      if (!text) return;
+      void onSaveEdit(editing.id, text)
+        .then(onEndEdit)
+        .catch((e) => onError(String(e)));
+      return;
+    }
+    const text = draft.trim();
+    if (!text && !attachments.length) return;
+    const token = /^\/(\S+)/.exec(text)?.[1];
+    if (working) {
+      if (token === "usage" && onLocal(text)) {
+        clear();
+        return;
+      }
+      if (token && known.some((command) => command.name === token)) {
+        onError(`/${token} is available when the session is idle.`);
+        return;
+      }
+      if (!steering) {
+        onError("This agent does not support active steering.");
+        return;
+      }
+      const sending = blocks();
+      void onSteer(sending).then(clear).catch((e) => onError(String(e)));
+      return;
+    }
+    if (status !== "ready" || locked) return;
+    if (!attachments.length && localCommands.some((c) => c.name === token) && onLocal(text)) {
+      clear();
+      return;
+    }
+    const sending = blocks();
+    clear();
+    onSend(sending);
+  }
+
+  function deleteBack(pattern: RegExp, target: HTMLTextAreaElement) {
+    const start = target.selectionStart;
+    const before = draft.slice(0, start).replace(pattern, "");
+    setDraft(before + draft.slice(target.selectionEnd));
+    requestAnimationFrame(() => target.setSelectionRange(before.length, before.length));
+  }
+
+  function onKeyDown(event: React.KeyboardEvent<HTMLTextAreaElement>) {
+    if (suggestions.length) {
+      if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+        event.preventDefault();
+        const step = event.key === "ArrowDown" ? 1 : -1;
+        setIndex((activeIndex + step + suggestions.length) % suggestions.length);
+        return;
+      }
+      if (event.key === "Tab" || (event.key === "Enter" && !event.shiftKey && !event.altKey)) {
+        event.preventDefault();
+        suggestions[activeIndex].apply();
+        setIndex(0);
+        return;
+      }
+      if (event.key === "Escape") {
+        event.preventDefault();
+        setDismissed(trigger);
+        return;
+      }
+    }
+    if (event.key === "Enter" && !event.shiftKey && !event.altKey) {
+      event.preventDefault();
+      submit();
+      return;
+    }
+    if (event.key === "Escape") {
+      if (editing) {
+        event.preventDefault();
+        event.stopPropagation();
+        onEndEdit();
+      } else if (working) {
+        event.preventDefault();
+        onCancel();
+      }
+      return;
+    }
+    if (event.ctrlKey && !event.metaKey) {
+      const target = event.currentTarget;
+      if (event.key === "c" && target.selectionStart === target.selectionEnd) {
+        event.preventDefault();
+        if (working) onCancel();
+        else if (!editing) clear();
+        return;
+      }
+      if (event.key === "w") {
+        event.preventDefault();
+        deleteBack(/\S*\s*$/, target);
+        return;
+      }
+      if (event.key === "u") {
+        event.preventDefault();
+        deleteBack(/[^\n]*$/, target);
+        return;
+      }
+    }
+    const atStart = event.currentTarget.selectionStart === 0 && event.currentTarget.selectionEnd === 0;
+    if (
+      event.key === "ArrowUp" &&
+      !editing &&
+      history.current.length &&
+      (!draft || (recall.current >= 0 && atStart))
+    ) {
+      event.preventDefault();
+      recall.current = Math.min(history.current.length - 1, recall.current + 1);
+      setDraft(history.current[recall.current]);
+    } else if (event.key === "ArrowDown" && !editing && recall.current >= 0 && atStart) {
+      event.preventDefault();
+      recall.current -= 1;
+      setDraft(recall.current >= 0 ? history.current[recall.current] : "");
+    }
+  }
+
+  const hasInput = !!draft.trim() || attachments.length > 0;
+  const canSend = hasInput && !locked && (status === "ready" || working);
+  return (
+    <form className={dragging ? "composer dragging" : "composer"} onSubmit={submit}>
+      <div
+        className={editing ? "composer-card editing" : working ? "composer-card steering" : "composer-card"}
+        onClick={(event) => {
+          if (event.target === event.currentTarget) inputRef.current?.focus();
+        }}
+      >
+        {suggestions.length > 0 && (
+          <ul
+            className="suggestions"
+            role="listbox"
+            aria-label={commandQuery !== undefined ? "Commands" : "Files"}
+          >
+            {suggestions.map((suggestion, i) => (
+              <li key={suggestion.key}>
+                <button
+                  type="button"
+                  role="option"
+                  aria-selected={i === activeIndex}
+                  className={i === activeIndex ? "active" : undefined}
+                  onMouseEnter={() => setIndex(i)}
+                  onMouseDown={(event) => event.preventDefault()}
+                  onClick={() => {
+                    suggestion.apply();
+                    setIndex(0);
+                    inputRef.current?.focus();
+                  }}
+                >
+                  <span>{suggestion.label}</span>
+                  {suggestion.detail && <small>{suggestion.detail}</small>}
+                </button>
+              </li>
+            ))}
+            <li className="suggestions-hint" aria-hidden>
+              ↑↓ to move · ↵ or tab to insert · esc to close
+            </li>
+          </ul>
+        )}
+        {attachments.length > 0 && (
+          <ul className="attachments" aria-label="Attachments">
+            {attachments.map((attachment) => (
+              <li
+                key={attachment.key}
+                title={attachment.kind === "file" ? attachment.uri : attachment.name}
+              >
+                {attachment.kind === "image" ? (
+                  <img src={`data:${attachment.mimeType};base64,${attachment.data}`} alt="" />
+                ) : (
+                  <span className="kind">{attachment.kind}</span>
+                )}
+                <span>{attachment.name}</span>
+                <button
+                  type="button"
+                  aria-label={`Remove ${attachment.name}`}
+                  onClick={() =>
+                    setAttachments((previous) => previous.filter((a) => a.key !== attachment.key))
+                  }
+                >
+                  ×
+                </button>
+              </li>
+            ))}
+          </ul>
+        )}
+        <textarea
+          ref={inputRef}
+          aria-label="Prompt"
+          value={draft}
+          disabled={status === "connecting"}
+          onChange={(event) => {
+            setDraft(event.target.value);
+            setCaret(event.target.selectionStart);
+            setDismissed(null);
+            setIndex(0);
+            recall.current = -1;
+          }}
+          onSelect={(event) => setCaret(event.currentTarget.selectionStart)}
+          onKeyDown={onKeyDown}
+          onPaste={(event) => void paste(event)}
+          placeholder={
+            editing
+              ? "Edit the queued message — ↵ to save, esc to cancel"
+              : selectedCommand?.input?.hint ??
+                (working
+                  ? steering
+                    ? "Steer this turn — ↵ to send, esc to stop"
+                    : "This agent cannot be steered — esc to stop"
+                  : "Ask Kit anything — / for commands, @ for files")
+          }
+          rows={1}
+        />
+      <div className="composer-bar">
+        <button
+          type="button"
+          className="icon"
+          title="Attach files (or paste / drop them)"
+          aria-label="Attach files"
+          disabled={!!editing}
+          onClick={() => void choose()}
+        >
+          <Icon name="plus" />
+        </button>
+        {pickers.map((picker) => (
+          <ConfigPicker
+            key={picker.configId}
+            picker={picker}
+            disabled={locked || working}
+            openSignal={pickerSignal?.category === picker.category ? pickerSignal?.nonce : undefined}
+            canSaveDefault={canSaveDefault}
+            onSelect={(value, saveDefault) => onPick(picker, value, saveDefault)}
+          />
+        ))}
+        <span className="spacer" />
+        {turnStartedAt !== undefined && (
+          <span className="elapsed" title="Time since your last prompt">
+            {elapsed(Math.max(0, now - turnStartedAt))}
+          </span>
+        )}
+        <UsageMeter usage={usage} />
+        {working && (
+          <button
+            type="button"
+            className="send stop"
+            title="Cancel turn (esc)"
+            aria-label="Cancel turn"
+            onClick={onCancel}
+          >
+            <Icon name="stop" />
+          </button>
+        )}
+        {(!working || hasInput) && (
+          <button
+            className="send"
+            title={working ? "Steer this turn (↵)" : "Send (↵)"}
+            aria-label={working ? "Steer" : "Send"}
+            disabled={!canSend}
+          >
+            <Icon name="up" />
+          </button>
+        )}
+      </div>
+      </div>
+    </form>
+  );
+}

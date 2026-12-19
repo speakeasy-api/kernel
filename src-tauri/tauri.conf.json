@@ -13,11 +13,13 @@
     "windows": [
       {
         "title": "Kernel",
-        "width": 720,
-        "height": 560,
-        "minWidth": 480,
-        "minHeight": 400,
-        "center": true
+        "width": 1280,
+        "height": 820,
+        "minWidth": 640,
+        "minHeight": 480,
+        "center": true,
+        "titleBarStyle": "Overlay",
+        "hiddenTitle": true
       }
     ],
     "security": {

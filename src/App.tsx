@@ -1,32 +1,177 @@
-import { useEffect, useRef, useState, type FormEvent } from "react";
-import { open } from "@tauri-apps/plugin-dialog";
-import { useAcp } from "./hooks/useAcp";
+import { useEffect, useRef, useState } from "react";
+import { invoke } from "@tauri-apps/api/core";
+import { useAcp, type PendingSteer } from "./hooks/useAcp";
+import { useArrivals } from "./hooks/useArrivals";
+import { useCatalog } from "./hooks/useCatalog";
+import { useSettings } from "./hooks/useSettings";
 import {
+  emptySession,
+  forgetSession,
+  injectionSupported,
   readSessions,
   saveSession,
+  toolIsBackgrounded,
+  toolIsRunning,
+  toolParent,
   type Harness,
+  type PromptBlock,
   type SessionReference,
+  type ToolCall,
 } from "./lib/acp";
-import { AcpContent, AcpTool } from "./components/prompt/AcpContent";
+import { agentSummary } from "./lib/agents";
+import { parseLocalCommand, type LocalCommand } from "./lib/commands";
+import { defaultCommand, sessionPickers, type Picker } from "./lib/config";
+import { contentText } from "./components/prompt/AcpContent";
+import { Sidebar, type SessionState as RowState } from "./components/Sidebar";
+import { AgentRoster } from "./components/AgentRoster";
+import { ChildComposer, ChildHeader } from "./components/ChildView";
+import { CommandPalette, type PaletteItem } from "./components/CommandPalette";
+import { ConnectPanel } from "./components/ConnectPanel";
+import { Composer } from "./components/Composer";
+import { Dock } from "./components/Dock";
+import { Icon } from "./components/Icon";
+import { ModelSwitchDialog } from "./components/ModelSwitchDialog";
+import { PlanList, PlanStrip } from "./components/Plan";
+import { QuestionForm } from "./components/QuestionForm";
+import { SessionsDialog } from "./components/SessionsDialog";
+import { TerminalsContext } from "./components/TerminalsContext";
+import { ToolDetail } from "./components/ToolDetail";
+import { PermissionGate, Timeline, permissionShortcuts } from "./components/Timeline";
+import { formatAge, formatDuration } from "./lib/tools";
+
+function isTyping(target: EventTarget | null) {
+  return (
+    target instanceof HTMLElement &&
+    (target.isContentEditable || ["INPUT", "TEXTAREA", "SELECT"].includes(target.tagName))
+  );
+}
+
+function isKit(executable?: string) {
+  return !!executable && executable.split(/[\\/]/).pop() === "kit";
+}
+
+const loginProviders = ["openai", "openrouter", "speakeasy", "typesafe", "anthropic"];
+
+/** Kit's CLI reports errors with Rust's debug formatting around the message. */
+function cliError(error: unknown) {
+  const text = String(error);
+  return /error: "(.*)" \}$/.exec(text)?.[1] ?? text;
+}
+
+function firstUserLine(blocks: { type: string; text?: string }[] | undefined) {
+  const line = blocks?.find((b) => b.type === "text")?.text?.trim().split("\n")[0];
+  return line && line.length > 80 ? `${line.slice(0, 79).trimEnd()}…` : line;
+}
 
 function App() {
   const acp = useAcp();
-  const [sessions, setSessions] = useState(readSessions);
-  const [preset, setPreset] = useState("kit");
-  const [cwd, setCwd] = useState(() => readSessions()[0]?.cwd ?? "");
-  const [executable, setExecutable] = useState("");
-  const [args, setArgs] = useState("[]");
-  const [draft, setDraft] = useState("");
-  const [activeHarness, setActiveHarness] = useState<Harness | null>(null);
+  const { settings, update: updateSettings, diffPlacement, narrow } = useSettings();
+  const [references, setReferences] = useState(readSessions);
+  const catalog = useCatalog(references);
+  const [active, setActive] = useState<SessionReference | null>(null);
+  const [starting, setStarting] = useState(false);
   const [responding, setResponding] = useState<string[]>([]);
-  const end = useRef<HTMLDivElement>(null);
+  // undefined follows the newest tool call; null means the user closed it.
+  const [pick, setPick] = useState<string | null>();
+  const [viewing, setViewing] = useState<string | null>(null);
+  const [panel, setPanel] = useState<"tool" | "agents">("tool");
+  const [sessionsOpen, setSessionsOpen] = useState(false);
+  const [paletteOpen, setPaletteOpen] = useState(false);
+  // The reader scrolled up, so new output no longer pulls the view down.
+  const [away, setAway] = useState(false);
+  const [expandThoughts, setExpandThoughts] = useState(false);
+  const [selectedBackground, setSelectedBackground] = useState<string | null>(null);
+  const [editingSteer, setEditingSteer] = useState<PendingSteer | null>(null);
+  const [pickerSignal, setPickerSignal] = useState<{ category: string; nonce: number }>();
+  const [now, setNow] = useState(Date.now());
+  const timeline = useRef<HTMLDivElement>(null);
   const follow = useRef(true);
-  const locked =
-    acp.status === "connecting" || acp.status === "working" || acp.changing;
+  const prompt = useRef<HTMLTextAreaElement>(null);
+  const dock = useRef<HTMLDivElement>(null);
+  const roster = useRef<HTMLDivElement>(null);
+  const localId = useRef(0);
+  const arrival = useArrivals(`${acp.connection?.sessionId}:${viewing ?? ""}`);
+  const connected = !!acp.connection;
+  const working = acp.status === "working";
+  const locked = acp.status === "connecting" || acp.changing;
+  const showConnect = !connected || starting;
+  const inline = diffPlacement === "inline";
+  const child = viewing ? acp.agents[viewing] : undefined;
+  const shown = child ? (acp.children[child.id] ?? emptySession()) : acp.root;
+  const summary = agentSummary(acp.agents);
+
+  const tools = shown.items.flatMap((item) => (item.kind === "tool" ? [item.tool] : []));
+  const topLevel = tools.filter((tool) => !toolParent(tool));
+  const selectedId =
+    pick === undefined ? (topLevel[topLevel.length - 1]?.toolCallId ?? null) : pick;
+  const selected = tools.find((tool) => tool.toolCallId === selectedId);
+  const rootTools = acp.root.items.flatMap((item) => (item.kind === "tool" ? [item.tool] : []));
+  const background = rootTools.filter(
+    (tool) => toolIsBackgrounded(tool) && toolIsRunning(tool) && !toolParent(tool),
+  );
+  const firstPrompt = acp.root.items.find(
+    (item) => item.kind === "message" && item.role === "user",
+  );
+  const firstPromptText =
+    firstPrompt?.kind === "message" ? firstUserLine(firstPrompt.content) : undefined;
+  const title =
+    acp.root.title ??
+    active?.title ??
+    firstPromptText ??
+    "New session";
+  const attention = acp.permissions.length > 0 || acp.elicitations.length > 0;
+  const activeState: RowState = attention
+    ? "attention"
+    : working
+      ? "working"
+      : connected
+        ? "ready"
+        : "idle";
+  const live =
+    working || background.length > 0 || summary.working > 0 || acp.compacting;
 
   useEffect(() => {
-    if (follow.current) end.current?.scrollIntoView({ block: "end" });
-  }, [acp.items, acp.permissions.length]);
+    if (!live) return;
+    setNow(Date.now());
+    const timer = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(timer);
+  }, [live]);
+
+  useEffect(() => {
+    const node = timeline.current;
+    if (follow.current && node) node.scrollTop = node.scrollHeight;
+  }, [shown.items, acp.permissions.length, acp.elicitations.length, inline, viewing]);
+
+  // A growing composer or a banner shrinks the timeline; stay pinned to the end.
+  useEffect(() => {
+    const node = timeline.current;
+    if (!node) return;
+    const observer = new ResizeObserver(() => {
+      if (follow.current) node.scrollTop = node.scrollHeight;
+    });
+    observer.observe(node);
+    return () => observer.disconnect();
+  }, [showConnect]);
+
+  // Selecting a stopped or vanished program must not leave ^K aimed at it.
+  useEffect(() => {
+    if (selectedBackground && !background.some((t) => t.toolCallId === selectedBackground))
+      setSelectedBackground(null);
+  });
+
+  // Prefer the agent's title (Kit sends session_info_update); otherwise name the
+  // session after its first prompt so the sidebar is readable.
+  useEffect(() => {
+    const next = acp.root.title ?? (active?.title ? undefined : firstPromptText);
+    if (!active || !next || next === active.title) return;
+    const named = { ...active, title: next };
+    setActive(named);
+    try {
+      setReferences(saveSession(named));
+    } catch {
+      // The title is cosmetic; keep the in-memory name.
+    }
+  }, [active, acp.root.title, firstPromptText]);
 
   async function run(action: () => Promise<unknown>) {
     try {
@@ -36,51 +181,219 @@ function App() {
     }
   }
 
-  async function connect(reference?: SessionReference) {
-    let harness: Harness;
-    if (reference) harness = reference;
-    else {
-      const parsed: unknown =
-        preset === "kit" ? ["acp", "--root", cwd] : JSON.parse(args);
-      if (
-        !Array.isArray(parsed) ||
-        !parsed.every((arg) => typeof arg === "string")
-      )
-        throw new Error("Arguments must be a JSON array of strings.");
-      harness = {
-        cwd,
-        executable: preset === "kit" ? "kit" : executable.trim(),
-        args: parsed,
-      };
-    }
-    if (!harness.cwd.trim() || !harness.executable.trim())
-      throw new Error("Choose a workspace and executable first.");
-    const connection = await acp.connect(harness, reference?.sessionId);
-    setActiveHarness(harness);
-    setCwd(harness.cwd);
-    setDraft("");
+  async function connect(harness: Harness, attach: "new" | "resume" | "fork" = "new", sessionId?: string) {
+    const connection = await acp.connect(harness, attach, sessionId);
+    const reference: SessionReference = {
+      executable: harness.executable,
+      args: harness.args,
+      cwd: harness.cwd,
+      additionalDirectories: harness.additionalDirectories,
+      sessionId: connection.sessionId,
+      savedAt: new Date().toISOString(),
+    };
+    setStarting(false);
+    setPick(undefined);
+    setViewing(null);
+    setPanel("tool");
+    setEditingSteer(null);
+    follow.current = true;
     try {
-      setSessions(
-        saveSession({
-          ...harness,
-          sessionId: connection.sessionId,
-          savedAt: new Date().toISOString(),
-        }),
-      );
+      const saved = saveSession(reference);
+      setReferences(saved);
+      setActive(saved[0]);
     } catch {
-      acp.setError(
-        "Connected, but the session reference could not be saved in local storage.",
-      );
+      setActive(reference);
+      acp.setError("Connected, but the session reference could not be saved in local storage.");
+    }
+    catalog.refresh();
+    return connection;
+  }
+
+  function isActive(session: SessionReference) {
+    return (
+      connected &&
+      active?.sessionId === session.sessionId &&
+      active.cwd === session.cwd &&
+      active.executable === session.executable
+    );
+  }
+
+  function resume(session: SessionReference) {
+    setSessionsOpen(false);
+    if (isActive(session)) {
+      setStarting(false);
+      setViewing(null);
+      return;
+    }
+    void run(() => connect(session, "resume", session.sessionId));
+  }
+
+  function fork(session: SessionReference) {
+    void run(async () => {
+      const forked = await connect(session, "fork", session.sessionId);
+      // A fork opens with no replay; resuming it shows the inherited transcript.
+      await connect(session, "resume", forked.sessionId);
+    });
+  }
+
+  function newIn(template: SessionReference) {
+    if (locked || working) return;
+    void run(() =>
+      connect(
+        {
+          executable: template.executable,
+          args: template.args,
+          cwd: template.cwd,
+          additionalDirectories: template.additionalDirectories,
+        },
+        "new",
+      ),
+    );
+  }
+
+  function toBottom() {
+    follow.current = true;
+    setAway(false);
+    const node = timeline.current;
+    if (node) node.scrollTop = node.scrollHeight;
+  }
+
+  function send(blocks: PromptBlock[]) {
+    follow.current = true;
+    setAway(false);
+    void acp.prompt(blocks);
+  }
+
+  function choose(picker: Picker, value: string, saveDefault: boolean) {
+    void run(async () => {
+      if (value !== picker.currentValue) await acp.setConfigOption(picker.configId, value);
+      if (saveDefault && active) {
+        for (const args of defaultCommand(picker, value) ?? [])
+          await invoke("kit_cli", { executable: active.executable, args });
+      }
+    });
+  }
+
+  function report(titleText: string, text: string, failed = false, id?: string) {
+    const key = id ?? `local-${++localId.current}`;
+    acp.addLocal({ kind: "local", id: key, title: titleText, text, failed });
+    follow.current = true;
+    return key;
+  }
+
+  async function kitCommand(label: string, args: string[]) {
+    if (!active || !isKit(active.executable)) {
+      report(label, "This command needs Kit; the current harness does not provide it.", true);
+      return;
+    }
+    const id = report(label, "Working…");
+    try {
+      const output = await invoke<string>("kit_cli", { executable: active.executable, args });
+      report(label, output || "Done.", false, id);
+    } catch (e) {
+      report(label, cliError(e), true, id);
     }
   }
 
-  function submit(event: FormEvent) {
-    event.preventDefault();
-    if (!draft.trim() || acp.status !== "ready" || acp.changing) return;
-    follow.current = true;
-    const text = draft;
-    setDraft("");
-    void acp.prompt(text);
+  /** A provider list is all `kit auth status` can report, one provider at a time. */
+  async function signInStatus() {
+    if (!active || !isKit(active.executable)) {
+      report("Sign-in status", "This command needs Kit; the current harness does not provide it.", true);
+      return;
+    }
+    const { executable } = active;
+    const id = report("Sign-in status", "Working…");
+    const lines = await Promise.all(
+      loginProviders.map(async (provider) => {
+        try {
+          const text = await invoke<string>("kit_cli", { executable, args: ["auth", "status", provider] });
+          return `${provider}: ${text}`;
+        } catch (e) {
+          return `${provider}: ${cliError(e)}`;
+        }
+      }),
+    );
+    report("Sign-in status", `${lines.join("\n")}\n\nUse /login <provider> to sign in.`, false, id);
+  }
+
+  function runLocal(command: LocalCommand) {
+    if (!active) return;
+    switch (command.name) {
+      case "new":
+        void run(async () => {
+          await connect(active, "new");
+          if (command.prompt) send([{ type: "text", text: command.prompt }]);
+        });
+        return;
+      case "resume":
+        if (!command.sessionId) setSessionsOpen(true);
+        else if (command.sessionId !== active.sessionId)
+          void run(() => connect(active, "resume", command.sessionId));
+        return;
+      case "sessions":
+        catalog.refresh();
+        setSessionsOpen(true);
+        return;
+      case "close":
+        void run(acp.disconnect);
+        return;
+      case "model":
+        setPickerSignal({ category: "model", nonce: Date.now() });
+        return;
+      case "effort": {
+        const picker = acp.connection && sessionPickers(acp.connection).find((p) => p.category === "thought_level");
+        if (!picker) {
+          report("/effort", "This agent does not offer a reasoning-effort setting.", true);
+        } else if (command.value) void run(() => acp.setConfigOption(picker.configId, command.value ?? ""));
+        else setPickerSignal({ category: "thought_level", nonce: Date.now() });
+        return;
+      }
+      case "agents":
+        setPanel((previous) => (previous === "agents" ? "tool" : "agents"));
+        return;
+      case "usage":
+        void kitCommand("Provider usage", command.provider ? ["usage", command.provider] : ["usage"]);
+        return;
+      case "login":
+        if (command.provider)
+          void kitCommand(`Sign in to ${command.provider}`, ["auth", "login", command.provider]);
+        else void signInStatus();
+        return;
+    }
+  }
+
+  function onLocal(text: string) {
+    const command = parseLocalCommand(text);
+    if (!command) return false;
+    runLocal(command);
+    return true;
+  }
+
+  function rename(session: SessionReference, name: string) {
+    const trimmed = name.trim();
+    void run(async () => {
+      await invoke("kit_cli", {
+        executable: session.executable,
+        args: ["sessions", "rename", session.sessionId, trimmed || "--clear", "--root", session.cwd],
+      });
+      const next = { ...session, title: trimmed || undefined };
+      setReferences(saveSession(next));
+      if (isActive(session)) setActive(next);
+      catalog.refresh();
+    });
+  }
+
+  function remove(session: SessionReference) {
+    void run(async () => {
+      await invoke("acp_delete_session", {
+        executable: session.executable,
+        args: session.args,
+        cwd: session.cwd,
+        sessionId: session.sessionId,
+      });
+      setReferences(forgetSession(session));
+      catalog.drop(session);
+    });
   }
 
   async function respond(requestId: string, optionId?: string) {
@@ -92,350 +405,560 @@ function App() {
     }
   }
 
+  function copyLatest() {
+    for (let i = acp.root.items.length - 1; i >= 0; i--) {
+      const item = acp.root.items[i];
+      if (item.kind === "message" && item.role === "assistant") {
+        void navigator.clipboard.writeText(item.content.map(contentText).join("\n\n"));
+        return;
+      }
+    }
+  }
+
+  function detachNewest() {
+    const compose = [...rootTools]
+      .reverse()
+      .find(
+        (tool: ToolCall) =>
+          (tool.name === "compose" || tool.title === "compose") &&
+          toolIsRunning(tool) &&
+          !toolIsBackgrounded(tool) &&
+          !toolParent(tool),
+      );
+    if (compose) void run(() => acp.detachCompose(compose.toolCallId));
+  }
+
+  const shortcuts = useRef<(event: KeyboardEvent) => void>(() => {});
+  shortcuts.current = (event) => {
+    const command = event.metaKey || event.ctrlKey;
+    const key = event.key.toLowerCase();
+    if (command && key === "k") {
+      event.preventDefault();
+      setPaletteOpen((value) => !value);
+      return;
+    }
+    if (command && event.key === "\\") {
+      event.preventDefault();
+      updateSettings({ sidebarHidden: !settings.sidebarHidden });
+      return;
+    }
+    if (command && key === "n") {
+      event.preventDefault();
+      if (!locked && !working) setStarting(true);
+      return;
+    }
+    if (event.key === "Escape" && child) {
+      setViewing(null);
+      return;
+    }
+    if (event.key === "Escape" && starting && connected) {
+      setStarting(false);
+      return;
+    }
+    if (event.key === "F2") {
+      event.preventDefault();
+      dock.current?.querySelector<HTMLElement>("[data-steer]")?.focus();
+      return;
+    }
+    if (event.metaKey && key === "b") {
+      event.preventDefault();
+      detachNewest();
+      return;
+    }
+    if (event.ctrlKey && !event.metaKey) {
+      if (key === "t") {
+        event.preventDefault();
+        setExpandThoughts((value) => !value);
+        return;
+      }
+      if (key === "r") {
+        event.preventDefault();
+        setPanel((previous) => (previous === "agents" ? "tool" : "agents"));
+        return;
+      }
+      if (key === "g") {
+        event.preventDefault();
+        setPanel("agents");
+        requestAnimationFrame(() => roster.current?.querySelector<HTMLElement>("button")?.focus());
+        return;
+      }
+      if (key === "o") {
+        event.preventDefault();
+        setPick(selectedId ? null : (topLevel[topLevel.length - 1]?.toolCallId ?? null));
+        return;
+      }
+      if (key === "y") {
+        event.preventDefault();
+        copyLatest();
+        return;
+      }
+      if (key === "k" && selectedBackground) {
+        event.preventDefault();
+        void run(() => acp.cancelBackground(selectedBackground));
+        return;
+      }
+      if (event.key === "Home" || event.key === "End") {
+        event.preventDefault();
+        const node = timeline.current;
+        if (node) node.scrollTop = event.key === "Home" ? 0 : node.scrollHeight;
+        return;
+      }
+    }
+    if (event.key === "PageUp" || event.key === "PageDown") {
+      const node = timeline.current;
+      if (node) {
+        event.preventDefault();
+        node.scrollBy({ top: (event.key === "PageUp" ? -0.8 : 0.8) * node.clientHeight });
+      }
+      return;
+    }
+    if (command || event.altKey || isTyping(event.target)) return;
+    const permission = acp.permissions[0];
+    if (permission && !responding.includes(permission.requestId)) {
+      const index = permissionShortcuts(permission).indexOf(event.key.toUpperCase());
+      if (index >= 0) {
+        event.preventDefault();
+        void run(() => respond(permission.requestId, permission.options[index].optionId));
+        return;
+      }
+    }
+    // Typing anywhere lands in the prompt.
+    if (event.key.length === 1 && event.key !== " ") prompt.current?.focus();
+  };
+  useEffect(() => {
+    const listener = (event: KeyboardEvent) => shortcuts.current(event);
+    window.addEventListener("keydown", listener);
+    return () => window.removeEventListener("keydown", listener);
+  }, []);
+
+  const statusLabel = attention
+    ? acp.permissions.length
+      ? "Awaiting approval"
+      : "Question waiting"
+    : acp.compacting
+      ? "Compacting"
+      : working
+        ? "Working"
+        : acp.status === "connecting"
+          ? "Connecting"
+          : acp.status === "disconnecting"
+            ? "Disconnecting"
+            : "Ready";
+  const agent = acp.connection?.info;
+  const showInspector = connected && !showConnect && !inline;
+  const plan = shown.plans[shown.plans.length - 1];
+  const question = acp.elicitations[0];
+  const agentName = (sessionId: string) => acp.agents[sessionId]?.name ?? sessionId;
+  const gates = child ? acp.permissions.filter((p) => p.sessionId === child.id) : acp.permissions;
+  const busy = locked || !acp.ready || working;
+  const workspaceOf = (cwd: string) => cwd.split(/[\\/]/).filter(Boolean).pop() ?? cwd;
+
+  function paletteItems(): PaletteItem[] {
+    const workspaces = new Map<string, SessionReference>();
+    for (const session of catalog.sessions)
+      if (!workspaces.has(session.cwd)) workspaces.set(session.cwd, session);
+    const action = (label: string, run: () => void, hint?: string): PaletteItem => ({
+      id: `action:${label}`,
+      group: "Actions",
+      label,
+      hint,
+      run,
+    });
+    return [
+      action("New session…", () => setStarting(true), "⌘N"),
+      ...[...workspaces.values()].map((template) =>
+        action(`New session in ${workspaceOf(template.cwd)}`, () => newIn(template)),
+      ),
+      ...(connected && !showConnect
+        ? [
+            action("Choose model", () => setPickerSignal({ category: "model", nonce: Date.now() })),
+            action("Browse this workspace's sessions", () => {
+              catalog.refresh();
+              setSessionsOpen(true);
+            }),
+            action("Show or hide the agent roster", () => setPanel((p) => (p === "agents" ? "tool" : "agents")), "⌃R"),
+            action("Expand or fold thoughts", () => setExpandThoughts((value) => !value), "⌃T"),
+            action("Copy the last reply", copyLatest, "⌃Y"),
+            action("Disconnect", () => void run(acp.disconnect)),
+          ]
+        : []),
+      action(settings.sidebarHidden ? "Show sidebar" : "Hide sidebar", () => updateSettings({ sidebarHidden: !settings.sidebarHidden }), "⌘\\"),
+      ...(narrow
+        ? []
+        : [
+            action(inline ? "Show diffs in the inspector" : "Show diffs inline", () =>
+              updateSettings({ diffPlacement: inline ? "inspector" : "inline" }),
+            ),
+          ]),
+      ...(["system", "dark", "light"] as const)
+        .filter((theme) => theme !== settings.theme)
+        .map((theme) => action(`Theme: ${theme}`, () => updateSettings({ theme }))),
+      ...catalog.sessions.map((session) => ({
+        id: `session:${session.cwd}:${session.sessionId}`,
+        group: workspaceOf(session.cwd),
+        label: session.title ?? `Session ${session.sessionId.slice(0, 8)}`,
+        detail: session.cwd,
+        hint: isActive(session) ? "active" : formatAge(session.savedAt),
+        run: () => {
+          if (busy && !isActive(session))
+            acp.setError("Stop the running turn before switching sessions.");
+          else resume(session);
+        },
+      })),
+    ];
+  }
+  const rosterView = (
+    <div ref={roster}>
+      <AgentRoster
+        agents={acp.agents}
+        selected={viewing}
+        now={now}
+        onSelect={(id) => {
+          setViewing(id);
+          setPick(undefined);
+          follow.current = true;
+        }}
+      />
+    </div>
+  );
+
   return (
-    <div className="kernel-client">
-      <aside className="client-sidebar">
-        <div className="brand">
-          Kernel <span>ACP client</span>
-        </div>
-        <form
-          className="connection-form"
-          onSubmit={(event) => {
-            event.preventDefault();
-            void run(() => connect());
-          }}
-        >
-          <label>
-            Harness
-            <select
-              value={preset}
-              disabled={locked}
-              onChange={(event) => setPreset(event.target.value)}
-            >
-              <option value="kit">Kit</option>
-              <option value="custom">Other ACP harness</option>
-            </select>
-          </label>
-          <label>
-            Workspace
-            <input
-              value={cwd}
-              disabled={locked}
-              onChange={(event) => setCwd(event.target.value)}
-              placeholder="/path/to/project"
-            />
-          </label>
-          <button
-            type="button"
-            disabled={locked}
-            onClick={() =>
-              void run(async () => {
-                const path = await open({ directory: true, multiple: false });
-                if (typeof path === "string") setCwd(path);
-              })
-            }
-          >
-            Choose folder…
-          </button>
-          {preset === "custom" && (
-            <>
-              <label>
-                Executable
-                <input
-                  value={executable}
-                  disabled={locked}
-                  onChange={(event) => setExecutable(event.target.value)}
-                  placeholder="agent-binary"
-                />
-              </label>
-              <label>
-                Arguments (JSON)
-                <textarea
-                  value={args}
-                  disabled={locked}
-                  onChange={(event) => setArgs(event.target.value)}
-                  placeholder={'["acp"]'}
-                  rows={3}
-                />
-              </label>
-              <p className="hint">
-                Use an ACP stdio command. Arguments are saved locally; keep
-                credentials in the harness configuration.
-              </p>
-            </>
-          )}
-          {preset === "kit" && (
-            <p className="hint">
-              Uses <code>kit acp</code> from PATH and your existing Kit
-              configuration and sign-in.
-            </p>
-          )}
-          <button
-            className="primary"
-            disabled={!acp.ready || locked || !cwd.trim()}
-          >
-            {acp.status === "connecting" ? "Connecting…" : "New session"}
-          </button>
-        </form>
-        <section className="recent-sessions">
-          <h2>Recent sessions</h2>
-          {sessions.length === 0 && (
-            <p className="hint">
-              Session references appear here. Your harness keeps the
-              conversation.
-            </p>
-          )}
-          {sessions.map((session) => (
-            <button
-              key={`${session.executable}:${session.cwd}:${session.sessionId}`}
-              disabled={locked || !acp.ready}
-              title={`${session.cwd}\n${session.sessionId}`}
-              onClick={() => void run(() => connect(session))}
-            >
-              <strong>
-                {session.cwd.split(/[\\/]/).filter(Boolean).pop() ??
-                  session.cwd}
-              </strong>
-              <span>
-                {session.executable} · {session.sessionId.slice(0, 8)}
-              </span>
-            </button>
-          ))}
-          {sessions.length > 0 && (
-            <p className="hint">
-              Select to resume. Requires the harness to support session loading.
-            </p>
-          )}
-        </section>
-      </aside>
-      <main className="conversation">
-        <header className="session-header">
-          <div>
-            <strong>
-              {acp.connection?.agentInfo?.title ??
-                acp.connection?.agentInfo?.name ??
-                "No harness connected"}
-            </strong>
-            <span title={activeHarness?.cwd}>
-              {acp.connection
-                ? activeHarness?.cwd
-                : "Execution belongs to your harness"}
-            </span>
-          </div>
-          <div className="session-actions">
-            <span className={`status ${acp.status}`}>{acp.status}</span>
-            {acp.connection && (
-              <button
-                disabled={acp.status === "connecting"}
-                onClick={() => void run(acp.disconnect)}
-              >
-                Disconnect
-              </button>
-            )}
-          </div>
-        </header>
-        {acp.error && (
-          <div className="client-error" role="alert">
-            <span>{acp.error}</span>
-            <button aria-label="Dismiss error" onClick={() => acp.setError("")}>
-              ×
-            </button>
-          </div>
+    <TerminalsContext.Provider value={shown.terminals}>
+      <div
+        className={[
+          "app",
+          showInspector && "has-inspector",
+          settings.sidebarHidden && "no-sidebar",
+        ]
+          .filter(Boolean)
+          .join(" ")}
+      >
+        {!settings.sidebarHidden && (
+          <Sidebar
+            sessions={catalog.sessions}
+            active={connected ? active : null}
+            activeState={activeState}
+            disabled={busy}
+            footer={agent ? `${agent.name} ${agent.version} — acp v2` : "acp v2 · stdio"}
+            settings={settings}
+            onSettings={updateSettings}
+            onNew={() => setStarting(true)}
+            onNewIn={newIn}
+            onPalette={() => setPaletteOpen(true)}
+            onHide={() => updateSettings({ sidebarHidden: true })}
+            onResume={resume}
+            onRename={rename}
+            onFork={fork}
+            onDelete={remove}
+          />
         )}
-        <div
-          className="transcript"
-          onScroll={(event) => {
-            const node = event.currentTarget;
-            follow.current =
-              node.scrollHeight - node.clientHeight - node.scrollTop < 100;
-          }}
-        >
-          {acp.items.length === 0 && (
-            <div className="empty-state">
-              <h1>
-                {acp.connection
-                  ? "What are we working on?"
-                  : "Your workspace. Your harness."}
-              </h1>
-              <p>
-                {acp.connection
-                  ? "Send a prompt below. Tool activity and permission requests appear here."
-                  : "Choose a folder and start Kit, or connect another ACP harness. Kernel is the window, not the runtime."}
-              </p>
+
+        <main className="main">
+          {settings.sidebarHidden && (
+            <button
+              className="tool sidebar-show"
+              title="Show sidebar (⌘\)"
+              aria-label="Show sidebar"
+              onClick={() => updateSettings({ sidebarHidden: false })}
+            >
+              <Icon name="sidebar" />
+            </button>
+          )}
+          {(acp.storage.pending || acp.storage.exhausted) && (
+            <div className="client-error" role="status">
+              <span>
+                Kit cannot write to disk and is holding changes in memory. Keep it running and free
+                disk space; restarting now can lose them.
+              </span>
             </div>
           )}
-          {acp.items.map((item, i) => (
-            <article
-              key={i}
-              className={`transcript-item ${item.kind === "message" ? item.role : item.kind}`}
-            >
-              {item.kind === "message" &&
-                (item.role === "thought" ? (
-                  <details>
-                    <summary>Thinking</summary>
-                    <AcpContent content={item.content} />
-                  </details>
-                ) : (
-                  <>
-                    <h2>{item.role === "user" ? "You" : "Agent"}</h2>
-                    <AcpContent content={item.content} role={item.role} />
-                  </>
-                ))}
-              {item.kind === "tool" && <AcpTool tool={item.tool} />}
-              {item.kind === "plan" && (
-                <section className="agent-plan">
-                  <h2>Plan</h2>
-                  <ul>
-                    {item.entries.map((entry, j) => (
-                      <li key={j}>
-                        <span>{entry.content}</span>
-                        <small>{entry.status.split("_").join(" ")}</small>
-                      </li>
-                    ))}
-                  </ul>
-                </section>
-              )}
-            </article>
-          ))}
-          {acp.status === "working" && (
-            <p className="working-label" role="status">
-              Agent is working…
-            </p>
+          {acp.error && (
+            <div className="client-error" role="alert">
+              <span>{acp.error}</span>
+              <button className="quiet" aria-label="Dismiss error" onClick={() => acp.setError("")}>
+                Dismiss
+              </button>
+            </div>
           )}
-          <div ref={end} />
-        </div>
-        {acp.permissions.length > 0 && (
-          <section className="permissions" aria-label="Permission requests">
-            {acp.permissions.map((permission) => (
-              <div className="permission" key={permission.requestId}>
-                <h2>Permission required</h2>
-                <AcpTool tool={permission.toolCall} />
-                <div className="permission-options">
-                  {permission.options.map((option) => (
+
+          {showConnect ? (
+            <ConnectPanel
+              key={active?.cwd ?? references[0]?.cwd ?? ""}
+              defaultCwd={active?.cwd ?? references[0]?.cwd ?? ""}
+              recent={[...new Set(catalog.sessions.map((session) => session.cwd))].slice(0, 6)}
+              locked={locked}
+              ready={acp.ready}
+              connecting={acp.status === "connecting"}
+              onStart={(harness) => connect(harness)}
+              onClose={connected ? () => setStarting(false) : undefined}
+              run={run}
+            />
+          ) : (
+            <>
+              {child ? (
+                <ChildHeader agent={child} onBack={() => setViewing(null)} />
+              ) : (
+                <header className="session-header" data-tauri-drag-region>
+                  <div className="session-title" data-tauri-drag-region>
+                    <h1 data-tauri-drag-region>{title}</h1>
+                    <span>
+                      {active?.cwd} ·{" "}
+                      <button
+                        className="session-id"
+                        title="Copy the command that resumes this session in the terminal"
+                        onClick={() =>
+                          void navigator.clipboard.writeText(
+                            `kit tui --root ${active?.cwd} --resume ${acp.connection?.sessionId}`,
+                          )
+                        }
+                      >
+                        {acp.connection?.sessionId.slice(0, 12)}
+                      </button>
+                    </span>
+                  </div>
+                  <div className="session-actions">
+                    <span className={`status ${activeState}`}>
+                      <i />
+                      {statusLabel}
+                    </span>
+                    {!narrow && (
+                      <button
+                        className={inline ? "tool" : "tool on"}
+                        title={inline ? "Show the inspector" : "Hide the inspector"}
+                        aria-label="Toggle inspector"
+                        aria-pressed={!inline}
+                        onClick={() => updateSettings({ diffPlacement: inline ? "inspector" : "inline" })}
+                      >
+                        <Icon name="panel" />
+                      </button>
+                    )}
                     <button
-                      disabled={responding.includes(permission.requestId)}
-                      key={option.optionId}
-                      onClick={() =>
-                        void run(() =>
-                          respond(permission.requestId, option.optionId),
-                        )
-                      }
+                      className="quiet"
+                      disabled={acp.status === "connecting"}
+                      onClick={() => void run(acp.disconnect)}
                     >
-                      {option.name}
+                      Disconnect
                     </button>
-                  ))}
-                  <button
-                    disabled={responding.includes(permission.requestId)}
-                    onClick={() =>
-                      void run(() => respond(permission.requestId))
-                    }
-                  >
-                    Dismiss request
-                  </button>
+                  </div>
+                  {inline && plan && <PlanStrip plan={plan} />}
+                </header>
+              )}
+
+              <div className="timeline-wrap">
+                <div
+                  className="timeline"
+                  ref={timeline}
+                  onScroll={(event) => {
+                    const node = event.currentTarget;
+                    follow.current = node.scrollHeight - node.clientHeight - node.scrollTop < 100;
+                    setAway(!follow.current);
+                  }}
+                >
+                  <div className="column">
+                    {shown.items.length === 0 && acp.permissions.length === 0 && (
+                      <div className="empty">
+                        <h2>{child ? "No activity yet" : "What are we working on?"}</h2>
+                        <p className="hint">
+                          {child
+                            ? "This agent's history appears here as it runs."
+                            : `Tool calls, diffs, and permission requests show up here as ${agent?.title ?? agent?.name ?? "the harness"} works.`}
+                        </p>
+                        {!child && (
+                          <ul className="tips">
+                            <li>
+                              <kbd>/</kbd> commands
+                            </li>
+                            <li>
+                              <kbd>@</kbd> files
+                            </li>
+                            <li>
+                              <kbd>⇧↵</kbd> new line
+                            </li>
+                            <li>
+                              <kbd>⌘K</kbd> search
+                            </li>
+                          </ul>
+                        )}
+                      </div>
+                    )}
+                    <Timeline
+                      state={shown}
+                      cwd={active?.cwd}
+                      selectedId={selectedId}
+                      inline={inline}
+                      expandThoughts={expandThoughts}
+                      live={child ? child.status === "working" : working}
+                      now={now}
+                      arrival={arrival}
+                      onSelect={(id) => setPick(inline && id === selectedId ? null : id)}
+                    />
+                    {!child && working && acp.permissions.length === 0 && (
+                      <div className="turn-live" role="status">
+                        <span className="spin" />
+                        <span>{acp.compacting ? "Compacting context" : "Working"}</span>
+                        {acp.root.turnStartedAt !== undefined && (
+                          <time>{formatDuration(now - acp.root.turnStartedAt)}</time>
+                        )}
+                      </div>
+                    )}
+                  </div>
                 </div>
+                {away && (
+                  <button className="jump" title="Jump to latest" aria-label="Jump to latest" onClick={toBottom}>
+                    <Icon name="down" />
+                  </button>
+                )}
               </div>
-            ))}
-          </section>
-        )}
-        <form className="composer" onSubmit={submit}>
-          <div className="session-options">
-            {acp.connection?.modes?.availableModes?.length ? (
-              <label>
-                Mode
-                <select
-                  disabled={locked}
-                  aria-label="Mode"
-                  value={acp.connection.modes.currentModeId}
-                  onChange={(event) =>
-                    void run(() => acp.setOption("mode", event.target.value))
-                  }
-                >
-                  {acp.connection.modes.availableModes.map((mode) => (
-                    <option key={mode.id} value={mode.id}>
-                      {mode.name}
-                    </option>
+
+              {gates.length > 0 && (
+                <div className="pending">
+                  {gates.map((permission) => (
+                    <PermissionGate
+                      key={permission.requestId}
+                      permission={permission}
+                      cwd={active?.cwd}
+                      from={
+                        permission.sessionId !== acp.connection?.sessionId
+                          ? agentName(permission.sessionId)
+                          : undefined
+                      }
+                      disabled={responding.includes(permission.requestId)}
+                      onRespond={(optionId) => void run(() => respond(permission.requestId, optionId))}
+                    />
                   ))}
-                </select>
-              </label>
-            ) : null}
-            {acp.connection?.models?.availableModels?.length ? (
-              <label>
-                Model
-                <select
-                  disabled={locked}
-                  aria-label="Model"
-                  value={acp.connection.models.currentModelId}
-                  onChange={(event) =>
-                    void run(() => acp.setOption("model", event.target.value))
-                  }
-                >
-                  {acp.connection.models.availableModels.map((model) => (
-                    <option key={model.modelId} value={model.modelId}>
-                      {model.name}
-                    </option>
-                  ))}
-                </select>
-              </label>
-            ) : null}
-          </div>
-          {acp.commands.length > 0 && (
-            <details className="agent-commands">
-              <summary>Harness commands</summary>
-              {acp.commands.map((command) => (
-                <button
-                  type="button"
-                  key={command.name}
-                  title={command.description}
-                  disabled={acp.status !== "ready"}
-                  onClick={() => setDraft(`/${command.name} `)}
-                >
-                  /{command.name}
-                </button>
-              ))}
-            </details>
+                </div>
+              )}
+
+              {child ? (
+                <ChildComposer agent={child} onSteer={(text) => acp.steerAgent(child, text)} />
+              ) : (
+                <>
+                  {acp.modelSwitch && (
+                    <ModelSwitchDialog
+                      pending={acp.modelSwitch}
+                      busy={acp.changing}
+                      onResolve={(action) => void run(() => acp.resolveModelSwitch(action))}
+                    />
+                  )}
+                  {question && (
+                    <QuestionForm
+                      key={question.requestId}
+                      request={question}
+                      from={
+                        question.sessionId && question.sessionId !== acp.connection?.sessionId
+                          ? agentName(question.sessionId)
+                          : undefined
+                      }
+                      onAnswer={(response) =>
+                        void run(() => acp.answerElicitation(question.requestId, response))
+                      }
+                    />
+                  )}
+                  <Dock
+                    background={background}
+                    selectedBackground={selectedBackground}
+                    steers={acp.steers}
+                    summary={
+                      inline && summary.total
+                        ? `${summary.total} agent${summary.total === 1 ? "" : "s"} · ${summary.working} working · ${summary.idle} idle`
+                        : undefined
+                    }
+                    now={now}
+                    focusRef={dock}
+                    onSelectBackground={setSelectedBackground}
+                    onStopBackground={(id) => void run(() => acp.cancelBackground(id))}
+                    onEditSteer={setEditingSteer}
+                    onRemoveSteer={(id) => void run(() => acp.revokeSteer(id))}
+                    onLeave={() => prompt.current?.focus()}
+                    onSummary={() => setPanel((p) => (p === "agents" ? "tool" : "agents"))}
+                  />
+                  {inline && panel === "agents" && rosterView}
+                  {acp.connection && (
+                    <Composer
+                      key={acp.connection.sessionId}
+                      connection={acp.connection}
+                      cwd={active?.cwd}
+                      status={acp.status}
+                      locked={locked}
+                      steering={injectionSupported(acp.connection)}
+                      commands={acp.root.commands}
+                      usage={acp.root.usage}
+                      turnStartedAt={acp.root.turnStartedAt}
+                      pickerSignal={pickerSignal}
+                      canSaveDefault={isKit(active?.executable)}
+                      editing={editingSteer}
+                      inputRef={prompt}
+                      onSend={send}
+                      onSteer={acp.steer}
+                      onLocal={onLocal}
+                      onCancel={() => void run(acp.cancel)}
+                      onPick={choose}
+                      onSaveEdit={acp.replaceSteer}
+                      onEndEdit={() => setEditingSteer(null)}
+                      searchFiles={acp.searchFiles}
+                      onError={acp.setError}
+                    />
+                  )}
+                </>
+              )}
+            </>
           )}
-          <textarea
-            aria-label="Prompt"
-            value={draft}
-            disabled={!acp.connection || acp.status === "connecting"}
-            onChange={(event) => setDraft(event.target.value)}
-            onKeyDown={(event) => {
-              if (event.key === "Enter" && (event.metaKey || event.ctrlKey)) {
-                event.preventDefault();
-                event.currentTarget.form?.requestSubmit();
-              }
-            }}
-            placeholder={
-              acp.connection
-                ? "Ask your harness…"
-                : "Connect a harness to begin"
-            }
-            rows={3}
-          />
-          <div className="composer-footer">
-            <span>
-              {acp.connection
-                ? `Session ${acp.connection.sessionId.slice(0, 12)} · ⌘/Ctrl Enter to send`
-                : "ACP over stdio · no built-in agent runtime"}
-            </span>
-            {acp.status === "working" ? (
-              <button type="button" onClick={() => void run(acp.cancel)}>
-                Cancel turn
-              </button>
-            ) : (
+        </main>
+
+        {showInspector && (
+          <aside className="inspector" aria-label="Inspector">
+            <div className="inspector-tabs" role="tablist">
               <button
-                className="primary"
-                disabled={
-                  acp.status !== "ready" || acp.changing || !draft.trim()
-                }
+                role="tab"
+                aria-selected={panel === "tool"}
+                className={panel === "tool" ? "on" : undefined}
+                onClick={() => setPanel("tool")}
               >
-                Send
+                Tool
               </button>
+              <button
+                role="tab"
+                aria-selected={panel === "agents"}
+                className={panel === "agents" ? "on" : undefined}
+                onClick={() => setPanel("agents")}
+              >
+                Agents{summary.total ? ` ${summary.total}` : ""}
+              </button>
+            </div>
+            {panel === "agents" ? (
+              <div className="inspector-scroll">{rosterView}</div>
+            ) : selected ? (
+              <ToolDetail
+                key={selected.toolCallId}
+                tool={selected}
+                cwd={active?.cwd}
+                variant="inspector"
+              />
+            ) : (
+              <div className="tool-detail">
+                <p className="hint pad">Select a tool call to see its diff, input, and output.</p>
+              </div>
             )}
-          </div>
-        </form>
-      </main>
-    </div>
+            {panel === "tool" && plan && <PlanList plan={plan} />}
+          </aside>
+        )}
+
+        {paletteOpen && (
+          <CommandPalette items={paletteItems()} onClose={() => setPaletteOpen(false)} />
+        )}
+        {sessionsOpen && active && (
+          <SessionsDialog
+            sessions={catalog.sessions.filter((s) => s.cwd === active.cwd)}
+            activeId={acp.connection?.sessionId}
+            canRename={isKit(active.executable)}
+            onResume={resume}
+            onRename={rename}
+            onClose={() => setSessionsOpen(false)}
+          />
+        )}
+      </div>
+    </TerminalsContext.Provider>
   );
 }
 export default App;
+

@@ -1,0 +1,65 @@
+import type { ReactNode } from "react";
+
+const paths: Record<string, ReactNode> = {
+  plus: <path d="M8 3v10M3 8h10" />,
+  search: (
+    <>
+      <circle cx="7" cy="7" r="4.5" />
+      <path d="M10.5 10.5 14 14" />
+    </>
+  ),
+  sidebar: (
+    <>
+      <rect x="2" y="3" width="12" height="10" />
+      <path d="M6 3v10" />
+    </>
+  ),
+  panel: (
+    <>
+      <rect x="2" y="3" width="12" height="10" />
+      <path d="M10 3v10" />
+    </>
+  ),
+  pencil: <path d="m3 13 1-3.5L10.5 3 13 5.5 6.5 12z" />,
+  fork: (
+    <>
+      <circle cx="4.5" cy="4" r="1.5" />
+      <circle cx="11.5" cy="4" r="1.5" />
+      <circle cx="8" cy="12.5" r="1.5" />
+      <path d="M4.5 5.5V7c0 1 .8 1.5 1.5 1.5h4c.7 0 1.5-.5 1.5-1.5V5.5M8 8.5V11" />
+    </>
+  ),
+  trash: <path d="M3 4.5h10M6 4.5V3h4v1.5M4.5 4.5 5 13h6l.5-8.5" />,
+  x: <path d="m4 4 8 8M12 4l-8 8" />,
+  up: <path d="M8 13V3M4 7l4-4 4 4" />,
+  down: <path d="M8 3v10M4 9l4 4 4-4" />,
+  stop: <rect x="4.5" y="4.5" width="7" height="7" fill="currentColor" />,
+  check: <path d="m3 8.5 3.5 3.5L13 5" />,
+  chevron: <path d="m6 4 4 4-4 4" />,
+  copy: (
+    <>
+      <rect x="5.5" y="5.5" width="8" height="8" />
+      <path d="M10.5 5.5v-3h-8v8h3" />
+    </>
+  ),
+  folder: <path d="M2 4.5h4L7.5 6H14v7H2z" />,
+};
+
+export type IconName = keyof typeof paths;
+
+export function Icon({ name, size = 16 }: { name: IconName; size?: number }) {
+  return (
+    <svg
+      className="icon-svg"
+      width={size}
+      height={size}
+      viewBox="0 0 16 16"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.25"
+      aria-hidden
+    >
+      {paths[name]}
+    </svg>
+  );
+}

@@ -1,8 +1,10 @@
-//! ACP v1 newline-delimited JSON-RPC. Values are retained verbatim so agent
-//! extensions and newer session-update variants can reach the frontend.
+//! ACP v2 newline-delimited JSON-RPC, following the unstable schema of the
+//! `agentkit-acp-schema` fork (session injection, subagent sessions, directed
+//! messages). Values are retained verbatim so agent extensions and newer
+//! session-update variants can reach the frontend.
 use serde_json::{json, Value};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     process::Stdio,
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -19,7 +21,25 @@ use tokio::{
 
 type Reply = oneshot::Sender<Result<Value, String>>;
 type Emit = Arc<dyn Fn(&str, Value) + Send + Sync>;
-const MAX_FRAME: usize = 8 * 1024 * 1024;
+const PROTOCOL_VERSION: u64 = 2;
+// Resume replays whole transcripts, including attached media, in single frames.
+const MAX_FRAME: usize = 64 * 1024 * 1024;
+const MAX_ATTACHMENT: u64 = 10 * 1024 * 1024;
+const MAX_STDERR_LINE: usize = 1024 * 1024;
+const RUNTIME_MARKER: &[u8] = b"\x01kit-runtime\x01";
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+/// Methods the frontend may call, and whether they target the root session.
+const SESSION_METHODS: &[&str] = &[
+    "session/prompt",
+    "session/inject",
+    "session/replace_inject",
+    "session/revoke_inject",
+    "session/set_config_option",
+    "kit/subagent/steer",
+    "kit/compose/detach",
+    "kit/background/cancel",
+];
+const CATALOG_METHODS: &[&str] = &["kit/files/search"];
 
 #[derive(Default)]
 pub struct Backend {
@@ -52,15 +72,14 @@ struct Connection {
     stdin: AsyncMutex<ChildStdin>,
     pending: Mutex<HashMap<u64, Reply>>,
     permissions: Mutex<HashMap<String, Permission>>,
+    elicitations: Mutex<HashMap<String, Value>>,
     session: Mutex<Option<String>>,
-    modes: Mutex<Vec<String>>,
-    models: Mutex<Vec<String>>,
+    children: Mutex<HashSet<String>>,
+    prompt_capabilities: Mutex<Value>,
     shutdown: Mutex<Option<oneshot::Sender<()>>>,
     closed: AtomicBool,
     terminated: AtomicBool,
-    can_close: AtomicBool,
     sequence: AtomicU64,
-    prompting: AtomicBool,
     emit: Emit,
 }
 impl Connection {
@@ -72,6 +91,7 @@ impl Connection {
             let _ = tx.send(Err(message.clone()));
         }
         self.permissions.lock().unwrap().clear();
+        self.elicitations.lock().unwrap().clear();
         (self.emit)("exit", json!({"message":message}));
     }
     fn stop(&self) {
@@ -81,19 +101,21 @@ impl Connection {
         }
     }
     async fn stop_and_wait(&self) {
-        if !self.closed.load(Ordering::SeqCst) && self.can_close.load(Ordering::SeqCst) {
-            let session = self.session.lock().unwrap().clone();
-            if let Some(session) = session {
-                let _ = self.send(json!({"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":session}})).await;
-                let _ = self.cancel_permissions().await;
-                if let Err(error) = self
-                    .request(
-                        "session/close",
-                        json!({"sessionId":session}),
-                        Some(Duration::from_secs(3)),
-                    )
-                    .await
-                {
+        let session = self.session.lock().unwrap().clone();
+        if let (false, Some(session)) = (self.closed.load(Ordering::SeqCst), session) {
+            let _ = self.send(json!({"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":session}})).await;
+            let _ = self.cancel_permissions().await;
+            let _ = self.cancel_elicitations().await;
+            // Kit does not advertise close on v2 but needs it to release the session lock.
+            if let Err(error) = self
+                .request(
+                    "session/close",
+                    json!({"sessionId":session}),
+                    Some(Duration::from_secs(3)),
+                )
+                .await
+            {
+                if !error.contains("-32601") {
                     (self.emit)(
                         "error",
                         json!({"message":format!("Agent session close failed; session durability is not confirmed: {error}")}),
@@ -112,6 +134,9 @@ impl Connection {
         } else {
             Err("Unknown session for this connection".into())
         }
+    }
+    fn knows_session(&self, session: &str) -> bool {
+        self.validate_session(session).is_ok() || self.children.lock().unwrap().contains(session)
     }
     async fn send(&self, value: Value) -> Result<(), String> {
         if self.closed.load(Ordering::SeqCst) {
@@ -172,37 +197,20 @@ impl Connection {
         if let Some(method) = value["method"].as_str() {
             let params = &value["params"];
             if let Some(id) = value.get("id") {
-                if method == "session/request_permission" {
-                    let valid_session = params["sessionId"]
-                        .as_str()
-                        .is_some_and(|s| self.validate_session(s).is_ok());
-                    let options: Vec<String> = params["options"]
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .filter_map(|o| o["optionId"].as_str().map(str::to_owned))
-                        .collect();
-                    if !valid_session || options.is_empty() {
-                        return self.send(json!({"jsonrpc":"2.0","id":id,"result":{"outcome":{"outcome":"cancelled"}}})).await;
-                    }
-                    let request_id = uuid::Uuid::new_v4().to_string();
-                    self.permissions.lock().unwrap().insert(
-                        request_id.clone(),
-                        Permission {
-                            rpc_id: id.clone(),
-                            options,
-                        },
-                    );
-                    (self.emit)(
-                        "permission",
-                        json!({"requestId":request_id,"sessionId":params["sessionId"],"toolCall":params["toolCall"],"options":params["options"]}),
-                    );
-                    return Ok(());
-                }
-                return self.send(json!({"jsonrpc":"2.0","id":id,"error":{"code":-32601,"message":"Client method not supported; filesystem and terminal capabilities are disabled"}})).await;
+                return self.agent_request(method, id, params).await;
             }
-            if method == "session/update" {
-                (self.emit)("update", params.clone());
+            match method {
+                "session/update" => {
+                    if params["update"]["sessionUpdate"] == "subagent_update" {
+                        if let Some(child) = params["update"]["sessionId"].as_str() {
+                            self.children.lock().unwrap().insert(child.to_owned());
+                        }
+                    }
+                    (self.emit)("update", params.clone());
+                }
+                "kit/turn/state" => (self.emit)("turn-state", params.clone()),
+                "elicitation/complete" => (self.emit)("elicitation-complete", params.clone()),
+                _ => {}
             }
         } else if let Some(id) = value["id"].as_u64() {
             if let Some(tx) = self.pending.lock().unwrap().remove(&id) {
@@ -226,6 +234,72 @@ impl Connection {
                 };
                 let _ = tx.send(result);
             }
+        }
+        Ok(())
+    }
+    async fn agent_request(&self, method: &str, id: &Value, params: &Value) -> Result<(), String> {
+        match method {
+            "session/request_permission" => {
+                let valid_session = params["sessionId"]
+                    .as_str()
+                    .is_some_and(|s| self.knows_session(s));
+                let options: Vec<String> = params["options"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|o| o["optionId"].as_str().map(str::to_owned))
+                    .collect();
+                if !valid_session || options.is_empty() {
+                    return self.send(json!({"jsonrpc":"2.0","id":id,"result":{"outcome":{"outcome":"cancelled"}}})).await;
+                }
+                let request_id = uuid::Uuid::new_v4().to_string();
+                self.permissions.lock().unwrap().insert(
+                    request_id.clone(),
+                    Permission {
+                        rpc_id: id.clone(),
+                        options,
+                    },
+                );
+                let mut event = params.clone();
+                event["requestId"] = json!(request_id);
+                (self.emit)("permission", event);
+                Ok(())
+            }
+            "elicitation/create" if params["mode"] == "form" => {
+                let request_id = uuid::Uuid::new_v4().to_string();
+                self.elicitations
+                    .lock()
+                    .unwrap()
+                    .insert(request_id.clone(), id.clone());
+                let mut event = params.clone();
+                event["requestId"] = json!(request_id);
+                (self.emit)("elicitation", event);
+                Ok(())
+            }
+            // URL elicitation is not advertised, so decline rather than stall the turn.
+            "elicitation/create" => {
+                self.send(json!({"jsonrpc":"2.0","id":id,"result":{"action":"cancel"}}))
+                    .await
+            }
+            _ => {
+                self.send(json!({"jsonrpc":"2.0","id":id,"error":{"code":-32601,"message":"Client method not supported; filesystem and terminal capabilities are disabled"}})).await
+            }
+        }
+    }
+    async fn elicitation(&self, request_id: &str, response: Value) -> Result<(), String> {
+        let rpc_id = self
+            .elicitations
+            .lock()
+            .unwrap()
+            .remove(request_id)
+            .ok_or("Question is expired or unknown")?;
+        self.send(json!({"jsonrpc":"2.0","id":rpc_id,"result":response}))
+            .await
+    }
+    async fn cancel_elicitations(&self) -> Result<(), String> {
+        let ids: Vec<_> = self.elicitations.lock().unwrap().keys().cloned().collect();
+        for id in ids {
+            self.elicitation(&id, json!({"action":"cancel"})).await?;
         }
         Ok(())
     }
@@ -259,6 +333,21 @@ impl Connection {
     }
 }
 
+/// Kit multiplexes private runtime events onto stderr; anything else is diagnostics.
+fn stderr_line(line: &[u8], tail: &Mutex<Vec<u8>>, emit: &Emit) {
+    if let Some(event) = line
+        .strip_prefix(RUNTIME_MARKER)
+        .and_then(|payload| serde_json::from_slice::<Value>(payload).ok())
+    {
+        emit("runtime", event);
+        return;
+    }
+    let mut tail = tail.lock().unwrap();
+    tail.extend_from_slice(line);
+    let excess = tail.len().saturating_sub(8192);
+    tail.drain(..excess);
+}
+
 async fn spawn(
     id: String,
     executable: &str,
@@ -275,6 +364,7 @@ async fn spawn(
     let mut child = command
         .args(args)
         .current_dir(cwd)
+        .env("KIT_RUNTIME_EVENTS", "1")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -292,29 +382,37 @@ async fn spawn(
         stdin: AsyncMutex::new(child.stdin.take().unwrap()),
         pending: Mutex::new(HashMap::new()),
         permissions: Mutex::new(HashMap::new()),
+        elicitations: Mutex::new(HashMap::new()),
         session: Mutex::new(None),
-        modes: Mutex::new(Vec::new()),
-        models: Mutex::new(Vec::new()),
+        children: Mutex::new(HashSet::new()),
+        prompt_capabilities: Mutex::new(Value::Null),
         shutdown: Mutex::new(Some(shutdown_tx)),
         closed: AtomicBool::new(false),
         terminated: AtomicBool::new(false),
-        can_close: AtomicBool::new(false),
         sequence: AtomicU64::new(1),
-        prompting: AtomicBool::new(false),
-        emit,
+        emit: emit.clone(),
     });
     let diagnostics = Arc::new(Mutex::new(Vec::<u8>::new()));
     let tail = diagnostics.clone();
+    let stderr_emit = emit;
     let stderr_task = tokio::spawn(async move {
         let mut bytes = [0; 2048];
+        let mut line = Vec::new();
         while let Ok(n) = stderr.read(&mut bytes).await {
             if n == 0 {
                 break;
             }
-            let mut tail = tail.lock().unwrap();
-            tail.extend_from_slice(&bytes[..n]);
-            let excess = tail.len().saturating_sub(8192);
-            tail.drain(..excess);
+            for chunk in bytes[..n].split_inclusive(|byte| *byte == b'\n') {
+                line.extend_from_slice(chunk);
+                let complete = chunk.ends_with(b"\n");
+                if complete || line.len() > MAX_STDERR_LINE {
+                    stderr_line(&line, &tail, &stderr_emit);
+                    line.clear();
+                }
+            }
+        }
+        if !line.is_empty() {
+            stderr_line(&line, &tail, &stderr_emit);
         }
     });
     let reader_c = c.clone();
@@ -386,14 +484,25 @@ async fn spawn(
     Ok(c)
 }
 
+/// What `acp_connect` should attach to once the agent is initialized.
+#[derive(serde::Deserialize, Clone, Copy, PartialEq, Debug)]
+#[serde(rename_all = "lowercase")]
+pub enum Attach {
+    New,
+    Resume,
+    Fork,
+}
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 pub async fn acp_connect(
     app: tauri::AppHandle,
     state: tauri::State<'_, Backend>,
     executable: String,
     args: Vec<String>,
     cwd: String,
+    attach: Attach,
     session_id: Option<String>,
+    additional_directories: Vec<String>,
 ) -> Result<Value, String> {
     let _guard = state.connecting.lock().await;
     let previous = state.active.lock().unwrap().take();
@@ -410,143 +519,326 @@ pub async fn acp_connect(
     });
     let c = spawn(id, &executable, &args, &cwd, emit).await?;
     *state.active.lock().unwrap() = Some(c.clone());
-    let result = initialize(&c, &cwd, session_id).await;
+    let result = initialize(&c, &cwd, attach, session_id, &additional_directories).await;
     if result.is_err() {
         c.stop();
     }
     result
 }
+async fn handshake(c: &Connection) -> Result<Value, String> {
+    let init = c
+        .request(
+            "initialize",
+            json!({
+                "protocolVersion": PROTOCOL_VERSION,
+                "info": {"name":"kernel","title":"Kernel","version":env!("CARGO_PKG_VERSION")},
+                "capabilities": {"elicitation":{"form":{}}},
+            }),
+            Some(REQUEST_TIMEOUT),
+        )
+        .await?;
+    if init["protocolVersion"] != PROTOCOL_VERSION {
+        return Err(format!(
+            "Agent did not negotiate ACP protocol version {PROTOCOL_VERSION}"
+        ));
+    }
+    *c.prompt_capabilities.lock().unwrap() = init["capabilities"]["session"]["prompt"].clone();
+    Ok(init)
+}
 async fn initialize(
     c: &Connection,
     cwd: &str,
+    attach: Attach,
     session_id: Option<String>,
+    additional_directories: &[String],
 ) -> Result<Value, String> {
-    let timeout = Some(Duration::from_secs(30));
-    let init = c.request("initialize", json!({"protocolVersion":1,"clientCapabilities":{},"clientInfo":{"name":"kernel","version":env!("CARGO_PKG_VERSION")}}), timeout).await?;
-    if init["protocolVersion"] != 1 {
-        return Err("Agent did not negotiate ACP protocol version 1".into());
-    }
-    c.can_close.store(
-        init["agentCapabilities"]["sessionCapabilities"]["close"].is_object(),
-        Ordering::SeqCst,
-    );
-    let session = if let Some(id) = session_id {
-        if init["agentCapabilities"]["loadSession"] != true {
-            return Err(
-                "This agent does not support session/load. Start a new session instead.".into(),
-            );
+    let init = handshake(c).await?;
+    let session = init["capabilities"]["session"].clone();
+    if !additional_directories.is_empty() && !session["additionalDirectories"].is_object() {
+        // Kit omits this capability today but still accepts the field; only
+        // agents that declare the rest of the session surface are trusted with it.
+        if !session["inject"].is_object() {
+            return Err("This agent does not support additional directories".into());
         }
-        *c.session.lock().unwrap() = Some(id.clone());
-        let result = c
-            .request(
-                "session/load",
-                json!({"sessionId":id,"cwd":cwd,"mcpServers":[]}),
-                timeout,
+    }
+    let source = session_id.ok_or("Choose a session first");
+    let mut forked_from = None;
+    let (method, params) = match attach {
+        Attach::New => (
+            "session/new",
+            json!({"cwd":cwd,"additionalDirectories":additional_directories}),
+        ),
+        Attach::Resume => {
+            let id = source?;
+            // Replayed updates are routed against the session being restored.
+            *c.session.lock().unwrap() = Some(id.clone());
+            (
+                "session/resume",
+                json!({"sessionId":id,"cwd":cwd,"additionalDirectories":additional_directories,"replayFrom":{"type":"start"}}),
+            )
+        }
+        Attach::Fork => {
+            if !session["fork"].is_object() {
+                return Err("This agent does not support forking sessions".into());
+            }
+            // Kit only forks a session live in this process, and closes it afterwards.
+            let id = source?;
+            c.request(
+                "session/resume",
+                json!({"sessionId":id,"cwd":cwd,"additionalDirectories":additional_directories}),
+                Some(REQUEST_TIMEOUT),
             )
             .await?;
-        let mut result = result
-            .as_object()
-            .cloned()
-            .ok_or("Invalid session/load response")?;
-        result.insert("sessionId".into(), json!(id));
-        Value::Object(result)
-    } else {
-        c.request("session/new", json!({"cwd":cwd,"mcpServers":[]}), timeout)
-            .await?
+            forked_from = Some(id.clone());
+            (
+                "session/fork",
+                json!({"sessionId":id,"cwd":cwd,"additionalDirectories":additional_directories}),
+            )
+        }
     };
-    let id = session["sessionId"]
+    let mut result = c.request(method, params, Some(REQUEST_TIMEOUT)).await?;
+    if attach == Attach::Resume {
+        result["sessionId"] = c.session.lock().unwrap().clone().into();
+    }
+    if let Some(id) = forked_from {
+        c.request(
+            "session/close",
+            json!({"sessionId":id}),
+            Some(Duration::from_secs(3)),
+        )
+        .await?;
+    }
+    let id = result["sessionId"]
         .as_str()
         .ok_or("Agent did not return a sessionId")?;
     *c.session.lock().unwrap() = Some(id.into());
-    *c.modes.lock().unwrap() = advertised_ids(&session["modes"]["availableModes"], "id");
-    *c.models.lock().unwrap() = advertised_ids(&session["models"]["availableModels"], "modelId");
-    Ok(
-        json!({"connectionId":c.id,"sessionId":id,"agentInfo":init["agentInfo"],"agentCapabilities":init["agentCapabilities"],"modes":session["modes"],"models":session["models"],"configOptions":session["configOptions"]}),
-    )
+    Ok(json!({
+        "connectionId": c.id,
+        "sessionId": id,
+        "info": init["info"],
+        "capabilities": init["capabilities"],
+        "authMethods": init["authMethods"],
+        "configOptions": result["configOptions"],
+    }))
 }
-fn advertised_ids(values: &Value, field: &str) -> Vec<String> {
-    values
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|value| value[field].as_str().map(str::to_owned))
-        .collect()
-}
-async fn set_selection(
-    c: &Connection,
-    session_id: &str,
-    id: &str,
-    model: bool,
-) -> Result<Value, String> {
-    c.validate_session(session_id)?;
-    let allowed = if model { &c.models } else { &c.modes };
-    if !allowed
-        .lock()
-        .unwrap()
-        .iter()
-        .any(|available| available == id)
-    {
-        return Err(format!(
-            "The agent did not advertise this {} for the current session",
-            if model { "model" } else { "mode" }
-        ));
+/// Text and resource links are baseline ACP; other blocks need a declared capability.
+fn validate_prompt(prompt: &[Value], capabilities: &Value) -> Result<(), String> {
+    if prompt.is_empty() {
+        return Err("The prompt is empty".into());
     }
-    let (method, params) = if model {
-        (
-            "session/set_model",
-            json!({"sessionId":session_id,"modelId":id}),
-        )
-    } else {
-        (
-            "session/set_mode",
-            json!({"sessionId":session_id,"modeId":id}),
-        )
+    for block in prompt {
+        let kind = block["type"].as_str().unwrap_or_default();
+        let capability = match kind {
+            "text" | "resource_link" => None,
+            "image" => Some("image"),
+            "audio" => Some("audio"),
+            "resource" => Some("embeddedContext"),
+            _ => return Err(format!("Unsupported prompt content: {kind}")),
+        };
+        if let Some(capability) = capability {
+            if !capabilities[capability].is_object() {
+                return Err(format!("This agent does not accept {kind} attachments"));
+            }
+        }
+    }
+    Ok(())
+}
+/// The frontend's single route to the agent. Everything session-scoped must
+/// name the root session, and only allowlisted methods get through.
+fn validate_request(c: &Connection, method: &str, params: &Value) -> Result<(), String> {
+    if CATALOG_METHODS.contains(&method) {
+        return Ok(());
+    }
+    if !SESSION_METHODS.contains(&method) {
+        return Err(format!("Unsupported agent method: {method}"));
+    }
+    let session = params["sessionId"]
+        .as_str()
+        .or(params["session_id"].as_str())
+        .ok_or("Request does not name a session")?;
+    c.validate_session(session)?;
+    let content = match method {
+        "session/prompt" => params["prompt"].as_array(),
+        "session/inject" | "session/replace_inject" => params["content"].as_array(),
+        _ => return Ok(()),
     };
-    c.request(method, params, Some(Duration::from_secs(30)))
-        .await
-}
-#[tauri::command]
-pub async fn acp_set_mode(
-    state: tauri::State<'_, Backend>,
-    connection_id: String,
-    session_id: String,
-    mode_id: String,
-) -> Result<Value, String> {
-    let c = state.get(&connection_id)?;
-    set_selection(&c, &session_id, &mode_id, false).await
-}
-#[tauri::command]
-pub async fn acp_set_model(
-    state: tauri::State<'_, Backend>,
-    connection_id: String,
-    session_id: String,
-    model_id: String,
-) -> Result<Value, String> {
-    let c = state.get(&connection_id)?;
-    set_selection(&c, &session_id, &model_id, true).await
-}
-#[tauri::command]
-pub async fn acp_prompt(
-    state: tauri::State<'_, Backend>,
-    connection_id: String,
-    session_id: String,
-    text: String,
-) -> Result<Value, String> {
-    let c = state.get(&connection_id)?;
-    c.validate_session(&session_id)?;
-    if c.prompting.swap(true, Ordering::SeqCst) {
-        return Err("A prompt is already running".into());
+    validate_prompt(
+        content.map_or(&[], Vec::as_slice),
+        &c.prompt_capabilities.lock().unwrap(),
+    )?;
+    let size = serde_json::to_vec(params).map_or(usize::MAX, |bytes| bytes.len());
+    if size > MAX_FRAME {
+        return Err("The prompt and its attachments are too large".into());
     }
-    let result = c
-        .request(
-            "session/prompt",
-            json!({"sessionId":session_id,"prompt":[{"type":"text","text":text}]}),
-            None,
-        )
-        .await;
-    c.prompting.store(false, Ordering::SeqCst);
-    let _ = c.cancel_permissions().await;
+    Ok(())
+}
+#[tauri::command]
+pub async fn acp_request(
+    state: tauri::State<'_, Backend>,
+    connection_id: String,
+    method: String,
+    params: Value,
+) -> Result<Value, String> {
+    let c = state.get(&connection_id)?;
+    validate_request(&c, &method, &params)?;
+    // A model switch can compact the transcript before it answers.
+    let timeout = if method == "session/set_config_option" {
+        Duration::from_secs(600)
+    } else {
+        REQUEST_TIMEOUT
+    };
+    c.request(&method, params, Some(timeout)).await
+}
+/// Lists a workspace's sessions without disturbing the active connection.
+#[tauri::command]
+pub async fn acp_list_sessions(
+    executable: String,
+    args: Vec<String>,
+    cwd: String,
+) -> Result<Vec<Value>, String> {
+    let emit: Emit = Arc::new(|_, _| {});
+    let id = uuid::Uuid::new_v4().to_string();
+    let c = spawn(id, &executable, &args, &cwd, emit).await?;
+    let result = list_sessions(&c, &cwd).await;
+    c.stop_and_wait().await;
     result
+}
+async fn list_sessions(c: &Connection, cwd: &str) -> Result<Vec<Value>, String> {
+    handshake(c).await?;
+    list_sessions_after_handshake(c, cwd).await
+}
+async fn list_sessions_after_handshake(c: &Connection, cwd: &str) -> Result<Vec<Value>, String> {
+    let mut sessions = Vec::new();
+    let mut seen = HashSet::new();
+    let mut cursor = Value::Null;
+    loop {
+        let page = c
+            .request(
+                "session/list",
+                json!({"cwd":cwd,"cursor":cursor}),
+                Some(REQUEST_TIMEOUT),
+            )
+            .await?;
+        sessions.extend(page["sessions"].as_array().cloned().unwrap_or_default());
+        match page["nextCursor"].as_str() {
+            Some(next) if !next.is_empty() && seen.insert(next.to_owned()) => {
+                cursor = json!(next);
+            }
+            _ => return Ok(sessions),
+        }
+    }
+}
+fn media_mime(path: &std::path::Path) -> Option<&'static str> {
+    match path.extension()?.to_str()?.to_ascii_lowercase().as_str() {
+        "png" => Some("image/png"),
+        "jpg" | "jpeg" => Some("image/jpeg"),
+        "gif" => Some("image/gif"),
+        "webp" => Some("image/webp"),
+        "wav" => Some("audio/wav"),
+        "mp3" => Some("audio/mpeg"),
+        _ => None,
+    }
+}
+fn base64(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let n = (chunk[0] as u32) << 16
+            | (*chunk.get(1).unwrap_or(&0) as u32) << 8
+            | *chunk.get(2).unwrap_or(&0) as u32;
+        for i in 0..4 {
+            out.push(if i <= chunk.len() {
+                TABLE[(n >> (18 - 6 * i) & 63) as usize] as char
+            } else {
+                '='
+            });
+        }
+    }
+    out
+}
+/// Reads a local image or audio file so it can be sent or previewed. Other
+/// files are sent as resource links and never read by the client.
+#[tauri::command]
+pub async fn acp_read_media(path: String) -> Result<Value, String> {
+    let path = std::path::PathBuf::from(path);
+    let mime = media_mime(&path)
+        .ok_or("Only PNG, JPEG, GIF, WebP, WAV, and MP3 files can be attached")?;
+    let size = tokio::fs::metadata(&path)
+        .await
+        .map_err(|e| format!("Cannot read {}: {e}", path.display()))?
+        .len();
+    if size > MAX_ATTACHMENT {
+        return Err("Files larger than 10 MiB cannot be attached".into());
+    }
+    let bytes = tokio::fs::read(&path)
+        .await
+        .map_err(|e| format!("Cannot read {}: {e}", path.display()))?;
+    Ok(json!({"mimeType":mime,"data":base64(&bytes),"size":size}))
+}
+/// Deletes a catalog session from its own short-lived connection, so it works
+/// whether or not a session is open. Kit refuses to delete a locked session.
+#[tauri::command]
+pub async fn acp_delete_session(
+    executable: String,
+    args: Vec<String>,
+    cwd: String,
+    session_id: String,
+) -> Result<(), String> {
+    let emit: Emit = Arc::new(|_, _| {});
+    let id = uuid::Uuid::new_v4().to_string();
+    let c = spawn(id, &executable, &args, &cwd, emit).await?;
+    let result = match handshake(&c).await {
+        Ok(_) => c
+            .request(
+                "session/delete",
+                json!({"sessionId":session_id}),
+                Some(REQUEST_TIMEOUT),
+            )
+            .await
+            .map(|_| ()),
+        Err(error) => Err(error),
+    };
+    c.stop_and_wait().await;
+    result
+}
+/// Kit features with no ACP surface. `kit` is launched directly with a fixed
+/// subcommand shape, never through a shell.
+fn cli_command_allowed(args: &[String]) -> bool {
+    let words: Vec<&str> = args.iter().map(String::as_str).collect();
+    match words.as_slice() {
+        ["usage"] | ["usage", _] => true,
+        ["auth", "status" | "login" | "logout", _] => true,
+        ["sessions", "rename", _, _, "--root", _] => true,
+        ["config", "set", "reasoning_effort" | "model" | "provider", _] => true,
+        ["config", "unset", "reasoning_effort"] => true,
+        _ => false,
+    }
+}
+#[tauri::command]
+pub async fn kit_cli(executable: String, args: Vec<String>) -> Result<String, String> {
+    if !cli_command_allowed(&args) {
+        return Err("Unsupported Kit command".into());
+    }
+    // Browser sign-in waits for the user; everything else is a quick local read.
+    let timeout = if args[0] == "auth" { 300 } else { 60 };
+    let mut command = Command::new(&executable);
+    command
+        .args(&args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    let output = tokio::time::timeout(Duration::from_secs(timeout), command.output())
+        .await
+        .map_err(|_| "Kit command timed out".to_string())?
+        .map_err(|e| format!("Cannot launch {executable}: {e}"))?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if output.status.success() {
+        Ok(stdout.trim_end().to_owned())
+    } else {
+        Err(format!("{stdout}{stderr}").trim().to_owned())
+    }
 }
 #[tauri::command]
 pub async fn acp_cancel(
@@ -558,7 +850,20 @@ pub async fn acp_cancel(
     c.validate_session(&session_id)?;
     c.send(json!({"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":session_id}}))
         .await?;
+    c.cancel_elicitations().await?;
     c.cancel_permissions().await
+}
+#[tauri::command]
+pub async fn acp_elicitation(
+    state: tauri::State<'_, Backend>,
+    connection_id: String,
+    request_id: String,
+    response: Value,
+) -> Result<(), String> {
+    state
+        .get(&connection_id)?
+        .elicitation(&request_id, response)
+        .await
 }
 #[tauri::command]
 pub async fn acp_disconnect(
@@ -566,7 +871,6 @@ pub async fn acp_disconnect(
     connection_id: String,
 ) -> Result<(), String> {
     let c = state.get(&connection_id)?;
-    let _ = c.cancel_permissions().await;
     c.stop_and_wait().await;
     Ok(())
 }
@@ -581,6 +885,87 @@ pub async fn acp_permission(
         .get(&connection_id)?
         .permission(&request_id, option_id)
         .await
+}
+
+#[cfg(test)]
+mod prompt_tests {
+    use super::*;
+    #[test]
+    fn base64_matches_rfc_4648_vectors() {
+        for (input, expected) in [
+            ("", ""),
+            ("f", "Zg=="),
+            ("fo", "Zm8="),
+            ("foo", "Zm9v"),
+            ("foob", "Zm9vYg=="),
+            ("foobar", "Zm9vYmFy"),
+        ] {
+            assert_eq!(base64(input.as_bytes()), expected);
+        }
+    }
+    #[test]
+    fn prompt_blocks_require_declared_capabilities() {
+        let text = json!({"type":"text","text":"hi"});
+        let link = json!({"type":"resource_link","uri":"file:///a","name":"a"});
+        let image = json!({"type":"image","mimeType":"image/png","data":"AA=="});
+        assert!(validate_prompt(&[], &Value::Null).is_err());
+        assert!(validate_prompt(&[text.clone(), link], &Value::Null).is_ok());
+        assert!(validate_prompt(&[text.clone(), image.clone()], &json!({})).is_err());
+        assert!(validate_prompt(&[text, image], &json!({"image":{}})).is_ok());
+        assert!(validate_prompt(&[json!({"type":"video"})], &json!({})).is_err());
+    }
+    #[test]
+    fn cli_commands_are_a_fixed_shape() {
+        let args = |words: &[&str]| words.iter().map(|w| (*w).to_owned()).collect::<Vec<_>>();
+        assert!(cli_command_allowed(&args(&["usage"])));
+        assert!(cli_command_allowed(&args(&["usage", "openrouter"])));
+        assert!(cli_command_allowed(&args(&["auth", "login", "openai"])));
+        assert!(cli_command_allowed(&args(&["auth", "status", "openai"])));
+        assert!(!cli_command_allowed(&args(&["auth", "status"])));
+        assert!(cli_command_allowed(&args(&[
+            "sessions", "rename", "s1", "New name", "--root", "/tmp"
+        ])));
+        assert!(cli_command_allowed(&args(&[
+            "config",
+            "set",
+            "reasoning_effort",
+            "high"
+        ])));
+        assert!(!cli_command_allowed(&args(&[])));
+        assert!(!cli_command_allowed(&args(&["prompt", "hello"])));
+        assert!(!cli_command_allowed(&args(&["config", "set", "hooks", "x"])));
+        assert!(!cli_command_allowed(&args(&["usage", "a", "b"])));
+    }
+}
+
+/// The frames Kernel sends must parse as the patched schema's own types, so a
+/// shape drift fails here rather than as a runtime agent error.
+#[cfg(test)]
+mod schema_tests {
+    use agent_client_protocol_schema::v2::{
+        ForkSessionRequest, InitializeRequest, InjectSessionRequest, NewSessionRequest,
+        PromptRequest, ReplaceInjectSessionRequest, ResumeSessionRequest,
+        RevokeInjectSessionRequest, SetSessionConfigOptionRequest,
+    };
+    use serde_json::{from_value, json};
+    #[test]
+    fn requests_match_the_patched_v2_schema() {
+        from_value::<InitializeRequest>(json!({
+            "protocolVersion": super::PROTOCOL_VERSION,
+            "info": {"name":"kernel","title":"Kernel","version":"0"},
+            "capabilities": {"elicitation":{"form":{}}},
+        }))
+        .unwrap();
+        from_value::<NewSessionRequest>(json!({"cwd":"/tmp","additionalDirectories":[]})).unwrap();
+        from_value::<ResumeSessionRequest>(json!({"sessionId":"s","cwd":"/tmp","additionalDirectories":[],"replayFrom":{"type":"start"}})).unwrap();
+        from_value::<ForkSessionRequest>(json!({"sessionId":"s","cwd":"/tmp","additionalDirectories":[]})).unwrap();
+        let content = json!([{"type":"text","text":"hi"}]);
+        from_value::<PromptRequest>(json!({"sessionId":"s","prompt":content})).unwrap();
+        from_value::<InjectSessionRequest>(json!({"sessionId":"s","mode":"steer","content":content})).unwrap();
+        from_value::<ReplaceInjectSessionRequest>(json!({"sessionId":"s","messageId":"m","content":content})).unwrap();
+        from_value::<RevokeInjectSessionRequest>(json!({"sessionId":"s","messageId":"m"})).unwrap();
+        from_value::<SetSessionConfigOptionRequest>(json!({"sessionId":"s","configId":"model","type":"id","value":"x"})).unwrap();
+    }
 }
 
 #[cfg(all(test, unix))]
@@ -602,74 +987,133 @@ mod tests {
         .unwrap();
         (c, events)
     }
+    const INIT: &str = r#"read line
+case "$line" in *'"protocolVersion":2'*) ;; *) exit 1;; esac
+echo '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":2,"info":{"name":"fake"},"capabilities":{"session":{"prompt":{"image":{}},"inject":{"modes":["steer"],"steerInStream":["finish"]},"fork":{}}}}}'
+"#;
+    fn events_of(events: &Mutex<Vec<(String, Value)>>, kind: &str) -> Vec<Value> {
+        events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(k, _)| k == kind)
+            .map(|(_, v)| v.clone())
+            .collect()
+    }
     #[tokio::test]
-    #[ignore = "launches installed Kit and creates a real empty session; no paid prompt"]
-    async fn real_kit_initialize_new_load_smoke() {
-        let cwd = std::env::current_dir().unwrap().canonicalize().unwrap();
-        let cwd = cwd.to_str().unwrap();
-        let args = vec!["acp".into(), "--root".into(), cwd.into()];
+    #[ignore = "launches installed Kit and creates real empty sessions in a temp workspace; no paid prompt"]
+    async fn real_kit_v2_new_resume_list_inject_smoke() {
+        let dir = std::env::temp_dir().join(format!("kernel-smoke-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let dir = dir.canonicalize().unwrap();
+        let cwd = dir.to_str().unwrap();
+        let args = vec![
+            "acp".into(),
+            "--protocol-version".into(),
+            "2".into(),
+            "--root".into(),
+            cwd.into(),
+        ];
         // Discard all agent events: neither credentials nor diagnostics are printed.
         let emit: Emit = Arc::new(|_, _| {});
         let first = spawn("kit-new".into(), "kit", &args, cwd, emit.clone())
             .await
             .expect("Kit launch failed");
-        let created = initialize(&first, cwd, None).await;
+        let created = initialize(&first, cwd, Attach::New, None, &[]).await;
         first.stop_and_wait().await;
-        assert!(
-            created.is_ok(),
-            "Kit initialize/session-new failed (details withheld)"
-        );
-        let created = created.unwrap();
-        assert_eq!(
-            created["agentCapabilities"]["loadSession"], true,
-            "Kit must advertise loadSession for this smoke test"
-        );
+        let created = created.expect("Kit initialize/session-new failed");
+        assert_eq!(created["capabilities"]["session"]["inject"]["modes"][0], "steer");
+        assert!(created["configOptions"].is_array());
         let session_id = created["sessionId"].as_str().unwrap().to_owned();
-        let second = spawn("kit-load".into(), "kit", &args, cwd, emit)
+        let second = spawn("kit-resume".into(), "kit", &args, cwd, emit.clone())
             .await
             .expect("Kit relaunch failed");
-        let loaded = initialize(&second, cwd, Some(session_id.clone())).await;
+        let resumed = initialize(&second, cwd, Attach::Resume, Some(session_id.clone()), &[]).await;
         second.stop_and_wait().await;
-        assert!(
-            loaded.is_ok(),
-            "Kit initialize/session-load failed (details withheld)"
-        );
-        assert_eq!(loaded.unwrap()["sessionId"], session_id);
+        assert_eq!(resumed.expect("Kit session/resume failed")["sessionId"], session_id);
+        let fork = spawn("kit-fork".into(), "kit", &args, cwd, emit.clone())
+            .await
+            .expect("Kit relaunch failed");
+        let forked = initialize(&fork, cwd, Attach::Fork, Some(session_id.clone()), &[]).await;
+        fork.stop_and_wait().await;
+        // Plugin hooks in a real `~/.kit` can refuse forks; that is not a client fault.
+        if let Err(error) = &forked {
+            assert!(
+                error.contains("session.start hook dispatch failed"),
+                "Kit session/fork failed: {error}"
+            );
+            eprintln!("skipping fork assertions: a session.start hook rejected the fork");
+            std::fs::remove_dir_all(&dir).ok();
+            return;
+        }
+        let forked = forked.unwrap();
+        assert_ne!(forked["sessionId"], session_id);
+        let forked_id = forked["sessionId"].as_str().unwrap().to_owned();
+        kit_cli(
+            "kit".into(),
+            ["sessions", "rename", &forked_id, "Named fork", "--root", cwd]
+                .map(str::to_owned)
+                .to_vec(),
+        )
+        .await
+        .expect("kit sessions rename failed");
+        let third = spawn("kit-list".into(), "kit", &args, cwd, emit.clone())
+            .await
+            .expect("Kit relaunch failed");
+        let listed = list_sessions(&third, cwd).await;
+        third.stop_and_wait().await;
+        let listed = listed.expect("Kit session/list failed");
+        assert!(listed
+            .iter()
+            .any(|session| session["sessionId"] == session_id.as_str()));
+        assert!(listed
+            .iter()
+            .any(|session| session["sessionId"] == forked_id.as_str()
+                && session["title"] == "Named fork"));
+        let fourth = spawn("kit-delete".into(), "kit", &args, cwd, emit)
+            .await
+            .expect("Kit relaunch failed");
+        handshake(&fourth).await.expect("Kit initialize failed");
+        fourth
+            .request(
+                "session/delete",
+                json!({"sessionId":session_id}),
+                Some(REQUEST_TIMEOUT),
+            )
+            .await
+            .expect("Kit session/delete failed");
+        fourth
+            .request(
+                "session/delete",
+                json!({"sessionId":forked_id}),
+                Some(REQUEST_TIMEOUT),
+            )
+            .await
+            .expect("Kit session/delete failed");
+        let listed = list_sessions_after_handshake(&fourth, cwd).await;
+        fourth.stop_and_wait().await;
+        assert!(!listed
+            .expect("Kit session/list failed")
+            .iter()
+            .any(|session| session["sessionId"] == session_id.as_str()));
+        std::fs::remove_dir_all(&dir).ok();
     }
     #[tokio::test]
-    async fn selections_require_advertised_ids_and_use_acp_methods() {
-        let (c, _) = fake(r#"
+    async fn negotiates_v2_and_returns_capabilities() {
+        let (c, events) = fake(&format!(
+            r#"{INIT}read line
+echo '{{"jsonrpc":"2.0","id":2,"result":{{"sessionId":"s1","configOptions":[{{"configId":"model"}}]}}}}'
 read line
-case "$line" in *session/set_mode*modeId*) echo '{"jsonrpc":"2.0","id":1,"result":{}}';; *) exit 1;; esac
+echo '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"s1","update":{{"sessionUpdate":"state_update","state":"running"}}}}}}'
+echo '{{"jsonrpc":"2.0","id":3,"result":{{"messageId":"m1"}}}}'
 read line
-case "$line" in *session/set_model*modelId*) echo '{"jsonrpc":"2.0","id":2,"result":{}}';; *) exit 1;; esac
-read line
-"#).await;
-        *c.session.lock().unwrap() = Some("s".into());
-        assert!(set_selection(&c, "s", "ask", false).await.is_err());
-        assert!(set_selection(&c, "s", "model", true).await.is_err());
-        *c.modes.lock().unwrap() = vec!["ask".into()];
-        *c.models.lock().unwrap() = vec!["model".into()];
-        assert!(set_selection(&c, "wrong", "ask", false).await.is_err());
-        assert!(set_selection(&c, "s", "ask", false).await.is_ok());
-        assert!(set_selection(&c, "s", "model", true).await.is_ok());
-        c.stop();
-    }
-    #[tokio::test]
-    async fn initialize_and_prompt_over_stdio() {
-        let (c, events) = fake(r#"
-read line
-echo '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{},"agentInfo":{"name":"fake"}}}'
-read line
-echo '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s1","modes":{"currentModeId":"ask"}}}'
-read line
-echo '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"hello"}}}}'
-echo '{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}'
-read line
-"#).await;
-        let init = initialize(&c, "/tmp", None).await.unwrap();
+"#
+        ))
+        .await;
+        let init = initialize(&c, "/tmp", Attach::New, None, &[]).await.unwrap();
         assert_eq!(init["sessionId"], "s1");
-        assert_eq!(init["modes"]["currentModeId"], "ask");
+        assert_eq!(init["info"]["name"], "fake");
+        assert_eq!(init["configOptions"][0]["configId"], "model");
         let reply = c
             .request(
                 "session/prompt",
@@ -678,58 +1122,149 @@ read line
             )
             .await
             .unwrap();
-        assert_eq!(reply["stopReason"], "end_turn");
-        assert!(events
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|(kind, _)| kind == "update"));
+        assert_eq!(reply["messageId"], "m1");
+        assert_eq!(events_of(&events, "update").len(), 1);
         c.stop();
     }
     #[tokio::test]
-    async fn load_replays_updates_and_preserves_session_id() {
-        let (c, events) = fake(r#"
+    async fn rejects_agents_that_only_speak_v1() {
+        let (c, _) = fake(
+            r#"read line
+echo '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{}}}'
 read line
-echo '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true}}}'
+"#,
+        )
+        .await;
+        let error = initialize(&c, "/tmp", Attach::New, None, &[])
+            .await
+            .unwrap_err();
+        assert!(error.contains("protocol version 2"));
+        c.stop();
+    }
+    #[tokio::test]
+    async fn resume_replays_updates_and_preserves_session_id() {
+        let (c, events) = fake(&format!(
+            r#"{INIT}read line
+case "$line" in *session/resume*replayFrom*) ;; *) exit 1;; esac
+echo '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"existing","update":{{"sessionUpdate":"user_message","messageId":"m","content":[]}}}}}}'
+echo '{{"jsonrpc":"2.0","id":2,"result":{{}}}}'
 read line
-echo '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"existing","update":{"sessionUpdate":"user_message_chunk","content":{"type":"text","text":"earlier"}}}}'
-echo '{"jsonrpc":"2.0","id":2,"result":{}}'
-read line
-"#).await;
-        let init = initialize(&c, "/tmp", Some("existing".into()))
+"#
+        ))
+        .await;
+        let init = initialize(&c, "/tmp", Attach::Resume, Some("existing".into()), &[])
             .await
             .unwrap();
         assert_eq!(init["sessionId"], "existing");
-        assert!(events
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|(kind, _)| kind == "update"));
+        assert_eq!(events_of(&events, "update").len(), 1);
         c.stop();
     }
     #[tokio::test]
-    async fn unsupported_load_is_actionable() {
-        let (c, _) = fake("read line; echo '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":1,\"agentCapabilities\":{}}}'; read line").await;
-        assert!(initialize(&c, "/tmp", Some("old".into()))
+    async fn fork_returns_the_new_session() {
+        let (c, _) = fake(&format!(
+            r#"{INIT}read line
+case "$line" in *session/resume*'"sessionId":"old"'*) ;; *) exit 1;; esac
+echo '{{"jsonrpc":"2.0","id":2,"result":{{}}}}'
+read line
+case "$line" in *session/fork*'"sessionId":"old"'*) ;; *) exit 1;; esac
+echo '{{"jsonrpc":"2.0","id":3,"result":{{"sessionId":"forked"}}}}'
+read line
+case "$line" in *session/close*'"sessionId":"old"'*) ;; *) exit 1;; esac
+echo '{{"jsonrpc":"2.0","id":4,"result":{{}}}}'
+read line
+"#
+        ))
+        .await;
+        let init = initialize(&c, "/tmp", Attach::Fork, Some("old".into()), &[])
             .await
-            .unwrap_err()
-            .contains("Start a new session"));
+            .unwrap();
+        assert_eq!(init["sessionId"], "forked");
         c.stop();
     }
     #[tokio::test]
-    async fn permissions_reject_unknown_options_and_cancel_explicitly() {
+    async fn requests_are_allowlisted_and_scoped_to_the_root_session() {
+        let (c, _) = fake("while read line; do :; done").await;
+        *c.session.lock().unwrap() = Some("s".into());
+        *c.prompt_capabilities.lock().unwrap() = json!({});
+        let text = json!([{"type":"text","text":"hi"}]);
+        assert!(validate_request(&c, "session/inject", &json!({"sessionId":"s","mode":"steer","content":text})).is_ok());
+        assert!(validate_request(&c, "kit/compose/detach", &json!({"session_id":"s","call_id":"c"})).is_ok());
+        assert!(validate_request(&c, "session/inject", &json!({"sessionId":"other","content":text})).is_err());
+        assert!(validate_request(&c, "session/prompt", &json!({"sessionId":"s","prompt":[]})).is_err());
+        assert!(validate_request(&c, "session/prompt", &json!({"sessionId":"s","prompt":[{"type":"image"}]})).is_err());
+        assert!(validate_request(&c, "fs/write_text_file", &json!({"sessionId":"s"})).is_err());
+        assert!(validate_request(&c, "session/delete", &json!({"sessionId":"s"})).is_err());
+        assert!(validate_request(&c, "kit/files/search", &json!({"query":"a","activation":1})).is_ok());
+        c.stop();
+    }
+    #[tokio::test]
+    async fn permissions_accept_known_children_and_reject_unknown_options() {
         let (c, events) = fake("while read line; do :; done").await;
         *c.session.lock().unwrap() = Some("s".into());
-        c.message(json!({"jsonrpc":"2.0","id":"agent-1","method":"session/request_permission","params":{"sessionId":"s","toolCall":{"title":"test"},"options":[{"optionId":"yes","kind":"allow_once","name":"Allow"}]}})).await.unwrap();
-        let id = events.lock().unwrap()[0].1["requestId"]
-            .as_str()
-            .unwrap()
-            .to_owned();
+        let ask = |session: &str| json!({"jsonrpc":"2.0","id":"agent-1","method":"session/request_permission","params":{"sessionId":session,"title":"Run","subject":{"type":"command","command":"ls","cwd":"/"},"options":[{"optionId":"yes","kind":"allow_once","name":"Allow"}]}});
+        c.message(ask("stranger")).await.unwrap();
+        assert!(events_of(&events, "permission").is_empty());
+        c.message(json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"subagent_update","sessionId":"child"}}})).await.unwrap();
+        c.message(ask("child")).await.unwrap();
+        c.message(ask("s")).await.unwrap();
+        let asked = events_of(&events, "permission");
+        assert_eq!(asked.len(), 2);
+        assert_eq!(asked[0]["subject"]["command"], "ls");
+        let id = asked[1]["requestId"].as_str().unwrap().to_owned();
         assert!(c.permission(&id, Some("unknown".into())).await.is_err());
-        assert_eq!(c.permissions.lock().unwrap().len(), 1);
+        assert_eq!(c.permissions.lock().unwrap().len(), 2);
         c.cancel_permissions().await.unwrap();
         assert!(c.permissions.lock().unwrap().is_empty());
         assert!(c.permission(&id, Some("yes".into())).await.is_err());
+        c.stop();
+    }
+    #[tokio::test]
+    async fn elicitations_answer_forms_and_decline_urls() {
+        let (c, events) = fake(
+            r#"read line
+case "$line" in *'"action":"cancel"'*) ;; *) exit 1;; esac
+read line
+case "$line" in *'"action":"accept"'*answer*) ;; *) exit 1;; esac
+read line
+"#,
+        )
+        .await;
+        c.message(json!({"jsonrpc":"2.0","id":7,"method":"elicitation/create","params":{"mode":"url","message":"m","url":"https://x"}})).await.unwrap();
+        assert!(events_of(&events, "elicitation").is_empty());
+        c.message(json!({"jsonrpc":"2.0","id":8,"method":"elicitation/create","params":{"mode":"form","message":"m","sessionId":"s","requestedSchema":{"properties":{}}}})).await.unwrap();
+        let id = events_of(&events, "elicitation")[0]["requestId"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        c.elicitation(&id, json!({"action":"accept","content":{"q":"answer"}}))
+            .await
+            .unwrap();
+        assert!(c.elicitation(&id, json!({"action":"cancel"})).await.is_err());
+        assert!(!c.closed.load(Ordering::SeqCst));
+        c.stop();
+    }
+    #[tokio::test]
+    async fn runtime_events_are_split_from_diagnostics() {
+        let (c, events) = fake(
+            r#"printf '\001kit-runtime\001{"event":"storage_status","pending":true,"exhausted":false}\n' >&2
+printf 'plain diagnostic\n' >&2
+read line"#,
+        )
+        .await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let runtime = events_of(&events, "runtime");
+        assert_eq!(runtime.len(), 1);
+        assert_eq!(runtime[0]["event"], "storage_status");
+        c.stop();
+    }
+    #[tokio::test]
+    async fn turn_state_and_completion_notifications_are_forwarded() {
+        let (c, events) = fake("while read line; do :; done").await;
+        c.message(json!({"jsonrpc":"2.0","method":"kit/turn/state","params":{"turn_id":3,"active":true}})).await.unwrap();
+        c.message(json!({"jsonrpc":"2.0","method":"elicitation/complete","params":{"elicitationId":"e"}})).await.unwrap();
+        c.message(json!({"jsonrpc":"2.0","method":"future/thing","params":{}})).await.unwrap();
+        assert_eq!(events_of(&events, "turn-state")[0]["turn_id"], 3);
+        assert_eq!(events_of(&events, "elicitation-complete").len(), 1);
         c.stop();
     }
     #[tokio::test]

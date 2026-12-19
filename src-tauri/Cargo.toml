@@ -28,3 +28,7 @@ tokio = { version = "1", features = ["full"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+
+[dev-dependencies]
+# Conformance only: the wire stays raw JSON, but tests hold it to the patched schema.
+agent-client-protocol-schema = { package = "agentkit-acp-schema", version = "=1.14.0", features = ["unstable_protocol_v2", "unstable_session_fork", "unstable_session_inject", "unstable_subagents"] }

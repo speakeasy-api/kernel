@@ -10,12 +10,15 @@ pub fn run() {
         .manage(acp::Backend::default())
         .invoke_handler(tauri::generate_handler![
             acp::acp_connect,
-            acp::acp_prompt,
+            acp::acp_request,
             acp::acp_cancel,
             acp::acp_disconnect,
             acp::acp_permission,
-            acp::acp_set_mode,
-            acp::acp_set_model,
+            acp::acp_elicitation,
+            acp::acp_list_sessions,
+            acp::acp_delete_session,
+            acp::acp_read_media,
+            acp::kit_cli,
         ])
         .build(tauri::generate_context!())
         .expect("failed to build Tauri application")

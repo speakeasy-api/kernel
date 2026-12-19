@@ -3,12 +3,45 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import {
   applyUpdate,
+  confirmUserMessage,
+  emptySession,
+  modelSwitchWarning,
   type AcpEvent,
   type Connection,
+  type ElicitationRequest,
   type Harness,
   type Item,
+  type ModelSwitchWarning,
   type Permission,
+  type PromptBlock,
+  type SessionState,
 } from "../lib/acp";
+import {
+  applyChildState,
+  applyRuntimeEvent,
+  applySubagentUpdate,
+  type Agent,
+  type Agents,
+} from "../lib/agents";
+
+export type Attach = "new" | "resume" | "fork";
+
+export interface PendingSteer {
+  id: string;
+  text: string;
+  /** Replacement is text-only, so media steers can only be removed. */
+  editable: boolean;
+}
+
+export interface ModelSwitch {
+  configId: string;
+  value: string;
+  warning: ModelSwitchWarning;
+}
+
+function isDelivered(state: SessionState, id: string) {
+  return state.items.some((item) => item.kind === "message" && item.id === id);
+}
 
 export function useAcp() {
   const [ready, setReady] = useState(false);
@@ -19,49 +52,128 @@ export function useAcp() {
   const connecting = useRef(false);
   const disconnecting = useRef(false);
   const buffered = useRef<AcpEvent[]>([]);
-  const [status, setStatus] = useState<
-    "offline" | "connecting" | "disconnecting" | "ready" | "working"
+  const [lifecycle, setLifecycle] = useState<
+    "offline" | "connecting" | "disconnecting" | "connected"
   >("offline");
-  const [items, setItems] = useState<Item[]>([]);
+  const [root, setRootState] = useState<SessionState>(emptySession);
+  const rootRef = useRef(root);
+  const [children, setChildren] = useState<Record<string, SessionState>>({});
+  const [agents, setAgents] = useState<Agents>({});
   const [permissions, setPermissions] = useState<Permission[]>([]);
+  const [elicitations, setElicitations] = useState<ElicitationRequest[]>([]);
+  const [steers, setSteers] = useState<PendingSteer[]>([]);
+  const [modelSwitch, setModelSwitch] = useState<ModelSwitch | null>(null);
+  const [storage, setStorage] = useState({ pending: false, exhausted: false });
+  const [compacting, setCompacting] = useState(false);
   const [error, setError] = useState("");
-  const [commands, setCommands] = useState<
-    { name: string; description: string }[]
-  >([]);
-  const busy = useRef(false);
+  const fileSearch = useRef<boolean | null>(null);
+  const localIds = useRef(0);
+
+  function setRoot(update: (previous: SessionState) => SessionState) {
+    rootRef.current = update(rootRef.current);
+    setRootState(rootRef.current);
+  }
+
+  function reset() {
+    setRoot(() => emptySession());
+    setChildren({});
+    setAgents({});
+    setSteers([]);
+    setPermissions([]);
+    setElicitations([]);
+    setModelSwitch(null);
+    setCompacting(false);
+    fileSearch.current = null;
+  }
 
   function receive(event: AcpEvent) {
-    if (event.connectionId !== active.current?.connectionId) return;
-    if (event.kind === "update") {
-      if (event.data.sessionId !== active.current.sessionId) return;
-      if (event.data.update.sessionUpdate === "available_commands_update")
-        setCommands(event.data.update.availableCommands);
-      else if (event.data.update.sessionUpdate === "current_mode_update") {
-        const modeId = event.data.update.currentModeId;
-        setConnection((previous) =>
-          previous?.modes
-            ? {
-                ...previous,
-                modes: { ...previous.modes, currentModeId: modeId },
-              }
-            : previous,
-        );
-      } else setItems((previous) => applyUpdate(previous, event.data.update));
-    } else if (event.kind === "permission") {
-      if (event.data.sessionId === active.current.sessionId)
+    const current = active.current;
+    if (event.connectionId !== current?.connectionId) return;
+    switch (event.kind) {
+      case "update": {
+        const { sessionId, update } = event.data;
+        if (update.sessionUpdate === "subagent_update") {
+          setAgents((previous) => applySubagentUpdate(previous, update));
+          return;
+        }
+        if (sessionId !== current.sessionId) {
+          setChildren((previous) => ({
+            ...previous,
+            [sessionId]: applyUpdate(previous[sessionId] ?? emptySession(), update),
+          }));
+          if (update.sessionUpdate === "state_update")
+            setAgents((previous) => applyChildState(previous, sessionId, update.state));
+          return;
+        }
+        if (update.sessionUpdate === "config_option_update") {
+          setConnection((previous) =>
+            previous
+              ? { ...previous, configOptions: update.configOptions as Connection["configOptions"] }
+              : previous,
+          );
+          return;
+        }
+        setRoot((previous) => applyUpdate(previous, update));
+        if (update.sessionUpdate === "user_message" || update.sessionUpdate === "user_message_chunk")
+          setSteers((previous) => previous.filter((steer) => steer.id !== update.messageId));
+        return;
+      }
+      case "permission":
         setPermissions((previous) => [
           ...previous.filter((p) => p.requestId !== event.data.requestId),
           event.data,
         ]);
-    } else {
-      setError(event.data.message);
-      if (event.kind === "exit") {
-        active.current = null;
-        setConnection(null);
-        setStatus("offline");
-        setPermissions([]);
-        busy.current = false;
+        return;
+      case "elicitation":
+        setElicitations((previous) => [...previous, event.data]);
+        return;
+      case "elicitation-complete":
+        return;
+      case "turn-state":
+        if (event.data.error) setError(event.data.error);
+        if (event.data.active)
+          setRoot((previous) =>
+            previous.activity === "idle"
+              ? applyUpdate(previous, { sessionUpdate: "state_update", state: "running" })
+              : previous,
+          );
+        return;
+      case "runtime": {
+        const runtime = event.data;
+        if (runtime.event === "storage_status") {
+          setStorage({
+            pending: runtime.pending === true,
+            exhausted: runtime.exhausted === true,
+          });
+          return;
+        }
+        if (runtime.event === "compaction_started") {
+          setCompacting(true);
+          return;
+        }
+        if (runtime.event === "compaction_finished") {
+          setCompacting(false);
+          if (runtime.ok === true && runtime.compacted === true)
+            setRoot((previous) => ({
+              ...previous,
+              // Reported occupancy described the replaced transcript.
+              usage: { ...previous.usage, used: undefined, size: undefined },
+            }));
+          return;
+        }
+        setAgents((previous) => applyRuntimeEvent(previous, runtime));
+        return;
       }
+      default:
+        setError(event.data.message);
+        if (event.kind === "exit") {
+          active.current = null;
+          setConnection(null);
+          setLifecycle("offline");
+          setPermissions([]);
+          setElicitations([]);
+          setRoot((previous) => ({ ...previous, activity: "idle", turnStartedAt: undefined }));
+        }
     }
   }
 
@@ -94,38 +206,46 @@ export function useAcp() {
     };
   }, []);
 
+  useEffect(() => {
+    if (root.stopError) setError(root.stopError);
+  }, [root.stopError]);
+
   async function disconnect() {
     const current = active.current;
     if (!current || disconnecting.current) return;
     disconnecting.current = true;
     active.current = null;
     setConnection(null);
-    setStatus("disconnecting");
+    setLifecycle("disconnecting");
     setPermissions([]);
+    setElicitations([]);
     try {
       await invoke("acp_disconnect", { connectionId: current.connectionId });
     } finally {
       disconnecting.current = false;
-      setStatus("offline");
-      busy.current = false;
+      setLifecycle("offline");
+      setRoot((previous) => ({ ...previous, activity: "idle", turnStartedAt: undefined }));
     }
   }
 
-  async function connect(harness: Harness, sessionId?: string) {
-    if (!ready || connecting.current || disconnecting.current || busy.current)
+  async function connect(harness: Harness, attach: Attach = "new", sessionId?: string) {
+    if (!ready || connecting.current || disconnecting.current)
       throw new Error("Wait for the current operation to finish.");
     connecting.current = true;
     setError("");
-    setStatus("connecting");
+    setLifecycle("connecting");
     buffered.current = [];
     try {
       await disconnect();
-      setStatus("connecting");
-      setItems([]);
-      setCommands([]);
+      setLifecycle("connecting");
+      reset();
       const next = await invoke<Connection>("acp_connect", {
-        ...harness,
+        executable: harness.executable,
+        args: harness.args,
+        cwd: harness.cwd,
+        attach,
         sessionId: sessionId ?? null,
+        additionalDirectories: harness.additionalDirectories ?? [],
       });
       if (!mounted.current) {
         await invoke("acp_disconnect", { connectionId: next.connectionId });
@@ -133,11 +253,11 @@ export function useAcp() {
       }
       active.current = next;
       setConnection(next);
-      setStatus("ready");
+      setLifecycle("connected");
       buffered.current.forEach(receive);
       return next;
     } catch (e) {
-      setStatus("offline");
+      setLifecycle("offline");
       throw e;
     } finally {
       buffered.current = [];
@@ -145,31 +265,93 @@ export function useAcp() {
     }
   }
 
-  async function prompt(text: string) {
+  function request<T>(method: string, params: object) {
     const current = active.current;
-    if (!current || busy.current) return;
-    busy.current = true;
-    setStatus("working");
+    if (!current) return Promise.reject(new Error("No session is connected."));
+    return invoke<T>("acp_request", {
+      connectionId: current.connectionId,
+      method,
+      params,
+    });
+  }
+
+  async function prompt(blocks: PromptBlock[], connectionOverride?: Connection) {
+    const current = connectionOverride ?? active.current;
+    if (!current) return;
+    const localId = `local:${++localIds.current}`;
     setError("");
-    setItems((previous) => [
-      ...previous,
-      { kind: "message", role: "user", content: { type: "text", text } },
-    ]);
-    try {
-      await invoke("acp_prompt", {
-        connectionId: current.connectionId,
-        sessionId: current.sessionId,
-        text,
+    setRoot((previous) => {
+      const shown = applyUpdate(previous, {
+        sessionUpdate: "user_message",
+        messageId: localId,
+        content: blocks,
       });
-    } catch (e) {
-      if (active.current?.connectionId === current.connectionId)
-        setError(String(e));
-    } finally {
-      if (active.current?.connectionId === current.connectionId) {
-        busy.current = false;
-        setStatus("ready");
-        setPermissions([]);
+      return applyUpdate(
+        { ...shown, turnStartedAt: Date.now() },
+        { sessionUpdate: "state_update", state: "running" },
+      );
+    });
+    try {
+      const result = await invoke<{ messageId?: string } | null>("acp_request", {
+        connectionId: current.connectionId,
+        method: "session/prompt",
+        params: { sessionId: current.sessionId, prompt: blocks },
+      });
+      if (result?.messageId) {
+        const { messageId } = result;
+        setRoot((previous) => confirmUserMessage(previous, localId, messageId));
       }
+    } catch (e) {
+      if (active.current?.connectionId === current.connectionId) {
+        setError(String(e));
+        setRoot((previous) => ({ ...previous, activity: "idle", turnStartedAt: undefined }));
+      }
+    }
+  }
+
+  /** Queues input for the running turn's next safe boundary. */
+  async function steer(blocks: PromptBlock[]) {
+    const current = active.current;
+    if (!current) return;
+    const { messageId } = await request<{ messageId: string }>("session/inject", {
+      sessionId: current.sessionId,
+      mode: "steer",
+      content: blocks,
+    });
+    // Delivery can overtake the response on a busy connection.
+    if (isDelivered(rootRef.current, messageId)) return;
+    const text = blocks.flatMap((b) => (b.type === "text" ? [b.text] : [])).join("\n");
+    setSteers((previous) => [
+      ...previous,
+      {
+        id: messageId,
+        text: text || "(attachments)",
+        editable:
+          !!current.capabilities?.session?.inject?.pending?.replace &&
+          blocks.every((b) => b.type === "text"),
+      },
+    ]);
+  }
+
+  async function replaceSteer(id: string, text: string) {
+    const current = active.current;
+    if (!current) return;
+    await request("session/replace_inject", {
+      sessionId: current.sessionId,
+      messageId: id,
+      content: [{ type: "text", text }],
+    });
+    setSteers((previous) => previous.map((s) => (s.id === id ? { ...s, text } : s)));
+  }
+
+  async function revokeSteer(id: string) {
+    const current = active.current;
+    if (!current) return;
+    try {
+      await request("session/revoke_inject", { sessionId: current.sessionId, messageId: id });
+    } finally {
+      // A failure means it was already delivered, so the entry is stale either way.
+      setSteers((previous) => previous.filter((s) => s.id !== id));
     }
   }
 
@@ -181,6 +363,7 @@ export function useAcp() {
         sessionId: current.sessionId,
       });
       setPermissions([]);
+      setElicitations([]);
     }
   }
 
@@ -192,57 +375,148 @@ export function useAcp() {
       requestId,
       optionId: optionId ?? null,
     });
-    setPermissions((previous) =>
-      previous.filter((p) => p.requestId !== requestId),
-    );
+    setPermissions((previous) => previous.filter((p) => p.requestId !== requestId));
   }
 
-  async function setOption(kind: "mode" | "model", id: string) {
+  async function answerElicitation(requestId: string, response: object) {
     const current = active.current;
-    if (!current || busy.current) return;
-    busy.current = true;
-    setChanging(true);
+    if (!current) return;
     try {
-      await invoke(`acp_set_${kind}`, {
+      await invoke("acp_elicitation", {
         connectionId: current.connectionId,
-        sessionId: current.sessionId,
-        [kind === "mode" ? "modeId" : "modelId"]: id,
-      });
-      setConnection((previous) => {
-        if (previous?.connectionId !== current.connectionId) return previous;
-        if (kind === "mode" && previous.modes)
-          return {
-            ...previous,
-            modes: { ...previous.modes, currentModeId: id },
-          };
-        if (kind === "model" && previous.models)
-          return {
-            ...previous,
-            models: { ...previous.models, currentModelId: id },
-          };
-        return previous;
+        requestId,
+        response,
       });
     } finally {
-      busy.current = false;
+      setElicitations((previous) => previous.filter((e) => e.requestId !== requestId));
+    }
+  }
+
+  async function setConfigOption(
+    configId: string,
+    value: string,
+    decision?: { token: number; action: "continue" | "compact" },
+  ) {
+    const current = active.current;
+    if (!current) return;
+    setChanging(true);
+    try {
+      const result = await request<{ configOptions?: Connection["configOptions"] }>(
+        "session/set_config_option",
+        {
+          sessionId: current.sessionId,
+          configId,
+          type: "id",
+          value,
+          ...(decision ? { _meta: { "kit.model_switch": decision } } : {}),
+        },
+      );
+      setModelSwitch(null);
+      setConnection((previous) =>
+        previous?.connectionId === current.connectionId && result?.configOptions
+          ? { ...previous, configOptions: result.configOptions }
+          : previous,
+      );
+    } catch (e) {
+      const warning = modelSwitchWarning(e);
+      if (!warning) throw e;
+      setModelSwitch({ configId, value, warning });
+    } finally {
       setChanging(false);
     }
   }
+
+  async function resolveModelSwitch(action: "continue" | "compact" | "cancel") {
+    const pending = modelSwitch;
+    if (!pending) return;
+    if (action === "cancel") {
+      setModelSwitch(null);
+      return;
+    }
+    await setConfigOption(pending.configId, pending.value, {
+      token: pending.warning.token,
+      action,
+    });
+  }
+
+  /** Kit-only workspace search for `@` mentions; [] once the agent declines. */
+  async function searchFiles(query: string, activation: number) {
+    if (fileSearch.current === false) return [];
+    try {
+      const result = await request<{ matches?: { relative_path: string }[] }>(
+        "kit/files/search",
+        { query, activation },
+      );
+      fileSearch.current = true;
+      return (result?.matches ?? []).map((match) => match.relative_path);
+    } catch (e) {
+      if (String(e).includes("-32601")) fileSearch.current = false;
+      return [];
+    }
+  }
+
+  function backgroundCall(method: string, callId: string) {
+    const current = active.current;
+    if (!current) return Promise.resolve();
+    return request(method, { session_id: current.sessionId, call_id: callId });
+  }
+
+  function steerAgent(agent: Agent, text: string) {
+    const current = active.current;
+    if (!current) return Promise.resolve();
+    return request("kit/subagent/steer", {
+      session_id: current.sessionId,
+      id: agent.id,
+      generation: agent.generation,
+      prompt: text,
+    });
+  }
+
+  function addLocal(item: Extract<Item, { kind: "local" }>) {
+    setRoot((previous) => {
+      const index = previous.items.findIndex((i) => i.kind === "local" && i.id === item.id);
+      const items = previous.items.slice();
+      if (index >= 0) items[index] = item;
+      else items.push(item);
+      return { ...previous, items };
+    });
+  }
+
+  const working = root.activity === "running" || root.activity === "requires_action";
+  const status =
+    lifecycle === "connected" ? (working ? "working" : "ready") : lifecycle;
 
   return {
     ready,
     connection,
     status,
     changing,
-    items,
+    root,
+    children,
+    agents,
     permissions,
-    commands,
+    elicitations,
+    steers,
+    modelSwitch,
+    storage,
+    compacting,
     error,
     setError,
     connect,
     disconnect,
     prompt,
+    steer,
+    replaceSteer,
+    revokeSteer,
     cancel,
     permission,
-    setOption,
+    answerElicitation,
+    setConfigOption,
+    resolveModelSwitch,
+    searchFiles,
+    detachCompose: (callId: string) => backgroundCall("kit/compose/detach", callId),
+    cancelBackground: (callId: string) => backgroundCall("kit/background/cancel", callId),
+    steerAgent,
+    addLocal,
   };
 }
