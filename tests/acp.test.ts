@@ -3,7 +3,7 @@ import {
   applyUpdate,
   confirmUserMessage,
   emptySession,
-  injectionSupported,
+  steeringMethod,
   modelSwitchWarning,
   type SessionState,
   type SessionUpdate,
@@ -156,16 +156,31 @@ test("confirming a prompt renames or drops the optimistic copy", () => {
   expect(message(echoed).id).toBe("m");
 });
 
-test("steering requires both the steer mode and finish behaviour", () => {
+test("ACP v2 prompt steering takes precedence and requires an advertised steer mode", () => {
+  const connection = (delivery: { steer?: object | null; queue?: object }) => ({
+    connectionId: "c",
+    sessionId: "s",
+    capabilities: { session: { prompt: { delivery } } },
+  });
+  const current = connection({ steer: {} });
+  expect(steeringMethod(current)).toBe("session/prompt");
+  expect(steeringMethod(connection({ queue: {} }))).toBeNull();
+  expect(steeringMethod(connection({ steer: null }))).toBeNull();
+  const inject = { modes: ["steer"], steerInStream: ["finish"] };
+  expect(steeringMethod({ ...current, capabilities: { session: { ...current.capabilities.session, inject } } }))
+    .toBe("session/prompt");
+});
+
+test("legacy steering requires both the steer mode and finish behaviour", () => {
   const connection = (inject: object) => ({
     connectionId: "c",
     sessionId: "s",
     capabilities: { session: { inject } },
   });
-  expect(injectionSupported(connection({ modes: ["steer"], steerInStream: ["finish"] }))).toBe(true);
-  expect(injectionSupported(connection({ modes: ["steer"] }))).toBe(false);
-  expect(injectionSupported(connection({ modes: [], steerInStream: ["finish"] }))).toBe(false);
-  expect(injectionSupported(null)).toBe(false);
+  expect(steeringMethod(connection({ modes: ["steer"], steerInStream: ["finish"] }))).toBe("session/inject");
+  expect(steeringMethod(connection({ modes: ["steer"] }))).toBeNull();
+  expect(steeringMethod(connection({ modes: [], steerInStream: ["finish"] }))).toBeNull();
+  expect(steeringMethod(null)).toBeNull();
 });
 
 test("model switch confirmation is read from the agent error", () => {

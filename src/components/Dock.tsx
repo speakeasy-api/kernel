@@ -93,7 +93,7 @@ export function Dock({
             else if (event.key === "Enter" && steer.editable) {
               event.preventDefault();
               onEditSteer(steer);
-            } else if (event.key === "Backspace" || event.key === "Delete") {
+            } else if (steer.removable && (event.key === "Backspace" || event.key === "Delete")) {
               event.preventDefault();
               onRemoveSteer(steer.id);
             } else if (event.key === "Escape" || event.key === "F2") {
@@ -112,9 +112,11 @@ export function Dock({
               Edit
             </button>
           )}
-          <button type="button" className="quiet" onClick={() => onRemoveSteer(steer.id)}>
-            Remove
-          </button>
+          {steer.removable && (
+            <button type="button" className="quiet" onClick={() => onRemoveSteer(steer.id)}>
+              Remove
+            </button>
+          )}
         </div>
       ))}
     </div>

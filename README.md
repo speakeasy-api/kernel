@@ -21,7 +21,7 @@ For another harness, choose **Other ACP harness**, enter its executable and argu
 ## Features
 
 - **Turns:** streaming Markdown, foldable reasoning (Ctrl+T), turn duration markers, notices, compaction blocks, cancel (Esc or Ctrl+C), and a storage-degraded warning.
-- **Steering:** while a turn runs, Enter injects text or attachments with `session/inject`. Queued steers sit in the dock above the composer; F2 focuses them, Enter edits one (`session/replace_inject`), and Backspace or Delete removes one (`session/revoke_inject`).
+- **Steering:** while a turn runs, Enter sends text or attachments via `session/prompt` with `delivery: "steer"`. Pending steers appear in the dock. For older agents using `session/inject`, F2 focuses the dock, Enter edits supported text steers, and Backspace or Delete removes one.
 - **Tool activity:** a tool table per turn with diff, output, source, and input views, nested compose calls as timed lanes, agent-owned terminals, detaching a compose call (⌘B), and background programs in the dock with stop (Ctrl+K on the selected row).
 - **Questions and permissions:** form elicitation with Kit's "Other" answers and required-answer rules, plus permission gates answered with the agent's options or Y / A / N.
 - **Subagents:** a roster (Ctrl+R; Ctrl+G to focus) built from `subagent_update` and Kit's runtime events, and a read-only transcript per child with text steering when the child allows it. Reconnected children may have partial history.
@@ -58,7 +58,7 @@ cargo check --manifest-path src-tauri/Cargo.toml
 Optional live Kit smoke check (temporary workspace; creates, forks, renames, and deletes empty sessions; no model prompt):
 
 ```sh
-cargo test --manifest-path src-tauri/Cargo.toml --lib real_kit_v2_new_resume_list_inject_smoke -- --ignored
+cargo test --manifest-path src-tauri/Cargo.toml --lib real_kit_v2_new_resume_list_steer_smoke -- --ignored
 ```
 
 The protocol tests use scripted ACP peers, without model/API calls. For manual verification: start Kit, send a prompt, inspect streamed tool activity, approve/deny a permission when requested, cancel a turn, disconnect, and resume a recent session. Repeat with another ACP harness to check interoperability.

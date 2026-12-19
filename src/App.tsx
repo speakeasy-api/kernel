@@ -7,7 +7,7 @@ import { useSettings } from "./hooks/useSettings";
 import {
   emptySession,
   forgetSession,
-  injectionSupported,
+  steeringMethod,
   readSessions,
   saveSession,
   toolIsBackgrounded,
@@ -1035,7 +1035,7 @@ function App() {
                       cwd={active?.cwd}
                       status={acp.status}
                       locked={locked}
-                      steering={injectionSupported(acp.connection)}
+                      steering={steeringMethod(acp.connection) !== null}
                       commands={acp.root.commands}
                       usage={acp.root.usage}
                       turnStartedAt={acp.root.turnStartedAt}

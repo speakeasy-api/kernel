@@ -39,7 +39,7 @@ test("a session waiting on the user outranks one that is working", () => {
 test("only sessions with nothing running or queued are dormant", () => {
   expect(isDormant(live("a"))).toBe(true);
   expect(isDormant(live("a", { root: { ...emptySession(), activity: "running" } }))).toBe(false);
-  expect(isDormant(live("a", { steers: [{ id: "m", text: "t", editable: true }] }))).toBe(false);
+  expect(isDormant(live("a", { steers: [{ id: "m", text: "t", editable: true, removable: true }] }))).toBe(false);
   expect(isDormant(live("a", { error: "boom" }))).toBe(false);
   expect(
     isDormant(

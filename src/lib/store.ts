@@ -5,6 +5,7 @@ import {
   confirmUserMessage,
   emptySession,
   modelSwitchWarning,
+  steeringMethod,
   toolIsBackgrounded,
   toolIsRunning,
   toolParent,
@@ -33,6 +34,7 @@ export interface PendingSteer {
   text: string;
   /** Replacement is text-only, so media steers can only be removed. */
   editable: boolean;
+  removable: boolean;
 }
 
 export interface ModelSwitch {
@@ -574,11 +576,14 @@ export class SessionStore {
   async steer(id: string, blocks: PromptBlock[]) {
     const current = this.connected(id);
     if (!current) return;
-    const { messageId } = await this.request<{ messageId: string }>(id, "session/inject", {
-      sessionId: current.sessionId,
-      mode: "steer",
-      content: blocks,
-    });
+    const method = steeringMethod(current);
+    if (!method) throw new Error("This agent does not support active steering.");
+    const { sessionId } = current;
+    const legacy = method === "session/inject";
+    const params = legacy
+      ? { sessionId, mode: "steer", content: blocks }
+      : { sessionId, delivery: "steer", prompt: blocks };
+    const { messageId } = await this.request<{ messageId: string }>(id, method, params);
     // Delivery can overtake the response on a busy connection.
     const live = this.lives.get(id);
     if (!live || isDelivered(live.root, messageId)) return;
@@ -590,7 +595,9 @@ export class SessionStore {
         {
           id: messageId,
           text: text || "(attachments)",
+          removable: legacy,
           editable:
+            legacy &&
             !!current.capabilities?.session?.inject?.pending?.replace &&
             blocks.every((b) => b.type === "text"),
         },

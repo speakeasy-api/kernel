@@ -1062,7 +1062,7 @@ echo '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":2,"info":{"name":"fake
     }
     #[tokio::test]
     #[ignore = "launches installed Kit and creates real empty sessions in a temp workspace; no paid prompt"]
-    async fn real_kit_v2_new_resume_list_inject_smoke() {
+    async fn real_kit_v2_new_resume_list_steer_smoke() {
         let dir = std::env::temp_dir().join(format!("kernel-smoke-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         let dir = dir.canonicalize().unwrap();
@@ -1082,7 +1082,7 @@ echo '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":2,"info":{"name":"fake
         let created = initialize(&first, cwd, Attach::New, None, &[]).await;
         first.stop_and_wait().await;
         let created = created.expect("Kit initialize/session-new failed");
-        assert_eq!(created["capabilities"]["session"]["inject"]["modes"][0], "steer");
+        assert!(created["capabilities"]["session"]["prompt"]["delivery"]["steer"].is_object());
         assert!(created["configOptions"].is_array());
         let session_id = created["sessionId"].as_str().unwrap().to_owned();
         let second = spawn("kit-resume".into(), "kit", &args, cwd, emit.clone())

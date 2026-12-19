@@ -7,7 +7,12 @@ export interface Harness {
 }
 export interface AgentCapabilities {
   session?: {
-    prompt?: { image?: object; audio?: object; embeddedContext?: object };
+    prompt?: {
+      image?: object;
+      audio?: object;
+      embeddedContext?: object;
+      delivery?: { steer?: object | null; queue?: object };
+    };
     inject?: {
       modes?: string[];
       steerInStream?: string[];
@@ -566,9 +571,15 @@ export function confirmUserMessage(state: SessionState, localId: string, message
   };
 }
 
-export function injectionSupported(connection: Connection | null) {
-  const inject = connection?.capabilities?.session?.inject;
-  return !!inject?.modes?.includes("steer") && !!inject.steerInStream?.includes("finish");
+export function steeringMethod(connection: Connection | null) {
+  const session = connection?.capabilities?.session;
+  const steer = session?.prompt?.delivery?.steer;
+  if (steer && typeof steer === "object" && !Array.isArray(steer)) return "session/prompt";
+  const inject = session?.inject;
+  if (inject?.modes?.includes("steer") && inject.steerInStream?.includes("finish")) {
+    return "session/inject";
+  }
+  return null;
 }
 
 /** Kit's model-switch confirmation, carried in a JSON-RPC error's data. */
