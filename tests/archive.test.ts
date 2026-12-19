@@ -12,6 +12,18 @@ const session = {
   title: "First",
 };
 
+test("harness listings refresh Kernel sessions without importing other clients' sessions", () => {
+  const listed = {
+    "/one": [
+      { ...session, title: "Renamed", updatedAt: "2026-02-01" },
+      { ...session, sessionId: "external", title: "From the terminal" },
+    ],
+  };
+  expect(mergeCatalog([session], listed, new Set())).toEqual([
+    { ...session, title: "Renamed", savedAt: "2026-02-01" },
+  ]);
+});
+
 test("archive filters both saved and agent-listed sessions after refresh", () => {
   const other = { ...session, cwd: "/two" };
   const listed = { "/one": [session, { ...session, sessionId: "b" }] };
@@ -21,7 +33,7 @@ test("archive filters both saved and agent-listed sessions after refresh", () =>
   expect(mergeCatalog([session, other], listed, archived)).toEqual([session, other]);
 });
 
-test("archive survives recent-session eviction and restores without duplicates", () => {
+test("Kernel retains older sessions and drafts and restores archives without duplicates", () => {
   const previous = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
   const data = new Map<string, string>();
   Object.defineProperty(globalThis, "localStorage", {
@@ -39,7 +51,7 @@ test("archive survives recent-session eviction and restores without duplicates",
     const draft = { ...session, sessionId: "blank", draft: true, title: undefined };
     saveSession(draft);
     for (let i = 0; i < 50; i++) saveSession({ ...session, sessionId: String(i) });
-    expect(readSessions()).not.toContainEqual(session);
+    expect(readSessions()).toContainEqual(session);
     expect(findDraft(readSessions(), session)?.sessionId).toBe("blank");
     saveSession({ ...draft, draft: false, title: "First prompt" });
     expect(findDraft(readSessions(), session)).toBeUndefined();

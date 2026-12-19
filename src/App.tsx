@@ -411,13 +411,12 @@ function App() {
         return;
       case "resume":
         if (!command.sessionId) setSessionsOpen(true);
-        else if (command.sessionId !== active.sessionId)
-          resume({
-            ...active,
-            sessionId: command.sessionId,
-            title: undefined,
-            savedAt: new Date().toISOString(),
-          });
+        else if (command.sessionId !== active.sessionId) {
+          const key = sessionKey({ ...active, sessionId: command.sessionId });
+          const session = references.find((s) => sessionKey(s) === key);
+          if (session) resume(session);
+          else setError("No Kernel session with that ID in this workspace.");
+        }
         return;
       case "sessions":
         catalog.refresh();

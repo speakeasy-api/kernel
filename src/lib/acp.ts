@@ -634,7 +634,6 @@ export function readSessions(): SessionReference[] {
   return readReferences(storageKey);
 }
 
-// Keep archived references even when they age out of the recent-session cache.
 export function readArchive(): SessionReference[] {
   return readReferences(archiveKey);
 }
@@ -680,9 +679,8 @@ export function saveSession(session: SessionReference): SessionReference[] {
   const title = session.title ?? previous.find((s) => sameSession(s, session))?.title;
   const next = title ? { ...session, title } : session;
   const remaining = previous.filter((s) => !sameSession(s, session));
-  // A workspace's unused session must survive churn in the recent conversation list.
-  let recent = 0;
-  return writeSessions([next, ...remaining].filter((s) => s.draft || ++recent <= 50));
+  // The catalog needs every reference to identify sessions started in Kernel.
+  return writeSessions([next, ...remaining]);
 }
 export function forgetSession(session: SessionReference): SessionReference[] {
   return writeSessions(readSessions().filter((s) => !sameSession(s, session)));

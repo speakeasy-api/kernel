@@ -13,11 +13,8 @@ interface ListedSession {
   _meta?: Record<string, unknown> | null;
 }
 
-/**
- * The sessions the agent itself knows about for each workspace, merged with
- * the ones this client started. Sessions with no title never received a prompt
- * and subagent sessions belong to their parent, so neither is listed.
- */
+// Only Kernel's saved references establish membership. The harness also lists
+// conversations started by other clients, so use it only to refresh metadata.
 export function mergeCatalog(
   references: SessionReference[],
   listed: Record<string, ListedSession[]>,
@@ -27,22 +24,18 @@ export function mergeCatalog(
   for (const reference of references)
     merged.set(`${reference.cwd}:${reference.sessionId}`, reference);
   for (const [cwd, sessions] of Object.entries(listed)) {
-    const template = references.find((r) => r.cwd === cwd);
-    if (!template) continue;
     for (const session of sessions) {
       const key = `${cwd}:${session.sessionId}`;
       const known = merged.get(key);
+      if (!known) continue;
       if (session._meta?.["dev.kit.subagent"] === true) {
         merged.delete(key);
         continue;
       }
-      if (!known && !session.title) continue;
       merged.set(key, {
-        ...(known ?? template),
-        draft: known?.draft,
-        sessionId: session.sessionId,
-        title: session.title?.trim() || known?.title,
-        savedAt: session.updatedAt ?? known?.savedAt ?? template.savedAt,
+        ...known,
+        title: session.title?.trim() || known.title,
+        savedAt: session.updatedAt ?? known.savedAt,
       });
     }
   }
