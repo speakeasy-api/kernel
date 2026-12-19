@@ -134,7 +134,7 @@ function SessionRow({
   onResume,
   onRename,
   onFork,
-  onDelete,
+  onArchive,
 }: {
   session: SessionReference;
   on: boolean;
@@ -147,10 +147,9 @@ function SessionRow({
   onResume: () => void;
   onRename: (name: string) => void;
   onFork: () => void;
-  onDelete: () => void;
+  onArchive: () => void;
 }) {
   const [renaming, setRenaming] = useState(false);
-  const [confirming, setConfirming] = useState(false);
   const title = session.title ?? `Session ${session.sessionId.slice(0, 8)}`;
   if (renaming)
     return (
@@ -173,7 +172,7 @@ function SessionRow({
       />
     );
   return (
-    <div className={on ? "session on" : "session"} onMouseLeave={() => setConfirming(false)}>
+    <div className={on ? "session on" : "session"}>
       <button
         className="session-open"
         disabled={disabled && !on}
@@ -187,28 +186,20 @@ function SessionRow({
         <small>{note ?? formatAge(session.savedAt)}</small>
       </button>
       <div className="session-tools">
-        {confirming ? (
-          <button className="quiet danger" onClick={onDelete}>
-            Delete?
+        {canRename && (
+          <button className="tool" title="Rename" aria-label={`Rename ${title}`} onClick={() => setRenaming(true)}>
+            <Icon name="pencil" size={14} />
           </button>
-        ) : (
-          <>
-            {canRename && (
-              <button className="tool" title="Rename" aria-label={`Rename ${title}`} onClick={() => setRenaming(true)}>
-                <Icon name="pencil" size={14} />
-              </button>
-            )}
-            {canFork && (
-              <button className="tool" title="Fork into a new session" aria-label={`Fork ${title}`} disabled={disabled} onClick={onFork}>
-                <Icon name="fork" size={14} />
-              </button>
-            )}
-            {!on && (
-              <button className="tool" title="Delete" aria-label={`Delete ${title}`} disabled={disabled} onClick={() => setConfirming(true)}>
-                <Icon name="trash" size={14} />
-              </button>
-            )}
-          </>
+        )}
+        {canFork && (
+          <button className="tool" title="Fork into a new session" aria-label={`Fork ${title}`} disabled={disabled} onClick={onFork}>
+            <Icon name="fork" size={14} />
+          </button>
+        )}
+        {!on && (
+          <button className="tool" title="Archive" aria-label={`Archive ${title}`} disabled={disabled} onClick={onArchive}>
+            <Icon name="archive" size={14} />
+          </button>
         )}
       </div>
     </div>
@@ -239,11 +230,12 @@ export function Sidebar({
   onNew,
   onNewIn,
   onPalette,
+  onShowArchive,
   onHide,
   onResume,
   onRename,
   onFork,
-  onDelete,
+  onArchive,
 }: {
   sessions: SessionReference[];
   active: SessionReference | null;
@@ -257,11 +249,12 @@ export function Sidebar({
   /** Starts a session straight away in a workspace that already has one. */
   onNewIn: (template: SessionReference) => void;
   onPalette: () => void;
+  onShowArchive: () => void;
   onHide: () => void;
   onResume: (session: SessionReference) => void;
   onRename: (session: SessionReference, name: string) => void;
   onFork: (session: SessionReference) => void;
-  onDelete: (session: SessionReference) => void;
+  onArchive: (session: SessionReference) => void;
 }) {
   const [folded, setFolded] = useState(readFolded);
   const [expanded, setExpanded] = useState<string[]>([]);
@@ -286,7 +279,7 @@ export function Sidebar({
       onResume={() => onResume(session)}
       onRename={(name) => onRename(session, name)}
       onFork={() => onFork(session)}
-      onDelete={() => onDelete(session)}
+      onArchive={() => onArchive(session)}
     />
   );
 
@@ -323,6 +316,10 @@ export function Sidebar({
           <Icon name="search" size={14} />
           <span>Search</span>
           <kbd>⌘K</kbd>
+        </button>
+        <button className="sidebar-action" onClick={onShowArchive}>
+          <Icon name="archive" size={14} />
+          <span>Archived</span>
         </button>
       </div>
       <nav className="sessions" aria-label="Recent sessions">

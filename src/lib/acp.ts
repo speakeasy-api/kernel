@@ -627,25 +627,41 @@ function migrateLegacy(): unknown {
       : s,
   );
 }
+const archiveKey = "kernel.acp.archive.v1";
+
 export function readSessions(): SessionReference[] {
+  return readReferences(storageKey).slice(0, 50);
+}
+
+// Keep archived references even when they age out of the recent-session cache.
+export function readArchive(): SessionReference[] {
+  return readReferences(archiveKey);
+}
+
+export function setArchived(session: SessionReference, archived: boolean) {
+  const sessions = readArchive().filter((s) => !sameSession(s, session));
+  if (archived) sessions.unshift(session);
+  localStorage.setItem(archiveKey, JSON.stringify(sessions));
+  return sessions;
+}
+
+function readReferences(key: string): SessionReference[] {
   try {
-    const stored = localStorage.getItem(storageKey);
-    const value: unknown = stored === null ? migrateLegacy() : JSON.parse(stored);
+    const stored = localStorage.getItem(key);
+    const value: unknown = stored === null && key === storageKey ? migrateLegacy() : JSON.parse(stored ?? "[]");
     if (!Array.isArray(value)) return [];
-    return value
-      .filter(
-        (s): s is SessionReference =>
-          s &&
-          typeof s === "object" &&
-          typeof s.sessionId === "string" &&
-          typeof s.executable === "string" &&
-          typeof s.cwd === "string" &&
-          typeof s.savedAt === "string" &&
-          (s.title === undefined || typeof s.title === "string") &&
-          Array.isArray(s.args) &&
-          s.args.every((arg: unknown) => typeof arg === "string"),
-      )
-      .slice(0, 50);
+    return value.filter(
+      (s): s is SessionReference =>
+        s &&
+        typeof s === "object" &&
+        typeof s.sessionId === "string" &&
+        typeof s.executable === "string" &&
+        typeof s.cwd === "string" &&
+        typeof s.savedAt === "string" &&
+        (s.title === undefined || typeof s.title === "string") &&
+        Array.isArray(s.args) &&
+        s.args.every((arg: unknown) => typeof arg === "string"),
+    );
   } catch {
     return [];
   }

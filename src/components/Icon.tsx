@@ -29,6 +29,7 @@ const paths: Record<string, ReactNode> = {
       <path d="M4.5 5.5V7c0 1 .8 1.5 1.5 1.5h4c.7 0 1.5-.5 1.5-1.5V5.5M8 8.5V11" />
     </>
   ),
+  archive: <path d="M2 2.5h12v3H2zM3 5.5V13h10V5.5M6.5 8h3" />,
   trash: <path d="M3 4.5h10M6 4.5V3h4v1.5M4.5 4.5 5 13h6l.5-8.5" />,
   x: <path d="m4 4 8 8M12 4l-8 8" />,
   up: <path d="M8 13V3M4 7l4-4 4 4" />,

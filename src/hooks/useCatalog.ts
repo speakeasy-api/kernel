@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { sessionKey } from "../lib/store";
 import type { SessionReference } from "../lib/acp";
 
 export type CatalogEntry = SessionReference;
@@ -20,6 +21,7 @@ interface ListedSession {
 export function mergeCatalog(
   references: SessionReference[],
   listed: Record<string, ListedSession[]>,
+  archived: ReadonlySet<string>,
 ): CatalogEntry[] {
   const merged = new Map<string, CatalogEntry>();
   for (const reference of references)
@@ -43,10 +45,13 @@ export function mergeCatalog(
       });
     }
   }
-  return [...merged.values()].sort((a, b) => b.savedAt.localeCompare(a.savedAt));
+  // Filter after merging so session/list cannot bring an archived session back.
+  return [...merged.values()]
+    .filter((session) => !archived.has(sessionKey(session)))
+    .sort((a, b) => b.savedAt.localeCompare(a.savedAt));
 }
 
-export function useCatalog(references: SessionReference[]) {
+export function useCatalog(references: SessionReference[], archived: Set<string>) {
   const [listed, setListed] = useState<Record<string, ListedSession[]>>({});
   const workspaces = [...new Set(references.map((r) => r.cwd))].join("\n");
 
@@ -69,7 +74,7 @@ export function useCatalog(references: SessionReference[]) {
   useEffect(refresh, [refresh]);
 
   return {
-    sessions: mergeCatalog(references, listed),
+    sessions: mergeCatalog(references, listed, archived),
     refresh,
     drop: (session: SessionReference) =>
       setListed((previous) => ({

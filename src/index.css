@@ -402,10 +402,6 @@ button.tool.on {
 .session-tools:focus-within {
   display: flex;
 }
-.session-tools .danger {
-  padding: 0 6px;
-  color: var(--red);
-}
 .session-rename {
   display: block;
   width: calc(100% - 20px);
@@ -1519,6 +1515,32 @@ code {
 }
 .dialog .picker-search {
   width: 100%;
+}
+.archive-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 14px;
+}
+.archive-row > span {
+  flex: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-width: 0;
+  white-space: nowrap;
+}
+.archive-row small {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font: 11px var(--mono);
+  color: var(--tx3);
+}
+.archive-row .danger {
+  color: var(--red);
+}
+.archive-list {
+  overflow-y: auto;
 }
 .dialog-list {
   flex: 1;

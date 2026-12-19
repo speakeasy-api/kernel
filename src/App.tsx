@@ -10,6 +10,8 @@ import {
   forgetSession,
   steeringMethod,
   readSessions,
+  readArchive,
+  setArchived,
   saveSession,
   toolIsBackgrounded,
   toolIsRunning,
@@ -36,6 +38,7 @@ import { Icon } from "./components/Icon";
 import { ModelSwitchDialog } from "./components/ModelSwitchDialog";
 import { PlanList, PlanStrip } from "./components/Plan";
 import { QuestionForm } from "./components/QuestionForm";
+import { ArchiveDialog } from "./components/ArchiveDialog";
 import { SessionsDialog } from "./components/SessionsDialog";
 import { TerminalsContext } from "./components/TerminalsContext";
 import { ToolDetail } from "./components/ToolDetail";
@@ -97,7 +100,10 @@ function App() {
   const toastIds = useRef(0);
   const { settings, update: updateSettings, diffPlacement, narrow } = useSettings();
   const [references, setReferences] = useState(readSessions);
-  const catalog = useCatalog(references);
+  const [archive, setArchive] = useState(readArchive);
+  const [archiveOpen, setArchiveOpen] = useState(false);
+  const archivedKeys = new Set(archive.map(sessionKey));
+  const catalog = useCatalog(references, archivedKeys);
   const [active, setActive] = useState<SessionReference | null>(null);
   const [starting, setStarting] = useState(false);
   const [responding, setResponding] = useState<string[]>([]);
@@ -439,19 +445,24 @@ function App() {
     });
   }
 
-  function remove(session: SessionReference) {
-    void run(async () => {
-      const live = store.find(session);
-      if (live) await store.disconnect(live.id);
-      await invoke("acp_delete_session", {
-        executable: session.executable,
-        args: session.args,
-        cwd: session.cwd,
-        sessionId: session.sessionId,
-      });
-      setReferences(forgetSession(session));
-      catalog.drop(session);
+  function restore(session: SessionReference) {
+    setReferences(saveSession(session));
+    setArchive(setArchived(session, false));
+  }
+
+  async function remove(session: SessionReference) {
+    if (isActive(session) || !archivedKeys.has(sessionKey(session))) return;
+    const live = store.find(session);
+    if (live) await store.disconnect(live.id);
+    await invoke("acp_delete_session", {
+      executable: session.executable,
+      args: session.args,
+      cwd: session.cwd,
+      sessionId: session.sessionId,
     });
+    setReferences(forgetSession(session));
+    catalog.drop(session);
+    setArchive(setArchived(session, false));
   }
 
   async function respond(requestId: string, optionId?: string) {
@@ -490,6 +501,7 @@ function App() {
   const onAttention = useRef<(event: Attention) => void>(() => {});
   onAttention.current = (event) => {
     const reference = referenceOf(event.live);
+    if (reference && archivedKeys.has(sessionKey(reference))) return;
     const name = reference?.title ?? workspaceOf(event.live.harness.cwd);
     const viewed = event.live.id === viewRef.current;
     if (event.kind === "exit" && viewed) setError(event.text);
@@ -516,6 +528,7 @@ function App() {
 
   const shortcuts = useRef<(event: KeyboardEvent) => void>(() => {});
   shortcuts.current = (event) => {
+    if (archiveOpen) return;
     const command = event.metaKey || event.ctrlKey;
     const key = event.key.toLowerCase();
     if (command && key === "k") {
@@ -643,8 +656,8 @@ function App() {
   const gates = child ? acp.permissions.filter((p) => p.sessionId === child.id) : acp.permissions;
   const stateOf = (session: SessionReference): RowState =>
     acp.summaries.get(sessionKey(session)) ?? "idle";
-  const waiting = [...acp.summaries.values()].filter(
-    (state) => state === "attention" || state === "unread",
+  const waiting = [...acp.summaries].filter(
+    ([key, state]) => !archivedKeys.has(key) && (state === "attention" || state === "unread"),
   ).length;
 
   useEffect(() => setBadge(waiting), [waiting]);
@@ -669,6 +682,7 @@ function App() {
       run,
     });
     return [
+      action("Archived sessions", () => setArchiveOpen(true)),
       action("New session…", () => setStarting(true), "⌘N"),
       ...[...workspaces.values()].map((template) =>
         action(`New session in ${workspaceOf(template.cwd)}`, () => newIn(template)),
@@ -753,7 +767,8 @@ function App() {
             onResume={resume}
             onRename={rename}
             onFork={fork}
-            onDelete={remove}
+            onShowArchive={() => setArchiveOpen(true)}
+            onArchive={(session) => void run(async () => setArchive(setArchived(session, true)))}
           />
         )}
 
@@ -1074,6 +1089,15 @@ function App() {
         )}
         {paletteOpen && (
           <CommandPalette items={paletteItems()} onClose={() => setPaletteOpen(false)} />
+        )}
+        {archiveOpen && (
+          <ArchiveDialog
+            sessions={archive}
+            isActive={isActive}
+            onRestore={restore}
+            onDelete={remove}
+            onClose={() => setArchiveOpen(false)}
+          />
         )}
         {sessionsOpen && active && (
           <SessionsDialog
