@@ -464,8 +464,12 @@ function applyCompaction(state: SessionState, update: SessionUpdate, now: number
   };
 }
 
-/** Messages between sessions are shown as their own labelled block. */
-function applyDirected(state: SessionState, update: SessionUpdate): SessionState {
+/** Only child transcripts display messages exchanged between sessions. */
+export function applyChildUpdate(state: SessionState, update: SessionUpdate): SessionState {
+  if (update.sessionUpdate !== "session_message" && update.sessionUpdate !== "session_message_chunk") {
+    return applyUpdate(state, update);
+  }
+
   const id = `directed:${String(update.messageId ?? "")}`;
   const index = state.items.findIndex((item) => item.kind === "local" && item.id === id);
   const previous = index >= 0 ? (state.items[index] as Extract<Item, { kind: "local" }>) : null;
@@ -571,9 +575,6 @@ export function applyUpdate(
     case "compaction_update":
     case "compaction_summary_chunk":
       return applyCompaction(state, update, now);
-    case "session_message":
-    case "session_message_chunk":
-      return applyDirected(state, update);
     default:
       return state;
   }

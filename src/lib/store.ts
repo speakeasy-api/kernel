@@ -2,6 +2,7 @@ import { negotiateSession, type KernelSession } from "./kernel";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import {
+  applyChildUpdate,
   applyUpdate,
   confirmUserMessage,
   emptySession,
@@ -327,7 +328,7 @@ export class SessionStore {
             ...live,
             children: {
               ...live.children,
-              [sessionId]: applyUpdate(live.children[sessionId] ?? emptySession(), update),
+              [sessionId]: applyChildUpdate(live.children[sessionId] ?? emptySession(), update),
             },
             agents:
               update.sessionUpdate === "state_update"

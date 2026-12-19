@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
 import {
+  applyChildUpdate,
   applyUpdate,
   confirmUserMessage,
   emptySession,
@@ -27,6 +28,25 @@ test("rewind cursors retain anchors across capability revocation and reissue", (
   expect(revoked.cursors.get("c")?.forkable).toBe(false);
   expect(applyUpdate(revoked, { ...cursor, capabilities }).cursors.get("c")?.before).toBe("m");
   expect(applyUpdate(state, { ...cursor, anchor: null }).cursors.get("c")?.before).toBeUndefined();
+});
+
+test("inter-session messages appear only in child transcripts", () => {
+  for (const [senderSessionId, recipientSessionId] of [["root", "child"], ["child", "root"]]) {
+    const updates = [
+      {
+        sessionUpdate: "session_message", messageId: "m", senderSessionId, recipientSessionId,
+        content: [{ type: "text", text: "private " }],
+      },
+      { sessionUpdate: "session_message_chunk", messageId: "m", content: { type: "text", text: "task" } },
+      { sessionUpdate: "agent_message_chunk", messageId: "a", content: { type: "text", text: "reply" } },
+    ];
+    const root = fold(updates);
+    expect(root.items).toHaveLength(1);
+    expect(message(root).content).toEqual([{ type: "text", text: "reply" }]);
+    const child = updates.reduce(applyChildUpdate, emptySession());
+    expect(child.items[0]).toMatchObject({ kind: "local", text: "private task" });
+    expect(message(child, 1)).toEqual(message(root));
+  }
 });
 
 test("chunks append by message id and upserts replace", () => {
