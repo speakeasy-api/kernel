@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 64 64">
+  <title>Kernel — Strata</title>
+  <rect x="0.5" y="0.5" width="63" height="63" fill="#0b0b0b" stroke="#3d3d3b"/>
+  <path fill="#ebebea" fill-rule="evenodd" d="M32 10 54 22 32 34 10 22z M32 18 24 22 32 26 40 22z"/>
+  <path fill="#ebebea" d="M10 26.5 32 38.5 54 26.5v6L32 44.5 10 32.5z"/>
+  <path fill="#9a9a97" d="M10 37 32 49 54 37v6L32 55 10 43z"/>
+</svg>

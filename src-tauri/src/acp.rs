@@ -792,6 +792,8 @@ fn media_mime(path: &std::path::Path) -> Option<&'static str> {
         "jpg" | "jpeg" => Some("image/jpeg"),
         "gif" => Some("image/gif"),
         "webp" => Some("image/webp"),
+        // Previews only: rendered through <img>, where scripts in an SVG never run.
+        "svg" => Some("image/svg+xml"),
         "wav" => Some("audio/wav"),
         "mp3" => Some("audio/mpeg"),
         _ => None,
@@ -820,7 +822,7 @@ fn base64(bytes: &[u8]) -> String {
 pub async fn acp_read_media(path: String) -> Result<Value, String> {
     let path = std::path::PathBuf::from(path);
     let mime = media_mime(&path)
-        .ok_or("Only PNG, JPEG, GIF, WebP, WAV, and MP3 files can be attached")?;
+        .ok_or("Only PNG, JPEG, GIF, WebP, SVG, WAV, and MP3 files can be read")?;
     let size = tokio::fs::metadata(&path)
         .await
         .map_err(|e| format!("Cannot read {}: {e}", path.display()))?

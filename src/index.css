@@ -1148,6 +1148,33 @@ button.tool.on {
   font: 10.5px var(--mono);
   color: var(--tx3);
 }
+pre,
+code {
+  font-variant-ligatures: none;
+}
+.tool-detail:not(.inline) .tool-body .pad {
+  padding-top: 2px;
+}
+.code-block .raw {
+  padding: 10px 14px;
+  border: 0;
+  background: none;
+  color: color-mix(in srgb, var(--tx) 80%, var(--bg));
+}
+.code-block + .code-block {
+  margin-top: 10px;
+}
+.tool-body .exit {
+  margin-top: 8px;
+  font: 11px var(--mono);
+  color: var(--tx3);
+}
+.tool-body .exit.failed {
+  color: var(--red);
+}
+.hljs-punctuation {
+  color: var(--tx3);
+}
 .markdown .code-block pre {
   border: 0;
   background: none;

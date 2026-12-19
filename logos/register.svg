@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 64 64">
+  <title>Kernel — Register</title>
+  <rect x="0.5" y="0.5" width="63" height="63" fill="#f5f4f0" stroke="#cbc8bf"/>
+  <path fill="#151514" d="M12 12h20v6H18v10h-6z M52 12v20h-6V18H36v-6z M52 52H32v-6h14V36h6z M12 52V32h6v14h10v6z"/>
+  <path fill="#151514" d="M26 26h12v12H26z"/>
+</svg>

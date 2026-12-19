@@ -1,10 +1,20 @@
-import { isValidElement, useEffect, useState, type ReactNode } from "react";
+import {
+  createContext,
+  isValidElement,
+  memo,
+  useContext,
+  useEffect,
+  useState,
+  type ReactNode,
+} from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { openUrl } from "@tauri-apps/plugin-opener";
-import ReactMarkdown from "react-markdown";
+import ReactMarkdown, { defaultUrlTransform } from "react-markdown";
+import { common } from "lowlight";
 import rehypeHighlight from "rehype-highlight";
 import remarkGfm from "remark-gfm";
 import type { Components } from "react-markdown";
+import { runlet } from "../../lib/highlight";
 import { CopyButton } from "../CopyButton";
 
 interface MarkdownMessageProps {
@@ -21,8 +31,31 @@ function nodeText(node: ReactNode): string {
   return "";
 }
 
+// Previews already read from disk, so an image that mounts again shows at once.
+const previews = new Map<string, Promise<string | null>>();
+
+function loadPreview(path: string) {
+  let preview = previews.get(path);
+  if (!preview) {
+    preview = invoke<{ mimeType: string; data: string }>("acp_read_media", { path })
+      .then(({ mimeType, data }) =>
+        mimeType.startsWith("image/") ? `data:${mimeType};base64,${data}` : null,
+      )
+      .catch(() => {
+        // The file may not exist yet; let a later mount try again.
+        previews.delete(path);
+        return null;
+      });
+    previews.set(path, preview);
+  }
+  return preview;
+}
+
+const CwdContext = createContext<string | undefined>(undefined);
+
 /** Local and remote previews, matching the TUI: failures fall back to the label. */
-function AgentImage({ src, alt, cwd }: { src?: string; alt?: string; cwd?: string }) {
+function AgentImage({ src, alt }: { src?: string; alt?: string }) {
+  const cwd = useContext(CwdContext);
   const [local, setLocal] = useState<string>();
   const [failed, setFailed] = useState(false);
   const remote = !!src && /^https?:\/\//i.test(src);
@@ -34,14 +67,11 @@ function AgentImage({ src, alt, cwd }: { src?: string; alt?: string; cwd?: strin
         ? src
         : `${cwd.replace(/\/$/, "")}/${src}`;
     let cancelled = false;
-    invoke<{ mimeType: string; data: string }>("acp_read_media", { path })
-      .then(({ mimeType, data }) => {
-        if (!cancelled && mimeType.startsWith("image/")) setLocal(`data:${mimeType};base64,${data}`);
-        else if (!cancelled) setFailed(true);
-      })
-      .catch(() => {
-        if (!cancelled) setFailed(true);
-      });
+    void loadPreview(path).then((preview) => {
+      if (cancelled) return;
+      if (preview) setLocal(preview);
+      else setFailed(true);
+    });
     return () => {
       cancelled = true;
     };
@@ -54,46 +84,64 @@ function AgentImage({ src, alt, cwd }: { src?: string; alt?: string; cwd?: strin
 }
 
 // Unlabelled fences stay plain; guessing a language miscolours shell output.
-const highlight = [[rehypeHighlight, { detect: false, ignoreMissing: true }]] as never;
+const plugins = [remarkGfm];
+const highlight = [
+  [rehypeHighlight, { detect: false, ignoreMissing: true, languages: { ...common, runlet } }],
+] as never;
 
-export function MarkdownMessage({ content, role, cwd }: MarkdownMessageProps) {
-  const components: Components = {
-    a: ({ href, children }) => (
-      <a
-        href={href}
-        onClick={(event) => {
-          event.preventDefault();
-          if (href && /^(https?|mailto):/i.test(href)) void openUrl(href);
-        }}
-      >
-        {children}
-      </a>
-    ),
-    pre: ({ children }) => {
-      const code = Array.isArray(children) ? children[0] : children;
-      const className = isValidElement<{ className?: string }>(code) ? code.props.className : "";
-      const language = /language-([\w+#-]+)/.exec(className ?? "")?.[1];
-      return (
-        <div className="code-block">
-          <header>
-            <span>{language ?? "text"}</span>
-            <CopyButton text={() => nodeText(children).replace(/\n$/, "")} />
-          </header>
-          <pre>{children}</pre>
-        </div>
-      );
-    },
-    img: ({ src, alt }) => <AgentImage src={typeof src === "string" ? src : undefined} alt={alt} cwd={cwd} />,
-  };
+// Defined once: a new function here is a new component type to React, which
+// would unmount and reload every image and code block on each render.
+const components: Components = {
+  a: ({ href, children }) => (
+    <a
+      href={href}
+      onClick={(event) => {
+        event.preventDefault();
+        if (href && /^(https?|mailto):/i.test(href)) void openUrl(href);
+      }}
+    >
+      {children}
+    </a>
+  ),
+  pre: ({ children }) => {
+    const code = Array.isArray(children) ? children[0] : children;
+    const className = isValidElement<{ className?: string }>(code) ? code.props.className : "";
+    const language = /language-([\w+#-]+)/.exec(className ?? "")?.[1];
+    return (
+      <div className="code-block">
+        <header>
+          <span>{language ?? "text"}</span>
+          <CopyButton text={() => nodeText(children).replace(/\n$/, "")} />
+        </header>
+        <pre>{children}</pre>
+      </div>
+    );
+  },
+  img: ({ src, alt }) => <AgentImage src={typeof src === "string" ? src : undefined} alt={alt} />,
+};
+
+// Image sources are loaded by AgentImage, which accepts file:// URLs too.
+const urlTransform = (url: string, key: string) =>
+  key === "src" ? url : defaultUrlTransform(url);
+
+/** Memoized: the timeline re-renders every second while a turn runs. */
+export const MarkdownMessage = memo(function MarkdownMessage({
+  content,
+  role,
+  cwd,
+}: MarkdownMessageProps) {
   return (
-    <div className={`markdown ${role}`}>
-      <ReactMarkdown
-        remarkPlugins={[remarkGfm]}
-        rehypePlugins={role === "assistant" ? highlight : undefined}
-        components={components}
-      >
-        {content}
-      </ReactMarkdown>
-    </div>
+    <CwdContext.Provider value={cwd}>
+      <div className={`markdown ${role}`}>
+        <ReactMarkdown
+          remarkPlugins={plugins}
+          rehypePlugins={role === "assistant" ? highlight : undefined}
+          components={components}
+          urlTransform={urlTransform}
+        >
+          {content}
+        </ReactMarkdown>
+      </div>
+    </CwdContext.Provider>
   );
-}
+});

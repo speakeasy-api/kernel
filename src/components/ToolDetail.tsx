@@ -1,17 +1,75 @@
 import { useMemo, useState } from "react";
 import type { ToolCall } from "../lib/acp";
 import { relativePath, toolDiffs, toolStats, toolTitle } from "../lib/tools";
-import { AcpContent } from "./prompt/AcpContent";
+import { highlight } from "../lib/highlight";
+import { AcpContent, contentText } from "./prompt/AcpContent";
+import { CopyButton } from "./CopyButton";
 import { DiffLines } from "./DiffLines";
 
 type Tab = "diff" | "output" | "source" | "input";
 
-function Raw({ value }: { value: unknown }) {
+function Code({ text, language, label }: { text: string; language?: "json" | "runlet"; label?: string }) {
+  const html = useMemo(() => (language ? highlight(text, language) : null), [text, language]);
   return (
-    <pre className="raw">
-      {typeof value === "string" ? value : JSON.stringify(value, null, 2)}
-    </pre>
+    <div className="code-block">
+      {label && (
+        <header>
+          <span>{label}</span>
+          <CopyButton text={() => text} />
+        </header>
+      )}
+      {html === null ? (
+        <pre className="raw">{text}</pre>
+      ) : (
+        <pre className="raw" dangerouslySetInnerHTML={{ __html: html }} />
+      )}
+    </div>
   );
+}
+
+/** Parses text that is a JSON object or array; anything else is not structured. */
+function structured(text: string): unknown {
+  const trimmed = text.trim();
+  if (!/^[[{]/.test(trimmed)) return undefined;
+  try {
+    return JSON.parse(trimmed);
+  } catch {
+    return undefined;
+  }
+}
+
+/** What a shell-like tool reports: streams and an exit status, nothing else. */
+function shellResult(value: unknown) {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+  const { stdout, stderr, exit_code, success, ...rest } = value as Record<string, unknown>;
+  if (Object.keys(rest).length || (typeof stdout !== "string" && typeof stderr !== "string"))
+    return null;
+  return {
+    stdout: typeof stdout === "string" ? stdout.replace(/\n$/, "") : "",
+    stderr: typeof stderr === "string" ? stderr.replace(/\n$/, "") : "",
+    exit: typeof exit_code === "number" ? exit_code : undefined,
+    failed: success === false || (typeof exit_code === "number" && exit_code !== 0),
+  };
+}
+
+function Value({ value }: { value: unknown }) {
+  const parsed = typeof value === "string" ? structured(value) : value;
+  if (parsed === undefined) return <Code text={String(value)} />;
+  const shell = shellResult(parsed);
+  if (shell)
+    return (
+      <>
+        {shell.stdout && <Code text={shell.stdout} label="stdout" />}
+        {shell.stderr && <Code text={shell.stderr} label="stderr" />}
+        {!shell.stdout && !shell.stderr && <p className="muted">No output.</p>}
+        {(shell.exit !== undefined || shell.failed) && (
+          <p className={shell.failed ? "exit failed" : "exit"}>
+            {shell.exit !== undefined ? `exit ${shell.exit}` : "failed"}
+          </p>
+        )}
+      </>
+    );
+  return <Code text={JSON.stringify(parsed, null, 2)} language="json" label="json" />;
 }
 
 export function ToolDetail({
@@ -25,10 +83,20 @@ export function ToolDetail({
 }) {
   const diffs = useMemo(() => toolDiffs(tool), [tool]);
   const stats = toolStats(diffs);
-  const other = tool.content?.filter((content) => content.type !== "diff") ?? [];
+  const hasRaw = tool.rawOutput !== undefined && tool.rawOutput !== null;
+  // Agents often send the result twice: as text content and as raw output.
+  const rawKey = hasRaw
+    ? JSON.stringify(typeof tool.rawOutput === "string" ? (structured(tool.rawOutput) ?? tool.rawOutput) : tool.rawOutput)
+    : undefined;
+  const other = (tool.content ?? []).filter((content) => {
+    if (content.type === "diff") return false;
+    if (!hasRaw) return true;
+    const text = contentText(content);
+    return JSON.stringify(structured(text) ?? text) !== rawKey;
+  });
   const tabs: Tab[] = [];
   if (diffs.length) tabs.push("diff");
-  if (other.length || (tool.rawOutput !== undefined && tool.rawOutput !== null))
+  if (other.length || hasRaw)
     tabs.push("output");
   const script = (tool.rawInput as { script?: unknown } | null | undefined)?.script;
   if (typeof script === "string") tabs.push("source");
@@ -67,22 +135,28 @@ export function ToolDetail({
         ))}
       {active === "output" && (
         <div className="pad">
-          {other.map((content, i) => (
-            <AcpContent key={i} content={content} />
-          ))}
-          {tool.rawOutput !== undefined && tool.rawOutput !== null && (
-            <Raw value={tool.rawOutput} />
+          {other.map((content, i) =>
+            structured(contentText(content)) !== undefined ? (
+              <Value key={i} value={contentText(content)} />
+            ) : (
+              <AcpContent key={i} content={content} />
+            ),
           )}
+          {hasRaw && <Value value={tool.rawOutput} />}
         </div>
       )}
       {active === "source" && (
         <div className="pad">
-          <Raw value={script} />
+          <Code text={String(script)} language="runlet" label="runlet" />
         </div>
       )}
       {active === "input" && (
         <div className="pad">
-          <Raw value={tool.rawInput} />
+          <Code
+            text={typeof tool.rawInput === "string" ? tool.rawInput : JSON.stringify(tool.rawInput, null, 2)}
+            language="json"
+            label="json"
+          />
         </div>
       )}
       {!active && <p className="muted pad">Nothing to show yet.</p>}

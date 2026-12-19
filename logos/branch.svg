@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 64 64">
+  <title>Kernel — Branch</title>
+  <rect x="0.5" y="0.5" width="63" height="63" fill="#0b0b0b" stroke="#3d3d3b"/>
+  <path fill="#ebebea" d="M14 12h7v40h-7zM40 12h10L33 32l17 20H40L23 32z"/>
+</svg>

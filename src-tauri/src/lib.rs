@@ -21,10 +21,56 @@ fn raise_descriptor_limit() {
     }
 }
 
+/// Apps opened from Finder or the Dock get launchd's bare PATH, which has none
+/// of the places a shell would find `kit` in (`~/.cargo/bin`, Homebrew, ...).
+/// Ask the user's login shell for its PATH once, before any thread exists.
+#[cfg(unix)]
+fn adopt_shell_path() {
+    use std::io::Read;
+    use std::process::{Command, Stdio};
+    const MARK: &str = "__KERNEL_PATH__";
+    let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/zsh".into());
+    let Ok(mut child) = Command::new(shell)
+        .args(["-ilc", &format!("printf '{MARK}%s{MARK}' \"$PATH\"")])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+    else {
+        return;
+    };
+    // A slow or hanging shell profile must not keep the window from opening.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return;
+            }
+        }
+    }
+    let mut output = String::new();
+    if let Some(mut stdout) = child.stdout.take() {
+        let _ = stdout.read_to_string(&mut output);
+    }
+    // Profiles may print banners; only the text between the markers is the PATH.
+    if let Some(path) = output.split(MARK).nth(1).filter(|path| !path.is_empty()) {
+        std::env::set_var("PATH", path);
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     #[cfg(unix)]
-    raise_descriptor_limit();
+    {
+        raise_descriptor_limit();
+        adopt_shell_path();
+    }
     tauri::Builder::default()
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_opener::init())
