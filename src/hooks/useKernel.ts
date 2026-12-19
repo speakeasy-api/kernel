@@ -15,7 +15,7 @@ const healthy = { pending: false, exhausted: false };
  * The session on screen, out of however many are live. Only its record drives
  * rendering; the rest are reached through `summaries` for the sidebar.
  */
-export function useAcp(viewId: string | null) {
+export function useKernel(viewId: string | null) {
   useEffect(() => store.start(), []);
   const ready = useSyncExternalStore(store.subscribe, () => store.ready);
   const live = useSyncExternalStore(store.subscribe, () =>
@@ -69,8 +69,8 @@ export function useAcp(viewId: string | null) {
     resolveModelSwitch: (action: "continue" | "compact" | "cancel") =>
       store.resolveModelSwitch(id, action),
     searchFiles: (query: string, activation: number) => store.searchFiles(id, query, activation),
-    detachCompose: (callId: string) => store.backgroundCall(id, "kit/compose/detach", callId),
-    cancelBackground: (callId: string) => store.backgroundCall(id, "kit/background/cancel", callId),
+    detachCompose: (callId: string) => store.backgroundCall(id, "detach", callId),
+    cancelBackground: (callId: string) => store.backgroundCall(id, "cancel", callId),
     steerAgent: (agent: Agent, text: string) => store.steerAgent(id, agent, text),
     addLocal: (item: Extract<Item, { kind: "local" }>) => store.addLocal(id, item),
   };

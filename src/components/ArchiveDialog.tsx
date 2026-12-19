@@ -1,3 +1,5 @@
+import { catalogFeatures } from "../lib/kernel";
+import { harnessName } from "../lib/registry";
 import { useState } from "react";
 import type { SessionReference } from "../lib/acp";
 import { sessionKey } from "../lib/store";
@@ -73,24 +75,25 @@ export function ArchiveDialog({
           {!shown.length && <p className="hint pad">{sessions.length ? "No matches" : "No archived sessions"}</p>}
           {shown.map((session) => {
             const key = sessionKey(session);
+            const action = catalogFeatures(session).delete ? "Delete permanently" : "Forget in Kernel";
             const title = session.title ?? `Session ${session.sessionId.slice(0, 12)}`;
             return (
               <div className="archive-row" key={key}>
                 <span title={`${title}\n${session.cwd}\n${session.sessionId}`}>
                   {title}
-                  <small>{session.cwd}</small>
+                  <small>{harnessName(session)} · {session.cwd}</small>
                 </span>
                 {confirming === key ? (
                   <>
                     <button className="quiet" disabled={pending} onClick={() => setConfirming(null)}>Cancel</button>
                     <button className="quiet danger" disabled={pending || isActive(session)} onClick={() => apply(() => onDelete(session))}>
-                      {pending ? "Deleting…" : "Delete permanently?"}
+                      {pending ? "Removing…" : `${action}?`}
                     </button>
                   </>
                 ) : (
                   <>
                     <button className="quiet" disabled={pending} onClick={() => apply(() => onRestore(session))}>Unarchive</button>
-                    <button className="tool" disabled={pending || isActive(session)} aria-label={`Delete ${title}`} title="Delete permanently" onClick={() => setConfirming(key)}>
+                    <button className="tool" disabled={pending || isActive(session)} aria-label={`${action}: ${title}`} title={action} onClick={() => setConfirming(key)}>
                       <Icon name="trash" size={14} />
                     </button>
                   </>

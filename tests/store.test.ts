@@ -1,13 +1,17 @@
+import { negotiateSession } from "../src/lib/kernel";
 import { expect, test } from "bun:test";
 import { emptySession } from "../src/lib/acp";
 import { SessionStore, hibernationCandidates, isDormant, liveState, type Live } from "../src/lib/store";
 
 function live(id: string, patch: Partial<Live> = {}): Live {
+  const harness = { executable: "kit", args: [], cwd: "/w" };
   return {
     id,
-    harness: { executable: "kit", args: [], cwd: "/w" },
+    harness,
     lifecycle: "connected",
-    connection: { connectionId: id, sessionId: `s-${id}` },
+    connection: negotiateSession(harness, {
+      connectionId: id, sessionId: `s-${id}`, capabilities: { session: { resume: {} } },
+    }),
     root: emptySession(),
     children: {},
     agents: {},
@@ -101,4 +105,10 @@ test("hibernation spares the viewed session, busy ones, and the most recent idle
   ];
   expect(hibernationCandidates(lives, "viewed", 1).map((l) => l.id)).toEqual(["old", "older"]);
   expect(hibernationCandidates(lives, "viewed", 3)).toEqual([]);
+});
+
+test("sessions without resume never hibernate", () => {
+  const agent = live("temp");
+  agent.connection!.features.resume = false;
+  expect(hibernationCandidates([agent], null, 0)).toEqual([]);
 });

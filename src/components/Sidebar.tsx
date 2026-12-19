@@ -1,23 +1,12 @@
+import { catalogFeatures } from "../lib/kernel";
+import { harnessName } from "../lib/registry";
+import { sessionKey } from "../lib/store";
 import { useEffect, useRef, useState } from "react";
 import type { SessionReference } from "../lib/acp";
-import { formatAge } from "../lib/tools";
 import type { Settings } from "../hooks/useSettings";
 import { Icon } from "./Icon";
 
 export type SessionState = "attention" | "working" | "unread" | "ready" | "idle";
-
-function sameSession(a: SessionReference, b: SessionReference | null) {
-  return (
-    !!b &&
-    a.sessionId === b.sessionId &&
-    a.cwd === b.cwd &&
-    a.executable === b.executable
-  );
-}
-
-function baseName(path: string) {
-  return path.split(/[\\/]/).filter(Boolean).pop() ?? path;
-}
 
 function workspaceName(cwd: string) {
   return cwd.split(/[\\/]/).filter(Boolean).pop() ?? cwd;
@@ -139,7 +128,7 @@ function SessionRow({
   session: SessionReference;
   on: boolean;
   state: SessionState;
-  /** Shown in place of the age, e.g. the workspace in the cross-workspace list. */
+  /** Shown in place of the harness name, e.g. the workspace in the cross-workspace list. */
   note?: string;
   disabled: boolean;
   canRename: boolean;
@@ -177,13 +166,13 @@ function SessionRow({
         className="session-open"
         disabled={disabled && !on}
         aria-current={on ? "true" : undefined}
-        title={`${title}\n${session.cwd}\n${session.sessionId}`}
+        title={`${harnessName(session)} · ${title}\n${session.cwd}\n${session.sessionId}`}
         onClick={onResume}
         onDoubleClick={canRename && on ? () => setRenaming(true) : undefined}
       >
         <i className={`state ${state}`} />
         <span>{title}</span>
-        <small>{note ?? formatAge(session.savedAt)}</small>
+        <small>{note ?? harnessName(session)}</small>
       </button>
       <div className="session-tools">
         {canRename && (
@@ -196,9 +185,9 @@ function SessionRow({
             <Icon name="fork" size={14} />
           </button>
         )}
-        <button className="tool" title="Archive" aria-label={`Archive ${title}`} disabled={disabled} onClick={onArchive}>
+        {catalogFeatures(session).resume && <button className="tool" title="Archive" aria-label={`Archive ${title}`} disabled={disabled} onClick={onArchive}>
           <Icon name="archive" size={14} />
-        </button>
+        </button>}
       </div>
     </div>
   );
@@ -268,14 +257,14 @@ export function Sidebar({
     .sort((a, b) => rank[stateOf(a)] - rank[stateOf(b)]);
   const row = (session: SessionReference, note?: string) => (
     <SessionRow
-      key={`${session.executable}:${session.sessionId}`}
+      key={sessionKey(session)}
       session={session}
-      on={sameSession(session, active)}
+      on={!!active && sessionKey(session) === sessionKey(active)}
       state={stateOf(session)}
       note={note}
       disabled={disabled}
-      canRename={baseName(session.executable) === "kit"}
-      canFork={baseName(session.executable) === "kit"}
+      canRename={catalogFeatures(session).rename}
+      canFork={catalogFeatures(session).fork}
       onResume={() => onResume(session)}
       onRename={(name) => onRename(session, name)}
       onFork={() => onFork(session)}
@@ -325,7 +314,7 @@ export function Sidebar({
       <nav className="sessions" aria-label="Recent sessions">
         {workspaces.size === 0 && (
           <p className="hint pad">
-            Sessions you start appear here. Kit keeps the conversation.
+            Sessions you start appear here.
           </p>
         )}
         {busy.length > 0 && (
@@ -340,11 +329,11 @@ export function Sidebar({
         {[...workspaces].map(([cwd, template]) => {
           const list = groups.get(cwd) ?? [];
           const closed = folded.includes(cwd);
-          const hasActive = list.some((session) => sameSession(session, active));
+          const hasActive = list.some((session) => !!active && sessionKey(session) === sessionKey(active));
           const limit = expanded.includes(cwd) ? list.length : shownPerWorkspace;
           const live = list.find((session) => stateOf(session) !== "idle");
           const shown = list.filter(
-            (session, i) => i < limit || sameSession(session, active),
+            (session, i) => i < limit || (!!active && sessionKey(session) === sessionKey(active)),
           );
           return (
             <section key={cwd}>

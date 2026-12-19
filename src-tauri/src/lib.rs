@@ -1,4 +1,5 @@
 mod acp;
+mod discovery;
 
 use tauri::Manager;
 
@@ -77,6 +78,7 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .manage(acp::Backend::default())
         .invoke_handler(tauri::generate_handler![
+            discovery::discover_harnesses,
             acp::acp_connect,
             acp::acp_request,
             acp::acp_cancel,

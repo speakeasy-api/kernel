@@ -365,6 +365,10 @@ button.tool.on {
   color: var(--tx2);
 }
 .session-open small {
+  max-width: 104px;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
   font: 11px var(--mono);
   color: var(--tx3);
 }

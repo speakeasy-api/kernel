@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { findDraft, mergeCatalog } from "../src/hooks/useCatalog";
+import { catalogKey, findDraft, mergeCatalog } from "../src/hooks/useCatalog";
 import { readArchive, readSessions, saveSession, setArchived } from "../src/lib/acp";
 import { sessionKey } from "../src/lib/store";
 
@@ -14,7 +14,7 @@ const session = {
 
 test("harness listings refresh Kernel sessions without importing other clients' sessions", () => {
   const listed = {
-    "/one": [
+    [catalogKey(session)]: [
       { ...session, title: "Renamed", updatedAt: "2026-02-01" },
       { ...session, sessionId: "external", title: "From the terminal" },
     ],
@@ -26,7 +26,7 @@ test("harness listings refresh Kernel sessions without importing other clients' 
 
 test("archive filters both saved and agent-listed sessions after refresh", () => {
   const other = { ...session, cwd: "/two" };
-  const listed = { "/one": [session, { ...session, sessionId: "b" }] };
+  const listed = { [catalogKey(session)]: [session, { ...session, sessionId: "b" }] };
   const archived = new Set([sessionKey(session), sessionKey({ ...session, sessionId: "b" })]);
   expect(mergeCatalog([session, other], listed, archived)).toEqual([other]);
   archived.delete(sessionKey(session));
@@ -81,8 +81,18 @@ test("only a matching workspace's unprompted Kernel session is reusable", () => 
 test("drafts and old untitled references stay hidden until a prompt gives them a title", () => {
   const blank = { ...session, draft: true, title: undefined };
   const legacy = { ...session, sessionId: "old", title: undefined };
-  const listed = { "/one": [{ ...session, title: "New session" }, legacy] };
+  const listed = { [catalogKey(session)]: [{ ...session, title: "New session" }, legacy] };
   expect(mergeCatalog([blank, legacy], listed, new Set())).toEqual([]);
   const prompted = { ...blank, draft: false, title: "First prompt" };
   expect(mergeCatalog([prompted, legacy], {}, new Set())).toEqual([prompted]);
+});
+
+test("two harnesses can list the same ID in the same workspace", () => {
+  const other = { ...session, executable: "another", title: "Unrelated" };
+  const listed = { [catalogKey(session)]: [{ ...session, title: "Updated" }] };
+  expect(mergeCatalog([session, other], listed, new Set())).toEqual([
+    { ...session, title: "Updated" }, other,
+  ]);
+  expect(mergeCatalog([session, other], listed, new Set([sessionKey(other)])))
+    .toEqual([{ ...session, title: "Updated" }]);
 });

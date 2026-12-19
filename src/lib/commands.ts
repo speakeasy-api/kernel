@@ -49,7 +49,7 @@ export function parseLocalCommand(input: string): LocalCommand | null {
 }
 
 /** Local commands win when an agent advertises the same name. */
-export function completionCommands(agent: Command[]) {
-  const local = new Set(localCommands.map((command) => command.name));
-  return [...localCommands, ...agent.filter((command) => !local.has(command.name))];
+export function completionCommands(agent: Command[], enabled = localCommands) {
+  const local = new Set(enabled.map((command) => command.name));
+  return [...enabled, ...agent.filter((command) => !local.has(command.name))];
 }

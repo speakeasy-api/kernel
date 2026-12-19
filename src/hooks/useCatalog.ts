@@ -1,3 +1,4 @@
+import { catalogFeatures } from "../lib/kernel";
 import { useCallback, useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { sessionKey } from "../lib/store";
@@ -13,6 +14,11 @@ interface ListedSession {
   _meta?: Record<string, unknown> | null;
 }
 
+// A workspace may host unrelated agents with overlapping session IDs.
+export function catalogKey(harness: Harness) {
+  return JSON.stringify([harness.executable, harness.args, harness.cwd]);
+}
+
 // Only Kernel's saved references establish membership. The harness also lists
 // conversations started by other clients, so use it only to refresh metadata.
 export function mergeCatalog(
@@ -22,10 +28,10 @@ export function mergeCatalog(
 ): CatalogEntry[] {
   const merged = new Map<string, CatalogEntry>();
   for (const reference of references)
-    merged.set(`${reference.cwd}:${reference.sessionId}`, reference);
-  for (const [cwd, sessions] of Object.entries(listed)) {
+    merged.set(`${catalogKey(reference)}:${reference.sessionId}`, reference);
+  for (const [source, sessions] of Object.entries(listed)) {
     for (const session of sessions) {
-      const key = `${cwd}:${session.sessionId}`;
+      const key = `${source}:${session.sessionId}`;
       const known = merged.get(key);
       if (!known) continue;
       if (session._meta?.["dev.kit.subagent"] === true) {
@@ -57,23 +63,17 @@ export function findDraft(references: SessionReference[], harness: Harness) {
 
 export function useCatalog(references: SessionReference[], archived: Set<string>) {
   const [listed, setListed] = useState<Record<string, ListedSession[]>>({});
-  const workspacePaths = [...new Set(references.map((r) => r.cwd))].join("\n");
-
+  // Depend on launch configurations, not titles or the number of references.
+  const sources = [...new Set(references.filter((s) => catalogFeatures(s).list).map(catalogKey))]
+    .sort().join("\n");
   const refresh = useCallback(() => {
-    for (const cwd of workspacePaths ? workspacePaths.split("\n") : []) {
-      const template = references.find((r) => r.cwd === cwd);
-      if (!template) continue;
-      // One workspace failing must not hide the others; local references remain.
-      void invoke<ListedSession[]>("acp_list_sessions", {
-        executable: template.executable,
-        args: template.args,
-        cwd,
-      })
-        .then((sessions) => setListed((previous) => ({ ...previous, [cwd]: sessions })))
+    for (const source of sources ? sources.split("\n") : []) {
+      const [executable, args, cwd] = JSON.parse(source);
+      void invoke<ListedSession[]>("acp_list_sessions", { executable, args, cwd })
+        .then((sessions) => setListed((previous) => ({ ...previous, [source]: sessions })))
         .catch(() => {});
     }
-    // References change on every title update; only new workspaces need a refetch.
-  }, [workspacePaths]);
+  }, [sources]);
 
   useEffect(refresh, [refresh]);
 
@@ -90,7 +90,7 @@ export function useCatalog(references: SessionReference[], archived: Set<string>
     drop: (session: SessionReference) =>
       setListed((previous) => ({
         ...previous,
-        [session.cwd]: (previous[session.cwd] ?? []).filter(
+        [catalogKey(session)]: (previous[catalogKey(session)] ?? []).filter(
           (s) => s.sessionId !== session.sessionId,
         ),
       })),

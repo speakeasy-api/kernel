@@ -1,5 +1,6 @@
-/** ACP v2 as spoken by the patched `agentkit-acp-schema` fork. */
+/** Shared session data, normalized at the process boundary before reduction. */
 export interface Harness {
+  harnessId?: string;
   executable: string;
   args: string[];
   cwd: string;
@@ -18,6 +19,9 @@ export interface AgentCapabilities {
       steerInStream?: string[];
       pending?: { replace?: boolean };
     };
+    list?: object;
+    resume?: object;
+    subagents?: object;
     fork?: object;
     delete?: object;
   };
@@ -633,6 +637,7 @@ export function modelSwitchWarning(error: unknown): ModelSwitchWarning | null {
 }
 
 export interface SessionReference extends Harness {
+  features?: import("./kernel").CatalogFeatures;
   draft?: boolean;
   sessionId: string;
   savedAt: string;
@@ -652,8 +657,10 @@ function migrateLegacy(): unknown {
 }
 const archiveKey = "kernel.acp.archive.v1";
 
+// A non-resumable reference is useful for switching live processes only.
+let transient: SessionReference[] = [];
 export function readSessions(): SessionReference[] {
-  return readReferences(storageKey);
+  return [...transient, ...readReferences(storageKey)];
 }
 
 export function readArchive(): SessionReference[] {
@@ -690,7 +697,8 @@ function readReferences(key: string): SessionReference[] {
   }
 }
 function writeSessions(sessions: SessionReference[]) {
-  localStorage.setItem(storageKey, JSON.stringify(sessions));
+  transient = sessions.filter((s) => s.features?.resume === false);
+  localStorage.setItem(storageKey, JSON.stringify(sessions.filter((s) => s.features?.resume !== false)));
   return sessions;
 }
 function sameSession(a: SessionReference, b: SessionReference) {

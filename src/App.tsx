@@ -1,14 +1,15 @@
+import { availableCommands, catalogFeatures } from "./lib/kernel";
+import { harnessName } from "./lib/registry";
 import { TimelineViewport } from "./components/TimelineViewport";
 import { useEffect, useRef, useState } from "react";
-import { invoke } from "@tauri-apps/api/core";
-import { useAcp, type Attach, type PendingSteer } from "./hooks/useAcp";
+import { deleteRemote, providerAction, renameRemote, savePreference } from "./lib/harnessActions";
+import { useKernel, type Attach, type PendingSteer } from "./hooks/useKernel";
 import { useArrivals } from "./hooks/useArrivals";
 import { findDraft, useCatalog } from "./hooks/useCatalog";
 import { useSettings } from "./hooks/useSettings";
 import {
   emptySession,
   forgetSession,
-  steeringMethod,
   readSessions,
   readArchive,
   setArchived,
@@ -26,7 +27,7 @@ import { agentSummary } from "./lib/agents";
 import { ensureNotifications, notify, setBadge } from "./lib/notify";
 import { liveState, sessionKey, store, type Attention, type Live } from "./lib/store";
 import { parseLocalCommand, type LocalCommand } from "./lib/commands";
-import { defaultCommand, sessionPickers, type Picker } from "./lib/config";
+import { sessionPickers, type Picker } from "./lib/config";
 import { contentText } from "./components/prompt/AcpContent";
 import { Sidebar, type SessionState as RowState } from "./components/Sidebar";
 import { AgentRoster } from "./components/AgentRoster";
@@ -51,18 +52,6 @@ function isTyping(target: EventTarget | null) {
     target instanceof HTMLElement &&
     (target.isContentEditable || ["INPUT", "TEXTAREA", "SELECT"].includes(target.tagName))
   );
-}
-
-function isKit(executable?: string) {
-  return !!executable && executable.split(/[\\/]/).pop() === "kit";
-}
-
-const loginProviders = ["openai", "openrouter", "speakeasy", "typesafe", "anthropic"];
-
-/** Kit's CLI reports errors with Rust's debug formatting around the message. */
-function cliError(error: unknown) {
-  const text = String(error);
-  return /error: "(.*)" \}$/.exec(text)?.[1] ?? text;
 }
 
 function firstUserLine(blocks: { type: string; text?: string }[] | undefined) {
@@ -95,7 +84,7 @@ function App() {
   const [viewId, setViewId] = useState<string | null>(null);
   const viewRef = useRef(viewId);
   viewRef.current = viewId;
-  const acp = useAcp(viewId);
+  const kernel = useKernel(viewId);
   const [appError, setError] = useState("");
   const [toasts, setToasts] = useState<Toast[]>([]);
   const toastIds = useRef(0);
@@ -104,7 +93,9 @@ function App() {
   const [archive, setArchive] = useState(readArchive);
   const [archiveOpen, setArchiveOpen] = useState(false);
   const archivedKeys = new Set(archive.map(sessionKey));
-  const catalog = useCatalog(references, archivedKeys);
+  const catalog = useCatalog(references.filter((s) =>
+    catalogFeatures(s).resume || !!store.find(s),
+  ), archivedKeys);
   const [active, setActive] = useState<SessionReference | null>(null);
   const [starting, setStarting] = useState(false);
   const [responding, setResponding] = useState<string[]>([]);
@@ -124,36 +115,39 @@ function App() {
   const dock = useRef<HTMLDivElement>(null);
   const roster = useRef<HTMLDivElement>(null);
   const localId = useRef(0);
-  const arrival = useArrivals(`${acp.connection?.sessionId}:${viewing ?? ""}`);
-  const connected = !!acp.connection;
-  const working = acp.status === "working";
-  const opening = acp.status === "connecting";
-  const locked = opening || acp.changing;
+  const arrival = useArrivals(`${viewId}:${viewing ?? ""}`);
+  const connected = !!kernel.connection;
+  const working = kernel.status === "working";
+  const opening = kernel.status === "connecting";
+  const locked = opening || kernel.changing;
   const showConnect = (!connected && !opening) || starting;
-  const error = appError || acp.error;
+  const error = appError || kernel.error;
   const inline = diffPlacement === "inline";
-  const child = viewing ? acp.agents[viewing] : undefined;
-  const shown = child ? (acp.children[child.id] ?? emptySession()) : acp.root;
-  const summary = agentSummary(acp.agents);
+  const child = viewing ? kernel.agents[viewing] : undefined;
+  const shown = child ? (kernel.children[child.id] ?? emptySession()) : kernel.root;
+  const summary = agentSummary(kernel.agents);
+  const features = kernel.connection?.features;
+  const hasRoster = features?.roster || summary.total > 0;
+  const commands = kernel.connection ? availableCommands(kernel.connection, !!summary.total) : [];
 
   const tools = shown.items.flatMap((item) => (item.kind === "tool" ? [item.tool] : []));
   const topLevel = tools.filter((tool) => !toolParent(tool));
   const selected = tools.find((tool) => tool.toolCallId === selectedId);
-  const rootTools = acp.root.items.flatMap((item) => (item.kind === "tool" ? [item.tool] : []));
+  const rootTools = kernel.root.items.flatMap((item) => (item.kind === "tool" ? [item.tool] : []));
   const background = rootTools.filter(
     (tool) => toolIsBackgrounded(tool) && toolIsRunning(tool) && !toolParent(tool),
   );
-  const firstPrompt = acp.root.items.find(
+  const firstPrompt = kernel.root.items.find(
     (item) => item.kind === "message" && item.role === "user",
   );
   const firstPromptText =
     firstPrompt?.kind === "message" ? firstUserLine(firstPrompt.content) : undefined;
   const title =
-    acp.root.title ??
+    kernel.root.title ??
     active?.title ??
     firstPromptText ??
     "New session";
-  const attention = acp.permissions.length > 0 || acp.elicitations.length > 0;
+  const attention = kernel.permissions.length > 0 || kernel.elicitations.length > 0;
   const activeState: RowState = attention
     ? "attention"
     : working
@@ -162,7 +156,7 @@ function App() {
         ? "ready"
         : "idle";
   const live =
-    working || background.length > 0 || summary.working > 0 || acp.compacting;
+    working || background.length > 0 || summary.working > 0 || kernel.compacting;
 
   useEffect(() => {
     if (!live) return;
@@ -180,10 +174,10 @@ function App() {
   // Prefer the agent's title (Kit sends session_info_update); otherwise name the
   // session after its first prompt so the sidebar is readable.
   useEffect(() => {
-    if (!active || active.sessionId !== acp.connection?.sessionId) return;
+    if (!active || active.sessionId !== kernel.connection?.sessionId) return;
     if (active.draft && !firstPrompt) return;
     const fallback = firstPrompt ? firstPromptText || "Attachment" : undefined;
-    const next = acp.root.title?.trim() || active.title || fallback;
+    const next = kernel.root.title?.trim() || active.title || fallback;
     if (!next || (next === active.title && !active.draft)) return;
     const named = {
       ...active,
@@ -197,7 +191,7 @@ function App() {
     } catch {
       // The title is cosmetic; keep the in-memory name.
     }
-  }, [active, acp.connection, acp.root.title, firstPrompt, firstPromptText]);
+  }, [active, kernel.connection, kernel.root.title, firstPrompt, firstPromptText]);
 
   async function run(action: () => Promise<unknown>) {
     try {
@@ -262,6 +256,14 @@ function App() {
     }
     if (content) setRewound({ sessionId: connection.sessionId, content });
     const reference: SessionReference = {
+      harnessId: harness.harnessId,
+      features: {
+        rename: connection.features.rename,
+        resume: connection.features.resume,
+        list: connection.features.list,
+        fork: connection.features.fork,
+        delete: connection.features.delete,
+      },
       executable: harness.executable,
       args: harness.args,
       cwd: harness.cwd,
@@ -303,11 +305,16 @@ function App() {
       showLive(live.id, session);
       return;
     }
+    if (!catalogFeatures(session).resume) {
+      setError(`${harnessName(session)} cannot reopen closed sessions.`);
+      return;
+    }
     setActive(session);
     void run(() => connect(session, "resume", session.sessionId));
   }
 
   function fork(session: SessionReference) {
+    if (!catalogFeatures(session).fork) return;
     void run(async () => {
       // Kit locks a session to one process, so a live copy has to let go first.
       const live = store.find(session);
@@ -331,6 +338,7 @@ function App() {
         showLive(live.id, draft);
         return live.connection;
       }
+      if (!catalogFeatures(draft).resume) return connect(harness);
       try {
         return await connect(draft, "resume", draft.sessionId);
       } catch {
@@ -346,6 +354,7 @@ function App() {
   }
 
   function archiveSession(session: SessionReference) {
+    if (!catalogFeatures(session).resume) return;
     void run(async () => {
       setArchive(setArchived(session, true));
       if (isActive(session)) await startSession(session);
@@ -353,58 +362,33 @@ function App() {
   }
 
   function send(blocks: PromptBlock[]) {
-    void acp.prompt(blocks);
+    void kernel.prompt(blocks);
   }
 
   function choose(picker: Picker, value: string | boolean, saveDefault: boolean) {
     void run(async () => {
-      if (value !== picker.currentValue) await acp.setConfigOption(picker.configId, value);
-      if (saveDefault && active && typeof value === "string") {
-        for (const args of defaultCommand(picker, value) ?? [])
-          await invoke("kit_cli", { executable: active.executable, args });
+      if (value !== picker.currentValue) await kernel.setConfigOption(picker.configId, value);
+      if (features?.saveDefaults && saveDefault && active && typeof value === "string") {
+        await savePreference(active, picker, value);
       }
     });
   }
 
   function report(titleText: string, text: string, failed = false, id?: string) {
     const key = id ?? `local-${++localId.current}`;
-    acp.addLocal({ kind: "local", id: key, title: titleText, text, failed });
+    kernel.addLocal({ kind: "local", id: key, title: titleText, text, failed });
     return key;
   }
 
-  async function kitCommand(label: string, args: string[]) {
-    if (!active || !isKit(active.executable)) {
-      report(label, "This command needs Kit; the current harness does not provide it.", true);
-      return;
-    }
+  async function providerCommand(label: string, command: "usage" | "login", provider?: string) {
+    if (!active || !features?.providerCommands) return;
     const id = report(label, "Working…");
     try {
-      const output = await invoke<string>("kit_cli", { executable: active.executable, args });
+      const output = await providerAction(active, command, provider);
       report(label, output || "Done.", false, id);
     } catch (e) {
-      report(label, cliError(e), true, id);
+      report(label, String(e), true, id);
     }
-  }
-
-  /** A provider list is all `kit auth status` can report, one provider at a time. */
-  async function signInStatus() {
-    if (!active || !isKit(active.executable)) {
-      report("Sign-in status", "This command needs Kit; the current harness does not provide it.", true);
-      return;
-    }
-    const { executable } = active;
-    const id = report("Sign-in status", "Working…");
-    const lines = await Promise.all(
-      loginProviders.map(async (provider) => {
-        try {
-          const text = await invoke<string>("kit_cli", { executable, args: ["auth", "status", provider] });
-          return `${provider}: ${text}`;
-        } catch (e) {
-          return `${provider}: ${cliError(e)}`;
-        }
-      }),
-    );
-    report("Sign-in status", `${lines.join("\n")}\n\nUse /login <provider> to sign in.`, false, id);
   }
 
   function runLocal(command: LocalCommand) {
@@ -431,16 +415,16 @@ function App() {
         setSessionsOpen(true);
         return;
       case "close":
-        void run(acp.disconnect);
+        void run(kernel.disconnect);
         return;
       case "model":
         setPickerSignal({ category: "model", nonce: Date.now() });
         return;
       case "effort": {
-        const picker = acp.connection && sessionPickers(acp.connection).find((p) => p.category === "thought_level");
+        const picker = kernel.connection && sessionPickers(kernel.connection).find((p) => p.category === "thought_level");
         if (!picker) {
           report("/effort", "This agent does not offer a reasoning-effort setting.", true);
-        } else if (command.value) void run(() => acp.setConfigOption(picker.configId, command.value ?? ""));
+        } else if (command.value) void run(() => kernel.setConfigOption(picker.configId, command.value ?? ""));
         else setPickerSignal({ category: "thought_level", nonce: Date.now() });
         return;
       }
@@ -448,30 +432,26 @@ function App() {
         setPanel((previous) => (previous === "agents" ? "tool" : "agents"));
         return;
       case "usage":
-        void kitCommand("Provider usage", command.provider ? ["usage", command.provider] : ["usage"]);
+        void providerCommand("Provider usage", command.name, command.provider);
         return;
       case "login":
-        if (command.provider)
-          void kitCommand(`Sign in to ${command.provider}`, ["auth", "login", command.provider]);
-        else void signInStatus();
+        void providerCommand(command.provider ? `Sign in to ${command.provider}` : "Sign-in status", command.name, command.provider);
         return;
     }
   }
 
   function onLocal(text: string) {
     const command = parseLocalCommand(text);
-    if (!command) return false;
+    if (!command || !commands.some((item) => item.name === command.name)) return false;
     runLocal(command);
     return true;
   }
 
   function rename(session: SessionReference, name: string) {
+    if (!catalogFeatures(session).rename) return;
     const trimmed = name.trim();
     void run(async () => {
-      await invoke("kit_cli", {
-        executable: session.executable,
-        args: ["sessions", "rename", session.sessionId, trimmed || "--clear", "--root", session.cwd],
-      });
+      await renameRemote(session, trimmed);
       const next = { ...session, title: trimmed || undefined };
       setReferences(saveSession(next));
       if (isActive(session)) setActive(next);
@@ -488,12 +468,7 @@ function App() {
     if (isActive(session) || !archivedKeys.has(sessionKey(session))) return;
     const live = store.find(session);
     if (live) await store.disconnect(live.id);
-    await invoke("acp_delete_session", {
-      executable: session.executable,
-      args: session.args,
-      cwd: session.cwd,
-      sessionId: session.sessionId,
-    });
+    if (catalogFeatures(session).delete) await deleteRemote(session);
     setReferences(forgetSession(session));
     catalog.drop(session);
     setArchive(setArchived(session, false));
@@ -502,15 +477,15 @@ function App() {
   async function respond(requestId: string, optionId?: string) {
     setResponding((previous) => [...previous, requestId]);
     try {
-      await acp.permission(requestId, optionId);
+      await kernel.permission(requestId, optionId);
     } finally {
       setResponding((previous) => previous.filter((id) => id !== requestId));
     }
   }
 
   function copyLatest() {
-    for (let i = acp.root.items.length - 1; i >= 0; i--) {
-      const item = acp.root.items[i];
+    for (let i = kernel.root.items.length - 1; i >= 0; i--) {
+      const item = kernel.root.items[i];
       if (item.kind === "message" && item.role === "assistant") {
         void navigator.clipboard.writeText(item.content.map(contentText).join("\n\n"));
         return;
@@ -528,7 +503,7 @@ function App() {
           !toolIsBackgrounded(tool) &&
           !toolParent(tool),
       );
-    if (compose) void run(() => acp.detachCompose(compose.toolCallId));
+    if (compose) void run(() => kernel.detachCompose(compose.toolCallId));
   }
 
   // Sessions report from the background; how loudly depends on where the user is.
@@ -598,7 +573,7 @@ function App() {
       dock.current?.querySelector<HTMLElement>("[data-steer]")?.focus();
       return;
     }
-    if (event.metaKey && key === "b") {
+    if (features?.backgroundTasks && event.metaKey && key === "b") {
       event.preventDefault();
       detachNewest();
       return;
@@ -609,12 +584,12 @@ function App() {
         setExpandThoughts((value) => !value);
         return;
       }
-      if (key === "r") {
+      if (hasRoster && key === "r") {
         event.preventDefault();
         setPanel((previous) => (previous === "agents" ? "tool" : "agents"));
         return;
       }
-      if (key === "g") {
+      if (hasRoster && key === "g") {
         event.preventDefault();
         setPanel("agents");
         requestAnimationFrame(() => roster.current?.querySelector<HTMLElement>("button")?.focus());
@@ -630,9 +605,9 @@ function App() {
         copyLatest();
         return;
       }
-      if (key === "k" && selectedBackground) {
+      if (features?.backgroundTasks && key === "k" && selectedBackground) {
         event.preventDefault();
-        void run(() => acp.cancelBackground(selectedBackground));
+        void run(() => kernel.cancelBackground(selectedBackground));
         return;
       }
       if (event.key === "Home" || event.key === "End") {
@@ -651,7 +626,7 @@ function App() {
       return;
     }
     if (command || event.altKey || isTyping(event.target)) return;
-    const permission = acp.permissions[0];
+    const permission = kernel.permissions[0];
     if (permission && !responding.includes(permission.requestId)) {
       const index = permissionShortcuts(permission).indexOf(event.key.toUpperCase());
       if (index >= 0) {
@@ -670,27 +645,27 @@ function App() {
   }, []);
 
   const statusLabel = attention
-    ? acp.permissions.length
+    ? kernel.permissions.length
       ? "Awaiting approval"
       : "Question waiting"
-    : acp.compacting
+    : kernel.compacting
       ? "Compacting"
       : working
         ? "Working"
-        : acp.status === "connecting"
+        : kernel.status === "connecting"
           ? "Connecting"
-          : acp.status === "disconnecting"
+          : kernel.status === "disconnecting"
             ? "Disconnecting"
             : "Ready";
-  const agent = acp.connection?.info;
+  const agent = kernel.connection?.info;
   const showInspector = connected && !showConnect && !inline;
   const plan = shown.plans[shown.plans.length - 1];
-  const question = acp.elicitations[0];
-  const agentName = (sessionId: string) => acp.agents[sessionId]?.name ?? sessionId;
-  const gates = child ? acp.permissions.filter((p) => p.sessionId === child.id) : acp.permissions;
+  const question = kernel.elicitations[0];
+  const agentName = (sessionId: string) => kernel.agents[sessionId]?.name ?? sessionId;
+  const gates = child ? kernel.permissions.filter((p) => p.sessionId === child.id) : kernel.permissions;
   const stateOf = (session: SessionReference): RowState =>
-    acp.summaries.get(sessionKey(session)) ?? "idle";
-  const waiting = [...acp.summaries].filter(
+    kernel.summaries.get(sessionKey(session)) ?? "idle";
+  const waiting = [...kernel.summaries].filter(
     ([key, state]) => !archivedKeys.has(key) && (state === "attention" || state === "unread"),
   ).length;
 
@@ -721,15 +696,16 @@ function App() {
       ),
       ...(connected && !showConnect
         ? [
-            action("Choose model", () => setPickerSignal({ category: "model", nonce: Date.now() })),
+            ...(commands.some((c) => c.name === "model")
+              ? [action("Choose model", () => setPickerSignal({ category: "model", nonce: Date.now() }))] : []),
             action("Browse this workspace's sessions", () => {
               catalog.refresh();
               setSessionsOpen(true);
             }),
-            action("Show or hide the agent roster", () => setPanel((p) => (p === "agents" ? "tool" : "agents")), "⌃R"),
+            ...(hasRoster ? [action("Show or hide the agent roster", () => setPanel((p) => (p === "agents" ? "tool" : "agents")), "⌃R")] : []),
             action("Expand or fold thoughts", () => setExpandThoughts((value) => !value), "⌃T"),
             action("Copy the last reply", copyLatest, "⌃Y"),
-            action("Disconnect", () => void run(acp.disconnect)),
+            action("Disconnect", () => void run(kernel.disconnect)),
           ]
         : []),
       ...(waiting ? [action("Next session waiting on you", nextWaiting, "⌘J")] : []),
@@ -745,10 +721,10 @@ function App() {
         .filter((theme) => theme !== settings.theme)
         .map((theme) => action(`Theme: ${theme}`, () => updateSettings({ theme }))),
       ...catalog.sessions.map((session) => ({
-        id: `session:${session.cwd}:${session.sessionId}`,
+        id: `session:${sessionKey(session)}`,
         group: workspaceOf(session.cwd),
         label: session.title ?? `Session ${session.sessionId.slice(0, 8)}`,
-        detail: session.cwd,
+        detail: `${harnessName(session)} · ${session.cwd}`,
         hint: isActive(session)
           ? "open"
           : stateOf(session) === "idle"
@@ -761,7 +737,7 @@ function App() {
   const rosterView = (
     <div ref={roster}>
       <AgentRoster
-        agents={acp.agents}
+        agents={kernel.agents}
         selected={viewing}
         now={now}
         onSelect={(id) => {
@@ -789,8 +765,8 @@ function App() {
             workspaces={catalog.workspaces}
             active={connected || opening ? active : null}
             stateOf={stateOf}
-            disabled={!acp.ready || opening}
-            footer={`${agent ? `${agent.name} ${agent.version}` : "acp v2"} · ${acp.liveCount} live`}
+            disabled={!kernel.ready || opening}
+            footer={`${agent ? `${agent.name} ${agent.version}` : "kernel v2"} · ${kernel.liveCount} live`}
             settings={settings}
             onSettings={updateSettings}
             onNew={() => setStarting(true)}
@@ -816,7 +792,7 @@ function App() {
               <Icon name="sidebar" />
             </button>
           )}
-          {(acp.storage.pending || acp.storage.exhausted) && (
+          {(kernel.storage.pending || kernel.storage.exhausted) && (
             <div className="client-error" role="status">
               <span>
                 Kit cannot write to disk and is holding changes in memory. Keep it running and free
@@ -832,7 +808,7 @@ function App() {
                 aria-label="Dismiss error"
                 onClick={() => {
                   setError("");
-                  acp.setError("");
+                  kernel.setError("");
                 }}
               >
                 Dismiss
@@ -846,7 +822,7 @@ function App() {
               defaultCwd={active?.cwd ?? references[0]?.cwd ?? ""}
               recent={[...catalog.workspaces.keys()].slice(0, 6)}
               locked={false}
-              ready={acp.ready}
+              ready={kernel.ready}
               connecting={false}
               onStart={startSession}
               onClose={connected || opening ? () => setStarting(false) : undefined}
@@ -871,17 +847,19 @@ function App() {
                   <div className="session-title" data-tauri-drag-region>
                     <h1 data-tauri-drag-region>{title}</h1>
                     <span>
-                      {active?.cwd} ·{" "}
+                      {active && harnessName(active)} · {active?.cwd} ·{" "}
                       <button
                         className="session-id"
-                        title="Copy the command that resumes this session in the terminal"
+                        title={features?.terminalResume ? "Copy the terminal resume command" : "Copy session ID"}
                         onClick={() =>
                           void navigator.clipboard.writeText(
-                            `kit tui --root ${active?.cwd} --resume ${acp.connection?.sessionId}`,
+                            features?.terminalResume
+                              ? `kit tui --root ${active?.cwd} --resume ${kernel.connection?.sessionId}`
+                              : kernel.connection?.sessionId ?? "",
                           )
                         }
                       >
-                        {acp.connection?.sessionId.slice(0, 12)}
+                        {kernel.connection?.sessionId.slice(0, 12)}
                       </button>
                     </span>
                   </div>
@@ -903,8 +881,8 @@ function App() {
                     )}
                     <button
                       className="quiet"
-                      disabled={acp.status === "connecting"}
-                      onClick={() => void run(acp.disconnect)}
+                      disabled={kernel.status === "connecting"}
+                      onClick={() => void run(kernel.disconnect)}
                     >
                       Disconnect
                     </button>
@@ -914,12 +892,12 @@ function App() {
               )}
 
               <TimelineViewport
-                key={JSON.stringify([acp.connection?.sessionId, viewing])}
+                key={JSON.stringify([kernel.connection?.sessionId, viewing])}
                 viewport={timeline}
                 items={shown.items}
               >
                 <div className="column">
-                  {shown.items.length === 0 && acp.permissions.length === 0 && (
+                  {shown.items.length === 0 && kernel.permissions.length === 0 && (
                     <div className="empty">
                       <h2>{child ? "No activity yet" : "What are we working on?"}</h2>
                       <p className="hint">
@@ -932,9 +910,7 @@ function App() {
                           <li>
                             <kbd>/</kbd> commands
                           </li>
-                          <li>
-                            <kbd>@</kbd> files
-                          </li>
+                          {features?.fileSearch && <li><kbd>@</kbd> files</li>}
                           <li>
                             <kbd>⇧↵</kbd> new line
                           </li>
@@ -948,10 +924,9 @@ function App() {
                   <Timeline
                     state={shown}
                     onRewind={
-                      !child && !locked && acp.status === "ready" && active &&
-                      active.sessionId === acp.connection?.sessionId &&
-                      acp.connection.capabilities?.session?.fork &&
-                      acp.connection.capabilities._meta?.["kit/fork/replay"]
+                      !child && !locked && kernel.status === "ready" && active &&
+                      active.sessionId === kernel.connection?.sessionId &&
+                      features?.rewind
                         ? (rewind, content) => void run(() => connect(active, { rewind }, active.sessionId, content))
                         : undefined
                     }
@@ -963,12 +938,12 @@ function App() {
                     arrival={arrival}
                     onSelect={(id) => setPick(inline && id === selectedId ? null : id)}
                   />
-                  {!child && working && acp.permissions.length === 0 && (
+                  {!child && working && kernel.permissions.length === 0 && (
                     <div className="turn-live" role="status">
                       <span className="spin" />
-                      <span>{acp.compacting ? "Compacting context" : "Working"}</span>
-                      {acp.root.turnStartedAt !== undefined && (
-                        <time>{formatDuration(now - acp.root.turnStartedAt)}</time>
+                      <span>{kernel.compacting ? "Compacting context" : "Working"}</span>
+                      {kernel.root.turnStartedAt !== undefined && (
+                        <time>{formatDuration(now - kernel.root.turnStartedAt)}</time>
                       )}
                     </div>
                   )}
@@ -983,7 +958,7 @@ function App() {
                       permission={permission}
                       cwd={active?.cwd}
                       from={
-                        permission.sessionId !== acp.connection?.sessionId
+                        permission.sessionId !== kernel.connection?.sessionId
                           ? agentName(permission.sessionId)
                           : undefined
                       }
@@ -995,14 +970,14 @@ function App() {
               )}
 
               {child ? (
-                <ChildComposer agent={child} onSteer={(text) => acp.steerAgent(child, text)} />
+                <ChildComposer agent={features?.childSteering ? child : { ...child, canSteer: false }} onSteer={(text) => kernel.steerAgent(child, text)} />
               ) : (
                 <>
-                  {acp.modelSwitch && (
+                  {kernel.modelSwitch && (
                     <ModelSwitchDialog
-                      pending={acp.modelSwitch}
-                      busy={acp.changing}
-                      onResolve={(action) => void run(() => acp.resolveModelSwitch(action))}
+                      pending={kernel.modelSwitch}
+                      busy={kernel.changing}
+                      onResolve={(action) => void run(() => kernel.resolveModelSwitch(action))}
                     />
                   )}
                   {question && (
@@ -1010,19 +985,19 @@ function App() {
                       key={question.requestId}
                       request={question}
                       from={
-                        question.sessionId && question.sessionId !== acp.connection?.sessionId
+                        question.sessionId && question.sessionId !== kernel.connection?.sessionId
                           ? agentName(question.sessionId)
                           : undefined
                       }
                       onAnswer={(response) =>
-                        void run(() => acp.answerElicitation(question.requestId, response))
+                        void run(() => kernel.answerElicitation(question.requestId, response))
                       }
                     />
                   )}
                   <Dock
                     background={background}
                     selectedBackground={selectedBackground}
-                    steers={acp.steers}
+                    steers={kernel.steers}
                     summary={
                       inline && summary.total
                         ? `${summary.total} agent${summary.total === 1 ? "" : "s"} · ${summary.working} working · ${summary.idle} idle`
@@ -1031,41 +1006,40 @@ function App() {
                     now={now}
                     focusRef={dock}
                     onSelectBackground={setSelectedBackground}
-                    onStopBackground={(id) => void run(() => acp.cancelBackground(id))}
+                    onStopBackground={(id) => void run(() => kernel.cancelBackground(id))}
                     onEditSteer={setEditingSteer}
-                    onRemoveSteer={(id) => void run(() => acp.revokeSteer(id))}
+                    onRemoveSteer={(id) => void run(() => kernel.revokeSteer(id))}
                     onLeave={() => prompt.current?.focus()}
                     onSummary={() => setPanel((p) => (p === "agents" ? "tool" : "agents"))}
                   />
-                  {inline && panel === "agents" && rosterView}
-                  {acp.connection && active && active.sessionId === acp.connection.sessionId && (
+                  {inline && hasRoster && panel === "agents" && rosterView}
+                  {kernel.connection && active && active.sessionId === kernel.connection.sessionId && (
                     <Composer
                       key={sessionKey(active)}
                       initialContent={rewound?.sessionId === active.sessionId ? rewound.content : undefined}
                       onRestored={() => setRewound(undefined)}
                       draftKey={active.draft
                         ? `kernel.workspace-draft.v1:${JSON.stringify([active.executable, active.cwd])}`
-                        : `kernel.draft.v1:${active.sessionId}`}
-                      connection={acp.connection}
+                        : `kernel.draft.v1:${active.harnessId ? sessionKey(active) : active.sessionId}`}
+                      connection={kernel.connection}
                       cwd={active?.cwd}
-                      status={acp.status}
+                      status={kernel.status}
                       locked={locked}
-                      steering={steeringMethod(acp.connection) !== null}
-                      commands={acp.root.commands}
-                      usage={acp.root.usage}
-                      turnStartedAt={acp.root.turnStartedAt}
+                      localCommands={commands}
+                      commands={kernel.root.commands}
+                      usage={kernel.root.usage}
+                      turnStartedAt={kernel.root.turnStartedAt}
                       pickerSignal={pickerSignal}
-                      canSaveDefault={isKit(active?.executable)}
                       editing={editingSteer}
                       inputRef={prompt}
                       onSend={send}
-                      onSteer={acp.steer}
+                      onSteer={kernel.steer}
                       onLocal={onLocal}
-                      onCancel={() => void run(acp.cancel)}
+                      onCancel={() => void run(kernel.cancel)}
                       onPick={choose}
-                      onSaveEdit={acp.replaceSteer}
+                      onSaveEdit={kernel.replaceSteer}
                       onEndEdit={() => setEditingSteer(null)}
-                      searchFiles={acp.searchFiles}
+                      searchFiles={kernel.searchFiles}
                       onError={setError}
                     />
                   )}
@@ -1086,16 +1060,16 @@ function App() {
               >
                 Tool
               </button>
-              <button
+              {hasRoster && <button
                 role="tab"
                 aria-selected={panel === "agents"}
                 className={panel === "agents" ? "on" : undefined}
                 onClick={() => setPanel("agents")}
               >
                 Agents{summary.total ? ` ${summary.total}` : ""}
-              </button>
+              </button>}
             </div>
-            {panel === "agents" ? (
+            {hasRoster && panel === "agents" ? (
               <div className="inspector-scroll">{rosterView}</div>
             ) : selected ? (
               <ToolDetail
@@ -1148,8 +1122,7 @@ function App() {
         {sessionsOpen && active && (
           <SessionsDialog
             sessions={catalog.sessions.filter((s) => s.cwd === active.cwd)}
-            activeId={acp.connection?.sessionId}
-            canRename={isKit(active.executable)}
+            activeId={sessionKey(active)}
             onResume={resume}
             onRename={rename}
             onClose={() => setSessionsOpen(false)}

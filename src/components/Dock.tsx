@@ -1,7 +1,7 @@
 import { useEffect, useRef, type RefObject } from "react";
 import type { ToolCall } from "../lib/acp";
 import { formatDuration } from "../lib/tools";
-import type { PendingSteer } from "../hooks/useAcp";
+import type { PendingSteer } from "../hooks/useKernel";
 
 /** Everything alive outside the current turn: detached programs and queued steers. */
 export function Dock({

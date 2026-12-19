@@ -3,20 +3,27 @@
 A desktop ACP client with first-class support for Kit.
 Kernel provides the window; your harness owns models, credentials, tools, execution, and conversation history. There is no built-in agent runtime.
 
-Kernel speaks **ACP v2 only**, following the unstable schema of our patched fork (`agentkit-acp-schema`, which adds session injection for steering, subagent sessions, and directed messages). An agent that negotiates anything else is rejected.
+Kernel negotiates **ACP v2 or v1** over stdio. It offers v2 first, including support for optional Kit extensions. Available commands, attachment types, steering, configuration and session actions depend on the connected harness. Sessions that cannot be resumed stay open until you disconnect or quit.
 
 ## Run locally
 
-Requires Bun, Rust, the [Tauri prerequisites](https://v2.tauri.app/start/prerequisites/), and an authenticated `kit` binary on `PATH`.
+Requires Bun, Rust, the [Tauri prerequisites](https://v2.tauri.app/start/prerequisites/), and at least one configured harness.
 
 ```sh
 bun install
 bun run tauri dev
 ```
 
-Choose a workspace, leave **Kit** selected, and start a new session. Kernel launches `kit acp --protocol-version 2 --root <workspace>` in that directory and inherits the application's environment. Configure/sign into Kit using its CLI before connecting. If a packaged desktop app cannot find Kit, launch it from a terminal with the correct PATH, or use **Other ACP harness** with the absolute executable path.
+Choose a workspace, select a harness and start a session. Sign in with the harness CLI first. Kernel checks executable availability without starting agents. **Manage harnesses** changes which choices appear; **Refresh** rescans after installation. Available choices come first. The defaults are:
 
-For another harness, choose **Other ACP harness**, enter its executable and arguments as a JSON array (for example `["acp"]`). The command must speak ACP v2 over stdio. Kernel launches the executable directly, not through a shell; shell quoting, pipes, and `~` expansion do not apply.
+| Harness | Required commands |
+| --- | --- |
+| Kit | `kit` |
+| Claude Code | `claude` and `claude-agent-acp` (`npm install -g @agentclientprotocol/claude-agent-acp`) |
+| Codex | `codex` and `codex-acp` (`npm install -g @agentclientprotocol/codex-acp`) |
+| Antigravity | `agy` or `antigravity` with the `acp` subcommand |
+
+Kernel looks on `PATH` and in common CLI install directories. For other locations or launch flags, choose **Other ACP harness** and enter the executable and arguments as a JSON array (for example `["acp"]`). Commands run directly in the workspace. Shell quoting, pipes and `~` expansion do not apply.
 
 ## Features
 
@@ -25,25 +32,25 @@ For another harness, choose **Other ACP harness**, enter its executable and argu
 - **Tool activity:** a tool table per turn with diff, output, source, and input views, nested compose calls as timed lanes, agent-owned terminals, detaching a compose call (⌘B), and background programs in the dock with stop (Ctrl+K on the selected row).
 - **Questions and permissions:** form elicitation with Kit's "Other" answers and required-answer rules, plus permission gates answered with the agent's options or Y / A / N.
 - **Subagents:** a roster (Ctrl+R; Ctrl+G to focus) built from `subagent_update` and Kit's runtime events, and a read-only transcript per child with text steering when the child allows it. Reconnected children may have partial history.
-- **Sessions:** workspace catalog of sessions started in Kernel, resume with replay, fork, archive, and rename through `kit sessions rename`. Archiving hides a session locally without disconnecting it. Open **Archived** to search, unarchive, or permanently delete a session through its harness. Archiving the active session opens a blank session in the same workspace. The workspace **+** reuses that blank and restores its unsent text until you submit a prompt. Blank sessions and subagents stay out of the sidebar. Clicking the session ID copies the `kit tui --resume` command.
+- **Sessions:** workspace catalog of sessions started in Kernel, resume with replay, fork, archive, and rename through `kit sessions rename`. Archiving hides a session locally without disconnecting it. Open **Archived** to search, unarchive, or permanently delete a session through its harness. Archiving the active session opens a blank session in the same workspace. The workspace **+** reuses that blank and restores its unsent text until you submit a prompt. Blank sessions and subagents stay out of the sidebar. Clicking the session ID copies it, or copies the resume command for Kit. If deletion is unsupported, **Forget in Kernel** only removes the local reference.
 - **Composer:** Enter sends and Shift+Enter adds a line. Pickers for `select` config options (Kit: Model, grouped and filterable, and Reasoning effort), with Tab to save the choice to `~/.kit/config.toml`. The model-switch confirmation offers Continue, Compact, or Cancel. Also a context ring, cost, turn timer, `@` file mentions, command completion, and per-workspace prompt history.
 - **Local commands:** `/new`, `/resume`, `/sessions`, `/close`, `/model`, `/effort`, `/agents`, `/usage`, and `/login` are handled by the client, using the TUI's exact-token rule. Agent commands such as `/compact` stay prompts.
 - **Attachments:** images and audio (PNG, JPEG, GIF, WebP, WAV, MP3; at most 8, 10 MiB each, 20 MiB total) via +, paste, or drag-and-drop, when the agent declares them. Other files go as `resource_link` blocks, unread by the client.
 - **Assistant images:** Markdown images preview automatically from local paths and HTTP(S) URLs, without a permission prompt, as they do in the TUI.
-- **Concurrent sessions:** every open session is its own agent process and keeps running when another is on screen; switching is instant and nothing is disconnected. The sidebar's **Active** list gathers sessions that are working, waiting on you, or finished unseen, across workspaces, and ⌘J jumps to the next one waiting. Idle sessions beyond the twelve most recent are disconnected and resume when opened. Events from all sessions reach the UI in one batch per 16 ms.
+- **Concurrent sessions:** every open session is its own agent process and keeps running when another is on screen; switching is instant and nothing is disconnected. The sidebar's **Active** list gathers sessions that are working, waiting on you, or finished unseen, across workspaces, and ⌘J jumps to the next one waiting. Resumable idle sessions beyond the twelve most recent are disconnected and resume when opened. Events from all sessions reach the UI in one batch per 16 ms.
 - **Notifications:** when a session finishes, fails, asks a question, or needs approval, Kernel posts a system notification if it is in the background, or a toast if another session is on screen. The dock badge counts sessions waiting on you. Turn them off under Settings.
 - **Navigation:** ⌘K opens a palette over every session and action, ⌘\ hides the sidebar, and the + beside a workspace starts a session there without the connect form. Runs of more than four finished tool calls fold to one line, permission gates stay pinned above the composer, unsent drafts are kept per session, and typing anywhere lands in the prompt.
 - **Settings** (sidebar footer): theme (System / Dark / Light) and diff placement (Inspector, or Inline under the tool row). Windows narrower than 1024px always show diffs inline.
 
-Only client metadata (workspace, executable, arguments, session ID, title) is saved. Do not put credentials in arguments; use the harness's credential storage.
+Only client metadata (including workspace, harness, arguments, session ID, title and supported catalog actions) is saved. Do not put credentials in arguments; use the harness's credential storage.
 
-Not included: voice, in-picker provider sign-in, URL elicitation, remote transports, non-`select` config options, and client-hosted filesystem or terminal execution. Unsupported client methods receive a protocol error.
+Not included: voice, in-picker provider sign-in, URL elicitation, remote transports, and client-hosted filesystem or terminal execution. Unsupported client methods receive a protocol error.
 
 ## Architecture
 
-- `src-tauri/src/acp.rs`: thin ACP v2 JSON-RPC stdio transport and child-process lifecycle, with an allowlist of agent methods and a fixed set of `kit` CLI shapes for features that have no ACP surface. Its tests parse every outgoing request with the patched schema's own types. No model/provider calls. Frames and stderr diagnostics are bounded; setup has a timeout. Disconnect/application exit terminates the child (and its process group on Unix).
-- `src/hooks/useAcp.ts`: connection lifecycle and Tauri event bridge; subscribes before session creation/loading so early updates are retained.
-- `src/lib/acp.ts`: v2 types, the pure session reducer, and session-reference storage. `src/lib/agents.ts`, `forms.ts`, and `commands.ts` hold the roster, form, and local-command logic.
+- `src-tauri/src/acp.rs`: ACP JSON-RPC stdio transport and child-process lifecycle, with an allowlist of agent methods and a fixed set of `kit` CLI shapes for features that have no ACP surface. The v1 adapter in `acp/v1.rs` translates session, permission, configuration and turn events to the shared model. No model/provider calls. Frames and stderr diagnostics are bounded; setup has a timeout. Disconnect/application exit terminates the child (and its process group on Unix).
+- `src/lib/kernel.ts` and `src/hooks/useKernel.ts`: session features and actions for the UI. The store subscribes before session creation/loading so early updates are retained.
+- `src/lib/acp.ts`: shared session types, the pure session reducer, and session-reference storage. `src/lib/agents.ts`, `forms.ts`, and `commands.ts` hold the roster, form, and local-command logic.
 - `src/components/`: the timeline, composer, dock, roster, forms, and dialogs.
 
 ## Checks

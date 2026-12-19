@@ -2,10 +2,11 @@ import { useEffect, useLayoutEffect, useRef, useState, type FormEvent } from "re
 import { invoke } from "@tauri-apps/api/core";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { open } from "@tauri-apps/plugin-dialog";
-import type { Command, Connection, Content, PromptBlock, Usage } from "../lib/acp";
-import { completionCommands, localCommands } from "../lib/commands";
+import type { Command, Content, PromptBlock, Usage } from "../lib/acp";
+import type { KernelSession } from "../lib/kernel";
+import { completionCommands } from "../lib/commands";
 import { formatCost, formatTokens, sessionPickers, type Picker } from "../lib/config";
-import type { PendingSteer } from "../hooks/useAcp";
+import type { PendingSteer } from "../hooks/useKernel";
 import { ConfigPicker } from "./ConfigPicker";
 import { Icon } from "./Icon";
 
@@ -152,12 +153,11 @@ export function Composer({
   cwd,
   status,
   locked,
-  steering,
+  localCommands,
   commands,
   usage,
   turnStartedAt,
   pickerSignal,
-  canSaveDefault,
   editing,
   inputRef,
   onSend,
@@ -170,19 +170,18 @@ export function Composer({
   searchFiles,
   onError,
 }: {
-  connection: Connection;
+  connection: KernelSession;
   draftKey: string;
   initialContent?: Content[];
   onRestored: () => void;
   cwd?: string;
   status: string;
   locked: boolean;
-  steering: boolean;
+  localCommands: Command[];
   commands: Command[];
   usage: Usage;
   turnStartedAt?: number;
   pickerSignal?: { category: string; nonce: number };
-  canSaveDefault: boolean;
   editing: PendingSteer | null;
   inputRef: React.RefObject<HTMLTextAreaElement | null>;
   onSend: (blocks: PromptBlock[]) => void;
@@ -215,10 +214,11 @@ export function Composer({
   composerBusy.current = !!editing || !!draft || attachments.length > 0;
   const search = useRef(searchFiles);
   search.current = searchFiles;
-  const caps = connection.capabilities?.session?.prompt ?? {};
+  const caps = connection.features;
+  const steering = caps.steer;
   const pickers = sessionPickers(connection);
   const working = status === "working";
-  const known = completionCommands(commands);
+  const known = completionCommands(commands, localCommands);
 
   // A switch can unmount the composer immediately after the last keystroke.
   useEffect(() => {
@@ -254,7 +254,7 @@ export function Composer({
   // `/name` at the very start, or `@path` ending at the caret.
   const beforeCaret = draft.slice(0, caret);
   const commandQuery = editing ? undefined : /^\/(\S*)$/.exec(draft)?.[1];
-  const mention = editing ? null : /(^|\s)@([^\s@]*)$/.exec(beforeCaret);
+  const mention = editing || !caps.fileSearch ? null : /(^|\s)@([^\s@]*)$/.exec(beforeCaret);
   const mentionQuery = mention?.[2];
   const trigger =
     commandQuery !== undefined
@@ -479,7 +479,7 @@ export function Composer({
     if (!text && !attachments.length) return;
     const token = /^\/(\S+)/.exec(text)?.[1];
     if (working) {
-      if (token === "usage" && onLocal(text)) {
+      if (token === "usage" && caps.providerCommands && onLocal(text)) {
         clear();
         return;
       }
@@ -597,7 +597,7 @@ export function Composer({
   }
 
   const hasInput = !!draft.trim() || attachments.length > 0;
-  const canSend = hasInput && !locked && (status === "ready" || working);
+  const canSend = hasInput && !locked && (status === "ready" || (working && steering));
   return (
     <form className={dragging ? "composer dragging" : "composer"} onSubmit={submit}>
       <div
@@ -686,7 +686,7 @@ export function Composer({
                   ? steering
                     ? "Steer this turn — ↵ to send, esc to stop"
                     : "This agent cannot be steered — esc to stop"
-                  : "Ask Kit anything — / for commands, @ for files")
+                  : `Ask ${connection.info?.title || connection.info?.name || "anything"} — / for commands${caps.fileSearch ? ", @ for files" : ""}`)
           }
           rows={1}
         />
@@ -721,7 +721,7 @@ export function Composer({
             picker={picker}
             disabled={locked || working}
             openSignal={pickerSignal?.category === picker.category ? pickerSignal?.nonce : undefined}
-            canSaveDefault={canSaveDefault}
+            canSaveDefault={caps.saveDefaults}
             onSelect={(value, saveDefault) => onPick(picker, value, saveDefault)}
           />
         ))}

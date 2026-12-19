@@ -1,3 +1,4 @@
+import { negotiateSession, type KernelSession } from "./kernel";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import {
@@ -51,7 +52,7 @@ export interface Live {
   /** Known up front for a resume; otherwise set once the agent answers. */
   sessionId?: string;
   lifecycle: "connecting" | "connected" | "closing";
-  connection: Connection | null;
+  connection: KernelSession | null;
   root: SessionState;
   children: Record<string, SessionState>;
   agents: Agents;
@@ -77,6 +78,7 @@ export interface Attention {
 }
 
 interface Extras {
+  steering?: ReturnType<typeof steeringMethod>;
   backlog: AcpEvent[];
   fileSearch: boolean | null;
   localIds: number;
@@ -132,7 +134,7 @@ export function isDormant(live: Live) {
 /** The idle sessions to disconnect, least recently touched first out. */
 export function hibernationCandidates(lives: Live[], viewed: string | null, keep = maxIdleLive) {
   return lives
-    .filter((live) => live.id !== viewed && isDormant(live))
+    .filter((live) => live.id !== viewed && live.connection?.features.resume && isDormant(live))
     .sort((a, b) => b.touchedAt - a.touchedAt)
     .slice(keep);
 }
@@ -475,7 +477,7 @@ export class SessionStore {
 
   private async handshake(id: string, harness: Harness, attach: Attach, sessionId?: string) {
     try {
-      const connection = await invoke<Connection>("acp_connect", {
+      const wire = await invoke<Connection>("acp_connect", {
         executable: harness.executable,
         args: harness.args,
         cwd: harness.cwd,
@@ -489,6 +491,9 @@ export class SessionStore {
         await invoke("acp_disconnect", { connectionId: id }).catch(() => {});
         throw new Error("The session was closed while it was connecting.");
       }
+      const connection = negotiateSession(harness, wire);
+      const extras = this.extras.get(id);
+      if (extras) extras.steering = steeringMethod(wire);
       this.patch(id, (previous) => ({ ...previous, connection, lifecycle: "connected" }));
       const backlog = this.extras.get(id)?.backlog.splice(0) ?? [];
       for (const event of backlog) this.apply(id, event, true);
@@ -577,7 +582,7 @@ export class SessionStore {
   async steer(id: string, blocks: PromptBlock[]) {
     const current = this.connected(id);
     if (!current) throw new Error("No session is connected.");
-    const method = steeringMethod(current);
+    const method = this.extras.get(id)?.steering;
     if (!method) throw new Error("This agent does not support active steering.");
     const { sessionId } = current;
     const legacy = method === "session/inject";
@@ -599,7 +604,7 @@ export class SessionStore {
         id: messageId,
         text: pending.text,
         removable: legacy,
-        editable: legacy && !!current.capabilities?.session?.inject?.pending?.replace &&
+        editable: current.features.editSteer &&
           blocks.every((b) => b.type === "text"),
       };
       // Delivery can overtake the response. Never resurrect an inserted prompt.
@@ -617,7 +622,7 @@ export class SessionStore {
 
   async replaceSteer(id: string, steerId: string, text: string) {
     const current = this.connected(id);
-    if (!current) return;
+    if (!current?.features.editSteer) return;
     await this.request(id, "session/replace_inject", {
       sessionId: current.sessionId,
       messageId: steerId,
@@ -631,7 +636,7 @@ export class SessionStore {
 
   async revokeSteer(id: string, steerId: string) {
     const current = this.connected(id);
-    if (!current) return;
+    if (!current || this.extras.get(id)?.steering !== "session/inject") return;
     try {
       await this.request(id, "session/revoke_inject", {
         sessionId: current.sessionId,
@@ -725,7 +730,7 @@ export class SessionStore {
   /** Kit-only workspace search for `@` mentions; [] once the agent declines. */
   async searchFiles(id: string, query: string, activation: number) {
     const extras = this.extras.get(id);
-    if (!extras || extras.fileSearch === false) return [];
+    if (!this.connected(id)?.features.fileSearch || !extras || extras.fileSearch === false) return [];
     try {
       const result = await this.request<{ matches?: { relative_path: string }[] }>(
         id,
@@ -740,15 +745,16 @@ export class SessionStore {
     }
   }
 
-  backgroundCall(id: string, method: string, callId: string) {
+  backgroundCall(id: string, action: "detach" | "cancel", callId: string) {
+    const method = action === "detach" ? "kit/compose/detach" : "kit/background/cancel";
     const current = this.connected(id);
-    if (!current) return Promise.resolve();
+    if (!current?.features.backgroundTasks) return Promise.resolve();
     return this.request(id, method, { session_id: current.sessionId, call_id: callId });
   }
 
   steerAgent(id: string, agent: Agent, text: string) {
     const current = this.connected(id);
-    if (!current) return Promise.resolve();
+    if (!current?.features.childSteering) return Promise.resolve();
     return this.request(id, "kit/subagent/steer", {
       session_id: current.sessionId,
       id: agent.id,

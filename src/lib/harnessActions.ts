@@ -1,0 +1,43 @@
+import { invoke } from "@tauri-apps/api/core";
+import type { Harness, SessionReference } from "./acp";
+import { defaultCommand, type Picker } from "./config";
+import { supportsKitCli } from "./kernel";
+
+const loginProviders = ["openai", "openrouter", "speakeasy", "typesafe", "anthropic"];
+
+/** Kit's CLI reports errors with Rust's debug formatting around the message. */
+function cliError(error: unknown) {
+  const text = String(error);
+  return /error: "(.*)" \}$/.exec(text)?.[1] ?? text;
+}
+
+async function kitCommand(harness: Harness, args: string[]) {
+  if (!supportsKitCli(harness)) throw new Error("This harness does not support this action.");
+  try {
+    return await invoke<string>("kit_cli", { executable: harness.executable, args });
+  } catch (error) {
+    throw new Error(cliError(error));
+  }
+}
+
+export async function providerAction(harness: Harness, command: "login" | "usage", provider?: string) {
+  if (command === "usage") return kitCommand(harness, provider ? ["usage", provider] : ["usage"]);
+  if (provider) return kitCommand(harness, ["auth", "login", provider]);
+  const lines = await Promise.all(loginProviders.map(async (name) => {
+    const status = await kitCommand(harness, ["auth", "status", name]).catch(String);
+    return `${name}: ${status}`;
+  }));
+  return `${lines.join("\n")}\n\nUse /login <provider> to sign in.`;
+}
+
+export async function savePreference(harness: Harness, picker: Picker, value: string) {
+  for (const args of defaultCommand(picker, value) ?? []) await kitCommand(harness, args);
+}
+
+export function renameRemote(session: SessionReference, title: string) {
+  return kitCommand(session, ["sessions", "rename", session.sessionId, title || "--clear", "--root", session.cwd]);
+}
+
+export function deleteRemote({ executable, args, cwd, sessionId }: SessionReference) {
+  return invoke("acp_delete_session", { executable, args, cwd, sessionId });
+}

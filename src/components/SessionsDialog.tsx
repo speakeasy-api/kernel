@@ -1,3 +1,6 @@
+import { catalogFeatures } from "../lib/kernel";
+import { harnessName } from "../lib/registry";
+import { sessionKey } from "../lib/store";
 import { useEffect, useMemo, useRef, useState } from "react";
 import type { CatalogEntry } from "../hooks/useCatalog";
 import { formatAge } from "../lib/tools";
@@ -6,14 +9,12 @@ import { formatAge } from "../lib/tools";
 export function SessionsDialog({
   sessions,
   activeId,
-  canRename,
   onResume,
   onRename,
   onClose,
 }: {
   sessions: CatalogEntry[];
   activeId?: string;
-  canRename: boolean;
   onResume: (session: CatalogEntry) => void;
   onRename: (session: CatalogEntry, name: string) => void;
   onClose: () => void;
@@ -25,10 +26,12 @@ export function SessionsDialog({
   const shown = useMemo(() => {
     const needle = query.trim().toLowerCase();
     return needle
-      ? sessions.filter((s) => `${s.title ?? ""} ${s.sessionId}`.toLowerCase().includes(needle))
+      ? sessions.filter((s) => `${harnessName(s)} ${s.title ?? ""} ${s.sessionId}`.toLowerCase().includes(needle))
       : sessions;
   }, [sessions, query]);
   const current = shown[Math.min(index, Math.max(0, shown.length - 1))];
+
+  const canRename = !!current && catalogFeatures(current).rename;
 
   useEffect(() => {
     root.current?.querySelector(".active")?.scrollIntoView({ block: "nearest" });
@@ -60,7 +63,7 @@ export function SessionsDialog({
             onResume(current);
           } else if (event.key === "F2" && current && canRename) {
             event.preventDefault();
-            setRenaming(current.sessionId);
+            setRenaming(sessionKey(current));
           }
         }}
       >
@@ -76,9 +79,9 @@ export function SessionsDialog({
         />
         <div className="dialog-list">
           {shown.map((session, i) =>
-            renaming === session.sessionId ? (
+            renaming === sessionKey(session) ? (
               <input
-                key={session.sessionId}
+                key={sessionKey(session)}
                 autoFocus
                 className="picker-search"
                 maxLength={100}
@@ -94,14 +97,14 @@ export function SessionsDialog({
               />
             ) : (
               <button
-                key={session.sessionId}
+                key={sessionKey(session)}
                 className={i === index ? "active" : undefined}
                 onMouseEnter={() => setIndex(i)}
                 onClick={() => onResume(session)}
               >
                 <span>{session.title ?? `Session ${session.sessionId.slice(0, 12)}`}</span>
                 <small>
-                  {session.sessionId === activeId ? "active · " : ""}
+                  {harnessName(session)} · {sessionKey(session) === activeId ? "active · " : ""}
                   {session.savedAt ? formatAge(session.savedAt) : ""}
                 </small>
               </button>

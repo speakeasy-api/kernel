@@ -1,4 +1,4 @@
-import type { ModelSwitch } from "../hooks/useAcp";
+import type { ModelSwitch } from "../hooks/useKernel";
 import { formatTokens } from "../lib/config";
 
 /** Kit asks before switching to a model the transcript may not fit in. */

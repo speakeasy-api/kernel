@@ -1,14 +1,13 @@
-//! ACP v2 newline-delimited JSON-RPC, following the unstable schema of the
-//! `agentkit-acp-schema` fork (session injection, subagent sessions, directed
-//! messages). Values are retained verbatim so agent extensions and newer
-//! session-update variants can reach the frontend.
+//! Newline-delimited ACP JSON-RPC. Negotiate once per child and expose a
+//! common session contract regardless of the peer's protocol version.
+mod v1;
 use serde_json::{json, Value};
 use std::{
     collections::{HashMap, HashSet},
     process::Stdio,
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
-        Arc, Mutex,
+        Arc, Mutex, OnceLock,
     },
     time::Duration,
 };
@@ -119,6 +118,12 @@ struct Permission {
     rpc_id: Value,
     options: Vec<String>,
 }
+struct Negotiated {
+    legacy: Option<v1::Adapter>,
+    session: Value,
+    kit: bool,
+}
+
 struct Connection {
     id: String,
     stdin: AsyncMutex<ChildStdin>,
@@ -127,7 +132,7 @@ struct Connection {
     elicitations: Mutex<HashMap<String, Value>>,
     session: Mutex<Option<String>>,
     children: Mutex<HashSet<String>>,
-    prompt_capabilities: Mutex<Value>,
+    protocol: OnceLock<Negotiated>,
     shutdown: Mutex<Option<oneshot::Sender<()>>>,
     closed: AtomicBool,
     terminated: AtomicBool,
@@ -135,6 +140,10 @@ struct Connection {
     emit: Emit,
 }
 impl Connection {
+    fn legacy(&self) -> Option<&v1::Adapter> {
+        self.protocol.get()?.legacy.as_ref()
+    }
+
     fn finish(&self, message: String) {
         if self.closed.swap(true, Ordering::SeqCst) {
             return;
@@ -158,20 +167,25 @@ impl Connection {
             let _ = self.send(json!({"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":session}})).await;
             let _ = self.cancel_permissions().await;
             let _ = self.cancel_elicitations().await;
-            // Kit does not advertise close on v2 but needs it to release the session lock.
-            if let Err(error) = self
-                .request(
-                    "session/close",
-                    json!({"sessionId":session}),
-                    Some(Duration::from_secs(3)),
-                )
-                .await
+            if self
+                .protocol
+                .get()
+                .is_some_and(|p| p.session["close"].is_object())
             {
-                if !error.contains("-32601") {
-                    (self.emit)(
-                        "error",
-                        json!({"message":format!("Agent session close failed; session durability is not confirmed: {error}")}),
-                    );
+                if let Err(error) = self
+                    .request(
+                        "session/close",
+                        json!({"sessionId":session}),
+                        Some(Duration::from_secs(3)),
+                    )
+                    .await
+                {
+                    if !error.contains("-32601") {
+                        (self.emit)(
+                            "error",
+                            json!({"message":format!("Agent session close failed; session durability is not confirmed: {error}")}),
+                        );
+                    }
                 }
             }
         }
@@ -258,7 +272,14 @@ impl Connection {
                             self.children.lock().unwrap().insert(child.to_owned());
                         }
                     }
-                    (self.emit)("update", params.clone());
+                    let mut event = params.clone();
+                    if let Some(adapter) = self.legacy() {
+                        if !event["update"].is_object() {
+                            return Err("Invalid session update".into());
+                        }
+                        adapter.update(&mut event);
+                    }
+                    (self.emit)("update", event);
                 }
                 "kit/turn/state" => (self.emit)("turn-state", params.clone()),
                 "elicitation/complete" => (self.emit)("elicitation-complete", params.clone()),
@@ -313,6 +334,10 @@ impl Connection {
                     },
                 );
                 let mut event = params.clone();
+                if self.legacy().is_some() && event["toolCall"].is_object() {
+                    event["title"] = event["toolCall"]["title"].clone();
+                    event["subject"] = json!({"type":"tool_call", "toolCall":event["toolCall"]});
+                }
                 event["requestId"] = json!(request_id);
                 (self.emit)("permission", event);
                 Ok(())
@@ -414,6 +439,7 @@ async fn spawn(
     #[cfg(unix)]
     command.process_group(0);
     let mut child = command
+        .env("PATH", crate::discovery::search_path())
         .args(args)
         .current_dir(cwd)
         .env("KIT_RUNTIME_EVENTS", "1")
@@ -437,7 +463,7 @@ async fn spawn(
         elicitations: Mutex::new(HashMap::new()),
         session: Mutex::new(None),
         children: Mutex::new(HashSet::new()),
-        prompt_capabilities: Mutex::new(Value::Null),
+        protocol: OnceLock::new(),
         shutdown: Mutex::new(Some(shutdown_tx)),
         closed: AtomicBool::new(false),
         terminated: AtomicBool::new(false),
@@ -560,7 +586,13 @@ pub async fn acp_connect(
 ) -> Result<Value, String> {
     // The frontend names the connection so it can route replayed updates that
     // arrive before this command returns.
-    if connection_id.is_empty() || state.connections.lock().unwrap().contains_key(&connection_id) {
+    if connection_id.is_empty()
+        || state
+            .connections
+            .lock()
+            .unwrap()
+            .contains_key(&connection_id)
+    {
         return Err("Connection ID is missing or already in use".into());
     }
     state.start_outbox(&app);
@@ -585,23 +617,67 @@ pub async fn acp_connect(
     result
 }
 async fn handshake(c: &Connection) -> Result<Value, String> {
-    let init = c
+    let info = json!({"name":"kernel","title":"Kernel","version":env!("CARGO_PKG_VERSION")});
+    let offered = c
         .request(
             "initialize",
             json!({
-                "protocolVersion": PROTOCOL_VERSION,
-                "info": {"name":"kernel","title":"Kernel","version":env!("CARGO_PKG_VERSION")},
-                "capabilities": {"elicitation":{"form":{}}},
+                "protocolVersion":PROTOCOL_VERSION, "info":info,
+                "capabilities":{"elicitation":{"form":{}}}
             }),
             Some(REQUEST_TIMEOUT),
         )
-        .await?;
-    if init["protocolVersion"] != PROTOCOL_VERSION {
-        return Err(format!(
-            "Agent did not negotiate ACP protocol version {PROTOCOL_VERSION}"
-        ));
+        .await;
+    // Most v1 agents negotiate down. Strict decoders can instead reject the
+    // v2 field names with JSON-RPC Invalid params. Retry only that error.
+    let mut init = match offered {
+        Err(error)
+            if error
+                .strip_prefix("Agent error: ")
+                .and_then(|json| serde_json::from_str::<Value>(json).ok())
+                .is_some_and(|err| err["code"] == -32602) =>
+        {
+            c.request(
+                "initialize",
+                json!({
+                    "protocolVersion":1, "clientInfo":info, "clientCapabilities":{}
+                }),
+                Some(REQUEST_TIMEOUT),
+            )
+            .await?
+        }
+        other => other?,
+    };
+    let legacy = match init["protocolVersion"].as_u64() {
+        Some(1) => Some(v1::Adapter::negotiate(&mut init)),
+        Some(PROTOCOL_VERSION) => {
+            // Resume, list and close are baseline methods in v2.
+            if !init["capabilities"].is_object() {
+                init["capabilities"] = json!({});
+            }
+            let session = &mut init["capabilities"]["session"];
+            if !session.is_object() {
+                *session = json!({});
+            }
+            for key in ["resume", "list", "close"] {
+                session[key] = json!({});
+            }
+            None
+        }
+        _ => return Err("Agent did not negotiate ACP protocol version 1 or 2".into()),
+    };
+    let kit = legacy.is_none() && init["info"]["name"] == "kit";
+    if kit {
+        // Kit accepts this field even in releases that omit its advertisement.
+        init["capabilities"]["session"]["additionalDirectories"] = json!({});
     }
-    *c.prompt_capabilities.lock().unwrap() = init["capabilities"]["session"]["prompt"].clone();
+    c.protocol
+        .set(Negotiated {
+            legacy,
+            kit,
+            session: init["capabilities"]["session"].clone(),
+        })
+        .map_err(|_| "Connection already initialized")?;
     Ok(init)
 }
 async fn initialize(
@@ -612,14 +688,55 @@ async fn initialize(
     additional_directories: &[String],
 ) -> Result<Value, String> {
     let init = handshake(c).await?;
-    let session = init["capabilities"]["session"].clone();
+    let session = &init["capabilities"]["session"];
     if !additional_directories.is_empty() && !session["additionalDirectories"].is_object() {
-        // Kit omits this capability today but still accepts the field; only
-        // agents that declare the rest of the session surface are trusted with it.
-        if !session["inject"].is_object() {
-            return Err("This agent does not support additional directories".into());
-        }
+        return Err("This agent does not support additional directories".into());
     }
+    if attach == Attach::Resume && !session["resume"].is_object() {
+        return Err("This agent does not support resuming sessions".into());
+    }
+    if attach == Attach::Fork && !session["fork"].is_object() {
+        return Err("This agent does not support forking sessions".into());
+    }
+    let mut result = if let Some(adapter) = c.legacy() {
+        adapter
+            .attach(c, cwd, attach.clone(), session_id, additional_directories)
+            .await?
+    } else {
+        attach_v2(c, cwd, &attach, session_id, additional_directories, &init).await?
+    };
+    if attach == Attach::Resume {
+        if result.is_null() {
+            result = json!({});
+        }
+        if !result.is_object() {
+            return Err("Invalid session response".into());
+        }
+        result["sessionId"] = c.session.lock().unwrap().clone().into();
+    }
+    let id = result["sessionId"]
+        .as_str()
+        .ok_or("Agent did not return a sessionId")?;
+    *c.session.lock().unwrap() = Some(id.into());
+    Ok(json!({
+        "connectionId": c.id,
+        "sessionId": id,
+        "info": init["info"],
+        "capabilities": init["capabilities"],
+        "authMethods": init["authMethods"],
+        "configOptions": result["configOptions"],
+    }))
+}
+
+async fn attach_v2(
+    c: &Connection,
+    cwd: &str,
+    attach: &Attach,
+    session_id: Option<String>,
+    additional_directories: &[String],
+    init: &Value,
+) -> Result<Value, String> {
+    let session = &init["capabilities"]["session"];
     let source = session_id.ok_or("Choose a session first");
     let mut forked_from = None;
     let (method, params) = match attach {
@@ -654,9 +771,6 @@ async fn initialize(
             )
         }
         Attach::Fork => {
-            if !session["fork"].is_object() {
-                return Err("This agent does not support forking sessions".into());
-            }
             // Older Kit versions need the source live in this process.
             let id = source?;
             c.request(
@@ -672,10 +786,7 @@ async fn initialize(
             )
         }
     };
-    let mut result = c.request(method, params, Some(REQUEST_TIMEOUT)).await?;
-    if attach == Attach::Resume {
-        result["sessionId"] = c.session.lock().unwrap().clone().into();
-    }
+    let result = c.request(method, params, Some(REQUEST_TIMEOUT)).await?;
     if let Some(id) = forked_from {
         c.request(
             "session/close",
@@ -684,18 +795,7 @@ async fn initialize(
         )
         .await?;
     }
-    let id = result["sessionId"]
-        .as_str()
-        .ok_or("Agent did not return a sessionId")?;
-    *c.session.lock().unwrap() = Some(id.into());
-    Ok(json!({
-        "connectionId": c.id,
-        "sessionId": id,
-        "info": init["info"],
-        "capabilities": init["capabilities"],
-        "authMethods": init["authMethods"],
-        "configOptions": result["configOptions"],
-    }))
+    Ok(result)
 }
 /// Text and resource links are baseline ACP; other blocks need a declared capability.
 fn validate_prompt(prompt: &[Value], capabilities: &Value) -> Result<(), String> {
@@ -722,6 +822,11 @@ fn validate_prompt(prompt: &[Value], capabilities: &Value) -> Result<(), String>
 /// The frontend's single route to the agent. Everything session-scoped must
 /// name the root session, and only allowlisted methods get through.
 fn validate_request(c: &Connection, method: &str, params: &Value) -> Result<(), String> {
+    let protocol = c.protocol.get().ok_or("Agent has not initialized")?;
+    let session_caps = &protocol.session;
+    if method.starts_with("kit/") && !protocol.kit {
+        return Err("This operation requires Kit".into());
+    }
     if CATALOG_METHODS.contains(&method) {
         return Ok(());
     }
@@ -733,15 +838,35 @@ fn validate_request(c: &Connection, method: &str, params: &Value) -> Result<(), 
         .or(params["session_id"].as_str())
         .ok_or("Request does not name a session")?;
     c.validate_session(session)?;
+    match method {
+        "session/prompt" if !params["delivery"].is_null() => {
+            let delivery = params["delivery"].as_str().unwrap_or_default();
+            if !matches!(delivery, "steer" | "queue")
+                || !session_caps["prompt"]["delivery"][delivery].is_object()
+            {
+                return Err("This agent does not support the requested delivery".into());
+            }
+        }
+        "session/inject" | "session/replace_inject" | "session/revoke_inject" => {
+            let inject = &session_caps["inject"];
+            if !inject.is_object()
+                || (method == "session/replace_inject" && inject["pending"]["replace"] != true)
+                || (method == "session/inject"
+                    && !inject["modes"]
+                        .as_array()
+                        .is_some_and(|modes| modes.contains(&params["mode"])))
+            {
+                return Err("This agent does not support the requested injection".into());
+            }
+        }
+        _ => {}
+    }
     let content = match method {
         "session/prompt" => params["prompt"].as_array(),
         "session/inject" | "session/replace_inject" => params["content"].as_array(),
         _ => return Ok(()),
     };
-    validate_prompt(
-        content.map_or(&[], Vec::as_slice),
-        &c.prompt_capabilities.lock().unwrap(),
-    )?;
+    validate_prompt(content.map_or(&[], Vec::as_slice), &session_caps["prompt"])?;
     let size = serde_json::to_vec(params).map_or(usize::MAX, |bytes| bytes.len());
     if size > MAX_FRAME {
         return Err("The prompt and its attachments are too large".into());
@@ -756,15 +881,26 @@ pub async fn acp_request(
     params: Value,
 ) -> Result<Value, String> {
     let c = state.get(&connection_id)?;
-    validate_request(&c, &method, &params)?;
-    let timeout = match method.as_str() {
+    session_request(&c, &method, params).await
+}
+
+async fn session_request(c: &Connection, method: &str, params: Value) -> Result<Value, String> {
+    validate_request(c, method, &params)?;
+    if let Some(adapter) = c.legacy() {
+        return match method {
+            "session/prompt" => adapter.prompt(c, params).await,
+            "session/set_config_option" => adapter.configure(c, params).await,
+            _ => Err(format!("Unsupported agent method: {method}")),
+        };
+    }
+    let timeout = match method {
         // A steer is acknowledged at insertion, potentially after a long tool call.
         "session/prompt" if params["delivery"] == "steer" => None,
         // A model switch can compact the transcript before it answers.
         "session/set_config_option" => Some(Duration::from_secs(600)),
         _ => Some(REQUEST_TIMEOUT),
     };
-    c.request(&method, params, timeout).await
+    c.request(method, params, timeout).await
 }
 /// Lists a workspace's sessions without disturbing the active connection.
 #[tauri::command]
@@ -781,7 +917,9 @@ pub async fn acp_list_sessions(
     result
 }
 async fn list_sessions(c: &Connection, cwd: &str) -> Result<Vec<Value>, String> {
-    handshake(c).await?;
+    if !handshake(c).await?["capabilities"]["session"]["list"].is_object() {
+        return Err("This agent does not support listing sessions".into());
+    }
     list_sessions_after_handshake(c, cwd).await
 }
 async fn list_sessions_after_handshake(c: &Connection, cwd: &str) -> Result<Vec<Value>, String> {
@@ -867,6 +1005,9 @@ pub async fn acp_delete_session(
     let id = uuid::Uuid::new_v4().to_string();
     let c = spawn(id, &executable, &args, &cwd, emit).await?;
     let result = match handshake(&c).await {
+        Ok(init) if !init["capabilities"]["session"]["delete"].is_object() => {
+            Err("This agent does not support deleting sessions".into())
+        }
         Ok(_) => c
             .request(
                 "session/delete",
@@ -902,6 +1043,7 @@ pub async fn kit_cli(executable: String, args: Vec<String>) -> Result<String, St
     let timeout = if args[0] == "auth" { 300 } else { 60 };
     let mut command = Command::new(&executable);
     command
+        .env("PATH", crate::discovery::search_path())
         .args(&args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -1012,7 +1154,9 @@ mod prompt_tests {
         ])));
         assert!(!cli_command_allowed(&args(&[])));
         assert!(!cli_command_allowed(&args(&["prompt", "hello"])));
-        assert!(!cli_command_allowed(&args(&["config", "set", "hooks", "x"])));
+        assert!(!cli_command_allowed(&args(&[
+            "config", "set", "hooks", "x"
+        ])));
         assert!(!cli_command_allowed(&args(&["usage", "a", "b"])));
     }
 }
@@ -1037,13 +1181,25 @@ mod schema_tests {
         .unwrap();
         from_value::<NewSessionRequest>(json!({"cwd":"/tmp","additionalDirectories":[]})).unwrap();
         from_value::<ResumeSessionRequest>(json!({"sessionId":"s","cwd":"/tmp","additionalDirectories":[],"replayFrom":{"type":"start"}})).unwrap();
-        from_value::<ForkSessionRequest>(json!({"sessionId":"s","cwd":"/tmp","additionalDirectories":[]})).unwrap();
+        from_value::<ForkSessionRequest>(
+            json!({"sessionId":"s","cwd":"/tmp","additionalDirectories":[]}),
+        )
+        .unwrap();
         let content = json!([{"type":"text","text":"hi"}]);
         from_value::<PromptRequest>(json!({"sessionId":"s","prompt":content})).unwrap();
-        from_value::<InjectSessionRequest>(json!({"sessionId":"s","mode":"steer","content":content})).unwrap();
-        from_value::<ReplaceInjectSessionRequest>(json!({"sessionId":"s","messageId":"m","content":content})).unwrap();
+        from_value::<InjectSessionRequest>(
+            json!({"sessionId":"s","mode":"steer","content":content}),
+        )
+        .unwrap();
+        from_value::<ReplaceInjectSessionRequest>(
+            json!({"sessionId":"s","messageId":"m","content":content}),
+        )
+        .unwrap();
         from_value::<RevokeInjectSessionRequest>(json!({"sessionId":"s","messageId":"m"})).unwrap();
-        from_value::<SetSessionConfigOptionRequest>(json!({"sessionId":"s","configId":"model","type":"id","value":"x"})).unwrap();
+        from_value::<SetSessionConfigOptionRequest>(
+            json!({"sessionId":"s","configId":"model","type":"id","value":"x"}),
+        )
+        .unwrap();
     }
 }
 
@@ -1109,7 +1265,10 @@ echo '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":2,"info":{"name":"fake
             .expect("Kit relaunch failed");
         let resumed = initialize(&second, cwd, Attach::Resume, Some(session_id.clone()), &[]).await;
         second.stop_and_wait().await;
-        assert_eq!(resumed.expect("Kit session/resume failed")["sessionId"], session_id);
+        assert_eq!(
+            resumed.expect("Kit session/resume failed")["sessionId"],
+            session_id
+        );
         let fork = spawn("kit-fork".into(), "kit", &args, cwd, emit.clone())
             .await
             .expect("Kit relaunch failed");
@@ -1130,9 +1289,16 @@ echo '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":2,"info":{"name":"fake
         let forked_id = forked["sessionId"].as_str().unwrap().to_owned();
         kit_cli(
             "kit".into(),
-            ["sessions", "rename", &forked_id, "Named fork", "--root", cwd]
-                .map(str::to_owned)
-                .to_vec(),
+            [
+                "sessions",
+                "rename",
+                &forked_id,
+                "Named fork",
+                "--root",
+                cwd,
+            ]
+            .map(str::to_owned)
+            .to_vec(),
         )
         .await
         .expect("kit sessions rename failed");
@@ -1189,9 +1355,13 @@ read line
 "#
         ))
         .await;
-        let init = initialize(&c, "/tmp", Attach::New, None, &[]).await.unwrap();
+        let init = initialize(&c, "/tmp", Attach::New, None, &[])
+            .await
+            .unwrap();
         assert_eq!(init["sessionId"], "s1");
         assert_eq!(init["info"]["name"], "fake");
+        assert_eq!(init["capabilities"]["session"]["resume"], json!({}));
+        assert_eq!(init["capabilities"]["session"]["list"], json!({}));
         assert_eq!(init["configOptions"][0]["configId"], "model");
         let reply = c
             .request(
@@ -1206,10 +1376,115 @@ read line
         c.stop();
     }
     #[tokio::test]
-    async fn rejects_agents_that_only_speak_v1() {
+    async fn v1_load_replays_and_normalizes_capabilities_and_options() {
+        let (c, events) = fake(r#"read line
+echo '{"jsonrpc":"2.0","id":1,"error":{"code":-32602,"message":"missing clientCapabilities"}}'
+read line
+case "$line" in *clientCapabilities*) ;; *) exit 1;; esac
+case "$line" in *'"protocolVersion":1'*) ;; *) exit 1;; esac
+echo '{"jsonrpc":"2.0","id":2,"result":{"protocolVersion":1,"agentInfo":{"name":"legacy"},"agentCapabilities":{"loadSession":true,"promptCapabilities":{"image":true,"audio":false},"sessionCapabilities":{"list":{},"fork":{}}},"authMethods":[{"id":"login"}]}}'
+read line
+case "$line" in *session/load*'"mcpServers":[]'*'"sessionId":"old"'*) ;; *) exit 1;; esac
+echo '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"old","update":{"sessionUpdate":"user_message_chunk","content":{"type":"text","text":"hello"}}}}'
+echo '{"jsonrpc":"2.0","id":3,"result":{"configOptions":[{"id":"choice","type":"select","options":[{"group":"g","options":[]}]}],"modes":{"currentModeId":"a","availableModes":[{"id":"a","name":"A"},{"id":"b","name":"B"}]},"models":{"currentModelId":"x","availableModels":[{"modelId":"x","name":"X"}]}}}'
+read line
+case "$line" in *session/set_mode*'"modeId":"b"'*) ;; *) exit 1;; esac
+echo '{"jsonrpc":"2.0","id":4,"result":{}}'
+read line
+case "$line" in *session/set_config_option*'"configId":"choice"'*) ;; *) exit 1;; esac
+echo '{"jsonrpc":"2.0","id":5,"result":{"configOptions":[{"id":"choice","currentValue":"new"}]}}'
+read line
+case "$line" in *session/set_model*'"modelId":"x"'*) ;; *) exit 1;; esac
+echo '{"jsonrpc":"2.0","id":6,"result":{}}'
+read line
+"#).await;
+        let init = initialize(&c, "/tmp", Attach::Resume, Some("old".into()), &[])
+            .await
+            .unwrap();
+        assert_eq!(init["info"]["name"], "legacy");
+        assert_eq!(init["authMethods"][0]["methodId"], "login");
+        assert_eq!(init["sessionId"], "old");
+        assert_eq!(
+            init["capabilities"]["session"],
+            json!({"prompt":{"image":{}},"list":{},"resume":{},"fork":{}})
+        );
+        assert_eq!(init["configOptions"][0]["options"][0]["groupId"], "g");
+        assert!(events_of(&events, "update")[0]["update"]["messageId"].is_string());
+        for (id, value) in [("mode", "b"), ("choice", "new"), ("model", "x")] {
+            let changed = session_request(
+                &c,
+                "session/set_config_option",
+                json!({"sessionId":"old","configId":id,"type":"id","value":value}),
+            )
+            .await
+            .unwrap();
+            assert_eq!(changed["configOptions"][1]["currentValue"], "b");
+        }
+        c.stop();
+    }
+
+    #[tokio::test]
+    async fn v1_prompt_streams_chunks_permission_plan_and_idle_on_cancel() {
+        let (c, events) = fake(r#"read line
+echo '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{}}}'
+read line
+case "$line" in *session/new*'"mcpServers":[]'*) ;; *) exit 1;; esac
+echo '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s"}}'
+read line
+for text in one two; do
+  echo '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"'$text'"}}}}'
+done
+echo '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"plan","entries":[]}}}'
+echo '{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn","usage":{"totalTokens":12}}}'
+read line
+echo '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"next"}}}}'
+echo '{"jsonrpc":"2.0","id":4,"result":{"stopReason":"cancelled"}}'
+read line
+"#).await;
+        let init = initialize(&c, "/tmp", Attach::New, None, &[])
+            .await
+            .unwrap();
+        assert_eq!(init["capabilities"]["session"], json!({"prompt":{}}));
+        let mut prompt = json!({"sessionId":"s","prompt":[{"type":"text","text":"hello"}]});
+        for _ in 0..2 {
+            session_request(&c, "session/prompt", prompt.clone())
+                .await
+                .unwrap();
+        }
+        let updates = events_of(&events, "update");
+        assert_eq!(
+            updates[0]["update"]["messageId"],
+            updates[1]["update"]["messageId"]
+        );
+        assert_ne!(
+            updates[0]["update"]["messageId"],
+            updates[4]["update"]["messageId"]
+        );
+        assert_eq!(updates[2]["update"]["plan"]["type"], "items");
+        assert_eq!(updates[3]["update"]["usage"]["totalTokens"], 12);
+        assert_eq!(updates[5]["update"]["state"], "idle");
+        assert_eq!(updates[5]["update"]["stopReason"], "cancelled");
+        c.message(json!({"jsonrpc":"2.0","method":"session/request_permission","id":"p","params":{"sessionId":"s","toolCall":{"toolCallId":"t","title":"Read"},"options":[{"optionId":"yes","name":"Allow","kind":"allow_once"}]}})).await.unwrap();
+        let permissions = events_of(&events, "permission");
+        assert_eq!(permissions[0]["subject"]["toolCall"]["title"], "Read");
+        c.permission(
+            permissions[0]["requestId"].as_str().unwrap(),
+            Some("yes".into()),
+        )
+        .await
+        .unwrap();
+        prompt["delivery"] = json!("steer");
+        assert!(validate_request(&c, "session/prompt", &prompt).is_err());
+        assert!(validate_request(&c, "session/inject", &prompt).is_err());
+        assert!(validate_request(&c, "kit/files/search", &prompt).is_err());
+        c.stop();
+    }
+
+    #[tokio::test]
+    async fn rejects_unknown_protocol_versions() {
         let (c, _) = fake(
             r#"read line
-echo '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{}}}'
+echo '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":42,"agentCapabilities":{}}}'
 read line
 "#,
         )
@@ -1217,7 +1492,7 @@ read line
         let error = initialize(&c, "/tmp", Attach::New, None, &[])
             .await
             .unwrap_err();
-        assert!(error.contains("protocol version 2"));
+        assert!(error.contains("protocol version 1 or 2"));
         c.stop();
     }
     #[tokio::test]
@@ -1255,7 +1530,9 @@ read line
         ))
         .await;
         let attach = serde_json::from_value(json!({"rewind":"cur-1"})).unwrap();
-        let result = initialize(&c, "/tmp", attach, Some("old".into()), &[]).await.unwrap();
+        let result = initialize(&c, "/tmp", attach, Some("old".into()), &[])
+            .await
+            .unwrap();
         assert_eq!(result["sessionId"], "branch");
         c.stop();
     }
@@ -1285,16 +1562,47 @@ read line
     async fn requests_are_allowlisted_and_scoped_to_the_root_session() {
         let (c, _) = fake("while read line; do :; done").await;
         *c.session.lock().unwrap() = Some("s".into());
-        *c.prompt_capabilities.lock().unwrap() = json!({});
+        assert!(c
+            .protocol
+            .set(Negotiated {
+                legacy: None,
+                kit: true,
+                session: json!({"inject":{"modes":["steer"]}})
+            })
+            .is_ok());
         let text = json!([{"type":"text","text":"hi"}]);
-        assert!(validate_request(&c, "session/inject", &json!({"sessionId":"s","mode":"steer","content":text})).is_ok());
-        assert!(validate_request(&c, "kit/compose/detach", &json!({"session_id":"s","call_id":"c"})).is_ok());
-        assert!(validate_request(&c, "session/inject", &json!({"sessionId":"other","content":text})).is_err());
-        assert!(validate_request(&c, "session/prompt", &json!({"sessionId":"s","prompt":[]})).is_err());
-        assert!(validate_request(&c, "session/prompt", &json!({"sessionId":"s","prompt":[{"type":"image"}]})).is_err());
+        assert!(validate_request(
+            &c,
+            "session/inject",
+            &json!({"sessionId":"s","mode":"steer","content":text})
+        )
+        .is_ok());
+        assert!(validate_request(
+            &c,
+            "kit/compose/detach",
+            &json!({"session_id":"s","call_id":"c"})
+        )
+        .is_ok());
+        assert!(validate_request(
+            &c,
+            "session/inject",
+            &json!({"sessionId":"other","content":text})
+        )
+        .is_err());
+        assert!(
+            validate_request(&c, "session/prompt", &json!({"sessionId":"s","prompt":[]})).is_err()
+        );
+        assert!(validate_request(
+            &c,
+            "session/prompt",
+            &json!({"sessionId":"s","prompt":[{"type":"image"}]})
+        )
+        .is_err());
         assert!(validate_request(&c, "fs/write_text_file", &json!({"sessionId":"s"})).is_err());
         assert!(validate_request(&c, "session/delete", &json!({"sessionId":"s"})).is_err());
-        assert!(validate_request(&c, "kit/files/search", &json!({"query":"a","activation":1})).is_ok());
+        assert!(
+            validate_request(&c, "kit/files/search", &json!({"query":"a","activation":1})).is_ok()
+        );
         c.stop();
     }
     #[tokio::test]
@@ -1339,7 +1647,10 @@ read line
         c.elicitation(&id, json!({"action":"accept","content":{"q":"answer"}}))
             .await
             .unwrap();
-        assert!(c.elicitation(&id, json!({"action":"cancel"})).await.is_err());
+        assert!(c
+            .elicitation(&id, json!({"action":"cancel"}))
+            .await
+            .is_err());
         assert!(!c.closed.load(Ordering::SeqCst));
         c.stop();
     }
@@ -1360,9 +1671,19 @@ read line"#,
     #[tokio::test]
     async fn turn_state_and_completion_notifications_are_forwarded() {
         let (c, events) = fake("while read line; do :; done").await;
-        c.message(json!({"jsonrpc":"2.0","method":"kit/turn/state","params":{"turn_id":3,"active":true}})).await.unwrap();
-        c.message(json!({"jsonrpc":"2.0","method":"elicitation/complete","params":{"elicitationId":"e"}})).await.unwrap();
-        c.message(json!({"jsonrpc":"2.0","method":"future/thing","params":{}})).await.unwrap();
+        c.message(
+            json!({"jsonrpc":"2.0","method":"kit/turn/state","params":{"turn_id":3,"active":true}}),
+        )
+        .await
+        .unwrap();
+        c.message(
+            json!({"jsonrpc":"2.0","method":"elicitation/complete","params":{"elicitationId":"e"}}),
+        )
+        .await
+        .unwrap();
+        c.message(json!({"jsonrpc":"2.0","method":"future/thing","params":{}}))
+            .await
+            .unwrap();
         assert_eq!(events_of(&events, "turn-state")[0]["turn_id"], 3);
         assert_eq!(events_of(&events, "elicitation-complete").len(), 1);
         c.stop();
