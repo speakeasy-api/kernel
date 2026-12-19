@@ -294,16 +294,12 @@ function runSummary(tools: ToolCall[]) {
   return [...counts].map(([kind, count]) => `${kind} ${count}`).join(" · ");
 }
 
-// Runs longer than this fold to one line once every call in them has finished.
-const foldAbove = 4;
-
 export function Timeline({
   state,
   cwd,
   selectedId,
   inline,
   expandThoughts,
-  live,
   now,
   arrival,
   onSelect,
@@ -313,46 +309,42 @@ export function Timeline({
   selectedId: string | null;
   inline: boolean;
   expandThoughts: boolean;
-  /** A turn is running, so the newest run of tool calls stays open. */
-  live: boolean;
   now: number;
   arrival: (key: string) => Date;
-  onSelect: (toolCallId: string) => void;
+  onSelect: (toolCallId: string | null) => void;
 }) {
   const { groups, nested } = useMemo(() => groupItems(state.items), [state.items]);
   const [toggled, setToggled] = useState<Record<string, boolean>>({});
   return (
     <>
-      {groups.map((group, position) => {
+      {groups.map((group) => {
         if (group.kind === "tools") {
           const when = formatTime(arrival(group.key));
-          const foldable =
-            group.tools.length > foldAbove &&
-            !group.tools.some(toolIsRunning) &&
-            !(live && position === groups.length - 1);
-          const open = toggled[group.key] ?? !foldable;
-          const stats = foldable && !open ? toolStats(group.tools.flatMap(toolDiffs)) : null;
+          const selected = group.tools.some((tool) => tool.toolCallId === selectedId);
+          const open = (inline && selected) || (toggled[group.key] ?? false);
+          const stats = open ? null : toolStats(group.tools.flatMap(toolDiffs));
           const failed = group.tools.filter((tool) => tool.status === "failed").length;
           return (
             <div className="event tools" key={group.key} title={when}>
-              {foldable && (
-                <button
-                  type="button"
-                  className={open ? "run-fold open" : "run-fold"}
-                  aria-expanded={open}
-                  onClick={() => setToggled((previous) => ({ ...previous, [group.key]: !open }))}
-                >
-                  <Icon name="chevron" size={12} />
-                  <span>{group.tools.length} tool calls</span>
-                  <small>{runSummary(group.tools)}</small>
-                  {stats && stats.added + stats.removed > 0 && (
-                    <small className="stat">
-                      <i>+{stats.added}</i> <u>−{stats.removed}</u>
-                    </small>
-                  )}
-                  {failed > 0 && <small className="failed">{failed} failed</small>}
-                </button>
-              )}
+              <button
+                type="button"
+                className={open ? "run-fold open" : "run-fold"}
+                aria-expanded={open}
+                onClick={() => {
+                  if (inline && selected) onSelect(null);
+                  setToggled((previous) => ({ ...previous, [group.key]: !open }));
+                }}
+              >
+                <Icon name="chevron" size={12} />
+                <span>{group.tools.length} tool {group.tools.length === 1 ? "call" : "calls"}</span>
+                <small>{runSummary(group.tools)}</small>
+                {stats && stats.added + stats.removed > 0 && (
+                  <small className="stat">
+                    <i>+{stats.added}</i> <u>−{stats.removed}</u>
+                  </small>
+                )}
+                {failed > 0 && <small className="failed">{failed} failed</small>}
+              </button>
               {open && (
                 <table className="tool-table">
                   <tbody>

@@ -748,7 +748,8 @@ button.tool.on {
   height: 30px;
   padding: 0;
   justify-content: center;
-  background: var(--bg2);
+  background: color-mix(in srgb, var(--bg2) 78%, transparent);
+  backdrop-filter: blur(8px);
   color: var(--tx);
   box-shadow: 0 8px 20px -10px rgba(0, 0, 0, 0.5);
 }
@@ -1711,6 +1712,27 @@ code {
   font: 11px var(--mono);
   max-width: min(260px, 100%);
   overflow: hidden;
+}
+.picker-switch {
+  flex: none;
+  width: 24px;
+  padding: 2px;
+  border-radius: 7px;
+  background: var(--tx3);
+}
+.picker-switch::before {
+  content: "";
+  display: block;
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  background: var(--bg);
+}
+[aria-checked="true"] .picker-switch {
+  background: var(--tx);
+}
+[aria-checked="true"] .picker-switch::before {
+  transform: translateX(10px);
 }
 .picker-trigger:disabled {
   opacity: 0.55;

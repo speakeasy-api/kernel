@@ -65,7 +65,7 @@ export function useAcp(viewId: string | null) {
     permission: (requestId: string, optionId?: string) => store.permission(id, requestId, optionId),
     answerElicitation: (requestId: string, response: object) =>
       store.answerElicitation(id, requestId, response),
-    setConfigOption: (configId: string, value: string) => store.setConfigOption(id, configId, value),
+    setConfigOption: (configId: string, value: string | boolean) => store.setConfigOption(id, configId, value),
     resolveModelSwitch: (action: "continue" | "compact" | "cancel") =>
       store.resolveModelSwitch(id, action),
     searchFiles: (query: string, activation: number) => store.searchFiles(id, query, activation),

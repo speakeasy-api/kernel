@@ -42,7 +42,7 @@ export function sessionPickers(connection: Connection): Picker[] {
   const order = (picker: Picker) =>
     ["model", "thought_level", "mode"].indexOf(picker.category ?? "") + 1 || 9;
   return (connection.configOptions ?? [])
-    .filter((option) => option.type === "select")
+    .filter((option) => option.type === "select" || option.type === "boolean")
     .sort((a, b) => order(a) - order(b));
 }
 

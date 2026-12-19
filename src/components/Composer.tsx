@@ -168,7 +168,7 @@ export function Composer({
   /** Returns true when the text was a client command and has been handled. */
   onLocal: (text: string) => boolean;
   onCancel: () => void;
-  onPick: (picker: Picker, value: string, saveDefault: boolean) => void;
+  onPick: (picker: Picker, value: string | boolean, saveDefault: boolean) => void;
   onSaveEdit: (id: string, text: string) => Promise<unknown>;
   onEndEdit: () => void;
   searchFiles: (query: string, activation: number) => Promise<string[]>;
@@ -671,7 +671,21 @@ export function Composer({
         >
           <Icon name="plus" />
         </button>
-        {pickers.map((picker) => (
+        {pickers.map((picker) => picker.type === "boolean" ? (
+          <button
+            key={picker.configId}
+            type="button"
+            role="switch"
+            aria-checked={picker.currentValue === true}
+            className="picker-trigger"
+            title={picker.description ?? picker.name}
+            disabled={locked || working}
+            onClick={() => onPick(picker, !picker.currentValue, false)}
+          >
+            {picker.name}
+            <span className="picker-switch" aria-hidden />
+          </button>
+        ) : (
           <ConfigPicker
             key={picker.configId}
             picker={picker}

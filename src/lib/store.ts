@@ -664,7 +664,7 @@ export class SessionStore {
   async setConfigOption(
     id: string,
     configId: string,
-    value: string,
+    value: string | boolean,
     decision?: { token: number; action: "continue" | "compact" },
   ) {
     const current = this.connected(id);
@@ -677,7 +677,7 @@ export class SessionStore {
         {
           sessionId: current.sessionId,
           configId,
-          type: "id",
+          type: typeof value === "boolean" ? "boolean" : "id",
           value,
           ...(decision ? { _meta: { "kit.model_switch": decision } } : {}),
         },
@@ -692,7 +692,7 @@ export class SessionStore {
       }));
     } catch (e) {
       const warning = modelSwitchWarning(e);
-      if (!warning) throw e;
+      if (!warning || typeof value !== "string") throw e;
       this.patch(id, (live) => ({ ...live, modelSwitch: { configId, value, warning } }));
     } finally {
       this.patch(id, (live) => ({ ...live, changing: false }));

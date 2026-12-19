@@ -1,3 +1,4 @@
+import { TimelineViewport } from "./components/TimelineViewport";
 import { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { useAcp, type Attach, type PendingSteer } from "./hooks/useAcp";
@@ -100,21 +101,17 @@ function App() {
   const [active, setActive] = useState<SessionReference | null>(null);
   const [starting, setStarting] = useState(false);
   const [responding, setResponding] = useState<string[]>([]);
-  // undefined follows the newest tool call; null means the user closed it.
-  const [pick, setPick] = useState<string | null>();
+  const [selectedId, setPick] = useState<string | null>(null);
   const [viewing, setViewing] = useState<string | null>(null);
   const [panel, setPanel] = useState<"tool" | "agents">("tool");
   const [sessionsOpen, setSessionsOpen] = useState(false);
   const [paletteOpen, setPaletteOpen] = useState(false);
-  // The reader scrolled up, so new output no longer pulls the view down.
-  const [away, setAway] = useState(false);
   const [expandThoughts, setExpandThoughts] = useState(false);
   const [selectedBackground, setSelectedBackground] = useState<string | null>(null);
   const [editingSteer, setEditingSteer] = useState<PendingSteer | null>(null);
   const [pickerSignal, setPickerSignal] = useState<{ category: string; nonce: number }>();
   const [now, setNow] = useState(Date.now());
   const timeline = useRef<HTMLDivElement>(null);
-  const follow = useRef(true);
   const prompt = useRef<HTMLTextAreaElement>(null);
   const dock = useRef<HTMLDivElement>(null);
   const roster = useRef<HTMLDivElement>(null);
@@ -133,8 +130,6 @@ function App() {
 
   const tools = shown.items.flatMap((item) => (item.kind === "tool" ? [item.tool] : []));
   const topLevel = tools.filter((tool) => !toolParent(tool));
-  const selectedId =
-    pick === undefined ? (topLevel[topLevel.length - 1]?.toolCallId ?? null) : pick;
   const selected = tools.find((tool) => tool.toolCallId === selectedId);
   const rootTools = acp.root.items.flatMap((item) => (item.kind === "tool" ? [item.tool] : []));
   const background = rootTools.filter(
@@ -168,22 +163,6 @@ function App() {
     return () => clearInterval(timer);
   }, [live]);
 
-  useEffect(() => {
-    const node = timeline.current;
-    if (follow.current && node) node.scrollTop = node.scrollHeight;
-  }, [shown.items, acp.permissions.length, acp.elicitations.length, inline, viewing]);
-
-  // A growing composer or a banner shrinks the timeline; stay pinned to the end.
-  useEffect(() => {
-    const node = timeline.current;
-    if (!node) return;
-    const observer = new ResizeObserver(() => {
-      if (follow.current) node.scrollTop = node.scrollHeight;
-    });
-    observer.observe(node);
-    return () => observer.disconnect();
-  }, [showConnect]);
-
   // Selecting a stopped or vanished program must not leave ^K aimed at it.
   useEffect(() => {
     if (selectedBackground && !background.some((t) => t.toolCallId === selectedBackground))
@@ -214,12 +193,10 @@ function App() {
 
   function resetView() {
     setStarting(false);
-    setPick(undefined);
+    setPick(null);
     setViewing(null);
     setPanel("tool");
     setEditingSteer(null);
-    setAway(false);
-    follow.current = true;
   }
 
   /** Puts a session that is already live on screen. */
@@ -334,23 +311,14 @@ function App() {
     );
   }
 
-  function toBottom() {
-    follow.current = true;
-    setAway(false);
-    const node = timeline.current;
-    if (node) node.scrollTop = node.scrollHeight;
-  }
-
   function send(blocks: PromptBlock[]) {
-    follow.current = true;
-    setAway(false);
     void acp.prompt(blocks);
   }
 
-  function choose(picker: Picker, value: string, saveDefault: boolean) {
+  function choose(picker: Picker, value: string | boolean, saveDefault: boolean) {
     void run(async () => {
       if (value !== picker.currentValue) await acp.setConfigOption(picker.configId, value);
-      if (saveDefault && active) {
+      if (saveDefault && active && typeof value === "string") {
         for (const args of defaultCommand(picker, value) ?? [])
           await invoke("kit_cli", { executable: active.executable, args });
       }
@@ -360,7 +328,6 @@ function App() {
   function report(titleText: string, text: string, failed = false, id?: string) {
     const key = id ?? `local-${++localId.current}`;
     acp.addLocal({ kind: "local", id: key, title: titleText, text, failed });
-    follow.current = true;
     return key;
   }
 
@@ -753,8 +720,7 @@ function App() {
         now={now}
         onSelect={(id) => {
           setViewing(id);
-          setPick(undefined);
-          follow.current = true;
+          setPick(null);
         }}
       />
     </div>
@@ -899,71 +865,59 @@ function App() {
                 </header>
               )}
 
-              <div className="timeline-wrap">
-                <div
-                  className="timeline"
-                  ref={timeline}
-                  onScroll={(event) => {
-                    const node = event.currentTarget;
-                    follow.current = node.scrollHeight - node.clientHeight - node.scrollTop < 100;
-                    setAway(!follow.current);
-                  }}
-                >
-                  <div className="column">
-                    {shown.items.length === 0 && acp.permissions.length === 0 && (
-                      <div className="empty">
-                        <h2>{child ? "No activity yet" : "What are we working on?"}</h2>
-                        <p className="hint">
-                          {child
-                            ? "This agent's history appears here as it runs."
-                            : `Tool calls, diffs, and permission requests show up here as ${agent?.title ?? agent?.name ?? "the harness"} works.`}
-                        </p>
-                        {!child && (
-                          <ul className="tips">
-                            <li>
-                              <kbd>/</kbd> commands
-                            </li>
-                            <li>
-                              <kbd>@</kbd> files
-                            </li>
-                            <li>
-                              <kbd>⇧↵</kbd> new line
-                            </li>
-                            <li>
-                              <kbd>⌘K</kbd> search
-                            </li>
-                          </ul>
-                        )}
-                      </div>
-                    )}
-                    <Timeline
-                      state={shown}
-                      cwd={active?.cwd}
-                      selectedId={selectedId}
-                      inline={inline}
-                      expandThoughts={expandThoughts}
-                      live={child ? child.status === "working" : working}
-                      now={now}
-                      arrival={arrival}
-                      onSelect={(id) => setPick(inline && id === selectedId ? null : id)}
-                    />
-                    {!child && working && acp.permissions.length === 0 && (
-                      <div className="turn-live" role="status">
-                        <span className="spin" />
-                        <span>{acp.compacting ? "Compacting context" : "Working"}</span>
-                        {acp.root.turnStartedAt !== undefined && (
-                          <time>{formatDuration(now - acp.root.turnStartedAt)}</time>
-                        )}
-                      </div>
-                    )}
-                  </div>
+              <TimelineViewport
+                key={JSON.stringify([acp.connection?.sessionId, viewing])}
+                viewport={timeline}
+                items={shown.items}
+              >
+                <div className="column">
+                  {shown.items.length === 0 && acp.permissions.length === 0 && (
+                    <div className="empty">
+                      <h2>{child ? "No activity yet" : "What are we working on?"}</h2>
+                      <p className="hint">
+                        {child
+                          ? "This agent's history appears here as it runs."
+                          : `Tool calls, diffs, and permission requests show up here as ${agent?.title ?? agent?.name ?? "the harness"} works.`}
+                      </p>
+                      {!child && (
+                        <ul className="tips">
+                          <li>
+                            <kbd>/</kbd> commands
+                          </li>
+                          <li>
+                            <kbd>@</kbd> files
+                          </li>
+                          <li>
+                            <kbd>⇧↵</kbd> new line
+                          </li>
+                          <li>
+                            <kbd>⌘K</kbd> search
+                          </li>
+                        </ul>
+                      )}
+                    </div>
+                  )}
+                  <Timeline
+                    state={shown}
+                    cwd={active?.cwd}
+                    selectedId={selectedId}
+                    inline={inline}
+                    expandThoughts={expandThoughts}
+                    now={now}
+                    arrival={arrival}
+                    onSelect={(id) => setPick(inline && id === selectedId ? null : id)}
+                  />
+                  {!child && working && acp.permissions.length === 0 && (
+                    <div className="turn-live" role="status">
+                      <span className="spin" />
+                      <span>{acp.compacting ? "Compacting context" : "Working"}</span>
+                      {acp.root.turnStartedAt !== undefined && (
+                        <time>{formatDuration(now - acp.root.turnStartedAt)}</time>
+                      )}
+                    </div>
+                  )}
                 </div>
-                {away && (
-                  <button className="jump" title="Jump to latest" aria-label="Jump to latest" onClick={toBottom}>
-                    <Icon name="down" />
-                  </button>
-                )}
-              </div>
+              </TimelineViewport>
 
               {gates.length > 0 && (
                 <div className="pending">
