@@ -8,6 +8,7 @@ import { completionCommands } from "../lib/commands";
 import { formatCost, formatTokens, sessionPickers, type Picker } from "../lib/config";
 import type { PendingSteer } from "../hooks/useKernel";
 import { ConfigPicker } from "./ConfigPicker";
+import { SaveProfile } from "./SaveProfile";
 import { Icon } from "./Icon";
 import "./ForceApproval.css";
 
@@ -931,6 +932,9 @@ export function Composer({
             onToggle={(picker) => onPick(picker, !picker.currentValue, false)}
           />
         ) : <span className="spacer" />}
+        {pickers.length > 0 && (
+          <SaveProfile harness={harness} connection={connection} disabled={locked} />
+        )}
         {forceLabel && <ForceApproval label={forceLabel} onDisable={onDisableForce} />}
         {turnStartedAt !== undefined && (
           <span className="elapsed" title="Time since your last prompt">

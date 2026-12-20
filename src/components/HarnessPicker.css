@@ -108,3 +108,87 @@
   user-select: text;
   overflow-wrap: anywhere;
 }
+
+.choice-rail {
+  overflow-x: auto;
+  scrollbar-width: none;
+  scroll-snap-type: x proximity;
+  overscroll-behavior-x: contain;
+}
+.choice-rail::-webkit-scrollbar {
+  display: none;
+}
+@media (prefers-reduced-motion: no-preference) {
+  .choice-rail { scroll-behavior: smooth; }
+}
+.choice-rail > div {
+  display: flex;
+  width: max-content;
+  gap: 8px;
+}
+.choice-rail .harness-row {
+  border: 1px solid var(--line2);
+  scroll-snap-align: start;
+  font-size: 13px;
+  gap: 9px;
+}
+.choice-rail .harness-row:has(input:checked) {
+  border-color: var(--amber);
+  box-shadow: none;
+}
+.choice-rail .profile-card {
+  align-items: flex-start;
+  width: min(222px, 75vw);
+  padding: 13px;
+}
+.connect .profile-card input {
+  margin-top: 4px;
+}
+.profile-info {
+  display: grid;
+  min-width: 0;
+  gap: 4px;
+}
+.profile-info > * {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.profile-info strong {
+  font-size: 15px;
+  font-weight: 500;
+}
+.profile-info small,
+.launch-summary {
+  font: 11px var(--mono);
+  color: var(--tx2);
+}
+.launch-summary {
+  display: inline-block;
+  margin-left: 14px;
+  overflow-wrap: anywhere;
+}
+.profile-edit {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 8px 14px;
+}
+.profile-edit input {
+  min-width: 0;
+}
+.rail-arrows {
+  display: inline-flex;
+  gap: 4px;
+}
+.rail-arrows button {
+  padding-inline: 8px;
+}
+.harness-picker > .harness-toolbar {
+  flex-wrap: wrap;
+  gap: 8px;
+}
+@media (max-width: 540px) {
+  .harness-picker > .harness-toolbar > button { padding-inline: 5px; }
+  .launch-summary { margin: 8px 0 0; }
+}

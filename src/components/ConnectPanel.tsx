@@ -2,8 +2,11 @@ import { HostPicker } from "./Machines";
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
 import { readVisibility, useDiscovery, visibilityKey } from "../hooks/useDiscovery";
+import { ChoiceRail } from "./ChoiceRail";
+import { isModel, readProfiles, writeProfiles, type Profile } from "../lib/profiles";
 import type { Harness } from "../lib/acp";
 import {
+  harnessName,
   launchPreset,
   type HarnessChoice,
 } from "../lib/registry";
@@ -121,6 +124,82 @@ function HarnessInfo({ choice, checking, failed }: {
   );
 }
 
+function ManageProfiles({ profiles, onSave }: { profiles: Profile[]; onSave: (next: Profile[]) => void }) {
+  const dialog = useRef<HTMLDialogElement>(null);
+  const [draft, setDraft] = useState(profiles);
+  const [error, setError] = useState("");
+
+  function save() {
+    const next = draft.map((profile) => ({ ...profile, name: profile.name.trim() }));
+    const names = new Set(next.map((profile) => profile.name.toLowerCase()));
+    if (names.has("") || names.size !== next.length) {
+      setError("Give each profile a unique name.");
+      return;
+    }
+    try {
+      writeProfiles(next);
+      dialog.current?.close();
+      onSave(next);
+    } catch {
+      setError("Could not save profile changes in local storage.");
+    }
+  }
+
+  return (
+    <>
+      <button type="button" aria-haspopup="dialog" onClick={() => {
+        setDraft(profiles);
+        setError("");
+        dialog.current?.showModal();
+      }}>Manage profiles…</button>
+      <dialog className="harness-menu" ref={dialog} aria-labelledby="profiles-title" onKeyDown={(event) => {
+        event.stopPropagation();
+        if (event.key === "Enter" && event.target instanceof HTMLInputElement) {
+          event.preventDefault();
+          save();
+        }
+      }}>
+        <div className="harness-toolbar">
+          <strong id="profiles-title">Manage profiles</strong>
+          <button type="button" onClick={() => dialog.current?.close()}>Cancel</button>
+          <button type="button" className="primary" onClick={save}>Save</button>
+        </div>
+        <p>Rename or remove profiles. Changes do not affect existing sessions.</p>
+        {error && <p role="alert">{error}</p>}
+        <div className="harness-list">
+          {draft.map((profile, index) => (
+            <div className="profile-edit" key={profile.id}>
+              <input aria-label={"Profile name " + (index + 1)} value={profile.name} onChange={(event) => {
+                setDraft(draft.map((item) => item === profile ? { ...item, name: event.target.value } : item));
+              }} />
+              <button type="button" aria-label={"Remove " + profile.name}
+                onClick={() => setDraft(draft.filter((item) => item !== profile))}>Remove</button>
+            </div>
+          ))}
+          {!draft.length && <p>Save to remove all profiles.</p>}
+        </div>
+      </dialog>
+    </>
+  );
+}
+
+function ProfileInfo({ profile, unavailable }: { profile: Profile; unavailable: boolean }) {
+  const harness = harnessName({ ...profile.harness, cwd: "" });
+  const model = profile.options.find(isModel);
+  const details = profile.options.filter((option) => option !== model).map((option) =>
+    option.type === "boolean" ? option.name + ": " + option.label : option.label,
+  );
+  const summary = model?.label ?? details.shift() ?? harness;
+  const meta = unavailable ? harness + " unavailable" : [harness, ...details.slice(0, 2)].join(" · ");
+  return (
+    <span className="profile-info" title={[profile.name, summary, meta].join(" · ")}>
+      <strong>{profile.name}</strong>
+      <span>{summary}</span>
+      <small>{meta}</small>
+    </span>
+  );
+}
+
 export function ConnectPanel({
   defaultCwd,
   recent,
@@ -137,19 +216,24 @@ export function ConnectPanel({
   locked: boolean;
   ready: boolean;
   connecting: boolean;
-  onStart: (harness: Harness) => Promise<unknown>;
+  onStart: (harness: Harness, profile?: Profile) => Promise<unknown>;
   onClose?: () => void;
   run: (action: () => Promise<unknown>) => void;
 }) {
   const { choices, checking, failed, refresh } = useDiscovery();
   const [enabled, setEnabled] = useState(readVisibility);
+  const [profiles, setProfiles] = useState(readProfiles);
   const [selection, setSelection] = useState<string>();
   const menu = useRef<HTMLDialogElement>(null);
   const shown = choices.filter((choice) => enabled.includes(choice.id));
-  const selected = shown.find((choice) => choice.id === selection)
-    ?? (selection !== "custom" ? shown.find((choice) => choice.executable) : undefined);
-  const custom = selection === "custom" || (!selected && !checking);
-  const unavailable = !custom && (checking || failed || !selected?.executable);
+  const profile = profiles.find((item) => selection === "profile:" + item.id);
+  const selected = profile
+    ? choices.find((choice) => choice.id === profile.harness.harnessId)
+    : shown.find((choice) => choice.id === selection)
+      ?? (selection !== "custom" ? shown.find((choice) => choice.executable) : undefined);
+  const custom = !profile && (selection === "custom" || (!selected && !checking));
+  const customProfile = profile && !profile.harness.harnessId;
+  const unavailable = !custom && !customProfile && (checking || failed || !selected?.executable);
   const [cwd, setCwd] = useState(defaultCwd);
   const [executable, setExecutable] = useState("");
   const [args, setArgs] = useState("[]");
@@ -171,7 +255,9 @@ export function ConnectPanel({
     if (unavailable || !ready || locked) return;
     run(async () => {
       let launch: Harness;
-      if (selected) {
+      if (customProfile) {
+        launch = { ...profile.harness, cwd };
+      } else if (selected) {
         launch = launchPreset(selected, cwd);
       } else {
         const parsed: unknown = JSON.parse(args);
@@ -188,7 +274,7 @@ export function ConnectPanel({
       };
       if (!harness.cwd.trim() || !harness.executable.trim())
         throw new Error("Choose a workspace and executable first.");
-      await onStart(harness);
+      await onStart(harness, profile);
     });
   }
 
@@ -204,38 +290,53 @@ export function ConnectPanel({
       </div>
 
       <HostPicker />
-      <fieldset className="connect-row harness-picker" disabled={locked}>
-        <div className="harness-toolbar">
-          <span className="cap" id="harness-heading">Harness</span>
-          <button type="button" className="quiet" disabled={checking} onClick={refresh}>
-            {checking ? "Checking…" : "Refresh"}
-          </button>
-          <button type="button" aria-haspopup="dialog" onClick={() => menu.current?.showModal()}>
-            Manage harnesses…
-          </button>
-        </div>
-        {failed && <p role="alert">Couldn’t check installed harnesses. Retry or enter a custom executable.</p>}
-        <div className="harness-list" role="radiogroup" aria-labelledby="harness-heading">
+      {profiles.length > 0 && (
+        <fieldset className="connect-row harness-picker" disabled={locked} aria-label="Profiles">
+          <ChoiceRail title="Profiles" actions={<ManageProfiles profiles={profiles} onSave={setProfiles} />}>
+            {profiles.map((item) => {
+              const preset = item.harness.harnessId;
+              const missing = !!preset && !choices.find((choice) => choice.id === preset)?.executable;
+              return (
+                <label className="harness-row profile-card" key={item.id}>
+                  <input type="radio" name="harness" checked={profile === item}
+                    disabled={!!preset && (checking || failed || missing)}
+                    onChange={() => setSelection("profile:" + item.id)} />
+                  <ProfileInfo profile={item} unavailable={!checking && missing} />
+                </label>
+              );
+            })}
+          </ChoiceRail>
+        </fieldset>
+      )}
+      <fieldset className="connect-row harness-picker" disabled={locked} aria-label="Harness defaults">
+        <ChoiceRail title="Harness" actions={
+          <>
+            <button type="button" className="quiet" disabled={checking} onClick={refresh}>
+              {checking ? "Checking…" : "Refresh"}
+            </button>
+            <button type="button" aria-haspopup="dialog" onClick={() => menu.current?.showModal()}>
+              Manage harnesses…
+            </button>
+          </>
+        }>
           {shown.map((choice) => (
-            <label className="harness-row" key={choice.id}>
+            <label className="harness-row" key={choice.id} title={choice.requirement ?? choice.command}>
               <input
                 type="radio"
                 name="harness"
-                checked={selected?.id === choice.id}
+                checked={!profile && selected?.id === choice.id}
                 disabled={checking || failed || !choice.executable}
                 onChange={() => setSelection(choice.id)}
               />
-              <HarnessInfo choice={choice} checking={checking} failed={failed} />
+              {choice.name}
             </label>
           ))}
-          <label className="harness-row">
+          <label className="harness-row" title="Custom executable and arguments">
             <input type="radio" name="harness" checked={custom} onChange={() => setSelection("custom")} />
-            <span className="harness-info">
-              <strong>Other ACP harness</strong>
-              <small>Custom executable and arguments</small>
-            </span>
+            Other ACP harness
           </label>
-        </div>
+        </ChoiceRail>
+        {failed && <p role="alert">Couldn’t check installed harnesses. Retry or enter a custom executable.</p>}
         <dialog
           className="harness-menu"
           ref={menu}
@@ -378,6 +479,12 @@ export function ConnectPanel({
           {connecting ? "Connecting…" : "Start session"}
           {!connecting && <kbd>↵</kbd>}
         </button>
+        {!!profiles.length && !custom && (
+          <span className="launch-summary" aria-live="polite">
+            {profile ? profile.name + " · " + harnessName({ ...profile.harness, cwd })
+              : selected && selected.name + " · Harness defaults"}
+          </span>
+        )}
       </div>
     </form>
   );

@@ -30,6 +30,8 @@ import { agentSummary } from "./lib/agents";
 import { ensureNotifications, notify, setBadge } from "./lib/notify";
 import { liveState, sessionKey, store as selectedStore, type Attention, type Live } from "./lib/store";
 import { parseLocalCommand, type LocalCommand } from "./lib/commands";
+import { isModel, type Profile } from "./lib/profiles";
+import { ConfigPicker } from "./components/ConfigPicker";
 import { sessionPickers, type Picker } from "./lib/config";
 import { contentText } from "./components/prompt/AcpContent";
 import { Sidebar, type SessionState as RowState } from "./components/Sidebar";
@@ -235,6 +237,9 @@ function App() {
   const locked = interrupted || opening || kernel.changing || branching;
   const showConnect = (!connected && !opening) || starting;
   const error = appError || kernel.error;
+  const replacement = kernel.pendingModel && kernel.connection
+    ? sessionPickers(kernel.connection).find(option => isModel(option) && option.type === "select")
+    : undefined;
   const inline = diffPlacement === "inline";
   const child = viewing ? kernel.agents[viewing] : undefined;
   const shown = useMemo(() => {
@@ -366,9 +371,10 @@ function App() {
     harness: Harness,
     attach: Attach = "new",
     sessionId?: string,
+    profile?: Profile,
   ) {
     const before = { viewId: viewRef.current, active };
-    const opened = store.open(harness, attach, sessionId);
+    const opened = store.open(harness, attach, sessionId, profile?.options);
     viewRef.current = opened.id;
     setViewId(opened.id);
     resetView();
@@ -495,9 +501,10 @@ function App() {
     });
   }
 
-  async function startSession(harness: Harness) {
+  async function startSession(harness: Harness, profile?: Profile) {
+    if (profile) return connect(harness, "new", undefined, profile);
     const draft = findDraft(references, harness);
-    if (draft) {
+    if (draft && !store.hasCustomSettings(draft)) {
       const live = store.find(draft);
       if (live?.connection) {
         showLive(live.id, draft);
@@ -1298,7 +1305,19 @@ function App() {
                     onSummary={() => setPanel((p) => (p === "agents" ? "tool" : "agents"))}
                   />
                   {inline && hasRoster && panel === "agents" && rosterView}
-                  {kernel.connection && active && active.sessionId === kernel.connection.sessionId && (
+                  {kernel.pendingModel && !kernel.modelSwitch && (
+                    <div className="model-recovery" role="alert">
+                      <span>Could not restore {kernel.pendingModel.label}. {replacement && "Choose a replacement or keep the current model."}</span>
+                      {replacement && (
+                        <ConfigPicker picker={replacement} disabled={locked} canSaveDefault={false}
+                          onSelect={value => void run(() => kernel.setConfigOption(replacement.configId, value))} />
+                      )}
+                      <button disabled={locked} onClick={() => void run(kernel.acceptCurrentModel)}>
+                        {replacement ? "Keep current model" : "Use harness default"}
+                      </button>
+                    </div>
+                  )}
+                  {!kernel.pendingModel && kernel.connection && active && active.sessionId === kernel.connection.sessionId && (
                     <Composer
                       key={sessionKey(active)}
                       preview={preview?.content}

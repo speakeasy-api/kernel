@@ -678,6 +678,25 @@ button.tool.on {
 .plan-strip .run span {
   color: var(--amber);
 }
+.model-recovery {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  padding: 14px var(--edge);
+  border-top: 1px solid var(--line);
+  font-size: 13px;
+}
+.model-recovery > span {
+  width: 100%;
+  overflow-wrap: anywhere;
+  color: var(--amber);
+}
+.model-recovery .picker:has(.picker-label) .picker-menu {
+  left: 0;
+  right: auto;
+  max-width: calc(100cqw - 2 * var(--edge));
+}
 .client-error {
   display: flex;
   justify-content: space-between;

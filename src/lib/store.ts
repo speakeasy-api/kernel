@@ -1,5 +1,6 @@
 import { negotiateSession, type KernelSession } from "./kernel";
-import { transport } from "./mesh";
+import { accepts, captureOptions, isModel, readSettings, type SavedOption } from "./profiles";
+import { scoped, transport } from "./mesh";
 import { listen } from "@tauri-apps/api/event";
 import {
   applyChildUpdate,
@@ -72,6 +73,10 @@ export interface Live {
   storage: { pending: boolean; exhausted: boolean };
   compacting: boolean;
   changing: boolean;
+  restoring?: boolean;
+  pendingModel?: { model: SavedOption; remaining: SavedOption[] };
+  /** A customized draft cannot stand in for a fresh launch with defaults. */
+  customized?: boolean;
   error: string;
   /** Last time it was looked at or did something; the oldest idle ones hibernate. */
   touchedAt: number;
@@ -149,7 +154,7 @@ export function isDormant(live: Live) {
     liveState(live) === "ready" &&
     !live.steers.length &&
     !live.modelSwitch &&
-    !live.changing &&
+    !live.changing && !live.restoring && !live.pendingModel &&
     !live.error &&
     !Object.values(live.agents).some((a) => a.status === "working" || a.status === "starting") &&
     !live.root.items.some(
@@ -199,7 +204,9 @@ function permissionText(permission: Permission) {
 export class SessionStore {
   private readonly invoke;
   private readonly events: string;
+  private readonly settingsPrefix: string;
   constructor(host = "") {
+    this.settingsPrefix = scoped("kernel.session-options.v1:", host);
     const call = transport(host);
     this.invoke = host ? call : <T>(command: string, args: Record<string, unknown> = {}) =>
       call<T>("local_session", { command, args });
@@ -393,6 +400,10 @@ export class SessionStore {
                 }
               : live,
           );
+          const updated = this.lives.get(id);
+          if (!replaying && updated && updated.customized !== undefined && !updated.changing && !updated.restoring && !updated.pendingModel) {
+            this.saveOptions(id, true);
+          }
           return;
         }
         const before = this.lives.get(id)?.root;
@@ -510,7 +521,7 @@ export class SessionStore {
    * Starts a session's agent. The record exists at once, so the caller can
    * show it connecting; `connection` settles when the agent has answered.
    */
-  open(harness: Harness, attach: Attach = "new", sessionId?: string) {
+  open(harness: Harness, attach: Attach = "new", sessionId?: string, options?: SavedOption[]) {
     const id = crypto.randomUUID();
     this.lives.set(id, {
       id,
@@ -534,10 +545,10 @@ export class SessionStore {
     this.extras.set(id, { backlog: [], fileSearch: null, localIds: 0 });
     this.summaryVersion++;
     this.schedule();
-    return { id, connection: this.handshake(id, harness, attach, sessionId) };
+    return { id, connection: this.handshake(id, harness, attach, sessionId, options) };
   }
 
-  private async handshake(id: string, harness: Harness, attach: Attach, sessionId?: string) {
+  private async handshake(id: string, harness: Harness, attach: Attach, sessionId?: string, options?: SavedOption[]) {
     try {
       const wire = await this.invoke<Connection & { meshReplay?: AcpEvent[] }>("acp_connect", {
         executable: harness.executable,
@@ -561,7 +572,18 @@ export class SessionStore {
       const backlog = this.extras.get(id)?.backlog.splice(0) ?? [];
       for (const event of meshReplay) this.apply(id, event, true);
       for (const event of backlog) this.apply(id, event, true);
-      return connection;
+      const key = this.settingsPrefix + sessionKey({ ...harness, sessionId: connection.sessionId });
+      const saved = attach === "resume" ? readSettings(key) : undefined;
+      const desired = options ?? saved?.options;
+      if (desired?.length) {
+        await this.restoreOptions(id, desired, saved?.customized ?? true);
+      } else if (attach !== "resume" || "savedAt" in harness) {
+        // Older Kernel references predate snapshots. Start retaining them now.
+        this.saveOptions(id, saved?.customized ?? false);
+      }
+      const ready = this.connected(id);
+      if (!ready) throw new Error("Session closed while restoring settings.");
+      return ready;
     } catch (e) {
       this.drop(id);
       throw e;
@@ -605,6 +627,8 @@ export class SessionStore {
   }
 
   async prompt(id: string, blocks: PromptBlock[]) {
+    const state = this.lives.get(id);
+    if (state?.restoring || state?.pendingModel) throw new Error("Resolve session settings before sending.");
     const current = this.connected(id);
     const extras = this.extras.get(id);
     if (!current || !extras) return;
@@ -649,6 +673,8 @@ export class SessionStore {
 
   /** Queues input for the running turn's next safe boundary. */
   async steer(id: string, blocks: PromptBlock[]) {
+    const state = this.lives.get(id);
+    if (state?.restoring || state?.pendingModel) throw new Error("Resolve session settings before sending.");
     const current = this.connected(id);
     if (!current) throw new Error("No session is connected.");
     const method = this.extras.get(id)?.steering;
@@ -869,7 +895,83 @@ export class SessionStore {
     }
   }
 
+  hasCustomSettings(session: Harness & { sessionId: string }) {
+    return this.find(session)?.customized ?? readSettings(this.settingsPrefix + sessionKey(session))?.customized ?? false;
+  }
+
+  private saveOptions(id: string, customized: boolean, pending?: SavedOption[]) {
+    const live = this.lives.get(id);
+    if (!live?.connection) return;
+    if (live.customized !== customized) this.patch(id, row => ({ ...row, customized }));
+    const options = pending ?? captureOptions(live.connection);
+    if (!live.connection.features.resume) return;
+    const key = this.settingsPrefix + liveKey(live);
+    try {
+      if (options.length || customized) localStorage.setItem(key, JSON.stringify({ options, customized }));
+      else if (readSettings(key)) localStorage.removeItem(key);
+    } catch {
+      this.setError(id, "Could not save session settings on this device.");
+    }
+  }
+
+  // A model change can replace the entire option list, including effort values.
+  private async restoreOptions(id: string, options: SavedOption[], customized: boolean) {
+    this.patch(id, live => ({ ...live, restoring: true, pendingModel: undefined }));
+    const remaining = options.filter(option => !isModel(option));
+    const ordered = [...options.filter(isModel), ...remaining];
+    const skipped: string[] = [];
+    try {
+      for (const saved of ordered) {
+        const current = this.connected(id);
+        if (!current) return;
+        const option = current.configOptions?.find(o => accepts(o, saved));
+        if (option) {
+          if (option.currentValue === saved.value) continue;
+          try {
+            await this.changeOption(id, saved.configId, saved.value);
+            const applied = this.connected(id)?.configOptions?.find(o => o.configId === saved.configId);
+            if (applied?.currentValue === saved.value) continue;
+          } catch {
+            // The harness can reject an advertised value (e.g. account access).
+          }
+        }
+        if (isModel(saved)) {
+          this.patch(id, live => ({ ...live, pendingModel: { model: saved, remaining } }));
+          this.saveOptions(id, true, ordered);
+          return;
+        }
+        skipped.push(`${saved.name}: ${saved.label}`);
+      }
+      this.saveOptions(id, customized);
+      if (skipped.length) this.setError(id, `Could not restore ${skipped.join(", ")}. Kept the harness settings for these options.`);
+    } finally {
+      this.patch(id, live => ({ ...live, restoring: false }));
+    }
+  }
+
+  async acceptCurrentModel(id: string) {
+    const pending = this.lives.get(id)?.pendingModel;
+    if (pending) await this.restoreOptions(id, pending.remaining, true);
+  }
+
   async setConfigOption(
+    id: string,
+    configId: string,
+    value: string | boolean,
+    decision?: { token: number; action: "continue" | "compact" },
+  ) {
+    const live = this.lives.get(id);
+    if (!live || live.restoring || live.changing) return;
+    await this.changeOption(id, configId, value, decision);
+    if (this.lives.get(id)?.modelSwitch) return;
+    if (live.pendingModel) {
+      const applied = this.connected(id)?.configOptions?.find(o => o.configId === configId && isModel(o));
+      if (applied?.currentValue === value) await this.acceptCurrentModel(id);
+      else throw new Error("The harness did not confirm the replacement model.");
+    } else this.saveOptions(id, true);
+  }
+
+  private async changeOption(
     id: string,
     configId: string,
     value: string | boolean,

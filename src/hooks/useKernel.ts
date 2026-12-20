@@ -26,12 +26,12 @@ export function useKernel(viewId: string | null) {
 
   const root = live?.root ?? blank;
   const working = root.activity === "running" || root.activity === "requires_action";
-  const connection = live?.lifecycle === "connected" ? live.connection : null;
+  const connection = live?.lifecycle === "connected" && !live.restoring ? live.connection : null;
   const status = !live
     ? "offline"
     : live.lifecycle === "closing"
       ? "disconnecting"
-      : live.lifecycle === "connecting"
+      : live.lifecycle === "connecting" || live.restoring
         ? "connecting"
         : working
           ? "working"
@@ -48,6 +48,8 @@ export function useKernel(viewId: string | null) {
     connection,
     status,
     changing: live?.changing ?? false,
+    pendingModel: live?.pendingModel?.model,
+    acceptCurrentModel: () => store.acceptCurrentModel(id),
     root,
     children: live?.children ?? noChildren,
     agents: live?.agents ?? noAgents,
