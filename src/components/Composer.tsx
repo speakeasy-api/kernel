@@ -281,6 +281,7 @@ function HarnessSwitches({ pickers, disabled, onToggle }: {
 export function Composer({
   connection,
   draftKey: storageKey,
+  initialDraft,
   forceLabel,
   onDisableForce,
   preview,
@@ -307,6 +308,7 @@ export function Composer({
 }: {
   connection: KernelSession;
   draftKey: string;
+  initialDraft?: string;
   forceLabel?: string;
   onDisableForce?: () => void;
   preview?: Content[];
@@ -336,7 +338,7 @@ export function Composer({
   const draftKey = scoped(storageKey);
   const touch = window.matchMedia("(pointer: coarse)").matches;
   const fileInput = useRef<HTMLInputElement>(null);
-  const [draft, setDraft] = useState(() => readDraft(draftKey));
+  const [draft, setDraft] = useState(() => readDraft(draftKey) || initialDraft || "");
   const [attachments, setAttachments] = useState<Attachment[]>([]);
   const original = useRef<{ draft: string; attachments: Attachment[]; mentions: string[] } | null>(null);
   const [mentions, setMentions] = useState<string[]>([]);
@@ -359,6 +361,7 @@ export function Composer({
   const pickers = sessionPickers(connection);
   const switches = pickers.filter((picker) => picker.type === "boolean");
   const working = status === "working";
+  const connecting = status === "connecting";
   const pickerDisabled = (picker: Picker) =>
     locked || (working && (picker.category ?? picker.configId) !== "mode");
   const known = completionCommands(commands, localCommands);
@@ -450,7 +453,7 @@ export function Composer({
 
   useEffect(() => {
     // Local paths cannot be dereferenced by a remote harness.
-    if (remote) return;
+    if (remote || connecting) return;
     let unlisten: (() => void) | undefined;
     let disposed = false;
     try {
@@ -469,8 +472,7 @@ export function Composer({
       disposed = true;
       unlisten?.();
     };
-    // addPaths only reads capabilities, which are fixed for a connection.
-  }, []);
+  }, [connecting]);
 
   const suggestions: Suggestion[] =
     trigger === dismissed
@@ -779,7 +781,12 @@ export function Composer({
   const hasInput = !!draft.trim() || attachments.length > 0;
   const canSend = !locked && (editing ? !!draft.trim() : hasInput && (status === "ready" || working));
   return (
-    <form className={dragging ? "composer dragging" : "composer"} onSubmit={submit}>
+    <form
+      className={dragging ? "composer dragging" : "composer"}
+      onSubmit={submit}
+      inert={connecting}
+      aria-busy={connecting}
+    >
       <div
         className={editing || preview ? "composer-card editing" : working ? "composer-card steering" : "composer-card"}
         onClick={(event) => {
@@ -852,7 +859,7 @@ export function Composer({
           autoCapitalize="none"
           autoCorrect="off"
           value={draft}
-          disabled={status === "connecting" || (!!preview && locked)}
+          disabled={connecting || (!!preview && locked)}
           onChange={(event) => {
             setDraft(event.target.value);
             setCaret(event.target.selectionStart);
@@ -909,7 +916,7 @@ export function Composer({
           <ConfigPicker
             harness={harness}
             onSwitchHarness={onSwitchHarness}
-            disabled={locked || working || !!editing || attachments.length > 0}
+            disabled={locked || working || !!editing || !!preview || attachments.length > 0}
             canSaveDefault={false}
           />
         )}
@@ -918,7 +925,7 @@ export function Composer({
             key={picker.configId}
             picker={picker}
             harness={picker.category === "model" ? harness : undefined}
-            onSwitchHarness={!editing && !attachments.length ? onSwitchHarness : undefined}
+            onSwitchHarness={!editing && !preview && !attachments.length ? onSwitchHarness : undefined}
             disabled={pickerDisabled(picker)}
             openSignal={pickerSignal?.category === picker.category ? pickerSignal?.nonce : undefined}
             canSaveDefault={caps.saveDefaults}
@@ -960,7 +967,7 @@ export function Composer({
             aria-label={editing ? "Save edit" : working ? "Steer" : "Send"}
             disabled={!canSend}
           >
-            <Icon name={editing ? "check" : "up"} />
+            {connecting ? <span className="spin" /> : <Icon name={editing ? "check" : "up"} />}
           </button>
         )}
       </div>

@@ -198,6 +198,10 @@ function App() {
   }, [offline, snapshot, active, liveKernel.ready, store, resumeError]);
 
   const [starting, setStarting] = useState(false);
+  const [switching, setSwitching] = useState<Harness>();
+  const [initialDraft, setInitialDraft] = useState<string>();
+  // Only seed the first mount. A later remount must respect edits and cleared drafts.
+  useEffect(() => { if (initialDraft !== undefined) setInitialDraft(undefined); }, [initialDraft]);
   const [responding, setResponding] = useState<string[]>([]);
   const [selectedId, setPick] = useState<string | null>(null);
   const [viewing, setViewing] = useState<string | null>(null);
@@ -234,7 +238,7 @@ function App() {
   const connected = !!kernel.connection;
   const working = kernel.status === "working";
   const opening = kernel.status === "connecting";
-  const locked = interrupted || opening || kernel.changing || branching;
+  const locked = interrupted || opening || !!switching || kernel.changing || branching;
   const showConnect = (!connected && !opening) || starting;
   const error = appError || kernel.error;
   const replacement = kernel.pendingModel && kernel.connection
@@ -337,6 +341,8 @@ function App() {
     setSnapshot(null);
     setResumeError("");
     setPickerSignal(undefined);
+    setSwitching(undefined);
+    setInitialDraft(undefined);
     setPreview(undefined);
     setStarting(false);
     setPick(null);
@@ -371,13 +377,17 @@ function App() {
     harness: Harness,
     attach: Attach = "new",
     sessionId?: string,
+    inPlace = false,
     profile?: Profile,
   ) {
     const before = { viewId: viewRef.current, active };
     const opened = store.open(harness, attach, sessionId, profile?.options);
-    viewRef.current = opened.id;
-    setViewId(opened.id);
-    resetView();
+    // A harness switch has a usable frame. Keep it until ACP has a replacement.
+    if (!inPlace) {
+      viewRef.current = opened.id;
+      setViewId(opened.id);
+      resetView();
+    }
     let connection;
     try {
       connection = await opened.connection;
@@ -411,15 +421,16 @@ function App() {
       ),
       savedAt: new Date().toISOString(),
     };
-    const shown = viewRef.current === opened.id;
+    let savedReference = reference;
     try {
       const saved = saveSession(reference);
       setReferences(saved);
-      if (shown) setActive(saved[0]);
+      savedReference = saved[0];
     } catch {
-      if (shown) setActive(reference);
       setError("Connected, but the session reference could not be saved in local storage.");
     }
+    if (inPlace && viewRef.current === viewId) showLive(opened.id, savedReference);
+    else if (viewRef.current === opened.id) setActive(savedReference);
     catalog.refresh();
     void ensureNotifications();
     return connection;
@@ -501,8 +512,8 @@ function App() {
     });
   }
 
-  async function startSession(harness: Harness, profile?: Profile) {
-    if (profile) return connect(harness, "new", undefined, profile);
+  async function startSession(harness: Harness, inPlace = false, profile?: Profile) {
+    if (profile) return connect(harness, "new", undefined, inPlace, profile);
     const draft = findDraft(references, harness);
     if (draft && !store.hasCustomSettings(draft)) {
       const live = store.find(draft);
@@ -510,26 +521,34 @@ function App() {
         showLive(live.id, draft);
         return live.connection;
       }
-      if (!catalogFeatures(draft).resume) return connect(harness);
-      try {
-        return await connect(draft, "resume", draft.sessionId);
-      } catch {
-        checkMachine();
-        // The harness may not persist empty sessions or support resume.
-        setReferences(forgetSession(draft));
+      if (catalogFeatures(draft).resume) {
+        try {
+          return await connect(draft, "resume", draft.sessionId, inPlace);
+        } catch (error) {
+          checkMachine();
+          if (inPlace && viewRef.current !== viewId) throw error;
+          // Some harnesses advertise resume but don't persist empty sessions.
+          setReferences(forgetSession(draft));
+        }
       }
     }
-    return connect(harness);
+    return connect(harness, "new", undefined, inPlace);
   }
 
   function switchHarness(target: Harness) {
+    if (locked || working || preview) return;
+    setError("");
+    const draft = active?.draft ? prompt.current?.value : undefined;
+    setSwitching(target);
     void run(async () => {
-      const connection = await startSession(target);
-      // The user may have navigated away while the new harness started.
-      const live = store.get(viewRef.current ?? "");
-      const shown = live && referenceOf(live);
-      if (shown && sessionKey(shown) === sessionKey({ ...target, sessionId: connection.sessionId }))
+      try {
+        const connection = await startSession(target, true);
+        if (store.get(viewRef.current ?? "")?.connection !== connection) return;
+        setInitialDraft(draft);
         setPickerSignal({ category: "model", nonce: Date.now() });
+      } finally {
+        setSwitching(current => current === target ? undefined : current);
+      }
     });
   }
 
@@ -892,6 +911,7 @@ function App() {
 
   const statusLabel = interrupted
     ? offline ? "Offline" : resumeError ? "Disconnected" : "Reconnecting"
+    : switching ? `Starting ${harnessName(switching)}…`
     : attention
     ? kernel.permissions.length
       ? "Awaiting approval"
@@ -1100,7 +1120,7 @@ function App() {
               locked={offline}
               ready={!offline && liveKernel.ready}
               connecting={false}
-              onStart={startSession}
+              onStart={(harness, profile) => startSession(harness, false, profile)}
               onClose={connected || opening ? () => setStarting(false) : undefined}
               run={run}
             />
@@ -1160,7 +1180,7 @@ function App() {
                     </button>
                     <button
                       className="quiet"
-                      disabled={interrupted || kernel.status === "connecting"}
+                      disabled={interrupted || !!switching || kernel.status === "connecting"}
                       onClick={() => void run(kernel.disconnect)}
                     >
                       Disconnect
@@ -1171,7 +1191,7 @@ function App() {
               )}
 
               <TimelineViewport
-                key={JSON.stringify([kernel.connection?.sessionId, viewing, preview?.cursor])}
+                key={JSON.stringify([active?.draft ? active.cwd : kernel.connection?.sessionId, viewing, preview?.cursor])}
                 viewport={timeline}
                 items={shown.items}
               >
@@ -1331,7 +1351,8 @@ function App() {
                         : kernel.forceScope === "session" ? "This session" : undefined}
                       onDisableForce={() => void run(kernel.disableForce)}
                       onSwitchHarness={switchHarness}
-                      status={kernel.status}
+                      status={switching ? "connecting" : kernel.status}
+                      initialDraft={initialDraft}
                       locked={locked}
                       localCommands={commands}
                       commands={kernel.root.commands}

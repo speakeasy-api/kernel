@@ -39,7 +39,9 @@ function HarnessBar({ current, query, onSwitch }: {
             key={choice.id}
             type="button"
             disabled={!onSwitch}
-            title={`Open a separate ${choice.name} chat in this workspace`}
+            title={"draft" in current && current.draft
+              ? `Switch to ${choice.name}`
+              : `Open a separate ${choice.name} chat in this workspace`}
             onClick={() => onSwitch?.({
               ...launchPreset(choice, current.cwd),
               additionalDirectories: current.additionalDirectories,
