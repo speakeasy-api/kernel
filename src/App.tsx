@@ -703,10 +703,10 @@ function App() {
     setArchive(sibling ? setArchived(sibling, true) : rest);
   }
 
-  async function respond(requestId: string, optionId?: string) {
+  async function respond(requestId: string, optionId?: string, scope?: "session" | "harness") {
     setResponding((previous) => [...previous, requestId]);
     try {
-      await kernel.permission(requestId, optionId);
+      await kernel.permission(requestId, optionId, scope);
     } finally {
       setResponding((previous) => previous.filter((id) => id !== requestId));
     }
@@ -1227,6 +1227,9 @@ function App() {
                     <PermissionGate
                       key={permission.requestId}
                       permission={permission}
+                      harnessName={active ? harnessName(active) : undefined}
+                      onForce={kernel.supportsForce ? (optionId, scope) =>
+                        void run(() => respond(permission.requestId, optionId, scope)) : undefined}
                       cwd={active?.cwd}
                       from={
                         permission.sessionId !== kernel.connection?.sessionId
@@ -1304,6 +1307,10 @@ function App() {
                         : `kernel.draft.v1:${active.harnessId ? sessionKey(active) : active.sessionId}`}
                       connection={kernel.connection}
                       harness={active}
+                      forceLabel={kernel.forceScope === "global" ? "All sessions on this host"
+                        : kernel.forceScope === "harness" ? `All ${harnessName(active)} sessions`
+                        : kernel.forceScope === "session" ? "This session" : undefined}
+                      onDisableForce={() => void run(kernel.disableForce)}
                       onSwitchHarness={switchHarness}
                       status={kernel.status}
                       locked={locked}

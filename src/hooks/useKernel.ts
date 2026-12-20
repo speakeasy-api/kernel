@@ -1,7 +1,7 @@
 import { useEffect, useSyncExternalStore } from "react";
-import { emptySession, type Item, type PromptBlock, type SessionState } from "../lib/acp";
+import { emptySession, type ForceScope, type Item, type PromptBlock, type SessionState } from "../lib/acp";
 import type { Agent, Agents } from "../lib/agents";
-import { store as selectedStore } from "../lib/store";
+import { activeApproval, store as selectedStore } from "../lib/store";
 
 export type { Attach, ModelSwitch, PendingSteer } from "../lib/store";
 
@@ -37,6 +37,11 @@ export function useKernel(viewId: string | null) {
           ? "working"
           : "ready";
   const id = viewId ?? "";
+  useEffect(() => {
+    // Older hosts still support ordinary permission replies.
+    if (connection) void store.refreshApprovals(id).catch(() => {});
+  }, [store, id, connection?.sessionId]);
+  const forceScope = activeApproval(live);
 
   return {
     ready,
@@ -62,7 +67,13 @@ export function useKernel(viewId: string | null) {
     replaceSteer: (steerId: string, text: string) => store.replaceSteer(id, steerId, text),
     revokeSteer: (steerId: string) => store.revokeSteer(id, steerId),
     cancel: () => store.cancel(id),
-    permission: (requestId: string, optionId?: string) => store.permission(id, requestId, optionId),
+    forceScope,
+    supportsForce: !!live?.approvals,
+    disableForce: async () => {
+      if (forceScope) await store.setApproval({ scope: forceScope, enabled: false, connectionId: id });
+    },
+    permission: (requestId: string, optionId?: string, scope?: ForceScope) =>
+      store.permission(id, requestId, optionId, scope),
     answerElicitation: (requestId: string, response: object) =>
       store.answerElicitation(id, requestId, response),
     setConfigOption: (configId: string, value: string | boolean) => store.setConfigOption(id, configId, value),

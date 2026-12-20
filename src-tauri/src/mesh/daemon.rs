@@ -39,18 +39,7 @@ struct Metadata {
 
 #[cfg(not(test))]
 fn metadata_path() -> Result<PathBuf, String> {
-    #[cfg(target_os = "macos")]
-    let root = std::env::home_dir().map(|p| p.join("Library/Application Support"));
-    #[cfg(target_os = "windows")]
-    let root = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-    let root = std::env::var_os("XDG_DATA_HOME")
-        .map(PathBuf::from)
-        .filter(|p| p.is_absolute())
-        .or_else(|| std::env::home_dir().map(|p| p.join(".local/share")));
-    Ok(root
-        .ok_or("Missing application data directory")?
-        .join("com.danielkov.kernel/mesh-host.json"))
+    Ok(crate::data_dir()?.join("mesh-host.json"))
 }
 
 #[cfg(test)]

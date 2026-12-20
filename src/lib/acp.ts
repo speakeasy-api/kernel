@@ -111,6 +111,16 @@ export interface ToolCall {
   startedAt?: number;
   finishedAt?: number;
 }
+export type ForceScope = "session" | "harness";
+export interface ApprovalRules {
+  global: boolean;
+  harnesses: string[];
+}
+export interface ApprovalState extends ApprovalRules {
+  session: boolean;
+  seen: boolean;
+}
+
 export interface PermissionOption {
   optionId: string;
   name: string;
@@ -188,6 +198,8 @@ export interface SessionState {
 export type AcpEvent = { connectionId: string } & (
   | { kind: "update"; data: { sessionId: string; update: SessionUpdate } }
   | { kind: "action-resolved"; data: { requestId: string | null } }
+  | { kind: "approval-state"; data: ApprovalState }
+  | { kind: "permission-auto"; data: { sessionId: string; title: string } }
   | { kind: "permission"; data: Permission }
   | { kind: "elicitation"; data: ElicitationRequest }
   | { kind: "elicitation-complete"; data: { elicitationId?: string } }

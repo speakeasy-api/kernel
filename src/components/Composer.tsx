@@ -9,6 +9,7 @@ import { formatCost, formatTokens, sessionPickers, type Picker } from "../lib/co
 import type { PendingSteer } from "../hooks/useKernel";
 import { ConfigPicker } from "./ConfigPicker";
 import { Icon } from "./Icon";
+import "./ForceApproval.css";
 
 type Attachment =
   | {
@@ -147,16 +148,80 @@ function restoredAttachments(content: Content[]): Attachment[] {
   });
 }
 
+function useComposerMenu() {
+  const root = useRef<HTMLDivElement>(null);
+  const trigger = useRef<HTMLButtonElement>(null);
+  const [open, setOpen] = useState(false);
+
+  useEffect(() => {
+    if (!open) return;
+    const dismiss = (event: Event) => {
+      if (!root.current?.contains(event.target as Node)) setOpen(false);
+    };
+    document.addEventListener("pointerdown", dismiss);
+    document.addEventListener("focusin", dismiss);
+    return () => {
+      document.removeEventListener("pointerdown", dismiss);
+      document.removeEventListener("focusin", dismiss);
+    };
+  }, [open]);
+
+  function onKeyDown(event: React.KeyboardEvent) {
+    if (open && event.key === "Escape") {
+      event.stopPropagation();
+      setOpen(false);
+      trigger.current?.focus();
+    }
+  }
+
+  return { root, trigger, open, setOpen, onKeyDown };
+}
+
+function ForceApproval({ label, onDisable }: { label: string; onDisable?: () => void }) {
+  const { root, trigger, open, setOpen, onKeyDown } = useComposerMenu();
+  const title = `Force approve: ${label}`;
+  return (
+    <div className="force-approval" ref={root} onKeyDown={onKeyDown}>
+      <button
+        type="button"
+        className="picker-trigger"
+        ref={trigger}
+        aria-label={title}
+        title={title}
+        aria-expanded={open}
+        onClick={() => setOpen(!open)}
+      >
+        <svg viewBox="0 0 16 16" width="16" height="16" fill="currentColor" aria-hidden>
+          <path d="M9 1 2 9h5l-1 6 8-9H9z" />
+        </svg>
+        <span>Force approve</span>
+      </button>
+      {open && (
+        <div className="picker-menu force-menu">
+          <span className="cap">Force approve all</span>
+          <span>{label}</span>
+          {onDisable && (
+            <button type="button" onClick={() => {
+              setOpen(false);
+              onDisable();
+            }}>
+              Turn off
+            </button>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
 function HarnessSwitches({ pickers, disabled, onToggle }: {
   pickers: Picker[];
   disabled: (picker: Picker) => boolean;
   onToggle: (picker: Picker) => void;
 }) {
-  const root = useRef<HTMLDivElement>(null);
+  const { root, trigger, open, setOpen, onKeyDown } = useComposerMenu();
   const row = useRef<HTMLDivElement>(null);
-  const trigger = useRef<HTMLButtonElement>(null);
   const [compact, setCompact] = useState(false);
-  const [open, setOpen] = useState(false);
 
   // Measure the inline row even when collapsed so resizing works both ways.
   useLayoutEffect(() => {
@@ -174,19 +239,6 @@ function HarnessSwitches({ pickers, disabled, onToggle }: {
     return () => observer.disconnect();
   }, []);
 
-  useEffect(() => {
-    if (!open) return;
-    const dismiss = (event: Event) => {
-      if (!root.current?.contains(event.target as Node)) setOpen(false);
-    };
-    document.addEventListener("pointerdown", dismiss);
-    document.addEventListener("focusin", dismiss);
-    return () => {
-      document.removeEventListener("pointerdown", dismiss);
-      document.removeEventListener("focusin", dismiss);
-    };
-  }, [open]);
-
   const switches = pickers.map((picker) => (
     <button
       key={picker.configId}
@@ -203,13 +255,7 @@ function HarnessSwitches({ pickers, disabled, onToggle }: {
     </button>
   ));
   return (
-    <div className="harness-switches" ref={root} onKeyDown={(event) => {
-      if (open && event.key === "Escape") {
-        event.stopPropagation();
-        setOpen(false);
-        trigger.current?.focus();
-      }
-    }}>
+    <div className="harness-switches" ref={root} onKeyDown={onKeyDown}>
       <div className="switch-space" aria-hidden={compact}>
         <div className="switch-row" ref={row}>{switches}</div>
       </div>
@@ -234,6 +280,8 @@ function HarnessSwitches({ pickers, disabled, onToggle }: {
 export function Composer({
   connection,
   draftKey: storageKey,
+  forceLabel,
+  onDisableForce,
   preview,
   harness,
   onSwitchHarness,
@@ -258,6 +306,8 @@ export function Composer({
 }: {
   connection: KernelSession;
   draftKey: string;
+  forceLabel?: string;
+  onDisableForce?: () => void;
   preview?: Content[];
   harness: Harness;
   onSwitchHarness: (target: Harness) => void;
@@ -881,6 +931,7 @@ export function Composer({
             onToggle={(picker) => onPick(picker, !picker.currentValue, false)}
           />
         ) : <span className="spacer" />}
+        {forceLabel && <ForceApproval label={forceLabel} onDisable={onDisableForce} />}
         {turnStartedAt !== undefined && (
           <span className="elapsed" title="Time since your last prompt">
             {elapsed(Math.max(0, now - turnStartedAt))}

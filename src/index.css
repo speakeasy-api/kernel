@@ -497,6 +497,8 @@ button.tool.on {
   bottom: calc(100% + 12px);
   right: -8px;
   width: 232px;
+  max-height: calc(var(--visible-height, 100dvh) - 94px);
+  overflow-y: auto;
   padding: 18px 20px 16px;
   background: var(--bg);
   border: 1px solid var(--line2);
@@ -531,6 +533,26 @@ button.tool.on {
 .settings-menu .hint {
   margin-top: 14px;
   font-family: var(--sans);
+}
+
+.approval-settings {
+  border-top: 1px solid var(--line2);
+  margin-top: 16px;
+  padding-top: 14px;
+  overflow-wrap: anywhere;
+}
+.approval-settings .hint { margin-top: 8px; }
+.approval-settings button {
+  width: 100%;
+  min-height: 44px;
+  margin-top: 8px;
+  justify-content: space-between;
+  white-space: normal;
+}
+.approval-settings button[aria-checked="true"] {
+  color: var(--amber);
+  border-color: currentColor;
+  background: var(--amber-wash);
 }
 
 /* ───── session header ───── */
@@ -2444,7 +2466,6 @@ button.sheet-close {
   .sidebar-actions { grid-template-columns: repeat(3, auto); }
   .sidebar-action { padding-inline: 5px; justify-content: center; gap: 5px; }
   .sidebar-action span { flex: none; }
-  .settings-menu { max-height: calc(var(--visible-height, 100dvh) - 94px); overflow-y: auto; }
   .compact-bar,
   .session-header,
   .no-sidebar .session-header {

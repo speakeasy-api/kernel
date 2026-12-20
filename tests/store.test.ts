@@ -1,7 +1,7 @@
 import { negotiateSession } from "../src/lib/kernel";
 import { expect, test } from "bun:test";
 import { emptySession, type SessionUpdate } from "../src/lib/acp";
-import { SessionStore, hibernationCandidates, isDormant, liveState, type Live } from "../src/lib/store";
+import { activeApproval, SessionStore, hibernationCandidates, isDormant, liveState, type Live } from "../src/lib/store";
 
 function live(id: string, patch: Partial<Live> = {}): Live {
   const harness = { executable: "kit", args: [], cwd: "/w" };
@@ -245,3 +245,43 @@ test("sessions without resume never hibernate", () => {
   agent.connection!.features.resume = false;
   expect(hibernationCandidates([agent], null, 0)).toEqual([]);
 });
+
+test("force approval hides unknown harnesses and shows saved rules before the first request", () => {
+  const harness = { executable: "/bin/agy", args: ["acp"], cwd: "/one" };
+  const approvals = { global: true, harnesses: ['["/bin/agy",["acp"]]'], seen: false, session: true };
+  const first = live("a", { harness, approvals });
+  expect(activeApproval(live("kit", { approvals: { ...approvals, session: false } }))).toBeUndefined();
+  expect(activeApproval(first)).toBe("global");
+  approvals.seen = true;
+  expect(activeApproval(first)).toBe("global");
+  approvals.global = false;
+  expect(activeApproval(first)).toBe("harness");
+  expect(activeApproval(live("b", { harness: { ...harness, cwd: "/two" }, approvals }))).toBe("harness");
+  approvals.harnesses = [];
+  expect(activeApproval(first)).toBe("session");
+  approvals.session = false;
+  expect(activeApproval(first)).toBeUndefined();
+});
+
+test("force scope travels with the reply; replay and automatic approvals never submit a second reply", () =>
+  withTurn(async ({ store, id, calls }) => {
+    let alerts = 0;
+    store.onAttention = () => { alerts++; };
+    const request = { connectionId: id, kind: "permission" as const, data: {
+      sessionId: "s", requestId: "r", options: [{ kind: "allow_once", name: "Yes", optionId: "once-1" }],
+    } };
+    store["apply"](id, request, true);
+    expect(alerts).toBe(0);
+    expect(calls).toHaveLength(0);
+    await store.permission(id, "r", "once-1", "session");
+    store["receive"]({ connectionId: id, kind: "approval-state",
+      data: { global: false, harnesses: [], session: true, seen: true } });
+    store["receive"]({ connectionId: id, kind: "permission-auto", data: { sessionId: "s", title: "pwd" } });
+    expect(calls).toEqual([{ command: "acp_permission", args: {
+      connectionId: id, requestId: "r", optionId: "once-1", forceScope: "session",
+    } }]);
+    expect(alerts).toBe(0);
+    expect(activeApproval(store.get(id))).toBe("session");
+    expect(store.get(id)?.permissions).toEqual([]);
+    expect(store.get(id)?.root.items.at(-1)).toMatchObject({ kind: "local", text: "pwd" });
+  }));

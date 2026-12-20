@@ -9,6 +9,22 @@ mod mesh;
 #[cfg(desktop)]
 use tauri::Manager;
 
+#[cfg(all(desktop, not(test)))]
+fn data_dir() -> Result<std::path::PathBuf, String> {
+    #[cfg(target_os = "macos")]
+    let root = std::env::home_dir().map(|p| p.join("Library/Application Support"));
+    #[cfg(target_os = "windows")]
+    let root = std::env::var_os("LOCALAPPDATA").map(std::path::PathBuf::from);
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    let root = std::env::var_os("XDG_DATA_HOME")
+        .map(std::path::PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .or_else(|| std::env::home_dir().map(|p| p.join(".local/share")));
+    Ok(root
+        .ok_or("Missing application data directory")?
+        .join("com.danielkov.kernel"))
+}
+
 /// Each live session is a child process with three pipes; the default limit of
 /// 256 descriptors for a macOS app would cap the client near eighty sessions.
 #[cfg(all(desktop, unix))]
@@ -103,6 +119,8 @@ pub fn run() {
             acp::acp_cancel,
             acp::acp_disconnect,
             acp::acp_permission,
+            acp::acp_approvals,
+            acp::acp_set_approval,
             acp::acp_elicitation,
             acp::acp_list_sessions,
             acp::acp_delete_session,

@@ -1,5 +1,6 @@
 //! Newline-delimited ACP JSON-RPC. Negotiate once per child and expose a
 //! common session contract regardless of the peer's protocol version.
+mod approvals;
 mod v1;
 use serde_json::{json, Value};
 use std::{
@@ -79,6 +80,7 @@ impl Outbox {
 /// Every live session is its own agent process, keyed by connection ID.
 #[derive(Default)]
 pub struct Backend {
+    approvals: approvals::Approvals,
     connections: Arc<Mutex<HashMap<String, Arc<Connection>>>>,
     closing: AtomicBool,
     outbox: Arc<Outbox>,
@@ -122,6 +124,7 @@ impl Backend {
     }
 }
 struct Permission {
+    allow_once: Option<String>,
     rpc_id: Value,
     options: Vec<String>,
 }
@@ -132,6 +135,10 @@ struct Negotiated {
 }
 
 struct Connection {
+    harness_key: String,
+    approvals: OnceLock<approvals::Approvals>,
+    force_session: AtomicBool,
+    seen_permission: AtomicBool,
     id: String,
     stdin: AsyncMutex<ChildStdin>,
     pending: Mutex<HashMap<u64, Reply>>,
@@ -345,10 +352,23 @@ impl Connection {
                 if !valid_session || options.is_empty() {
                     return self.send(json!({"jsonrpc":"2.0","id":id,"result":{"outcome":{"outcome":"cancelled"}}})).await;
                 }
+                let allow_once = approvals::allow_once(&params["options"]);
+                if self.approvals.get().is_some_and(|policy| policy.should_approve(self)) {
+                    if let Some(option) = allow_once {
+                        self.permission_reply(id, Some(option)).await?;
+                        let title = params["title"].as_str()
+                            .or_else(|| params["toolCall"]["title"].as_str())
+                            .or_else(|| params["subject"]["command"].as_str())
+                            .unwrap_or("Requested action");
+                        (self.emit)("permission-auto", json!({"sessionId":params["sessionId"],"title":title}));
+                        return Ok(());
+                    }
+                }
                 let request_id = uuid::Uuid::new_v4().to_string();
                 self.permissions.lock().unwrap().insert(
                     request_id.clone(),
                     Permission {
+                        allow_once: allow_once.map(String::from),
                         rpc_id: id.clone(),
                         options,
                     },
@@ -400,7 +420,12 @@ impl Connection {
         }
         Ok(())
     }
-    async fn permission(&self, request_id: &str, option_id: Option<String>) -> Result<(), String> {
+    async fn permission(
+        &self,
+        request_id: &str,
+        option_id: Option<String>,
+        force_scope: Option<&str>,
+    ) -> Result<(), String> {
         let permission = {
             let mut permissions = self.permissions.lock().unwrap();
             let permission = permissions
@@ -412,19 +437,39 @@ impl Connection {
             {
                 return Err("Unknown permission option; nothing was approved".into());
             }
+            if let Some(scope) = force_scope {
+                if !matches!(scope, "session" | "harness")
+                    || option_id.is_none()
+                    || option_id != permission.allow_once
+                {
+                    return Err("Force approval requires a single one-time allow option".into());
+                }
+                self.approvals
+                    .get()
+                    .ok_or("No approval policy for this connection")?
+                    .set(scope, true, Some(self), None)?;
+            }
             permissions.remove(request_id).unwrap()
         };
+        self.permission_reply(&permission.rpc_id, option_id.as_deref())
+            .await
+    }
+    async fn permission_reply(
+        &self,
+        rpc_id: &Value,
+        option_id: Option<&str>,
+    ) -> Result<(), String> {
         let outcome = match option_id {
             Some(id) => json!({"outcome":"selected","optionId":id}),
             None => json!({"outcome":"cancelled"}),
         };
-        self.send(json!({"jsonrpc":"2.0","id":permission.rpc_id,"result":{"outcome":outcome}}))
+        self.send(json!({"jsonrpc":"2.0","id":rpc_id,"result":{"outcome":outcome}}))
             .await
     }
     async fn cancel_permissions(&self) -> Result<(), String> {
         let ids: Vec<_> = self.permissions.lock().unwrap().keys().cloned().collect();
         for id in ids {
-            self.permission(&id, None).await?;
+            self.permission(&id, None, None).await?;
         }
         Ok(())
     }
@@ -476,6 +521,10 @@ fn spawn(
     let mut stderr = child.stderr.take().unwrap();
     let (shutdown_tx, shutdown_rx) = oneshot::channel();
     let c = Arc::new(Connection {
+        harness_key: json!([executable, args]).to_string(),
+        approvals: OnceLock::new(),
+        force_session: AtomicBool::new(false),
+        seen_permission: AtomicBool::new(false),
         id,
         stdin: AsyncMutex::new(child.stdin.take().unwrap()),
         pending: Mutex::new(HashMap::new()),
@@ -653,6 +702,7 @@ pub async fn connect(
             return Err("Connection ID is missing or already in use".into());
         }
         let c = spawn(connection_id.clone(), &executable, &args, &cwd, emit)?;
+        state.approvals.register(&c);
         connections.insert(connection_id, c.clone());
         c
     };
@@ -1198,13 +1248,33 @@ pub async fn disconnect(state: &Backend, connection_id: String) -> Result<(), St
     Ok(())
 }
 #[tauri::command]
+pub async fn acp_approvals(
+    state: tauri::State<'_, Backend>,
+    connection_id: Option<String>,
+) -> Result<Value, String> {
+    state.approvals(connection_id)
+}
+
+#[tauri::command]
+pub async fn acp_set_approval(
+    state: tauri::State<'_, Backend>,
+    scope: String,
+    enabled: bool,
+    connection_id: Option<String>,
+    harness_key: Option<String>,
+) -> Result<(), String> {
+    state.set_approval(scope, enabled, connection_id, harness_key)
+}
+
+#[tauri::command]
 pub async fn acp_permission(
     state: tauri::State<'_, Backend>,
     connection_id: String,
     request_id: String,
     option_id: Option<String>,
+    force_scope: Option<String>,
 ) -> Result<(), String> {
-    permission(&state, connection_id, request_id, option_id).await
+    permission(&state, connection_id, request_id, option_id, force_scope).await
 }
 
 pub async fn permission(
@@ -1212,10 +1282,11 @@ pub async fn permission(
     connection_id: String,
     request_id: String,
     option_id: Option<String>,
+    force_scope: Option<String>,
 ) -> Result<(), String> {
     state
         .get(&connection_id)?
-        .permission(&request_id, option_id)
+        .permission(&request_id, option_id, force_scope.as_deref())
         .await
 }
 
@@ -1575,6 +1646,7 @@ read line
         c.permission(
             permissions[0]["requestId"].as_str().unwrap(),
             Some("yes".into()),
+            None,
         )
         .await
         .unwrap();
@@ -1754,6 +1826,60 @@ read line"#,
         c.stop();
     }
     #[tokio::test]
+    async fn force_approval_validates_pending_requests_and_never_picks_a_permanent_grant() {
+        let (c, events) = fake(r#"while read line; do
+case "$line" in *'"optionId":"one"'*) echo '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"state_update","state":"idle"}}}';; esac
+done"#).await;
+        *c.session.lock().unwrap() = Some("s".into());
+        let rules = approvals::Approvals::default();
+        rules.register(&c);
+        let ask = |id| json!({"jsonrpc":"2.0","id":id,"method":"session/request_permission","params":{"sessionId":"s","toolCall":{"title":"Write"},"options":[{"optionId":"always","kind":"allow_always"},{"optionId":"one","kind":"allow_once"}]}});
+        c.message(ask(1)).await.unwrap();
+        let id = events_of(&events, "permission")[0]["requestId"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        for (option, scope) in [("always", "session"), ("one", "global")] {
+            assert!(c
+                .permission(&id, Some(option.into()), Some(scope))
+                .await
+                .is_err());
+        }
+        assert!(!rules.should_approve(&c));
+        c.permission(&id, Some("one".into()), Some("session"))
+            .await
+            .unwrap();
+        assert!(c
+            .permission(&id, Some("one".into()), Some("harness"))
+            .await
+            .is_err());
+        c.message(ask(2)).await.unwrap();
+        assert_eq!(
+            events_of(&events, "permission-auto"),
+            vec![json!({"sessionId":"s","title":"Write"})]
+        );
+        assert_eq!(events_of(&events, "permission").len(), 1);
+        assert!(c.permissions.lock().unwrap().is_empty());
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while events_of(&events, "update").len() != 2 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        let mut permanent = ask(3);
+        permanent["params"]["options"].as_array_mut().unwrap().pop();
+        c.message(permanent).await.unwrap();
+        rules.set("session", false, Some(&c), None).unwrap();
+        c.message(ask(4)).await.unwrap();
+        assert_eq!(events_of(&events, "permission").len(), 3);
+        assert_eq!(
+            events_of(&events, "approval-state").last().unwrap()["session"],
+            false
+        );
+        c.stop();
+    }
+    #[tokio::test]
     async fn permissions_accept_known_children_and_reject_unknown_options() {
         let (c, events) = fake("while read line; do :; done").await;
         *c.session.lock().unwrap() = Some("s".into());
@@ -1767,11 +1893,14 @@ read line"#,
         assert_eq!(asked.len(), 2);
         assert_eq!(asked[0]["subject"]["command"], "ls");
         let id = asked[1]["requestId"].as_str().unwrap().to_owned();
-        assert!(c.permission(&id, Some("unknown".into())).await.is_err());
+        assert!(c
+            .permission(&id, Some("unknown".into()), None)
+            .await
+            .is_err());
         assert_eq!(c.permissions.lock().unwrap().len(), 2);
         c.cancel_permissions().await.unwrap();
         assert!(c.permissions.lock().unwrap().is_empty());
-        assert!(c.permission(&id, Some("yes".into())).await.is_err());
+        assert!(c.permission(&id, Some("yes".into()), None).await.is_err());
         c.stop();
     }
     #[tokio::test]

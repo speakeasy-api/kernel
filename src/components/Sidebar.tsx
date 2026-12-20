@@ -1,9 +1,10 @@
 import { Machines, useMachines } from "./Machines";
 import { catalogFeatures } from "../lib/kernel";
 import { harnessName } from "../lib/registry";
-import { sessionKey } from "../lib/store";
+import { machine } from "../lib/mesh";
+import { sessionKey, store as selectedStore } from "../lib/store";
 import { useEffect, useRef, useState } from "react";
-import type { SessionReference } from "../lib/acp";
+import type { ApprovalRules, SessionReference } from "../lib/acp";
 import type { Settings } from "../hooks/useSettings";
 import { HarnessIcon } from "./HarnessIcon";
 import { Icon } from "./Icon";
@@ -43,6 +44,71 @@ function Segmented<T extends string>({
         ))}
       </div>
     </div>
+  );
+}
+
+function ruleName(key: string) {
+  try {
+    const [executable, args] = JSON.parse(key);
+    return harnessName({ executable, args, cwd: "" });
+  } catch {
+    // Leave invalid saved rules removable.
+    return "Unknown harness";
+  }
+}
+
+function ApprovalSettings() {
+  const store = selectedStore;
+  const { label } = useMachines();
+  const [rules, setRules] = useState<ApprovalRules>();
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  useEffect(() => {
+    let current = true;
+    store.approvalRules().then(result => {
+      if (current) setRules(result);
+    }).catch(() => {
+      if (current) setError("Cannot load approvals from this host.");
+    });
+    return () => { current = false; };
+  }, [store]);
+
+  async function change(harnessKey?: string) {
+    if (busy || !rules) return;
+    setBusy(true);
+    setError("");
+    try {
+      await store.setApproval(harnessKey
+        ? { scope: "harness", harnessKey, enabled: false }
+        : { scope: "global", enabled: !rules.global });
+      setRules(await store.approvalRules());
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <section className="approval-settings">
+      <span className="cap">Force approve all</span>
+      <p className="hint">Approve requests without asking, including destructive commands. Applies to all current and future sessions on {machine ? label(machine) : "this computer"}.</p>
+      {rules && <>
+        <button role="switch" aria-label="Force approve all sessions" aria-checked={rules.global}
+          disabled={busy} onClick={() => void change()}>
+          All sessions <strong>{rules.global ? "On" : "Off"}</strong>
+        </button>
+        {rules.harnesses.length > 0 && <p className="hint">{rules.global
+          ? "These rules stay on if you turn off All sessions."
+          : "Always approve for these harnesses:"}</p>}
+        {rules.harnesses.map(key => {
+          const name = ruleName(key);
+          return <button key={key} disabled={busy} aria-label={`Remove ${name} approval rule`}
+            onClick={() => void change(key)}>{name} <span>Remove</span></button>;
+        })}
+      </>}
+      {error && <p role="alert" className="hint">{error}</p>}
+    </section>
   );
 }
 
@@ -102,6 +168,7 @@ function SettingsMenu({
             onChange={(value) => onChange({ notifications: value === "on" })}
           />
           <p className="hint">Sent when a session finishes or needs you and Kernel is in the background.</p>
+          <ApprovalSettings />
         </div>
       )}
       <button

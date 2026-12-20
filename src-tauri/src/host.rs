@@ -64,12 +64,20 @@ pub async fn dispatch(state: &acp::Backend, command: &str, args: Value) -> Resul
             acp::cancel(state, args.take("connectionId")?, args.take("sessionId")?).await?
         }
         "acp_disconnect" => acp::disconnect(state, args.take("connectionId")?).await?,
+        "acp_approvals" => return state.approvals(args.optional("connectionId")?),
+        "acp_set_approval" => state.set_approval(
+            args.take("scope")?,
+            args.take("enabled")?,
+            args.optional("connectionId")?,
+            args.optional("harnessKey")?,
+        )?,
         "acp_permission" => {
             acp::permission(
                 state,
                 args.take("connectionId")?,
                 args.take("requestId")?,
                 args.optional("optionId")?,
+                args.optional("forceScope")?,
             )
             .await?
         }

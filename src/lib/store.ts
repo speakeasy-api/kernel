@@ -13,6 +13,9 @@ import {
   toolIsRunning,
   toolParent,
   type AcpEvent,
+  type ApprovalRules,
+  type ApprovalState,
+  type ForceScope,
   type Connection,
   type ElicitationRequest,
   type Harness,
@@ -61,6 +64,7 @@ export interface Live {
   root: SessionState;
   children: Record<string, SessionState>;
   agents: Agents;
+  approvals?: ApprovalState;
   permissions: Permission[];
   elicitations: ElicitationRequest[];
   steers: PendingSteer[];
@@ -97,6 +101,17 @@ const hibernateEvery = 30_000;
 
 export function sessionKey(session: { executable: string; cwd: string; sessionId: string }) {
   return `${session.executable}\n${session.cwd}\n${session.sessionId}`;
+}
+
+export function activeApproval(live?: Live): ForceScope | "global" | undefined {
+  if (!live?.approvals) return;
+  const { approvals, harness } = live;
+  const key = JSON.stringify([harness.executable, harness.args]);
+  const saved = approvals.harnesses.includes(key);
+  // A saved harness rule is visible before the first tool call in a new session.
+  if (approvals.global && (approvals.seen || saved)) return "global";
+  if (saved) return "harness";
+  if (approvals.session) return "session";
 }
 
 function liveKey(live: Live) {
@@ -416,6 +431,14 @@ export class SessionStore {
         }));
         return;
       }
+      case "approval-state":
+        this.patch(id, live => ({ ...live, approvals: event.data }));
+        return;
+      case "permission-auto":
+        this.addLocal(id, {
+          kind: "local", id: crypto.randomUUID(), title: "Kernel auto-approved", text: event.data.title,
+        });
+        return;
       case "permission":
         this.patch(id, (live) => ({
           ...live,
@@ -804,9 +827,30 @@ export class SessionStore {
     this.patch(id, (live) => ({ ...live, permissions: [], elicitations: [] }));
   }
 
-  async permission(id: string, requestId: string, optionId?: string) {
+  approvalRules() {
+    return this.invoke<ApprovalRules>("acp_approvals", {});
+  }
+
+  async refreshApprovals(id: string) {
+    const previous = this.get(id)?.approvals;
+    const approvals = await this.invoke<ApprovalState>("acp_approvals", { connectionId: id });
+    // A live update can arrive while the snapshot is in flight.
+    this.patch(id, live => live.approvals === previous ? { ...live, approvals } : live);
+  }
+
+  setApproval(change:
+    | { scope: "global"; enabled: boolean }
+    | { scope: ForceScope | "global"; enabled: false; connectionId: string }
+    | { scope: "harness"; enabled: false; harnessKey: string }
+  ) {
+    return this.invoke<void>("acp_set_approval", change);
+  }
+
+  async permission(id: string, requestId: string, optionId?: string, forceScope?: ForceScope) {
     if (!this.connected(id)) return;
-    await this.invoke("acp_permission", { connectionId: id, requestId, optionId: optionId ?? null });
+    await this.invoke("acp_permission", {
+      connectionId: id, requestId, optionId: optionId ?? null, ...(forceScope && { forceScope }),
+    });
     this.patch(id, (live) => ({
       ...live,
       permissions: live.permissions.filter((p) => p.requestId !== requestId),

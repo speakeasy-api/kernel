@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
 import { readSessions, saveSession, setArchived, readArchive } from "../src/lib/acp";
+import { SessionStore } from "../src/lib/store";
 import { scoped, setMachine, transport } from "../src/lib/mesh";
 
 test("catalog, drafts and transport stay bound to their machine and mesh", async () => {
@@ -17,6 +18,7 @@ test("catalog, drafts and transport stay bound to their machine and mesh", async
     const session = { cwd: "/same", executable: "kit", args: [], sessionId: "same", savedAt: "2026-01-01" };
     setMachine("100.64.0.1", "one");
     const background = transport("100.64.0.1");
+    const phone = new SessionStore("100.64.0.1");
     const draft = scoped("draft");
     saveSession(session);
     setArchived(session, true);
@@ -26,6 +28,10 @@ test("catalog, drafts and transport stay bound to their machine and mesh", async
       expect(readArchive()).toEqual([]);
       expect(scoped("draft")).not.toBe(draft);
     }
+    const change = { scope: "global", enabled: true } as const;
+    expect(await phone.setApproval(change)).toEqual({
+      command: "mesh_call", args: { host: "100.64.0.1", command: "acp_set_approval", args: change },
+    });
     expect(await background("acp_cancel", { connectionId: "a" })).toEqual({
       command: "mesh_call", args: { host: "100.64.0.1", command: "acp_cancel", args: { connectionId: "a" } },
     });

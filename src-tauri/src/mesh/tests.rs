@@ -131,6 +131,76 @@ while read line; do echo '{"jsonrpc":"2.0","id":3,"result":{}}'; done
 
 #[cfg(unix)]
 #[tokio::test]
+async fn phone_can_force_approve_desktop_session_without_resolving_twice() {
+    let (tx, mut events) = mpsc::unbounded_channel();
+    let sessions = sessions::Sessions::start(move |batch| {
+        let _ = tx.send(batch);
+    });
+    let mut args = test_launch();
+    let script = args["args"][1].as_str().unwrap().replace("while read line", r#"read line
+echo '{"jsonrpc":"2.0","id":3,"result":{}}'
+echo '{"jsonrpc":"2.0","id":"ask","method":"session/request_permission","params":{"sessionId":"same","title":"Edit","options":[{"optionId":"one","kind":"allow_once"}]}}'
+while read line"#);
+    args["args"][1] = json!(script);
+    let local = sessions::LOCAL.to_string();
+    sessions
+        .dispatch(local.clone(), "acp_connect", args.clone())
+        .await
+        .unwrap();
+    let (host, _rx) = node("100.64.1.2");
+    sessions.attach_host(host);
+    sessions.dispatch(local.clone(), "acp_request", json!({"connectionId":"A", "method":"session/prompt", "params":{"sessionId":"same","prompt":[{"type":"text","text":"Write"}]}})).await.unwrap();
+    let request = timeout(Duration::from_secs(3), async {
+        loop {
+            for event in events.recv().await.unwrap() {
+                if event["kind"] == "permission" {
+                    return event["data"]["requestId"].clone();
+                }
+            }
+        }
+    })
+    .await
+    .unwrap();
+    let phone = Uuid::new_v4().to_string();
+    args["connectionId"] = json!("B");
+    args["sessionId"] = json!("same");
+    args["attach"] = json!("resume");
+    sessions
+        .dispatch(phone.clone(), "acp_connect", args)
+        .await
+        .unwrap();
+    let mut answer =
+        json!({"connectionId":"B","requestId":request,"optionId":"one","forceScope":"session"});
+    sessions
+        .dispatch(phone.clone(), "acp_permission", answer.clone())
+        .await
+        .unwrap();
+    answer["connectionId"] = json!("A");
+    assert!(sessions
+        .dispatch(local.clone(), "acp_permission", answer)
+        .await
+        .is_err());
+    let state = sessions
+        .dispatch(local, "acp_approvals", json!({"connectionId":"A"}))
+        .await
+        .unwrap();
+    assert_eq!(
+        state,
+        json!({"session":true,"seen":true,"global":false,"harnesses":[]})
+    );
+    sessions
+        .dispatch(
+            phone,
+            "acp_set_approval",
+            json!({"connectionId":"B","scope":"session","enabled":false}),
+        )
+        .await
+        .unwrap();
+    sessions.shutdown().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn desktop_started_before_hosting_survives_mesh_leave() {
     let (tx, mut events) = mpsc::unbounded_channel();
     let sessions = sessions::Sessions::start(move |batch| {

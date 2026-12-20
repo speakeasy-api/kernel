@@ -162,8 +162,12 @@ export function permissionShortcuts(permission: Permission) {
 function permissionTarget(permission: Permission, cwd?: string) {
   const subject = permission.subject;
   if (subject?.type === "command") return (subject as { command: string }).command;
-  if (subject?.type === "tool_call")
-    return toolTitle((subject as { toolCall: ToolCall }).toolCall, cwd);
+  if (subject?.type === "tool_call") {
+    const { toolCall } = subject as { toolCall: ToolCall };
+    const input = toolCall.rawInput as { command?: unknown; script?: unknown; CommandLine?: unknown } | null;
+    const command = input?.command ?? input?.CommandLine ?? input?.script;
+    return typeof command === "string" && command.trim() ? command : toolTitle(toolCall, cwd);
+  }
   return permission.title ?? "Requested action";
 }
 
@@ -173,8 +177,12 @@ export function PermissionGate({
   from,
   disabled,
   onRespond,
+  harnessName,
+  onForce,
 }: {
   permission: Permission;
+  harnessName?: string;
+  onForce?: (optionId: string, scope: "session" | "harness") => void;
   cwd?: string;
   from?: string;
   disabled: boolean;
@@ -183,13 +191,17 @@ export function PermissionGate({
   const keys = permissionShortcuts(permission);
   const primary = permission.options.findIndex((option) => option.kind.startsWith("allow"));
   const target = permissionTarget(permission, cwd);
+  const once = permission.options.filter((option) => option.kind === "allow_once");
+  const id = once.length === 1 ? once[0].optionId : undefined;
+  const canForce = typeof id === "string" && id.trim() !== "" &&
+    permission.options.filter((option) => option.optionId === id).length === 1;
   return (
     <div className="gate" role="group" aria-label="Permission required">
       <span className="cap">
         Permission{from ? ` — ${from}` : ""}
         {permission.title && permission.title !== target ? ` — ${permission.title}` : ""}
       </span>
-      <span className="cmd" title={target}>
+      <span className="cmd permission-target">
         {target}
       </span>
       <div className="gate-actions">
@@ -208,6 +220,26 @@ export function PermissionGate({
           Dismiss
         </button>
       </div>
+      {onForce && canForce && (
+        <details className="force-disclosure">
+          <summary>Force approve all</summary>
+          <p>
+            Kernel will approve this request and future permission requests without asking,
+            including destructive commands.
+          </p>
+          <div className="force-scopes">
+            <button disabled={disabled} onClick={() => onForce(id, "session")}>
+              This session
+            </button>
+            {harnessName && (
+              <button disabled={disabled} onClick={() => onForce(id, "harness")}>
+                All {harnessName} sessions
+              </button>
+            )}
+          </div>
+          {harnessName && <p>The {harnessName} rule applies across projects until you turn it off.</p>}
+        </details>
+      )}
     </div>
   );
 }
