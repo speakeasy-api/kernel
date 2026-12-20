@@ -145,6 +145,90 @@ function restoredAttachments(content: Content[]): Attachment[] {
   });
 }
 
+function HarnessSwitches({ pickers, disabled, onToggle }: {
+  pickers: Picker[];
+  disabled: boolean;
+  onToggle: (picker: Picker) => void;
+}) {
+  const root = useRef<HTMLDivElement>(null);
+  const row = useRef<HTMLDivElement>(null);
+  const trigger = useRef<HTMLButtonElement>(null);
+  const [compact, setCompact] = useState(false);
+  const [open, setOpen] = useState(false);
+
+  // Measure the inline row even when collapsed so resizing works both ways.
+  useLayoutEffect(() => {
+    const space = root.current!;
+    const inline = row.current!;
+    const measure = () => {
+      const fits = inline.offsetWidth <= space.clientWidth;
+      setCompact(!fits);
+      if (fits) setOpen(false);
+    };
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(space);
+    observer.observe(inline);
+    return () => observer.disconnect();
+  }, []);
+
+  useEffect(() => {
+    if (!open) return;
+    const dismiss = (event: Event) => {
+      if (!root.current?.contains(event.target as Node)) setOpen(false);
+    };
+    document.addEventListener("pointerdown", dismiss);
+    document.addEventListener("focusin", dismiss);
+    return () => {
+      document.removeEventListener("pointerdown", dismiss);
+      document.removeEventListener("focusin", dismiss);
+    };
+  }, [open]);
+
+  const switches = pickers.map((picker) => (
+    <button
+      key={picker.configId}
+      type="button"
+      role="switch"
+      aria-checked={picker.currentValue === true}
+      className="picker-trigger"
+      title={picker.description ?? picker.name}
+      disabled={disabled}
+      onClick={() => onToggle(picker)}
+    >
+      {picker.name}
+      <span className="picker-switch" aria-hidden />
+    </button>
+  ));
+  return (
+    <div className="harness-switches" ref={root} onKeyDown={(event) => {
+      if (open && event.key === "Escape") {
+        event.stopPropagation();
+        setOpen(false);
+        trigger.current?.focus();
+      }
+    }}>
+      <div className="switch-space" aria-hidden={compact}>
+        <div className="switch-row" ref={row}>{switches}</div>
+      </div>
+      {compact && (
+        <button
+          ref={trigger}
+          type="button"
+          className="icon"
+          title="Harness options"
+          aria-label="Harness options"
+          aria-expanded={open}
+          onClick={() => setOpen(!open)}
+        >
+          <Icon name="sliders" />
+        </button>
+      )}
+      {open && <div className="picker-menu switch-menu">{switches}</div>}
+    </div>
+  );
+}
+
 export function Composer({
   connection,
   draftKey,
@@ -217,6 +301,7 @@ export function Composer({
   const caps = connection.features;
   const steering = caps.steer;
   const pickers = sessionPickers(connection);
+  const switches = pickers.filter((picker) => picker.type === "boolean");
   const working = status === "working";
   const known = completionCommands(commands, localCommands);
 
@@ -725,21 +810,7 @@ export function Composer({
             canSaveDefault={false}
           />
         )}
-        {pickers.map((picker) => picker.type === "boolean" ? (
-          <button
-            key={picker.configId}
-            type="button"
-            role="switch"
-            aria-checked={picker.currentValue === true}
-            className="picker-trigger"
-            title={picker.description ?? picker.name}
-            disabled={locked || working}
-            onClick={() => onPick(picker, !picker.currentValue, false)}
-          >
-            {picker.name}
-            <span className="picker-switch" aria-hidden />
-          </button>
-        ) : (
+        {pickers.filter((picker) => picker.type === "select").map((picker) => (
           <ConfigPicker
             key={picker.configId}
             picker={picker}
@@ -751,7 +822,13 @@ export function Composer({
             onSelect={(value, saveDefault) => onPick(picker, value, saveDefault)}
           />
         ))}
-        <span className="spacer" />
+        {switches.length ? (
+          <HarnessSwitches
+            pickers={switches}
+            disabled={locked || working}
+            onToggle={(picker) => onPick(picker, !picker.currentValue, false)}
+          />
+        ) : <span className="spacer" />}
         {turnStartedAt !== undefined && (
           <span className="elapsed" title="Time since your last prompt">
             {elapsed(Math.max(0, now - turnStartedAt))}

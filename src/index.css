@@ -1759,6 +1759,35 @@ code {
   max-width: min(260px, 100%);
   overflow: hidden;
 }
+.harness-switches {
+  position: relative;
+  flex: 1 0 42px;
+  min-width: 0;
+}
+.switch-row {
+  display: flex;
+  gap: 2px;
+  width: max-content;
+}
+.switch-space[aria-hidden="true"] {
+  visibility: hidden;
+  height: 0;
+  overflow: hidden;
+}
+.picker-menu.switch-menu {
+  left: auto;
+  right: 0;
+  width: 200px;
+  overflow-y: auto;
+}
+.switch-menu .picker-trigger {
+  flex: none;
+  justify-content: space-between;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  text-align: left;
+  max-width: 100%;
+}
 .picker-switch {
   flex: none;
   width: 24px;
@@ -2386,6 +2415,10 @@ code {
   .session-title span {
     display: none;
   }
+  .composer-bar:has(.harness-switches) .picker:has(.harness-state) {
+    flex: 0 1 min(100px, 24%);
+  }
+  .harness-switches { position: static; }
   .choices {
     grid-template-columns: 1fr;
   }
