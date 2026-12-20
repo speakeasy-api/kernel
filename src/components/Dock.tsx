@@ -90,7 +90,7 @@ export function Dock({
           onKeyDown={(event) => {
             if (event.key === "ArrowDown") move(event, 1);
             else if (event.key === "ArrowUp") move(event, -1);
-            else if (event.key === "Enter" && steer.editable) {
+            else if (event.key === "Enter" && event.target === event.currentTarget && steer.editable) {
               event.preventDefault();
               onEditSteer(steer);
             } else if (steer.removable && (event.key === "Backspace" || event.key === "Delete")) {
@@ -105,7 +105,7 @@ export function Dock({
         >
           <span className="dock-kind">⇥ {steer.sending ? "Sending" : "Queued"}</span>
           <span className="dock-text" title={steer.text}>
-            {steer.text}
+            {steer.text || "(attachments)"}
           </span>
           {steer.editable && (
             <button type="button" className="quiet" onClick={() => onEditSteer(steer)}>

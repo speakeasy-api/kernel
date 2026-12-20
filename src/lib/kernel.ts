@@ -62,7 +62,9 @@ export function negotiateSession(harness: Harness, wire: Connection): KernelSess
       audio: !!caps?.prompt?.audio,
       embeddedContext: !!caps?.prompt?.embeddedContext,
       steer: steering !== null,
-      editSteer: steering === "session/inject" && !!caps?.inject?.pending?.replace,
+      editSteer: steering === "session/prompt"
+        ? wire.info?.name === "kit"
+        : steering === "session/inject" && !!caps?.inject?.pending?.replace,
       fileSearch: kit,
       backgroundTasks: kit,
       childSteering: kit,

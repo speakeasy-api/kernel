@@ -149,7 +149,7 @@ function restoredAttachments(content: Content[]): Attachment[] {
 
 function HarnessSwitches({ pickers, disabled, onToggle }: {
   pickers: Picker[];
-  disabled: boolean;
+  disabled: (picker: Picker) => boolean;
   onToggle: (picker: Picker) => void;
 }) {
   const root = useRef<HTMLDivElement>(null);
@@ -195,7 +195,7 @@ function HarnessSwitches({ pickers, disabled, onToggle }: {
       aria-checked={picker.currentValue === true}
       className="picker-trigger"
       title={picker.description ?? picker.name}
-      disabled={disabled}
+      disabled={disabled(picker)}
       onClick={() => onToggle(picker)}
     >
       {picker.name}
@@ -304,11 +304,12 @@ export function Composer({
   const search = useRef(searchFiles);
   search.current = searchFiles;
   const caps = connection.features;
-  const steering = caps.steer;
   const accepted = [...(caps.image ? imageTypes : []), ...(caps.audio ? audioTypes : [])];
   const pickers = sessionPickers(connection);
   const switches = pickers.filter((picker) => picker.type === "boolean");
   const working = status === "working";
+  const pickerDisabled = (picker: Picker) =>
+    locked || (working && (picker.category ?? picker.configId) !== "mode");
   const known = completionCommands(commands, localCommands);
 
   // A switch can unmount the composer immediately after the last keystroke.
@@ -344,7 +345,7 @@ export function Composer({
   // Editing a queued steer borrows the composer; the draft comes back afterwards.
   useEffect(() => {
     if (editing) {
-      parked.current = draft;
+      parked.current ??= draft;
       setDraft(editing.text);
       inputRef.current?.focus();
     } else if (parked.current !== null) {
@@ -617,10 +618,6 @@ export function Composer({
         onError(`/${token} is available when the session is idle.`);
         return;
       }
-      if (!steering) {
-        onError("This agent does not support active steering.");
-        return;
-      }
       const sending = blocks();
       // Consume this draft before another Enter can submit it. Acknowledgement
       // can arrive after the user has already started typing the next message.
@@ -729,7 +726,7 @@ export function Composer({
   }
 
   const hasInput = !!draft.trim() || attachments.length > 0;
-  const canSend = !locked && (editing ? !!draft.trim() : hasInput && (status === "ready" || (working && steering)));
+  const canSend = !locked && (editing ? !!draft.trim() : hasInput && (status === "ready" || working));
   return (
     <form className={dragging ? "composer dragging" : "composer"} onSubmit={submit}>
       <div
@@ -816,13 +813,13 @@ export function Composer({
           onKeyDown={onKeyDown}
           onPaste={(event) => void paste(event)}
           placeholder={
-            touch ? (editing ? "Edit queued message" : working ? "Turn in progress" : "Ask anything")
+            touch ? (editing ? "Edit queued message" : working ? "Steer this turn" : "Ask anything")
               : editing ? "Edit the queued message — ↵ to save, esc to cancel"
               : selectedCommand?.input?.hint ??
                 (working
-                  ? steering
+                  ? caps.steer
                     ? "Steer this turn — ↵ to send, esc to stop"
-                    : "This agent cannot be steered — esc to stop"
+                    : "Steer after the current action — ↵ to send, esc to stop"
                   : `Ask ${connection.info?.title || connection.info?.name || "anything"} — / for commands${caps.fileSearch ? ", @ for files" : ""}`)
           }
           rows={1}
@@ -871,7 +868,7 @@ export function Composer({
             picker={picker}
             harness={picker.category === "model" ? harness : undefined}
             onSwitchHarness={!editing && !attachments.length ? onSwitchHarness : undefined}
-            disabled={locked || working}
+            disabled={pickerDisabled(picker)}
             openSignal={pickerSignal?.category === picker.category ? pickerSignal?.nonce : undefined}
             canSaveDefault={caps.saveDefaults}
             onSelect={(value, saveDefault) => onPick(picker, value, saveDefault)}
@@ -880,7 +877,7 @@ export function Composer({
         {switches.length ? (
           <HarnessSwitches
             pickers={switches}
-            disabled={locked || working}
+            disabled={pickerDisabled}
             onToggle={(picker) => onPick(picker, !picker.currentValue, false)}
           />
         ) : <span className="spacer" />}

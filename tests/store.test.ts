@@ -1,6 +1,6 @@
 import { negotiateSession } from "../src/lib/kernel";
 import { expect, test } from "bun:test";
-import { emptySession } from "../src/lib/acp";
+import { emptySession, type SessionUpdate } from "../src/lib/acp";
 import { SessionStore, hibernationCandidates, isDormant, liveState, type Live } from "../src/lib/store";
 
 function live(id: string, patch: Partial<Live> = {}): Live {
@@ -58,6 +58,139 @@ test("steers appear before acknowledgement and keep submission order", async () 
     else Reflect.deleteProperty(globalThis, "window");
   }
 });
+
+async function withTurn(run: (context: {
+  store: SessionStore;
+  id: string;
+  update: (update: SessionUpdate) => void;
+  calls: { command: string; args: { method?: string; params?: unknown } }[];
+}) => Promise<void>, native: boolean | "kit" | "inserted" = false) {
+  let finish: (() => void) | undefined;
+  const original = Object.getOwnPropertyDescriptor(globalThis, "window");
+  const calls: { command: string; args: { method?: string; params?: unknown } }[] = [];
+  const invoke = async (_cmd: string, call: typeof calls[number]) => {
+    if (call.command === "acp_connect") return {
+      sessionId: "s",
+      info: typeof native === "string" ? { name: "kit" } : undefined,
+      capabilities: native ? { session: { prompt: { delivery: { steer: {} } } } } : {},
+    };
+    calls.push(call);
+    if (call.args.method === "kernel/steer" && !finish) {
+      return new Promise((resolve, reject) => {
+        finish = () => native === "inserted" ? resolve({ messageId: "original" })
+          : reject('Agent error: {"code":-32800,"message":"Request cancelled"}');
+      });
+    }
+    if (call.args.method === "kernel/withdraw_steer") finish?.();
+    return { messageId: "m" };
+  };
+  Object.defineProperty(globalThis, "window", {
+    configurable: true, value: { __TAURI_INTERNALS__: { invoke } },
+  });
+  try {
+    const store = new SessionStore();
+    const { id, connection } = store.open(live("a").harness);
+    await connection;
+    const update = (update: SessionUpdate) => store["receive"]({
+      connectionId: id, kind: "update", data: { sessionId: "s", update },
+    });
+    update({ sessionUpdate: "state_update", state: "running" });
+    await run({ store, id, update, calls });
+  } finally {
+    if (original) Object.defineProperty(globalThis, "window", original);
+    else Reflect.deleteProperty(globalThis, "window");
+  }
+}
+
+test("Kit withdraws the original request before sending edited content and attachments", () =>
+  withTurn(async ({ store, id, calls }) => {
+    const file = { type: "resource_link", uri: "file:///a", name: "a" } as const;
+    const sent = store.steer(id, [{ type: "text", text: "old" }, file]);
+    const [first] = store.get(id)!.steers;
+    expect(first.editable).toBe(true);
+    await store.replaceSteer(id, first.id, "new");
+    await sent;
+    expect(calls.map(c => c.args.method)).toEqual(["kernel/steer", "kernel/withdraw_steer", "kernel/steer"]);
+    expect(calls[1].args.params).toEqual({ sessionId: "s", steerId: first.id });
+    expect(calls[2].args.params).toMatchObject({ prompt: [{ type: "text", text: "new" }, file] });
+  }, "kit"));
+
+test("Kit insertion winning the withdrawal race never duplicates the message", () =>
+  withTurn(async ({ store, id, calls }) => {
+    const sent = store.steer(id, [{ type: "text", text: "old" }]);
+    await expect(store.replaceSteer(id, store.get(id)!.steers[0].id, "new")).rejects.toThrow("No replacement");
+    await sent;
+    expect(calls.map(c => c.args.method)).toEqual(["kernel/steer", "kernel/withdraw_steer"]);
+    expect(store.get(id)!.steers).toEqual([]);
+  }, "inserted"));
+
+test("fallback waits for all foreground tools and idle, then sends the edited queue once", () =>
+  withTurn(async ({ store, id, update, calls }) => {
+    const tool = (toolCallId: string, status: string) => update({ sessionUpdate: "tool_call_update", toolCallId, status });
+    tool("a", "in_progress");
+    tool("b", "pending");
+    update({ sessionUpdate: "tool_call", toolCallId: "bg", rawInput: { background: true } });
+    const file = { type: "resource_link", uri: "file:///a", name: "a" } as const;
+    await store.steer(id, [{ type: "text", text: "old" }, file]);
+    await store.steer(id, [{ type: "text", text: "remove" }]);
+    const [first, second] = store.get(id)!.steers;
+    expect(first.editable).toBe(true);
+    await store.revokeSteer(id, second.id);
+    tool("a", "completed");
+    await Promise.resolve();
+    expect(calls).toHaveLength(0);
+    const release = store.holdSteer(id, first.id)!;
+    tool("b", "failed");
+    await store.replaceSteer(id, first.id, "new");
+    expect(calls).toHaveLength(0);
+    release();
+    await Promise.resolve();
+    await store.steer(id, [{ type: "text", text: "next" }]);
+    expect(calls.map(c => c.command)).toEqual(["acp_cancel"]);
+    update({ sessionUpdate: "state_update", state: "idle", stopReason: "cancelled" });
+    await Bun.sleep(0);
+    expect(calls.map(c => c.command)).toEqual(["acp_cancel", "acp_request"]);
+    expect(calls[1].args).toMatchObject({ method: "session/prompt", params: {
+      sessionId: "s", prompt: [{ type: "text", text: "new" }, file, { type: "text", text: "next" }],
+    } });
+    expect(store.get(id)!.steers).toEqual([]);
+  }));
+
+test("natural completion while editing resumes with the saved message without a cancel", () =>
+  withTurn(async ({ store, id, update, calls }) => {
+    update({ sessionUpdate: "tool_call", toolCallId: "a", status: "in_progress" });
+    await store.steer(id, [{ type: "text", text: "old" }]);
+    const message = store.get(id)!.steers[0];
+    const release = store.holdSteer(id, message.id)!;
+    update({ sessionUpdate: "state_update", state: "idle" });
+    await store.replaceSteer(id, message.id, "edited");
+    expect(calls).toHaveLength(0);
+    release();
+    await Promise.resolve();
+    expect(calls).toHaveLength(1);
+    expect(calls[0].args.params).toEqual({ sessionId: "s", prompt: [{ type: "text", text: "edited" }] });
+  }));
+
+test("explicit stop prevents a queued restart", () =>
+  withTurn(async ({ store, id, update, calls }) => {
+    await store.steer(id, [{ type: "text", text: "discard" }]);
+    await store.cancel(id);
+    update({ sessionUpdate: "state_update", state: "idle" });
+    await Bun.sleep(0);
+    expect(calls.map(c => c.command)).toEqual(["acp_cancel"]);
+    expect(store.get(id)!.steers).toEqual([]);
+  }));
+
+test("non-replaceable native steering stays editable during a tool and never cancels", () =>
+  withTurn(async ({ store, id, update, calls }) => {
+    update({ sessionUpdate: "tool_call", toolCallId: "a", status: "in_progress" });
+    await store.steer(id, [{ type: "text", text: "old" }]);
+    await store.replaceSteer(id, store.get(id)!.steers[0].id, "new");
+    update({ sessionUpdate: "tool_call_update", toolCallId: "a", status: "completed" });
+    await Bun.sleep(0);
+    expect(calls).toHaveLength(1);
+    expect(calls[0].args.params).toEqual({ sessionId: "s", delivery: "steer", prompt: [{ type: "text", text: "new" }] });
+  }, true));
 
 test("a session waiting on the user outranks one that is working", () => {
   const running = { ...emptySession(), activity: "running" as const };

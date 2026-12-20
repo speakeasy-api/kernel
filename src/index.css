@@ -64,6 +64,10 @@
   color-scheme: light;
 }
 
+html {
+  overflow: hidden;
+  overscroll-behavior: none;
+}
 html,
 body,
 #root {
@@ -1442,7 +1446,7 @@ code {
   padding: 18px 0;
 }
 /* Inline placement: the roster sits above the composer, not in the inspector. */
-.main > div > .roster {
+.main .roster {
   width: min(var(--col), calc(100% - 2 * var(--edge)));
   max-height: 30vh;
   margin: 0 auto 8px;

@@ -214,6 +214,13 @@ function App() {
   const jump = useRef<{ key: string; turn: number } | null>(null);
   const branches = useMemo(() => active ? branchPoints(active, references) : undefined, [active, references]);
   const [editingSteer, setEditingSteer] = useState<PendingSteer | null>(null);
+  useLayoutEffect(() => {
+    if (!viewId || !editingSteer?.blocks) return;
+    return store.holdSteer(viewId, editingSteer.id);
+  }, [store, viewId, editingSteer]);
+  useEffect(() => {
+    if (editingSteer && !kernel.steers.some((s) => s.id === editingSteer.id)) setEditingSteer(null);
+  }, [kernel.steers, editingSteer]);
   const [pickerSignal, setPickerSignal] = useState<{ category: string; nonce: number }>();
   const [now, setNow] = useState(Date.now());
   const timeline = useRef<HTMLDivElement>(null);

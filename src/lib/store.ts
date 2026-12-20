@@ -7,6 +7,7 @@ import {
   confirmUserMessage,
   emptySession,
   modelSwitchWarning,
+  parseAgentError,
   steeringMethod,
   toolIsBackgrounded,
   toolIsRunning,
@@ -35,7 +36,10 @@ export interface PendingSteer {
   sending?: boolean;
   id: string;
   text: string;
-  /** Replacement is text-only, so media steers can only be removed. */
+  /** Present only until the client hands this message to the harness. */
+  blocks?: PromptBlock[];
+  /** Modern Kit acknowledges insertion, not admission. Withdraw by request id until then. */
+  native?: { blocks: PromptBlock[]; withdrawn: Promise<boolean>; withdrawing: boolean };
   editable: boolean;
   removable: boolean;
 }
@@ -80,6 +84,8 @@ export interface Attention {
 
 interface Extras {
   steering?: ReturnType<typeof steeringMethod>;
+  heldSteer?: string;
+  stopping?: "sending" | "waiting";
   backlog: AcpEvent[];
   fileSearch: boolean | null;
   localIds: number;
@@ -96,6 +102,15 @@ export function sessionKey(session: { executable: string; cwd: string; sessionId
 function liveKey(live: Live) {
   const sessionId = live.connection?.sessionId ?? live.sessionId;
   return sessionId ? sessionKey({ ...live.harness, sessionId }) : null;
+}
+
+function hasForegroundTool(root: SessionState) {
+  for (let i = root.items.length - 1; i >= 0; i--) {
+    const item = root.items[i];
+    if (item.kind === "turn") break;
+    if (item.kind === "tool" && toolIsRunning(item.tool) && !toolIsBackgrounded(item.tool)) return true;
+  }
+  return false;
 }
 
 function isWorking(live: Live) {
@@ -319,6 +334,12 @@ export class SessionStore {
       return;
     }
     this.apply(live.id, event, false);
+    // Process the whole batch first: parallel tools can start together.
+    if (event.kind === "update" && event.data.sessionId === live.connection?.sessionId &&
+        ["tool_call", "tool_call_update", "state_update"].includes(event.data.update.sessionUpdate) &&
+        (extras.stopping || live.steers.some(s => s.blocks))) {
+      queueMicrotask(() => this.flushSteers(live.id));
+    }
   }
 
   private apply(id: string, event: AcpEvent, replaying: boolean) {
@@ -377,7 +398,7 @@ export class SessionStore {
         // A turn just ended: the one moment a background session wants attention.
         if (!replaying && before && after && before.activity !== "idle" && after.activity === "idle") {
           this.patch(id, (live) => ({ ...live, touchedAt: Date.now() }));
-          if (update.stopReason !== "cancelled")
+          if (update.stopReason !== "cancelled" && !this.lives.get(id)?.steers.some((s) => s.blocks))
             this.attend(
               after.stopError ? "failed" : "done",
               id,
@@ -564,7 +585,9 @@ export class SessionStore {
     const current = this.connected(id);
     const extras = this.extras.get(id);
     if (!current || !extras) return;
-    const localId = `local:${++extras.localIds}`;
+    if (extras.stopping === "sending") return this.steer(id, blocks);
+    const sequence = ++extras.localIds;
+    const localId = `local:${sequence}`;
     this.patch(id, (live) => {
       const shown = applyUpdate(live.root, {
         sessionUpdate: "user_message",
@@ -590,11 +613,14 @@ export class SessionStore {
       const messageId = result?.messageId;
       if (messageId) this.patchRoot(id, (root) => confirmUserMessage(root, localId, messageId));
     } catch (e) {
+      // A late cancellation error must not mark the replacement turn idle.
+      if (sequence !== extras.localIds) return;
       this.patch(id, (live) => ({
         ...live,
         error: String(e),
         root: { ...live.root, activity: "idle", turnStartedAt: undefined },
       }));
+      if (extras.stopping) this.flushSteers(id);
     }
   }
 
@@ -603,44 +629,135 @@ export class SessionStore {
     const current = this.connected(id);
     if (!current) throw new Error("No session is connected.");
     const method = this.extras.get(id)?.steering;
-    if (!method) throw new Error("This agent does not support active steering.");
+    const live = this.lives.get(id)!;
+    const text = blocks.flatMap((b) => b.type === "text" ? [b.text] : []).join("\n");
+    // Keep input editable during tool execution when ACP cannot replace it.
+    const tracked = method === "session/prompt" && current.features.editSteer;
+    const replaceable = tracked || (current.features.editSteer && blocks.every(b => b.type === "text"));
+    if (!method || live.steers.some(s => s.blocks) || (!replaceable && hasForegroundTool(live.root))) {
+      const pending: PendingSteer = {
+        id: crypto.randomUUID(), blocks, text, editable: true, removable: true,
+      };
+      this.patch(id, (live) => ({ ...live, steers: [...live.steers, pending] }));
+      this.flushSteers(id);
+      return;
+    }
     const { sessionId } = current;
     const legacy = method === "session/inject";
+    const steerId = crypto.randomUUID();
     const params = legacy
       ? { sessionId, mode: "steer", content: blocks }
-      : { sessionId, delivery: "steer", prompt: blocks };
-    // Kit may not acknowledge the prompt until the next model boundary.
+      : { sessionId, delivery: "steer", prompt: blocks, ...(tracked ? { steerId } : {}) };
+    const response = this.request<{ messageId: string }>(id, tracked ? "kernel/steer" : method, params);
     const pending: PendingSteer = {
-      id: crypto.randomUUID(),
-      text: blocks.flatMap((b) => b.type === "text" ? [b.text] : []).join("\n") || "(attachments)",
-      sending: true,
-      editable: false,
-      removable: false,
+      id: steerId, text,
+      sending: !tracked,
+      editable: tracked,
+      removable: tracked,
+      native: tracked ? {
+        blocks,
+        withdrawing: false,
+        withdrawn: response.then(() => false, error => parseAgentError(error)?.code === -32800),
+      } : undefined,
     };
     this.patch(id, (live) => ({ ...live, steers: [...live.steers, pending] }));
     try {
-      const { messageId } = await this.request<{ messageId: string }>(id, method, params);
+      const { messageId } = await response;
       const queued: PendingSteer = {
         id: messageId,
         text: pending.text,
         removable: legacy,
-        editable: current.features.editSteer &&
-          blocks.every((b) => b.type === "text"),
+        editable: legacy && replaceable,
       };
       // Delivery can overtake the response. Never resurrect an inserted prompt.
       this.patch(id, (live) => ({
         ...live,
-        steers: isDelivered(live.root, messageId)
+        steers: tracked || isDelivered(live.root, messageId)
           ? live.steers.filter((s) => s !== pending)
           : live.steers.map((s) => s === pending ? queued : s),
       }));
     } catch (error) {
       this.patch(id, (live) => ({ ...live, steers: live.steers.filter((s) => s !== pending) }));
+      if (pending.native?.withdrawing && parseAgentError(error)?.code === -32800) return;
       throw error;
     }
   }
 
+  private async withdrawSteer(id: string, pending: PendingSteer) {
+    const native = pending.native;
+    const current = this.connected(id);
+    if (!current || !native || native.withdrawing) throw new Error("This message is no longer available.");
+    native.withdrawing = true;
+    try {
+      await this.request(id, "kernel/withdraw_steer", { sessionId: current.sessionId, steerId: pending.id });
+      // Sending $/cancel_request is not proof of cancellation. Insertion can win.
+      if (!await native.withdrawn) throw new Error("The message could not be withdrawn. No replacement was sent.");
+    } finally {
+      native.withdrawing = false;
+    }
+  }
+
+  holdSteer(id: string, steerId: string) {
+    const extras = this.extras.get(id);
+    if (!extras) return;
+    extras.heldSteer = steerId;
+    return () => {
+      extras.heldSteer = undefined;
+      queueMicrotask(() => this.flushSteers(id));
+    };
+  }
+
+  private flushSteers(id: string) {
+    const live = this.lives.get(id);
+    const extras = this.extras.get(id);
+    if (!live || !extras || !this.connected(id) || extras.stopping === "sending") return;
+    const idle = live.root.activity === "idle";
+    if (idle) extras.stopping = undefined;
+    const queued = live.steers.filter(s => s.blocks);
+    if (!queued.length || queued.some(s => s.id === extras.heldSteer)) return;
+    if (!idle && (extras.stopping || hasForegroundTool(live.root))) return;
+    if (!idle && !extras.steering) {
+      // Cancel acknowledges the write, not turn completion. Wait for both
+      // the write and the root session's idle event before restarting.
+      extras.stopping = "sending";
+      void this.stopTurn(id).then(() => {
+        extras.stopping = "waiting";
+        this.flushSteers(id);
+      }, error => {
+        extras.stopping = undefined;
+        this.patch(id, live => ({ ...live, error: String(error) }));
+      });
+      return;
+    }
+    const blocks = queued.flatMap(s => s.blocks!);
+    this.patch(id, live => ({ ...live, steers: live.steers.filter(s => !s.blocks) }));
+    if (idle) void this.prompt(id, blocks);
+    else void this.steer(id, blocks).catch(error => {
+      this.patch(id, live => ({ ...live, error: String(error), steers: [...queued, ...live.steers] }));
+    });
+  }
+
   async replaceSteer(id: string, steerId: string, text: string) {
+    const pending = this.lives.get(id)?.steers.find(s => s.id === steerId);
+    if (!pending?.editable) throw new Error("This message is no longer editable.");
+    const original = pending.blocks ?? pending.native?.blocks;
+    if (original) {
+      const blocks: PromptBlock[] = [{ type: "text", text }, ...original.filter(b => b.type !== "text")];
+      if (pending.native) {
+        await this.withdrawSteer(id, pending);
+        // The corrected message joins the tail; do not hold the editor open until insertion.
+        const send = this.lives.get(id)?.root.activity === "idle" ? this.prompt(id, blocks) : this.steer(id, blocks);
+        void send.catch(error => this.patch(id, live => ({
+          ...live, error: String(error),
+          steers: [...live.steers, { id: crypto.randomUUID(), text, blocks, editable: true, removable: true }],
+        })));
+        return;
+      }
+      this.patch(id, live => ({
+        ...live, steers: live.steers.map(s => s === pending ? { ...s, text, blocks } : s),
+      }));
+      return;
+    }
     const current = this.connected(id);
     if (!current?.features.editSteer) return;
     await this.request(id, "session/replace_inject", {
@@ -655,6 +772,12 @@ export class SessionStore {
   }
 
   async revokeSteer(id: string, steerId: string) {
+    const pending = this.lives.get(id)?.steers.find(s => s.id === steerId);
+    if (pending?.native) return this.withdrawSteer(id, pending);
+    if (pending?.blocks) {
+      this.patch(id, live => ({ ...live, steers: live.steers.filter(s => s.id !== steerId) }));
+      return;
+    }
     const current = this.connected(id);
     if (!current || this.extras.get(id)?.steering !== "session/inject") return;
     try {
@@ -669,6 +792,12 @@ export class SessionStore {
   }
 
   async cancel(id: string) {
+    // An explicit Stop must not restart with locally queued input.
+    this.patch(id, live => ({ ...live, steers: live.steers.filter(s => !s.blocks) }));
+    if (!this.extras.get(id)?.stopping) await this.stopTurn(id);
+  }
+
+  private async stopTurn(id: string) {
     const current = this.connected(id);
     if (!current) return;
     await this.invoke("acp_cancel", { connectionId: id, sessionId: current.sessionId });

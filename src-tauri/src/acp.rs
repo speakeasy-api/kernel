@@ -18,7 +18,10 @@ use tokio::{
     sync::{broadcast, oneshot, Mutex as AsyncMutex},
 };
 
-type Reply = oneshot::Sender<Result<Value, String>>;
+struct Reply {
+    tx: oneshot::Sender<Result<Value, String>>,
+    steer_id: Option<String>,
+}
 type Emit = Arc<dyn Fn(&str, Value) + Send + Sync>;
 const PROTOCOL_VERSION: u64 = 2;
 // Resume replays whole transcripts, including attached media, in single frames.
@@ -152,8 +155,8 @@ impl Connection {
         if self.closed.swap(true, Ordering::SeqCst) {
             return;
         }
-        for (_, tx) in self.pending.lock().unwrap().drain() {
-            let _ = tx.send(Err(message.clone()));
+        for (_, reply) in self.pending.lock().unwrap().drain() {
+            let _ = reply.tx.send(Err(message.clone()));
         }
         self.permissions.lock().unwrap().clear();
         self.elicitations.lock().unwrap().clear();
@@ -229,6 +232,16 @@ impl Connection {
         params: Value,
         timeout: Option<Duration>,
     ) -> Result<Value, String> {
+        self.tracked_request(method, params, timeout, None).await
+    }
+
+    async fn tracked_request(
+        &self,
+        method: &str,
+        params: Value,
+        timeout: Option<Duration>,
+        steer_id: Option<String>,
+    ) -> Result<Value, String> {
         let id = self.sequence.fetch_add(1, Ordering::SeqCst);
         let (tx, rx) = oneshot::channel();
         {
@@ -236,7 +249,10 @@ impl Connection {
             if self.closed.load(Ordering::SeqCst) {
                 return Err("Agent connection is closed".into());
             }
-            pending.insert(id, tx);
+            if steer_id.is_some() && pending.values().any(|r| r.steer_id == steer_id) {
+                return Err("Duplicate pending steer".into());
+            }
+            pending.insert(id, Reply { tx, steer_id });
         }
         if let Err(e) = self
             .send(json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}))
@@ -290,7 +306,7 @@ impl Connection {
                 _ => {}
             }
         } else if let Some(id) = value["id"].as_u64() {
-            if let Some(tx) = self.pending.lock().unwrap().remove(&id) {
+            if let Some(Reply { tx, .. }) = self.pending.lock().unwrap().remove(&id) {
                 let result = if let Some(error) = value.get("error") {
                     if error["code"] == -32000
                         || error["message"].as_str().is_some_and(|message| {
@@ -923,7 +939,33 @@ pub async fn request(
     session_request(&c, &method, params).await
 }
 
-async fn session_request(c: &Connection, method: &str, params: Value) -> Result<Value, String> {
+async fn session_request(c: &Connection, method: &str, mut params: Value) -> Result<Value, String> {
+    // Only a tracked steer can be withdrawn. Never accept a raw agent RPC id.
+    if matches!(method, "kernel/steer" | "kernel/withdraw_steer") {
+        c.validate_session(params["sessionId"].as_str().ok_or("Missing session")?)?;
+        let token = params["steerId"]
+            .take()
+            .as_str()
+            .ok_or("Missing steer id")?
+            .to_owned();
+        if method == "kernel/withdraw_steer" {
+            let id = c
+                .pending
+                .lock()
+                .unwrap()
+                .iter()
+                .find_map(|(id, r)| (r.steer_id.as_ref() == Some(&token)).then_some(*id))
+                .ok_or("This steer is no longer pending")?;
+            c.send(json!({"jsonrpc":"2.0","method":"$/cancel_request","params":{"requestId":id}}))
+                .await?;
+            return Ok(Value::Null);
+        }
+        let prompt = json!({"sessionId":params["sessionId"], "delivery":"steer", "prompt":params["prompt"].take()});
+        validate_request(c, "session/prompt", &prompt)?;
+        return c
+            .tracked_request("session/prompt", prompt, None, Some(token))
+            .await;
+    }
     validate_request(c, method, &params)?;
     if let Some(adapter) = c.legacy() {
         return match method {
@@ -1619,6 +1661,49 @@ read line
             .await
             .unwrap();
         assert_eq!(init["sessionId"], "forked");
+        c.stop();
+    }
+    #[tokio::test]
+    async fn withdraw_only_targets_a_pending_steer() {
+        let (c, _) = fake(
+            r#"read line
+case "$line" in *'"session/prompt"'*) ;; *) exit 1;; esac
+read line
+case "$line" in *'"$/cancel_request"'*'"requestId":1'*) ;; *) exit 2;; esac
+echo '{"jsonrpc":"2.0","id":1,"error":{"code":-32800,"message":"Request cancelled"}}'
+read line"#,
+        )
+        .await;
+        *c.session.lock().unwrap() = Some("s".into());
+        assert!(c
+            .protocol
+            .set(Negotiated {
+                legacy: None,
+                kit: true,
+                session: json!({"prompt":{"delivery":{"steer":{}}}}),
+            })
+            .is_ok());
+        let token = json!({"sessionId":"s","steerId":"client-id"});
+        let mut prompt = token.clone();
+        prompt["prompt"] = json!([{"type":"text","text":"first"}]);
+        let withdraw = async {
+            assert!(session_request(
+                &c,
+                "kernel/withdraw_steer",
+                json!({"sessionId":"s","steerId":"1"})
+            )
+            .await
+            .is_err());
+            session_request(&c, "kernel/withdraw_steer", token.clone())
+                .await
+                .unwrap();
+        };
+        let (result, ()) =
+            tokio::join!(biased; session_request(&c, "kernel/steer", prompt), withdraw);
+        assert!(result.unwrap_err().contains("-32800"));
+        assert!(session_request(&c, "kernel/withdraw_steer", token)
+            .await
+            .is_err());
         c.stop();
     }
     #[tokio::test]
