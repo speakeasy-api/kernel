@@ -1,5 +1,6 @@
 import React from "react";
 import ReactDOM from "react-dom/client";
+import { MachineRoot } from "./components/Machines";
 import App from "./App";
 import { ErrorBoundary } from "./components/ErrorBoundary";
 import "./index.css";
@@ -11,7 +12,7 @@ if (navigator.userAgent.includes("Mac") && "__TAURI_INTERNALS__" in window)
 ReactDOM.createRoot(document.getElementById("root") as HTMLElement).render(
   <React.StrictMode>
     <ErrorBoundary>
-      <App />
+      <MachineRoot><App /></MachineRoot>
     </ErrorBoundary>
   </React.StrictMode>,
 );

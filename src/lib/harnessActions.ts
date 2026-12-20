@@ -1,4 +1,4 @@
-import { invoke } from "@tauri-apps/api/core";
+import { invoke, machine, transport } from "./mesh";
 import type { Harness, SessionReference } from "./acp";
 import { defaultCommand, type Picker } from "./config";
 import { supportsKitCli } from "./kernel";
@@ -11,10 +11,10 @@ function cliError(error: unknown) {
   return /error: "(.*)" \}$/.exec(text)?.[1] ?? text;
 }
 
-async function kitCommand(harness: Harness, args: string[]) {
+async function kitCommand(harness: Harness, args: string[], call = invoke) {
   if (!supportsKitCli(harness)) throw new Error("This harness does not support this action.");
   try {
-    return await invoke<string>("kit_cli", { executable: harness.executable, args });
+    return await call<string>("kit_cli", { executable: harness.executable, args });
   } catch (error) {
     throw new Error(cliError(error));
   }
@@ -31,7 +31,8 @@ export async function providerAction(harness: Harness, command: "login" | "usage
 }
 
 export async function savePreference(harness: Harness, picker: Picker, value: string) {
-  for (const args of defaultCommand(picker, value) ?? []) await kitCommand(harness, args);
+  const call = transport(machine);
+  for (const args of defaultCommand(picker, value) ?? []) await kitCommand(harness, args, call);
 }
 
 export function renameRemote(session: SessionReference, title: string) {

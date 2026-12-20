@@ -1,5 +1,5 @@
 import { negotiateSession, type KernelSession } from "./kernel";
-import { invoke } from "@tauri-apps/api/core";
+import { transport } from "./mesh";
 import { listen } from "@tauri-apps/api/event";
 import {
   applyChildUpdate,
@@ -167,6 +167,14 @@ function permissionText(permission: Permission) {
  * sessions nobody is looking at cost a reducer call and no rendering.
  */
 export class SessionStore {
+  private readonly invoke;
+  private readonly events: string;
+  constructor(host = "") {
+    const call = transport(host);
+    this.invoke = host ? call : <T>(command: string, args: Record<string, unknown> = {}) =>
+      call<T>("local_session", { command, args });
+    this.events = host ? `mesh-events-${host.replace(/\./g, "-")}` : "acp-events";
+  }
   ready = false;
   /** Bumps when any session's sidebar state changes. */
   summaryVersion = 0;
@@ -189,7 +197,7 @@ export class SessionStore {
   /** Attaches to the backend's event stream; returns the detach function. */
   start() {
     let disposed = false;
-    const unsubscribe = listen<AcpEvent[]>("acp-events", ({ payload }) => {
+    const unsubscribe = listen<AcpEvent[]>(this.events, ({ payload }) => {
       if (disposed) return;
       for (const event of payload) this.receive(event);
     });
@@ -378,6 +386,15 @@ export class SessionStore {
         }
         return;
       }
+      case "action-resolved": {
+        const requestId = event.data.requestId;
+        this.patch(id, live => ({
+          ...live,
+          permissions: live.permissions.filter(p => requestId && p.requestId !== requestId),
+          elicitations: live.elicitations.filter(e => requestId && e.requestId !== requestId),
+        }));
+        return;
+      }
       case "permission":
         this.patch(id, (live) => ({
           ...live,
@@ -478,7 +495,7 @@ export class SessionStore {
 
   private async handshake(id: string, harness: Harness, attach: Attach, sessionId?: string) {
     try {
-      const wire = await invoke<Connection>("acp_connect", {
+      const wire = await this.invoke<Connection & { meshReplay?: AcpEvent[] }>("acp_connect", {
         executable: harness.executable,
         args: harness.args,
         cwd: harness.cwd,
@@ -489,14 +506,16 @@ export class SessionStore {
       });
       const live = this.lives.get(id);
       if (!live || live.lifecycle === "closing") {
-        await invoke("acp_disconnect", { connectionId: id }).catch(() => {});
+        await this.invoke("acp_disconnect", { connectionId: id }).catch(() => {});
         throw new Error("The session was closed while it was connecting.");
       }
-      const connection = negotiateSession(harness, wire);
+      const { meshReplay = [], ...handshake } = wire;
+      const connection = negotiateSession(harness, handshake);
       const extras = this.extras.get(id);
       if (extras) extras.steering = steeringMethod(wire);
       this.patch(id, (previous) => ({ ...previous, connection, lifecycle: "connected" }));
       const backlog = this.extras.get(id)?.backlog.splice(0) ?? [];
+      for (const event of meshReplay) this.apply(id, event, true);
       for (const event of backlog) this.apply(id, event, true);
       return connection;
     } catch (e) {
@@ -515,7 +534,7 @@ export class SessionStore {
       elicitations: [],
     }));
     try {
-      await invoke("acp_disconnect", { connectionId: id });
+      await this.invoke("acp_disconnect", { connectionId: id });
     } finally {
       this.drop(id);
     }
@@ -534,7 +553,7 @@ export class SessionStore {
 
   private request<T>(id: string, method: string, params: object) {
     if (!this.connected(id)) return Promise.reject(new Error("No session is connected."));
-    return invoke<T>("acp_request", { connectionId: id, method, params });
+    return this.invoke<T>("acp_request", { connectionId: id, method, params });
   }
 
   setError(id: string, error: string) {
@@ -563,7 +582,7 @@ export class SessionStore {
       };
     });
     try {
-      const result = await invoke<{ messageId?: string } | null>("acp_request", {
+      const result = await this.invoke<{ messageId?: string } | null>("acp_request", {
         connectionId: id,
         method: "session/prompt",
         params: { sessionId: current.sessionId, prompt: blocks },
@@ -652,13 +671,13 @@ export class SessionStore {
   async cancel(id: string) {
     const current = this.connected(id);
     if (!current) return;
-    await invoke("acp_cancel", { connectionId: id, sessionId: current.sessionId });
+    await this.invoke("acp_cancel", { connectionId: id, sessionId: current.sessionId });
     this.patch(id, (live) => ({ ...live, permissions: [], elicitations: [] }));
   }
 
   async permission(id: string, requestId: string, optionId?: string) {
     if (!this.connected(id)) return;
-    await invoke("acp_permission", { connectionId: id, requestId, optionId: optionId ?? null });
+    await this.invoke("acp_permission", { connectionId: id, requestId, optionId: optionId ?? null });
     this.patch(id, (live) => ({
       ...live,
       permissions: live.permissions.filter((p) => p.requestId !== requestId),
@@ -668,7 +687,7 @@ export class SessionStore {
   async answerElicitation(id: string, requestId: string, response: object) {
     if (!this.connected(id)) return;
     try {
-      await invoke("acp_elicitation", { connectionId: id, requestId, response });
+      await this.invoke("acp_elicitation", { connectionId: id, requestId, response });
     } finally {
       this.patch(id, (live) => ({
         ...live,
@@ -775,4 +794,18 @@ export class SessionStore {
   }
 }
 
-export const store = new SessionStore();
+export let store = new SessionStore();
+const stores = new Map([["", store]]);
+const detach = new Map<string, () => void>();
+export function selectStore(host: string) {
+  store = stores.get(host) ?? new SessionStore(host);
+  stores.set(host, store);
+  if (!detach.has(host)) detach.set(host, store.start());
+}
+
+export function removeHost(host: string) {
+  if (!host) return;
+  detach.get(host)?.();
+  detach.delete(host);
+  stores.delete(host);
+}

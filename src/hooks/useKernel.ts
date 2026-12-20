@@ -1,7 +1,7 @@
 import { useEffect, useSyncExternalStore } from "react";
 import { emptySession, type Item, type PromptBlock, type SessionState } from "../lib/acp";
 import type { Agent, Agents } from "../lib/agents";
-import { store } from "../lib/store";
+import { store as selectedStore } from "../lib/store";
 
 export type { Attach, ModelSwitch, PendingSteer } from "../lib/store";
 
@@ -16,7 +16,7 @@ const healthy = { pending: false, exhausted: false };
  * rendering; the rest are reached through `summaries` for the sidebar.
  */
 export function useKernel(viewId: string | null) {
-  useEffect(() => store.start(), []);
+  const store = selectedStore;
   const ready = useSyncExternalStore(store.subscribe, () => store.ready);
   const live = useSyncExternalStore(store.subscribe, () =>
     viewId ? store.get(viewId) : undefined,

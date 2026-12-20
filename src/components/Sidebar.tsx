@@ -1,3 +1,4 @@
+import { Machines, useMachines } from "./Machines";
 import { catalogFeatures } from "../lib/kernel";
 import { harnessName } from "../lib/registry";
 import { sessionKey } from "../lib/store";
@@ -6,6 +7,7 @@ import type { SessionReference } from "../lib/acp";
 import type { Settings } from "../hooks/useSettings";
 import { HarnessIcon } from "./HarnessIcon";
 import { Icon } from "./Icon";
+import "./Sidebar.css";
 
 export type SessionState = "attention" | "working" | "unread" | "ready" | "idle";
 
@@ -117,7 +119,6 @@ function SessionRow({
   session,
   on,
   state,
-  note,
   disabled,
   canRename,
   canFork,
@@ -129,8 +130,6 @@ function SessionRow({
   session: SessionReference;
   on: boolean;
   state: SessionState;
-  /** Shown in place of the harness name, e.g. the workspace in the cross-workspace list. */
-  note?: string;
   disabled: boolean;
   canRename: boolean;
   canFork: boolean;
@@ -139,8 +138,15 @@ function SessionRow({
   onFork: () => void;
   onArchive: () => void;
 }) {
+  const { label, color, online } = useMachines();
+  const host = session.host ?? "";
+  const offline = !!host && !online(host);
+  const name = host ? label(host) : "";
+  const device = offline ? `${name} (offline)` : name;
+  const [toolsOpen, setToolsOpen] = useState(false);
   const [renaming, setRenaming] = useState(false);
   const title = session.title ?? `Session ${session.sessionId.slice(0, 8)}`;
+  const description = [harnessName(session), title, device].filter(Boolean).join(" · ");
   if (renaming)
     return (
       <input
@@ -162,36 +168,61 @@ function SessionRow({
       />
     );
   return (
-    <div className={on ? "session on" : "session"}>
+    <div className={on ? "session on" : "session"} data-offline={offline || undefined}>
       <button
         className="session-open"
-        disabled={disabled && !on}
+        disabled={offline || (disabled && !on)}
         aria-current={on ? "true" : undefined}
-        title={`${harnessName(session)} · ${title}\n${session.cwd}\n${session.sessionId}`}
+        title={`${description}\n${session.cwd}\n${session.sessionId}`}
         onClick={onResume}
         onDoubleClick={canRename && on ? () => setRenaming(true) : undefined}
       >
         <HarnessIcon harness={session} state={state} />
         <span>{title}</span>
-        <small>{note ?? harnessName(session)}</small>
+        {host && <small title={device} style={{ color: color(host) }}>{name}</small>}
       </button>
+      {(host || canRename || canFork || catalogFeatures(session).resume) && (
+        <button
+          className="tool session-more"
+          aria-label={`Actions for ${title}`}
+          aria-expanded={toolsOpen}
+          onClick={() => setToolsOpen(!toolsOpen)}
+        >
+          ⋯
+        </button>
+      )}
       <div className="session-tools">
-        {canRename && (
+        {host && <small className="device-detail">{device}</small>}
+        {!offline && canRename && (
           <button className="tool" title="Rename" aria-label={`Rename ${title}`} onClick={() => setRenaming(true)}>
             <Icon name="pencil" size={14} />
           </button>
         )}
-        {canFork && (
+        {!offline && canFork && (
           <button className="tool" title="Fork into a new session" aria-label={`Fork ${title}`} disabled={disabled} onClick={onFork}>
             <Icon name="fork" size={14} />
           </button>
         )}
-        {catalogFeatures(session).resume && <button className="tool" title="Archive" aria-label={`Archive ${title}`} disabled={disabled} onClick={onArchive}>
+        {!offline && catalogFeatures(session).resume && <button className="tool" title="Archive" aria-label={`Archive ${title}`} disabled={disabled} onClick={onArchive}>
           <Icon name="archive" size={14} />
         </button>}
       </div>
     </div>
   );
+}
+
+function rowId(session: SessionReference) {
+  return `${session.host ?? ""}:${sessionKey(session)}`;
+}
+
+const widthKey = "kernel.sidebar.width.v1";
+const defaultWidth = 320;
+function readWidth() {
+  try {
+    const width = Number(localStorage.getItem(widthKey));
+    if (width >= 256 && width <= 520) return width;
+  } catch { /* Storage may be unavailable. */ }
+  return defaultWidth;
 }
 
 const foldedKey = "kernel.sidebar.folded.v1";
@@ -246,23 +277,37 @@ export function Sidebar({
   onFork: (session: SessionReference) => void;
   onArchive: (session: SessionReference) => void;
 }) {
+  const [width, setWidth] = useState(readWidth);
+  function resize(value: number) {
+    setWidth(Math.max(256, Math.min(520, value)));
+  }
+  useEffect(() => {
+    const save = setTimeout(() => {
+      try { localStorage.setItem(widthKey, String(width)); } catch { /* Window only. */ }
+    }, 200);
+    return () => clearTimeout(save);
+  }, [width]);
   const [folded, setFolded] = useState(readFolded);
   const [expanded, setExpanded] = useState<string[]>([]);
   const groups = new Map<string, SessionReference[]>();
   for (const cwd of workspaces.keys()) groups.set(cwd, []);
   for (const session of sessions) groups.get(session.cwd)?.push(session);
-  // Whatever is running or waiting, across every workspace, most urgent first.
+  const isActive = (session: SessionReference) => !!active && rowId(session) === rowId(active);
+  const visible = (session: SessionReference, index: number) =>
+    expanded.includes(session.cwd) || index < shownPerWorkspace || isActive(session);
+  // Keep activity from collapsed or truncated groups in reach, without duplicating visible rows.
   const rank: Record<SessionState, number> = { attention: 0, unread: 1, working: 2, ready: 3, idle: 3 };
-  const busy = sessions
-    .filter((session) => rank[stateOf(session)] < 3)
+  const busy = [...groups.values()]
+    .flatMap((list) => list.filter((session, i) =>
+      rank[stateOf(session)] < 3 && (folded.includes(session.cwd) || !visible(session, i)),
+    ))
     .sort((a, b) => rank[stateOf(a)] - rank[stateOf(b)]);
-  const row = (session: SessionReference, note?: string) => (
+  const row = (session: SessionReference) => (
     <SessionRow
-      key={sessionKey(session)}
+      key={rowId(session)}
       session={session}
-      on={!!active && sessionKey(session) === sessionKey(active)}
+      on={isActive(session)}
       state={stateOf(session)}
-      note={note}
       disabled={disabled}
       canRename={catalogFeatures(session).rename}
       canFork={catalogFeatures(session).fork}
@@ -286,30 +331,50 @@ export function Sidebar({
   }
 
   return (
-    <aside className="sidebar">
+    <aside className="sidebar" style={{ "--sidebar-width": `${width}px` } as React.CSSProperties}>
+      <div
+        className="sidebar-resize"
+        role="separator"
+        aria-label="Resize sidebar"
+        aria-orientation="vertical"
+        aria-valuemin={256}
+        aria-valuemax={520}
+        aria-valuenow={width}
+        tabIndex={0}
+        onPointerDown={(e) => e.currentTarget.setPointerCapture(e.pointerId)}
+        onPointerMove={(e) => {
+          if (e.currentTarget.hasPointerCapture(e.pointerId)) resize(e.clientX);
+        }}
+        onDoubleClick={() => resize(defaultWidth)}
+        onKeyDown={(e) => {
+          if (e.key === "ArrowLeft") resize(width - 16);
+          else if (e.key === "ArrowRight") resize(width + 16);
+          else return;
+          e.preventDefault();
+        }}
+      />
       <div className="wordmark" data-tauri-drag-region>
         <strong data-tauri-drag-region>
           <i />
-          kernel
+          <span className="sidebar-brand">kernel</span>
+          <span className="sidebar-heading">Sessions</span>
         </strong>
         <button className="tool" title="Hide sidebar (⌘\)" aria-label="Hide sidebar" onClick={onHide}>
-          <Icon name="sidebar" />
+          <span className="sidebar-brand"><Icon name="sidebar" /></span>
+          <span className="sidebar-heading"><Icon name="x" /></span>
         </button>
       </div>
+      <Machines />
       <div className="sidebar-actions">
-        <button className="sidebar-action" disabled={disabled} onClick={onNew}>
+        <button className="sidebar-action" title="New session (⌘N)" disabled={disabled} onClick={onNew}>
           <Icon name="plus" size={14} />
           <span>New session</span>
-          <kbd>⌘N</kbd>
         </button>
-        <button className="sidebar-action" onClick={onPalette}>
+        <button className="sidebar-action" aria-label="Search" title="Search (⌘K)" onClick={onPalette}>
           <Icon name="search" size={14} />
-          <span>Search</span>
-          <kbd>⌘K</kbd>
         </button>
-        <button className="sidebar-action" onClick={onShowArchive}>
+        <button className="sidebar-action" aria-label="Archived" title="Archived" onClick={onShowArchive}>
           <Icon name="archive" size={14} />
-          <span>Archived</span>
         </button>
       </div>
       <nav className="sessions" aria-label="Recent sessions">
@@ -324,18 +389,15 @@ export function Sidebar({
               <span className="workspace-label">Active</span>
               <span className="count">{busy.length}</span>
             </h2>
-            {busy.map((session) => row(session, workspaceName(session.cwd)))}
+            {busy.map(row)}
           </section>
         )}
         {[...workspaces].map(([cwd, template]) => {
           const list = groups.get(cwd) ?? [];
           const closed = folded.includes(cwd);
-          const hasActive = list.some((session) => !!active && sessionKey(session) === sessionKey(active));
-          const limit = expanded.includes(cwd) ? list.length : shownPerWorkspace;
+          const hasActive = list.some(isActive);
           const live = list.find((session) => stateOf(session) !== "idle");
-          const shown = list.filter(
-            (session, i) => i < limit || (!!active && sessionKey(session) === sessionKey(active)),
-          );
+          const shown = list.filter(visible);
           return (
             <section key={cwd}>
               <h2 className="cap" title={cwd}>
@@ -374,7 +436,7 @@ export function Sidebar({
         })}
       </nav>
       <footer className="sidebar-foot">
-        <span title={footer}>{footer}</span>
+        <span title={footer}>{sessions.length} {sessions.length === 1 ? "session" : "sessions"}</span>
         <SettingsMenu settings={settings} onChange={onSettings} />
       </footer>
     </aside>

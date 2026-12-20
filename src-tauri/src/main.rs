@@ -2,5 +2,13 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 fn main() {
+    #[cfg(desktop)]
+    if std::env::args().nth(1).as_deref() == Some("--daemon") {
+        if let Err(e) = kernel_lib::daemon() {
+            eprintln!("{e}");
+            std::process::exit(1);
+        }
+        return;
+    }
     kernel_lib::run()
 }

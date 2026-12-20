@@ -31,7 +31,7 @@ function live(id: string, patch: Partial<Live> = {}): Live {
 test("steers appear before acknowledgement and keep submission order", async () => {
   const original = Object.getOwnPropertyDescriptor(globalThis, "window");
   const replies: ((value: { messageId: string }) => void)[] = [];
-  const invoke = (cmd: string) => cmd === "acp_connect"
+  const invoke = (_cmd: string, { command }: { command: string }) => command === "acp_connect"
     ? Promise.resolve({ sessionId: "s", capabilities: { session: { prompt: { delivery: { steer: {} } } } } })
     : new Promise((resolve) => replies.push(resolve));
   Object.defineProperty(globalThis, "window", {

@@ -1,3 +1,5 @@
+import { machine } from "./lib/mesh";
+import { useMachines } from "./components/Machines";
 import { availableCommands, catalogFeatures } from "./lib/kernel";
 import { harnessName } from "./lib/registry";
 import { TimelineViewport } from "./components/TimelineViewport";
@@ -6,7 +8,7 @@ import { branchPoints, conversationKey, conversations, newBranch } from "./lib/b
 import { deleteRemote, providerAction, renameRemote, savePreference } from "./lib/harnessActions";
 import { useKernel, type Attach, type PendingSteer } from "./hooks/useKernel";
 import { useArrivals } from "./hooks/useArrivals";
-import { findDraft, useCatalog } from "./hooks/useCatalog";
+import { combineCatalogs, findDraft, useCatalog } from "./hooks/useCatalog";
 import { useSettings } from "./hooks/useSettings";
 import {
   emptySession,
@@ -26,7 +28,7 @@ import {
 } from "./lib/acp";
 import { agentSummary } from "./lib/agents";
 import { ensureNotifications, notify, setBadge } from "./lib/notify";
-import { liveState, sessionKey, store, type Attention, type Live } from "./lib/store";
+import { liveState, sessionKey, store as selectedStore, type Attention, type Live } from "./lib/store";
 import { parseLocalCommand, type LocalCommand } from "./lib/commands";
 import { sessionPickers, type Picker } from "./lib/config";
 import { contentText } from "./components/prompt/AcpContent";
@@ -80,28 +82,119 @@ interface Toast {
   text: string;
 }
 
+// iOS shrinks only the visual viewport when the keyboard opens. Track the
+// visible rectangle so the prompt and any open sheet stay above the keyboard.
+function useKeyboardViewport() {
+  useLayoutEffect(() => {
+    const viewport = window.visualViewport;
+    if (!viewport || !matchMedia("(pointer: coarse)").matches) return;
+    const style = document.documentElement.style;
+    function resize() {
+      if (!viewport || viewport.scale !== 1) return;
+      style.setProperty("--visible-height", `${viewport.height}px`);
+      style.setProperty("--visible-top", `${viewport.offsetTop}px`);
+    }
+    resize();
+    viewport.addEventListener("resize", resize);
+    viewport.addEventListener("scroll", resize);
+    return () => {
+      viewport.removeEventListener("resize", resize);
+      viewport.removeEventListener("scroll", resize);
+      style.removeProperty("--visible-height");
+      style.removeProperty("--visible-top");
+    };
+  }, []);
+}
+
 function App() {
+  const store = selectedStore;
+  const machines = useMachines();
+  const host = machine;
+  function checkMachine() {
+    if (store !== selectedStore) throw new Error("Machine changed during this action.");
+  }
+  useKeyboardViewport();
   // Which live session is on screen; the others keep running behind it.
   const [viewId, setViewId] = useState<string | null>(null);
   const viewRef = useRef(viewId);
   viewRef.current = viewId;
-  const kernel = useKernel(viewId);
+  const liveKernel = useKernel(viewId);
+  const offline = !!host && !machines.online(host);
+  // Preserve the timeline and mounted composer (including pending uploads)
+  // until the replacement viewer has replayed the selected session.
+  const [snapshot, setSnapshot] = useState<typeof liveKernel | null>(null);
+  const [resumeError, setResumeError] = useState("");
+  const previous = useRef({ store, kernel: liveKernel });
+  const replaced = !!host && previous.current.store !== store;
+  const kernel = snapshot ?? (replaced ? previous.current.kernel : liveKernel);
+  const interrupted = offline || replaced || !!snapshot;
+  useLayoutEffect(() => { previous.current = { store, kernel: liveKernel }; });
   const [appError, setError] = useState("");
   const [toasts, setToasts] = useState<Toast[]>([]);
   const toastIds = useRef(0);
   const { settings, update: updateSettings, diffPlacement, narrow } = useSettings();
-  const [references, setReferences] = useState(readSessions);
-  const [archive, setArchive] = useState(readArchive);
+  // A drawer is transient: rotating the phone shouldn't change desktop settings.
+  const [drawerOpen, setDrawerOpen] = useState(false);
+  const sidebarHidden = narrow ? !drawerOpen : settings.sidebarHidden;
+  function setSidebarHidden(hidden: boolean) {
+    if (narrow) setDrawerOpen(!hidden);
+    else updateSettings({ sidebarHidden: hidden });
+  }
+  useEffect(() => {
+    if (!narrow) setDrawerOpen(false);
+    else if (machines.showSessions) {
+      setDrawerOpen(true);
+      machines.setShowSessions(false);
+    }
+  }, [narrow, machines.showSessions]);
+  const [references, setReferences] = useState(() => readSessions());
+  useEffect(() => {
+    const updated = readSessions(host);
+    setReferences(previous => JSON.stringify(updated) === JSON.stringify(previous) ? previous : updated);
+  }, [machines.revision, host]);
+  const [archive, setArchive] = useState(() => readArchive());
   const [archiveOpen, setArchiveOpen] = useState(false);
   const archivedConversations = new Set(archive.map(conversationKey));
   const archivedKeys = new Set(archive.map(sessionKey));
   for (const session of references) {
     if (archivedConversations.has(conversationKey(session))) archivedKeys.add(sessionKey(session));
   }
-  const catalog = useCatalog(conversations(references).filter((s) =>
+  const currentCatalog = useCatalog(conversations(references).filter((s) =>
     catalogFeatures(s).resume || !!store.find(s),
   ), archivedKeys);
+  const catalog = combineCatalogs(currentCatalog, host, machines.hosts, machines.filter);
   const [active, setActive] = useState<SessionReference | null>(null);
+  useLayoutEffect(() => {
+    if (!offline && !replaced) return;
+    if (kernel.connection && active?.sessionId === kernel.connection.sessionId) setSnapshot(kernel);
+    setResumeError("");
+  }, [offline, store]);
+
+  useEffect(() => {
+    if (offline || !snapshot || !active || !liveKernel.ready || resumeError) return;
+    if (!catalogFeatures(active).resume) {
+      setResumeError("This harness can’t resume a disconnected session.");
+      return;
+    }
+    // Reattach by session ID only. Never retry a send, permission, or launch.
+    const opened = store.open(active, "resume", active.sessionId);
+    let cancelled = false;
+    void opened.connection.then(connection => {
+      if (cancelled || store !== selectedStore) return;
+      if (connection.sessionId !== active.sessionId) {
+        void store.disconnect(opened.id).catch(() => {});
+        setResumeError("The host returned a different session.");
+        return;
+      }
+      viewRef.current = opened.id;
+      setViewId(opened.id);
+      setSnapshot(null);
+    }).catch(reason => {
+      if (!cancelled && store === selectedStore) setResumeError(String(reason));
+    });
+    return () => { cancelled = true; };
+  }, [offline, snapshot, active, liveKernel.ready, store, resumeError]);
+
   const [starting, setStarting] = useState(false);
   const [responding, setResponding] = useState<string[]>([]);
   const [selectedId, setPick] = useState<string | null>(null);
@@ -132,7 +225,7 @@ function App() {
   const connected = !!kernel.connection;
   const working = kernel.status === "working";
   const opening = kernel.status === "connecting";
-  const locked = opening || kernel.changing || branching;
+  const locked = interrupted || opening || kernel.changing || branching;
   const showConnect = (!connected && !opening) || starting;
   const error = appError || kernel.error;
   const inline = diffPlacement === "inline";
@@ -201,7 +294,7 @@ function App() {
   // Prefer the agent's title (Kit sends session_info_update); otherwise name the
   // session after its first prompt so the sidebar is readable.
   useEffect(() => {
-    if (!active || active.sessionId !== kernel.connection?.sessionId) return;
+    if (interrupted || !active || active.sessionId !== kernel.connection?.sessionId) return;
     if (active.branch || (active.draft && !firstPrompt)) return;
     const fallback = firstPrompt ? firstPromptText || "Attachment" : undefined;
     const next = kernel.root.title?.trim() || active.title || fallback;
@@ -229,6 +322,8 @@ function App() {
   }
 
   function resetView() {
+    setSnapshot(null);
+    setResumeError("");
     setPickerSignal(undefined);
     setPreview(undefined);
     setStarting(false);
@@ -273,6 +368,7 @@ function App() {
     let connection;
     try {
       connection = await opened.connection;
+      checkMachine();
     } catch (e) {
       // Fall back to what was on screen, unless the user has moved on since.
       if (viewRef.current === opened.id) {
@@ -316,9 +412,33 @@ function App() {
     return connection;
   }
 
+  // Transport changes remount this view. Wait for the new store’s event
+  // listener before opening a session, and consume the intent only once.
+  useEffect(() => {
+    const next = machines.action.current;
+    if (!kernel.ready || !next || next.session.host !== host) return;
+    machines.action.current = undefined;
+    switch (next.kind) {
+      case "resume": resume(next.session); break;
+      case "new": newIn(next.session); break;
+      case "fork": fork(next.session); break;
+      case "archive": archiveSession(next.session); break;
+      case "rename": rename(next.session, next.name ?? ""); break;
+    }
+  }, [kernel.ready, machines.revision]);
+
+  function route(session: SessionReference, kind: "resume" | "new" | "fork" | "archive" | "rename", name?: string) {
+    const target = session.host ?? host;
+    if (!machines.online(target)) setError(`${machines.label(target)} is offline.`);
+    else if (target === host) return false;
+    else machines.choose(target, { kind, session, name });
+    return true;
+  }
+
   function isActive(session: SessionReference) {
     return (
       (connected || opening) &&
+      (session.host === undefined || session.host === host) &&
       active?.sessionId === session.sessionId &&
       active.cwd === session.cwd &&
       active.executable === session.executable
@@ -326,6 +446,7 @@ function App() {
   }
 
   function resume(session: SessionReference) {
+    if (route(session, "resume")) return;
     setSessionsOpen(false);
     const live = store.find(session);
     if (live) {
@@ -348,6 +469,7 @@ function App() {
   }
 
   function fork(session: SessionReference) {
+    if (route(session, "fork")) return;
     if (!catalogFeatures(session).fork) return;
     void run(async () => {
       // Kit locks a session to one process, so a live copy has to let go first.
@@ -357,9 +479,11 @@ function App() {
           throw new Error("Wait for this session to finish before forking it.");
         await store.disconnect(live.id);
       }
+      checkMachine();
       const forked = await store.open(session, "fork", session.sessionId).connection;
       // A fork opens with no replay; resuming it shows the inherited transcript.
       await store.disconnect(forked.connectionId);
+      checkMachine();
       await connect(session, "resume", forked.sessionId);
     });
   }
@@ -376,6 +500,7 @@ function App() {
       try {
         return await connect(draft, "resume", draft.sessionId);
       } catch {
+        checkMachine();
         // The harness may not persist empty sessions or support resume.
         setReferences(forgetSession(draft));
       }
@@ -395,10 +520,12 @@ function App() {
   }
 
   function newIn(template: SessionReference) {
+    if (route(template, "new")) return;
     void run(() => startSession(template));
   }
 
   function archiveSession(session: SessionReference) {
+    if (route(session, "archive")) return;
     if (!catalogFeatures(session).resume) return;
     void run(async () => {
       setArchive(setArchived(session, true));
@@ -431,6 +558,7 @@ function App() {
       // cursor or failed connection leaves the proposed edit intact.
       const opened = store.open(active, { rewind: preview.cursor }, active.sessionId);
       const connection = await opened.connection;
+      checkMachine();
       const next = {
         ...active,
         sessionId: connection.sessionId,
@@ -454,6 +582,7 @@ function App() {
     void run(async () => {
       if (value !== picker.currentValue) await kernel.setConfigOption(picker.configId, value);
       if (features?.saveDefaults && saveDefault && active && typeof value === "string") {
+        checkMachine();
         await savePreference(active, picker, value);
       }
     });
@@ -533,10 +662,12 @@ function App() {
   }
 
   function rename(session: SessionReference, name: string) {
+    if (route(session, "rename", name)) return;
     if (!catalogFeatures(session).rename) return;
     const trimmed = name.trim();
     void run(async () => {
       await renameRemote(session, trimmed);
+      checkMachine();
       const next = { ...session, title: trimmed || undefined };
       setReferences(saveSession(next));
       if (isActive(session)) setActive(next);
@@ -553,7 +684,9 @@ function App() {
     if (isActive(session) || !archivedKeys.has(sessionKey(session))) return;
     const live = store.find(session);
     if (live) await store.disconnect(live.id);
+    checkMachine();
     if (catalogFeatures(session).delete) await deleteRemote(session);
+    checkMachine();
     const remaining = forgetSession(session);
     setReferences(remaining);
     catalog.drop(session);
@@ -626,7 +759,11 @@ function App() {
 
   const shortcuts = useRef<(event: KeyboardEvent) => void>(() => {});
   shortcuts.current = (event) => {
-    if (archiveOpen) return;
+    if (archiveOpen || document.querySelector(".machine-dialog[open]")) return;
+    if (narrow && drawerOpen) {
+      if (event.key === "Escape" && !event.defaultPrevented) setDrawerOpen(false);
+      return;
+    }
     const command = event.metaKey || event.ctrlKey;
     const key = event.key.toLowerCase();
     if (command && key === "k") {
@@ -636,7 +773,7 @@ function App() {
     }
     if (command && event.key === "\\") {
       event.preventDefault();
-      updateSettings({ sidebarHidden: !settings.sidebarHidden });
+      setSidebarHidden(!sidebarHidden);
       return;
     }
     if (command && key === "n") {
@@ -644,6 +781,7 @@ function App() {
       setStarting(true);
       return;
     }
+    if (interrupted) return;
     if (event.key === "Escape" && preview && !child && !starting && !paletteOpen && !sessionsOpen) {
       event.preventDefault();
       cancelPreview();
@@ -738,7 +876,9 @@ function App() {
     return () => window.removeEventListener("keydown", listener);
   }, []);
 
-  const statusLabel = attention
+  const statusLabel = interrupted
+    ? offline ? "Offline" : resumeError ? "Disconnected" : "Reconnecting"
+    : attention
     ? kernel.permissions.length
       ? "Awaiting approval"
       : "Question waiting"
@@ -758,7 +898,9 @@ function App() {
   const agentName = (sessionId: string) => kernel.agents[sessionId]?.name ?? sessionId;
   const gates = child ? kernel.permissions.filter((p) => p.sessionId === child.id) : kernel.permissions;
   const stateOf = (session: SessionReference): RowState =>
-    kernel.summaries.get(sessionKey(session)) ?? "idle";
+    !machines.online(session.host ?? host) ? "idle" :
+    (session.host === undefined || session.host === host ? kernel.summaries.get(sessionKey(session)) : undefined)
+      ?? machines.info[session.host || machines.status.hosting || ""]?.states?.[session.sessionId] ?? "idle";
   const waiting = [...kernel.summaries].filter(
     ([key, state]) => !archivedKeys.has(key) && (state === "attention" || state === "unread"),
   ).length;
@@ -803,7 +945,7 @@ function App() {
           ]
         : []),
       ...(waiting ? [action("Next session waiting on you", nextWaiting, "⌘J")] : []),
-      action(settings.sidebarHidden ? "Show sidebar" : "Hide sidebar", () => updateSettings({ sidebarHidden: !settings.sidebarHidden }), "⌘\\"),
+      action(sidebarHidden ? "Show sidebar" : "Hide sidebar", () => setSidebarHidden(!sidebarHidden), "⌘\\"),
       ...(narrow
         ? []
         : [
@@ -815,10 +957,10 @@ function App() {
         .filter((theme) => theme !== settings.theme)
         .map((theme) => action(`Theme: ${theme}`, () => updateSettings({ theme }))),
       ...catalog.sessions.map((session) => ({
-        id: `session:${sessionKey(session)}`,
+        id: `session:${session.host}:${sessionKey(session)}`,
         group: workspaceOf(session.cwd),
         label: session.title ?? `Session ${session.sessionId.slice(0, 8)}`,
-        detail: `${harnessName(session)} · ${session.cwd}`,
+        detail: `${session.host ? machines.label(session.host) + " · " : ""}${harnessName(session)} · ${session.cwd}`,
         hint: isActive(session)
           ? "open"
           : stateOf(session) === "idle"
@@ -828,6 +970,16 @@ function App() {
       })),
     ];
   }
+  const drawerButton = (
+    <button className="tool" aria-label="Show sidebar" onClick={() => setDrawerOpen(true)}>
+      <Icon name="sidebar" size={19} />
+    </button>
+  );
+  const searchButton = (
+    <button className="tool" aria-label="Search sessions and actions" onClick={() => setPaletteOpen(true)}>
+      <Icon name="search" size={19} />
+    </button>
+  );
   const rosterView = (
     <div ref={roster}>
       <AgentRoster
@@ -848,35 +1000,45 @@ function App() {
         className={[
           "app",
           showInspector && "has-inspector",
-          settings.sidebarHidden && "no-sidebar",
+          sidebarHidden && "no-sidebar",
         ]
           .filter(Boolean)
           .join(" ")}
       >
-        {!settings.sidebarHidden && (
+        {narrow && drawerOpen && (
+          <button className="drawer-scrim" aria-label="Dismiss sidebar" onClick={() => setDrawerOpen(false)} />
+        )}
+        {!sidebarHidden && (
           <Sidebar
             sessions={catalog.sessions}
             workspaces={catalog.workspaces}
-            active={connected || opening ? active : null}
+            active={(connected || opening) && active ? { ...active, host } : null}
             stateOf={stateOf}
             disabled={!kernel.ready || opening || branching}
             footer={`${agent ? `${agent.name} ${agent.version}` : "kernel v2"} · ${kernel.liveCount} live`}
             settings={settings}
             onSettings={updateSettings}
-            onNew={() => setStarting(true)}
-            onNewIn={newIn}
-            onPalette={() => setPaletteOpen(true)}
-            onHide={() => updateSettings({ sidebarHidden: true })}
-            onResume={resume}
+            onNew={() => { setDrawerOpen(false); setStarting(true); }}
+            onNewIn={(session) => { setDrawerOpen(false); newIn(session); }}
+            onPalette={() => { setDrawerOpen(false); setPaletteOpen(true); }}
+            onHide={() => setSidebarHidden(true)}
+            onResume={(session) => { setDrawerOpen(false); resume(session); }}
             onRename={rename}
-            onFork={fork}
-            onShowArchive={() => setArchiveOpen(true)}
+            onFork={(session) => { setDrawerOpen(false); fork(session); }}
+            onShowArchive={() => { setDrawerOpen(false); setArchiveOpen(true); }}
             onArchive={archiveSession}
           />
         )}
 
-        <main className="main">
-          {settings.sidebarHidden && (
+        <main className="main" inert={narrow && drawerOpen}>
+          {narrow && (showConnect || opening) && (
+            <header className="compact-bar" data-tauri-drag-region>
+              {drawerButton}
+              <strong>kernel</strong>
+              {searchButton}
+            </header>
+          )}
+          {!narrow && sidebarHidden && (
             <button
               className="tool sidebar-show"
               title="Show sidebar (⌘\)"
@@ -910,13 +1072,19 @@ function App() {
             </div>
           )}
 
+          {interrupted && <div className="mesh-outage" role="status">
+            <span>{offline ? `${machines.label(host)} is offline. Reconnecting…` : resumeError || "Restoring session…"}</span>
+            {resumeError && !offline && active && catalogFeatures(active).resume
+              ? <button onClick={() => setResumeError("")}>Retry</button>
+              : <button onClick={() => machines.setOpen(true)}>Machines</button>}
+          </div>}
           {showConnect ? (
             <ConnectPanel
               key={active?.cwd ?? references[0]?.cwd ?? ""}
               defaultCwd={active?.cwd ?? references[0]?.cwd ?? ""}
-              recent={[...catalog.workspaces.keys()].slice(0, 6)}
-              locked={false}
-              ready={kernel.ready}
+              recent={[...currentCatalog.workspaces.keys()].slice(0, 6)}
+              locked={offline}
+              ready={!offline && liveKernel.ready}
               connecting={false}
               onStart={startSession}
               onClose={connected || opening ? () => setStarting(false) : undefined}
@@ -938,9 +1106,14 @@ function App() {
                 <ChildHeader agent={child} onBack={() => setViewing(null)} />
               ) : (
                 <header className="session-header" data-tauri-drag-region>
+                  {narrow && drawerButton}
                   <div className="session-title" data-tauri-drag-region>
                     <h1 data-tauri-drag-region>{title}</h1>
-                    <span>
+                    {narrow ? (
+                      <span className={`status ${activeState}`}>
+                        <i />{statusLabel}{active && ` · ${workspaceOf(active.cwd)}`}
+                      </span>
+                    ) : <span>
                       {active && harnessName(active)} · {active?.cwd} ·{" "}
                       <button
                         className="session-id"
@@ -955,32 +1128,30 @@ function App() {
                       >
                         {kernel.connection?.sessionId.slice(0, 12)}
                       </button>
-                    </span>
+                    </span>}
                   </div>
-                  <div className="session-actions">
+                  {narrow ? searchButton : <div className="session-actions">
                     <span className={`status ${activeState}`}>
                       <i />
                       {statusLabel}
                     </span>
-                    {!narrow && (
-                      <button
+                    <button
                         className={inline ? "tool" : "tool on"}
                         title={inline ? "Show the inspector" : "Hide the inspector"}
                         aria-label="Toggle inspector"
                         aria-pressed={!inline}
                         onClick={() => updateSettings({ diffPlacement: inline ? "inspector" : "inline" })}
                       >
-                        <Icon name="panel" />
-                      </button>
-                    )}
+                      <Icon name="panel" />
+                    </button>
                     <button
                       className="quiet"
-                      disabled={kernel.status === "connecting"}
+                      disabled={interrupted || kernel.status === "connecting"}
                       onClick={() => void run(kernel.disconnect)}
                     >
                       Disconnect
                     </button>
-                  </div>
+                  </div>}
                   {inline && plan && <PlanStrip plan={plan} />}
                 </header>
               )}
@@ -1005,12 +1176,8 @@ function App() {
                             <kbd>/</kbd> commands
                           </li>
                           {features?.fileSearch && <li><kbd>@</kbd> files</li>}
-                          <li>
-                            <kbd>⇧↵</kbd> new line
-                          </li>
-                          <li>
-                            <kbd>⌘K</kbd> search
-                          </li>
+                          {!narrow && <li><kbd>⇧↵</kbd> new line</li>}
+                          {!narrow && <li><kbd>⌘K</kbd> search</li>}
                         </ul>
                       )}
                     </div>
@@ -1046,6 +1213,7 @@ function App() {
                 </div>
               </TimelineViewport>
 
+              <div style={{ display: "contents" }} inert={interrupted}>
               {gates.length > 0 && (
                 <div className="pending">
                   {gates.map((permission) => (
@@ -1152,6 +1320,7 @@ function App() {
                   )}
                 </>
               )}
+              </div>
             </>
           )}
         </main>
@@ -1228,7 +1397,7 @@ function App() {
         )}
         {sessionsOpen && active && (
           <SessionsDialog
-            sessions={catalog.sessions.filter((s) => s.cwd === active.cwd)}
+            sessions={currentCatalog.sessions.filter((s) => s.cwd === active.cwd)}
             activeId={sessionKey(active)}
             onResume={resume}
             onRename={rename}

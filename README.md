@@ -1,6 +1,6 @@
 # Kernel
 
-A desktop ACP client with first-class support for Kit.
+A desktop and mobile ACP client with first-class support for Kit.
 Kernel provides the window; your harness owns models, credentials, tools, execution, and conversation history. There is no built-in agent runtime.
 
 Kernel negotiates **ACP v2 or v1** over stdio. It offers v2 first, including support for optional Kit extensions. Available commands, attachment types, steering, configuration and session actions depend on the connected harness. Sessions that cannot be resumed stay open until you disconnect or quit.
@@ -24,6 +24,34 @@ Choose a workspace, select a harness and start a session. Sign in with the harne
 | Antigravity | `agy` or `antigravity` with the `acp` subcommand |
 
 Kernel looks on `PATH` and in common CLI install directories. For other locations or launch flags, choose **Other ACP harness** and enter the executable and arguments as a JSON array (for example `["acp"]`). Commands run directly in the workspace. Shell quoting, pipes and `~` expansion do not apply.
+
+## Connect machines over Tailscale
+
+1. Install [Tailscale](https://tailscale.com/download) and connect both devices to the same tailnet. Kernel detects the active Tailscale IPv4 address. If it can’t identify one, **Machines** offers a download link and automatically checks again. Local desktop sessions do not require Tailscale.
+2. On the first computer choose **All machines → Host this computer → Start hosting and show QR code**. Allow incoming TCP on port `47631` over Tailscale. The QR is a single-use invitation, valid for two minutes. Closing it cancels the invitation. Use **Show pairing QR code** to invite another device.
+3. In Kernel on the other device, choose **Scan QR code** and allow camera access. You can also choose an image of the code. The QR contains a temporary pairing token, not the mesh key. To share a second computer, join it first, then choose **Host this computer** on that computer.
+4. After scanning, enter an optional machine name (up to 64 characters) or leave it blank to use its Tailscale IP. Choose **Rename** under **All machines** to change it for everyone.
+5. **All machines** combines the existing Kernel session history of every hosting computer. Only remote rows show the machine name. Filter by computer, or choose **Run on** when starting a session. Host names, activity and session listings refresh every three seconds. Opening a shared resumable session attaches to the existing harness and replays up to the latest 16 MiB or 30,000 events. The last viewer disconnecting closes that process. A lost connection has a two-minute grace period.
+
+Pair once. Kernel saves membership and discovered hosts in the system credential store. On launch it restores your mesh and, if enabled, resumes hosting as soon as Tailscale is available. **Leave mesh** stops hosting and forgets membership on that device. A suspended phone reconnects when iOS lets Kernel run again.
+
+Each peer retries independently, backing off to about 33 seconds. No particular host or minimum number of machines must stay online. Cached sessions remain listed when a machine goes offline. Kernel retries session metadata updates, never prompts or approval decisions. If a host is reachable only through another connected device, **Machines** shows the intermediate hop. Keep that device awake and connected. There is no Kernel relay service. Tailscale encrypts each link, but the bridge sees forwarded data. **Pair only mutually trusted devices:** membership allows command execution as the host user, and bridging can reach hosts without a direct Tailscale ACL path.
+
+For a headless computer, run the desktop binary from a shell with the harnesses on `PATH`. The following command auto-detects the local address and prints a single-use QR code to the terminal:
+
+```sh
+kernel --daemon --pair
+```
+
+After the first `--pair`, use `kernel --daemon` to restore the daemon’s enrollment, or `kernel --daemon --pair` to invite another device into it. The daemon waits for Tailscale if it starts offline. It has its own credential, separate from the desktop app. Stop it and run `kernel --daemon --forget` to clear that enrollment.
+
+For unattended hosts without a system credential store you can supply a stable `KERNEL_MESH_KEY` (32 random bytes in hex) in the daemon environment. With that variable set, `kernel --daemon` starts without printing an invitation. Optionally pass the local Tailscale IPv4 address followed by seed host IPs on the same mesh.
+
+Each host persists its name and shared session catalog in its application data directory. Saved references, archives, history and drafts on each client are scoped to the selected mesh and host. Harnesses retain their own conversation history.
+
+### Mobile development
+
+Install the [Tauri mobile prerequisites](https://v2.tauri.app/start/prerequisites/) and run `bun install`. For iOS, use Xcode, CocoaPods and the Rust target for your device or simulator, then `bun tauri ios dev`. Set `APPLE_DEVELOPMENT_TEAM` for physical devices. For Android, configure the SDK and NDK, run `bun tauri android init` once, then `bun tauri android dev`. Mobile builds are clients only: they never launch local agent processes. Use **Browse** for folders on the selected machine and **+** for supported media on the phone.
 
 ## Features
 

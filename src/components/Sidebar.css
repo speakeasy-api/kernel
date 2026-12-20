@@ -1,0 +1,70 @@
+.sidebar-resize, .sidebar-heading { display: none; }
+
+@media (min-width: 1024px) {
+  .app:not(.no-sidebar) { grid-template-columns: auto minmax(0, 1fr); }
+  .app.has-inspector:not(.no-sidebar) {
+    grid-template-columns: auto minmax(0, 1fr) minmax(340px, min(32vw, 520px));
+  }
+  .app .sidebar {
+    position: relative;
+    width: var(--sidebar-width);
+  }
+  .app.has-inspector .sidebar { max-width: calc(100vw - 720px); }
+  .sidebar-resize {
+    display: block;
+    position: absolute;
+    inset: 0 0 0 auto;
+    z-index: 1;
+    width: 6px;
+    cursor: col-resize;
+    touch-action: none;
+  }
+  .sidebar-resize:is(:hover, :focus-visible, :active) {
+    background: linear-gradient(90deg, transparent 2px, var(--tx3) 2px 3px, transparent 3px);
+  }
+}
+
+.sidebar .sidebar-actions {
+  grid-template-columns: 1fr 44px 44px;
+  padding: 2px 6px;
+  border-bottom: 0;
+}
+.sidebar .sidebar-action { min-height: 40px; justify-content: center; }
+.sidebar .sidebar-action:first-child { justify-content: flex-start; padding-left: 10px; color: var(--tx); }
+.sidebar .sessions { padding-inline: 0; }
+.sidebar .sessions h2 { padding: 8px 10px 2px 6px; }
+.sidebar .sessions .workspace { color: var(--tx2); }
+.sidebar .session-open {
+  min-height: 38px;
+  grid-template-columns: 16px minmax(0, 1fr) fit-content(34%);
+  padding-inline: 16px;
+  gap: 10px;
+  min-width: 0;
+}
+.sidebar .session-open .harness-state { width: 16px; height: 16px; }
+.sidebar .session-open small { max-width: none; min-width: 0; }
+.sidebar .session-open span { white-space: nowrap; }
+.sidebar .session[data-offline] .session-open small::before { content: "○ "; }
+.sidebar .device-detail { display: none; }
+.sidebar .session-rename { padding-inline: 16px; }
+
+@media (max-width: 1023px) {
+  .app .sidebar { width: min(420px, 100%); }
+  .sidebar .wordmark .sidebar-brand, .sidebar .wordmark i { display: none; }
+  .sidebar .sidebar-heading { display: block; font-size: 20px; }
+}
+@media (max-width: 1023px), (pointer: coarse) {
+  .sidebar .session-open { padding-right: 4px; }
+  .sidebar .session-open span { font-size: 15px; }
+  .sidebar .session-open small { font-size: 12px; }
+  .sidebar .device-detail {
+    display: block;
+    margin-right: auto;
+    padding: 8px;
+    font: 12px/1.4 var(--mono);
+    overflow-wrap: anywhere;
+    color: var(--tx2);
+  }
+  .sidebar .session-tools .tool { flex-shrink: 0; }
+  .sidebar .sessions h2 { padding-block: 0; }
+}

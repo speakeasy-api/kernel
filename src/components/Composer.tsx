@@ -1,5 +1,5 @@
 import { useEffect, useLayoutEffect, useRef, useState, type FormEvent } from "react";
-import { invoke } from "@tauri-apps/api/core";
+import { invoke, remote, scoped } from "../lib/mesh";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { open } from "@tauri-apps/plugin-dialog";
 import type { Command, Content, Harness, PromptBlock, Usage } from "../lib/acp";
@@ -31,6 +31,8 @@ interface Suggestion {
 
 const imagePattern = /\.(png|jpe?g|gif|webp)$/i;
 const audioPattern = /\.(wav|mp3)$/i;
+const imageTypes = ["image/png", "image/jpeg", "image/gif", "image/webp"];
+const audioTypes = ["audio/wav", "audio/x-wav", "audio/mpeg", "audio/mp3"];
 const maxAttachments = 8;
 const maxTotalBytes = 20 * 1024 * 1024;
 const historyLimit = 100;
@@ -58,7 +60,7 @@ function elapsed(ms: number) {
 }
 
 function historyKey(cwd?: string) {
-  return `kernel.history.v1:${cwd ?? ""}`;
+  return scoped(`kernel.history.v1:${cwd ?? ""}`);
 }
 
 function readHistory(cwd?: string): string[] {
@@ -231,7 +233,7 @@ function HarnessSwitches({ pickers, disabled, onToggle }: {
 
 export function Composer({
   connection,
-  draftKey,
+  draftKey: storageKey,
   preview,
   harness,
   onSwitchHarness,
@@ -280,6 +282,9 @@ export function Composer({
   onError: (message: string) => void;
 }) {
   const { cwd } = harness;
+  const draftKey = scoped(storageKey);
+  const touch = window.matchMedia("(pointer: coarse)").matches;
+  const fileInput = useRef<HTMLInputElement>(null);
   const [draft, setDraft] = useState(() => readDraft(draftKey));
   const [attachments, setAttachments] = useState<Attachment[]>([]);
   const original = useRef<{ draft: string; attachments: Attachment[]; mentions: string[] } | null>(null);
@@ -300,6 +305,7 @@ export function Composer({
   search.current = searchFiles;
   const caps = connection.features;
   const steering = caps.steer;
+  const accepted = [...(caps.image ? imageTypes : []), ...(caps.audio ? audioTypes : [])];
   const pickers = sessionPickers(connection);
   const switches = pickers.filter((picker) => picker.type === "boolean");
   const working = status === "working";
@@ -324,7 +330,7 @@ export function Composer({
       original.current = null;
     }
     recall.current = -1;
-    inputRef.current?.focus();
+    if (!touch || preview) inputRef.current?.focus();
   }, [preview]);
 
   // Older WebKit lacks `field-sizing`, so the box is grown by hand there.
@@ -391,6 +397,8 @@ export function Composer({
   }, [turnStartedAt]);
 
   useEffect(() => {
+    // Local paths cannot be dereferenced by a remote harness.
+    if (remote) return;
     let unlisten: (() => void) | undefined;
     let disposed = false;
     try {
@@ -487,6 +495,10 @@ export function Composer({
   }
 
   async function choose() {
+    if (remote) {
+      fileInput.current?.click();
+      return;
+    }
     try {
       const picked = await open({ multiple: true, directory: false, defaultPath: cwd });
       if (picked) await addPaths(Array.isArray(picked) ? picked : [picked]);
@@ -503,20 +515,37 @@ export function Composer({
       onError("This agent does not accept image attachments.");
       return;
     }
-    for (const file of images) {
+    await addMedia(images);
+  }
+
+  async function addMedia(files: File[]) {
+    if (files.length + attachments.length > maxAttachments) {
+      onError(`At most ${maxAttachments} attachments can be pending.`);
+      return;
+    }
+    for (const file of files) {
+      if (!accepted.includes(file.type)) {
+        onError(`Unsupported attachment: ${file.name}. Choose ${accepted.join(", ")}.`);
+        continue;
+      }
       if (file.size > 10 * 1024 * 1024) {
         onError("Files larger than 10 MiB cannot be attached.");
         continue;
       }
-      const data = await readBlob(file);
-      attach({
-        kind: "image",
-        key: `paste:${Date.now()}:${file.name}`,
-        name: file.name || "Pasted image",
-        mimeType: file.type,
-        data,
-        size: file.size,
-      });
+      try {
+        const mimeType = file.type === "audio/x-wav" ? "audio/wav"
+          : file.type === "audio/mp3" ? "audio/mpeg" : file.type;
+        attach({
+          kind: imageTypes.includes(file.type) ? "image" : "audio",
+          key: `media:${Date.now()}:${file.name}`,
+          name: file.name || "Pasted image",
+          mimeType,
+          data: await readBlob(file),
+          size: file.size,
+        });
+      } catch (error) {
+        onError(String(error));
+      }
     }
   }
 
@@ -626,6 +655,8 @@ export function Composer({
   }
 
   function onKeyDown(event: React.KeyboardEvent<HTMLTextAreaElement>) {
+    if (event.nativeEvent.isComposing) return;
+    if (touch && event.key === "Enter" && !event.metaKey && !event.ctrlKey) return;
     if (suggestions.length) {
       if (event.key === "ArrowDown" || event.key === "ArrowUp") {
         event.preventDefault();
@@ -698,7 +729,7 @@ export function Composer({
   }
 
   const hasInput = !!draft.trim() || attachments.length > 0;
-  const canSend = hasInput && !locked && (status === "ready" || (working && steering));
+  const canSend = !locked && (editing ? !!draft.trim() : hasInput && (status === "ready" || (working && steering)));
   return (
     <form className={dragging ? "composer dragging" : "composer"} onSubmit={submit}>
       <div
@@ -733,9 +764,11 @@ export function Composer({
                 </button>
               </li>
             ))}
-            <li className="suggestions-hint" aria-hidden>
-              ↑↓ to move · ↵ or tab to insert · esc to close
-            </li>
+            {!touch && (
+              <li className="suggestions-hint" aria-hidden>
+                ↑↓ to move · ↵ or tab to insert · esc to close
+              </li>
+            )}
           </ul>
         )}
         {attachments.length > 0 && (
@@ -767,6 +800,9 @@ export function Composer({
         <textarea
           ref={inputRef}
           aria-label="Prompt"
+          enterKeyHint={touch ? "enter" : "send"}
+          autoCapitalize="none"
+          autoCorrect="off"
           value={draft}
           disabled={status === "connecting" || (!!preview && locked)}
           onChange={(event) => {
@@ -780,8 +816,8 @@ export function Composer({
           onKeyDown={onKeyDown}
           onPaste={(event) => void paste(event)}
           placeholder={
-            editing
-              ? "Edit the queued message — ↵ to save, esc to cancel"
+            touch ? (editing ? "Edit queued message" : working ? "Turn in progress" : "Ask anything")
+              : editing ? "Edit the queued message — ↵ to save, esc to cancel"
               : selectedCommand?.input?.hint ??
                 (working
                   ? steering
@@ -792,16 +828,35 @@ export function Composer({
           rows={1}
         />
       <div className="composer-bar">
-        <button
-          type="button"
-          className="icon"
-          title="Attach files (or paste / drop them)"
-          aria-label="Attach files"
-          disabled={!!editing}
-          onClick={() => void choose()}
-        >
-          <Icon name="plus" />
-        </button>
+        {remote && (
+          <input
+            ref={fileInput}
+            type="file"
+            hidden
+            multiple
+            accept={accepted.join(",")}
+            onChange={(event) => {
+              const files = Array.from(event.currentTarget.files ?? []);
+              event.currentTarget.value = "";
+              void addMedia(files);
+            }}
+          />
+        )}
+        {editing ? (
+          <button type="button" className="icon" aria-label="Cancel edit" onClick={onEndEdit}>
+            <Icon name="x" />
+          </button>
+        ) : (!remote || accepted.length > 0) && (
+          <button
+            type="button"
+            className="icon"
+            title={remote ? "Attach media" : "Attach files (or paste / drop them)"}
+            aria-label="Attach files"
+            onClick={() => void choose()}
+          >
+            <Icon name="plus" />
+          </button>
+        )}
         {!pickers.some((p) => p.category === "model" && p.type === "select") && (
           <ConfigPicker
             harness={harness}
@@ -849,11 +904,11 @@ export function Composer({
         {(!working || hasInput) && (
           <button
             className="send"
-            title={preview ? "Send as a new branch (↵)" : working ? "Steer this turn (↵)" : "Send (↵)"}
-            aria-label={working ? "Steer" : "Send"}
+            title={editing ? "Save edit" : preview ? "Send as a new branch (↵)" : working ? "Steer this turn (↵)" : "Send (↵)"}
+            aria-label={editing ? "Save edit" : working ? "Steer" : "Send"}
             disabled={!canSend}
           >
-            <Icon name="up" />
+            <Icon name={editing ? "check" : "up"} />
           </button>
         )}
       </div>

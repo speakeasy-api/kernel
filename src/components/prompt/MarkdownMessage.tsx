@@ -7,7 +7,7 @@ import {
   useState,
   type ReactNode,
 } from "react";
-import { invoke } from "@tauri-apps/api/core";
+import { invoke, scoped } from "../../lib/mesh";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import ReactMarkdown, { defaultUrlTransform } from "react-markdown";
 import { common } from "lowlight";
@@ -35,7 +35,8 @@ function nodeText(node: ReactNode): string {
 const previews = new Map<string, Promise<string | null>>();
 
 function loadPreview(path: string) {
-  let preview = previews.get(path);
+  const key = scoped(path);
+  let preview = previews.get(key);
   if (!preview) {
     preview = invoke<{ mimeType: string; data: string }>("acp_read_media", { path })
       .then(({ mimeType, data }) =>
@@ -43,10 +44,10 @@ function loadPreview(path: string) {
       )
       .catch(() => {
         // The file may not exist yet; let a later mount try again.
-        previews.delete(path);
+        previews.delete(key);
         return null;
       });
-    previews.set(path, preview);
+    previews.set(key, preview);
   }
   return preview;
 }

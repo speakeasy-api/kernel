@@ -1,4 +1,5 @@
-import { useRef, useState, type FormEvent } from "react";
+import { HostPicker } from "./Machines";
+import { useEffect, useRef, useState, type FormEvent } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
 import { readVisibility, useDiscovery, visibilityKey } from "../hooks/useDiscovery";
 import type { Harness } from "../lib/acp";
@@ -6,7 +7,104 @@ import {
   launchPreset,
   type HarnessChoice,
 } from "../lib/registry";
+import { invoke, remote } from "../lib/mesh";
+import { Icon } from "./Icon";
 import "./HarnessPicker.css";
+import "./RemoteWorkspace.css";
+
+type Directory = { path: string; directories: string[] };
+
+function RemoteWorkspace({ cwd, onSelect, disabled }: {
+  cwd: string;
+  onSelect: (path: string) => void;
+  disabled: boolean;
+}) {
+  const dialog = useRef<HTMLDialogElement>(null);
+  const [path, setPath] = useState<string | null>(null);
+  const [folder, setFolder] = useState<Directory>();
+  const [error, setError] = useState<string>();
+
+  useEffect(() => {
+    if (path === null) return;
+    let cancelled = false;
+    invoke<Directory>("mesh_directories", { path })
+      .then((result) => { if (!cancelled) setFolder(result); })
+      .catch((reason) => { if (!cancelled) setError(String(reason)); });
+    return () => { cancelled = true; };
+  }, [path]);
+
+  function browse(next: string) {
+    setError(undefined);
+    setFolder(undefined);
+    setPath(next);
+  }
+
+  const current = folder?.path ?? "";
+  const separator = current.startsWith("/") ? "/" : "\\";
+  const root = current.startsWith("/") ? "/" : current.slice(0, 3);
+  const parent = current.slice(0, Math.max(root.length, current.lastIndexOf(separator)));
+  const prefix = current.endsWith(separator) ? current : current + separator;
+
+  return (
+    <>
+      <button
+        type="button"
+        aria-haspopup="dialog"
+        disabled={disabled}
+        onClick={() => {
+          browse(cwd);
+          dialog.current?.showModal();
+        }}
+      >
+        Browse…
+      </button>
+      <dialog
+        ref={dialog}
+        className="remote-workspace"
+        aria-labelledby="remote-heading"
+        onClose={() => setPath(null)}
+        onKeyDown={(event) => event.stopPropagation()}
+      >
+        <header>
+          <strong id="remote-heading">Remote workspace</strong>
+          <button type="button" onClick={() => dialog.current?.close()}>Cancel</button>
+        </header>
+        <code dir="auto" aria-live="polite">{current || path || "Home"}</code>
+        <div key={current} className="remote-folders">
+          {error ? <p role="alert">{error}</p> : !folder ? <p role="status">Loading folders…</p> : (
+            <>
+              {current !== root && (
+                <button type="button" onClick={() => browse(parent)}>
+                  <Icon name="up" /> Parent folder
+                </button>
+              )}
+              {folder.directories.map((name) => (
+                <button type="button" key={name} onClick={() => browse(prefix + name)}>
+                  <Icon name="folder" /> <span>{name}</span><Icon name="chevron" />
+                </button>
+              ))}
+              {!folder.directories.length && <p>No subfolders</p>}
+            </>
+          )}
+        </div>
+        <footer>
+          <button type="button" onClick={() => browse("")} disabled={!path}>Home</button>
+          <button
+            type="button"
+            className="primary"
+            disabled={!current || disabled}
+            onClick={() => {
+              onSelect(current);
+              dialog.current?.close();
+            }}
+          >
+            Use folder
+          </button>
+        </footer>
+      </dialog>
+    </>
+  );
+}
 
 function HarnessInfo({ choice, checking, failed }: {
   choice: HarnessChoice;
@@ -95,7 +193,7 @@ export function ConnectPanel({
   }
 
   return (
-    <form className="connect" onSubmit={submit}>
+    <form className="connect" autoCapitalize="none" autoCorrect="off" spellCheck={false} onSubmit={submit}>
       <div className="connect-head" data-tauri-drag-region>
         <h1 data-tauri-drag-region>Start a session</h1>
         {onClose && (
@@ -105,6 +203,7 @@ export function ConnectPanel({
         )}
       </div>
 
+      <HostPicker />
       <fieldset className="connect-row harness-picker" disabled={locked}>
         <div className="harness-toolbar">
           <span className="cap" id="harness-heading">Harness</span>
@@ -171,29 +270,33 @@ export function ConnectPanel({
 
       <div className="connect-row">
         <label className="cap" htmlFor="workspace">
-          Workspace
+          {remote ? "Remote workspace" : "Workspace"}
         </label>
         <div className="field-with-action">
           <input
             id="workspace"
-            autoFocus={!defaultCwd}
+            autoFocus={!defaultCwd && !remote}
             value={cwd}
             disabled={locked}
             onChange={(event) => setCwd(event.target.value)}
             placeholder="/path/to/project"
           />
-          <button
-            type="button"
-            disabled={locked}
-            onClick={() =>
-              run(async () => {
-                const path = await open({ directory: true, multiple: false });
-                if (typeof path === "string") setCwd(path);
-              })
-            }
-          >
-            Choose…
-          </button>
+          {remote ? (
+            <RemoteWorkspace cwd={cwd} onSelect={setCwd} disabled={locked} />
+          ) : (
+            <button
+              type="button"
+              disabled={locked}
+              onClick={() =>
+                run(async () => {
+                  const path = await open({ directory: true, multiple: false });
+                  if (typeof path === "string") setCwd(path);
+                })
+              }
+            >
+              Choose…
+            </button>
+          )}
         </div>
         {recent.length > 1 && (
           <div className="recent">

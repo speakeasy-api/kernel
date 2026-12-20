@@ -1,8 +1,9 @@
 import { catalogFeatures } from "../lib/kernel";
 import { useCallback, useEffect, useState } from "react";
-import { invoke } from "@tauri-apps/api/core";
+import { invoke } from "../lib/mesh";
 import { sessionKey } from "../lib/store";
-import type { Harness, SessionReference } from "../lib/acp";
+import { conversationKey, conversations } from "../lib/branches";
+import { readArchive, readSessions, type Harness, type SessionReference } from "../lib/acp";
 
 export type CatalogEntry = SessionReference;
 
@@ -95,4 +96,29 @@ export function useCatalog(references: SessionReference[], archived: Set<string>
         ),
       })),
   };
+}
+
+// Each host has its own session ID namespace. Deduplicate branches and
+// apply archives within that namespace before combining workspace rows.
+export function combineCatalogs(current: ReturnType<typeof useCatalog>, selected: string, hosts: string[], filter: string | null) {
+  const sessions: SessionReference[] = [];
+  const workspaces = new Map<string, SessionReference>();
+  for (const host of hosts) {
+    if (filter !== null && filter !== host) continue;
+    let rows = current.sessions;
+    if (host !== selected) {
+      const archived = new Set(readArchive(host).map(conversationKey));
+      rows = conversations(readSessions(host)).filter(s =>
+        !s.draft && !!s.title?.trim() && !archived.has(conversationKey(s)));
+    }
+    for (const row of rows) sessions.push({ ...row, host });
+  }
+  sessions.sort((a, b) => b.savedAt.localeCompare(a.savedAt));
+  for (const session of sessions) {
+    if (!workspaces.has(session.cwd)) workspaces.set(session.cwd, session);
+  }
+  if (filter === null || filter === selected) {
+    for (const [cwd, template] of current.workspaces) workspaces.set(cwd, { ...template, host: selected });
+  }
+  return { ...current, sessions, workspaces };
 }

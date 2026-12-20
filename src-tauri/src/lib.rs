@@ -1,11 +1,17 @@
+#[cfg(desktop)]
 mod acp;
+#[cfg(desktop)]
 mod discovery;
+#[cfg(desktop)]
+mod host;
+mod mesh;
 
+#[cfg(desktop)]
 use tauri::Manager;
 
 /// Each live session is a child process with three pipes; the default limit of
 /// 256 descriptors for a macOS app would cap the client near eighty sessions.
-#[cfg(unix)]
+#[cfg(all(desktop, unix))]
 fn raise_descriptor_limit() {
     unsafe {
         let mut limit = libc::rlimit {
@@ -25,7 +31,7 @@ fn raise_descriptor_limit() {
 /// Apps opened from Finder or the Dock get launchd's bare PATH, which has none
 /// of the places a shell would find `kit` in (`~/.cargo/bin`, Homebrew, ...).
 /// Ask the user's login shell for its PATH once, before any thread exists.
-#[cfg(unix)]
+#[cfg(all(desktop, unix))]
 fn adopt_shell_path() {
     use std::io::Read;
     use std::process::{Command, Stdio};
@@ -67,17 +73,30 @@ fn adopt_shell_path() {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    #[cfg(unix)]
+    #[cfg(all(desktop, unix))]
     {
         raise_descriptor_limit();
         adopt_shell_path();
     }
-    tauri::Builder::default()
+    let builder = tauri::Builder::default()
+        .manage(mesh::Client::default())
+        .setup(|app| {
+            mesh::supervise(app.handle().clone());
+            Ok(())
+        })
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_opener::init())
-        .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_dialog::init());
+    #[cfg(desktop)]
+    let builder = builder
         .manage(acp::Backend::default())
         .invoke_handler(tauri::generate_handler![
+            mesh::mesh_status,
+            mesh::mesh_invite,
+            mesh::local_session,
+            mesh::mesh_join,
+            mesh::mesh_leave,
+            mesh::mesh_call,
             discovery::discover_harnesses,
             acp::acp_connect,
             acp::acp_request,
@@ -89,12 +108,37 @@ pub fn run() {
             acp::acp_delete_session,
             acp::acp_read_media,
             acp::kit_cli,
-        ])
+        ]);
+    #[cfg(mobile)]
+    let builder = builder
+        .plugin(tauri_plugin_barcode_scanner::init())
+        .invoke_handler(tauri::generate_handler![
+            mesh::mesh_status,
+            mesh::mesh_join,
+            mesh::mesh_leave,
+            mesh::mesh_call,
+        ]);
+    builder
         .build(tauri::generate_context!())
         .expect("failed to build Tauri application")
-        .run(|app, event| {
-            if matches!(event, tauri::RunEvent::Exit) {
-                tauri::async_runtime::block_on(app.state::<acp::Backend>().shutdown());
+        .run(|_app, _event| {
+            #[cfg(desktop)]
+            if matches!(_event, tauri::RunEvent::Exit) {
+                tauri::async_runtime::block_on(_app.state::<mesh::Client>().shutdown());
+                tauri::async_runtime::block_on(_app.state::<acp::Backend>().shutdown());
             }
         });
+}
+
+#[cfg(desktop)]
+pub fn daemon() -> Result<(), String> {
+    let mut args = std::env::args().skip(2).collect::<Vec<_>>();
+    let pair = args.iter().any(|s| s == "--pair");
+    let forget = args.iter().any(|s| s == "--forget");
+    args.retain(|s| s != "--pair" && s != "--forget");
+    let key = std::env::var("KERNEL_MESH_KEY").ok();
+    std::env::remove_var("KERNEL_MESH_KEY");
+    tokio::runtime::Runtime::new()
+        .map_err(|e| e.to_string())?
+        .block_on(mesh::daemon::serve(args, key, pair, forget))
 }

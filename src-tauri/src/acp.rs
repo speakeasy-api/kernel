@@ -11,11 +11,11 @@ use std::{
     },
     time::Duration,
 };
-use tauri::{Emitter, Manager};
+use tauri::Emitter;
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     process::{ChildStdin, Command},
-    sync::{oneshot, Mutex as AsyncMutex},
+    sync::{broadcast, oneshot, Mutex as AsyncMutex},
 };
 
 type Reply = oneshot::Sender<Result<Value, String>>;
@@ -47,27 +47,42 @@ const FLUSH_INTERVAL: Duration = Duration::from_millis(16);
 #[derive(Default)]
 struct Outbox {
     queue: Mutex<Vec<Value>>,
-    wake: tokio::sync::Notify,
-    started: AtomicBool,
+    app: OnceLock<tauri::AppHandle>,
+    remote: OnceLock<broadcast::Sender<Value>>,
 }
 impl Outbox {
-    fn push(&self, event: Value) {
-        self.queue.lock().unwrap().push(event);
-        self.wake.notify_one();
-    }
-    fn take(&self) -> Vec<Value> {
-        std::mem::take(&mut *self.queue.lock().unwrap())
+    fn push(self: &Arc<Self>, event: Value) {
+        let mut queue = self.queue.lock().unwrap();
+        queue.push(event);
+        if queue.len() != 1 {
+            return;
+        }
+        // Only the first event schedules a flush. No background waiter holds
+        // onto a remote client's outbox after it disconnects.
+        let outbox = self.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(FLUSH_INTERVAL).await;
+            let batch = std::mem::take(&mut *outbox.queue.lock().unwrap());
+            if let Some(app) = outbox.app.get() {
+                let _ = app.emit("acp-events", &batch);
+            }
+            if let Some(remote) = outbox.remote.get() {
+                let _ = remote.send(Value::Array(batch));
+            }
+        });
     }
 }
 
 /// Every live session is its own agent process, keyed by connection ID.
 #[derive(Default)]
 pub struct Backend {
-    connections: Mutex<HashMap<String, Arc<Connection>>>,
+    connections: Arc<Mutex<HashMap<String, Arc<Connection>>>>,
+    closing: AtomicBool,
     outbox: Arc<Outbox>,
 }
 impl Backend {
     pub async fn shutdown(&self) {
+        self.closing.store(true, Ordering::SeqCst);
         let all: Vec<_> = self
             .connections
             .lock()
@@ -92,26 +107,15 @@ impl Backend {
             .cloned()
             .ok_or_else(|| "Connection is closed or unknown. Reconnect to the agent.".into())
     }
-    fn remove(&self, id: &str) {
-        self.connections.lock().unwrap().remove(id);
+    pub fn resolve_action(&self, id: String, request: Option<Value>) {
+        self.outbox
+            .push(json!({"connectionId":id,"kind":"action-resolved","data":{"requestId":request}}));
     }
-    /// Starts the single task that forwards queued events to the webview.
-    fn start_outbox(&self, app: &tauri::AppHandle) {
-        if self.outbox.started.swap(true, Ordering::SeqCst) {
-            return;
-        }
-        let outbox = self.outbox.clone();
-        let app = app.clone();
-        tauri::async_runtime::spawn(async move {
-            loop {
-                outbox.wake.notified().await;
-                tokio::time::sleep(FLUSH_INTERVAL).await;
-                let batch = outbox.take();
-                if !batch.is_empty() {
-                    let _ = app.emit("acp-events", batch);
-                }
-            }
-        });
+    pub fn events(&self) -> broadcast::Receiver<Value> {
+        self.outbox
+            .remote
+            .get_or_init(|| broadcast::channel(64).0)
+            .subscribe()
     }
 }
 struct Permission {
@@ -425,7 +429,7 @@ fn stderr_line(line: &[u8], tail: &Mutex<Vec<u8>>, emit: &Emit) {
     tail.drain(..excess);
 }
 
-async fn spawn(
+fn spawn(
     id: String,
     executable: &str,
     args: &[String],
@@ -584,32 +588,58 @@ pub async fn acp_connect(
     additional_directories: Vec<String>,
     connection_id: String,
 ) -> Result<Value, String> {
+    let _ = state.outbox.app.set(app);
+    connect(
+        &state,
+        executable,
+        args,
+        cwd,
+        attach,
+        session_id,
+        additional_directories,
+        connection_id,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn connect(
+    state: &Backend,
+    executable: String,
+    args: Vec<String>,
+    cwd: String,
+    attach: Attach,
+    session_id: Option<String>,
+    additional_directories: Vec<String>,
+    connection_id: String,
+) -> Result<Value, String> {
     // The frontend names the connection so it can route replayed updates that
     // arrive before this command returns.
-    if connection_id.is_empty()
-        || state
-            .connections
-            .lock()
-            .unwrap()
-            .contains_key(&connection_id)
-    {
-        return Err("Connection ID is missing or already in use".into());
-    }
-    state.start_outbox(&app);
+    let connections = Arc::downgrade(&state.connections);
     let outbox = state.outbox.clone();
     let event_id = connection_id.clone();
     let emit: Emit = Arc::new(move |kind, data| {
         if kind == "exit" {
-            app.state::<Backend>().remove(&event_id);
+            if let Some(connections) = connections.upgrade() {
+                connections.lock().unwrap().remove(&event_id);
+            }
         }
         outbox.push(json!({"connectionId":event_id,"kind":kind,"data":data}));
     });
-    let c = spawn(connection_id.clone(), &executable, &args, &cwd, emit).await?;
-    state
-        .connections
-        .lock()
-        .unwrap()
-        .insert(connection_id, c.clone());
+    // Reserve and register atomically: concurrent requests must never replace
+    // a live process or launch one after the client has disconnected.
+    let c = {
+        let mut connections = state.connections.lock().unwrap();
+        if state.closing.load(Ordering::SeqCst) {
+            return Err("Backend is shutting down".into());
+        }
+        if connection_id.is_empty() || connections.contains_key(&connection_id) {
+            return Err("Connection ID is missing or already in use".into());
+        }
+        let c = spawn(connection_id.clone(), &executable, &args, &cwd, emit)?;
+        connections.insert(connection_id, c.clone());
+        c
+    };
     let result = initialize(&c, &cwd, attach, session_id, &additional_directories).await;
     if result.is_err() {
         c.stop();
@@ -880,6 +910,15 @@ pub async fn acp_request(
     method: String,
     params: Value,
 ) -> Result<Value, String> {
+    request(&state, connection_id, method, params).await
+}
+
+pub async fn request(
+    state: &Backend,
+    connection_id: String,
+    method: String,
+    params: Value,
+) -> Result<Value, String> {
     let c = state.get(&connection_id)?;
     session_request(&c, &method, params).await
 }
@@ -911,7 +950,7 @@ pub async fn acp_list_sessions(
 ) -> Result<Vec<Value>, String> {
     let emit: Emit = Arc::new(|_, _| {});
     let id = uuid::Uuid::new_v4().to_string();
-    let c = spawn(id, &executable, &args, &cwd, emit).await?;
+    let c = spawn(id, &executable, &args, &cwd, emit)?;
     let result = list_sessions(&c, &cwd).await;
     c.stop_and_wait().await;
     result
@@ -1003,7 +1042,7 @@ pub async fn acp_delete_session(
 ) -> Result<(), String> {
     let emit: Emit = Arc::new(|_, _| {});
     let id = uuid::Uuid::new_v4().to_string();
-    let c = spawn(id, &executable, &args, &cwd, emit).await?;
+    let c = spawn(id, &executable, &args, &cwd, emit)?;
     let result = match handshake(&c).await {
         Ok(init) if !init["capabilities"]["session"]["delete"].is_object() => {
             Err("This agent does not support deleting sessions".into())
@@ -1067,6 +1106,14 @@ pub async fn acp_cancel(
     connection_id: String,
     session_id: String,
 ) -> Result<(), String> {
+    cancel(&state, connection_id, session_id).await
+}
+
+pub async fn cancel(
+    state: &Backend,
+    connection_id: String,
+    session_id: String,
+) -> Result<(), String> {
     let c = state.get(&connection_id)?;
     c.validate_session(&session_id)?;
     c.send(json!({"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":session_id}}))
@@ -1081,6 +1128,15 @@ pub async fn acp_elicitation(
     request_id: String,
     response: Value,
 ) -> Result<(), String> {
+    elicitation(&state, connection_id, request_id, response).await
+}
+
+pub async fn elicitation(
+    state: &Backend,
+    connection_id: String,
+    request_id: String,
+    response: Value,
+) -> Result<(), String> {
     state
         .get(&connection_id)?
         .elicitation(&request_id, response)
@@ -1091,6 +1147,10 @@ pub async fn acp_disconnect(
     state: tauri::State<'_, Backend>,
     connection_id: String,
 ) -> Result<(), String> {
+    disconnect(&state, connection_id).await
+}
+
+pub async fn disconnect(state: &Backend, connection_id: String) -> Result<(), String> {
     let c = state.get(&connection_id)?;
     c.stop_and_wait().await;
     Ok(())
@@ -1098,6 +1158,15 @@ pub async fn acp_disconnect(
 #[tauri::command]
 pub async fn acp_permission(
     state: tauri::State<'_, Backend>,
+    connection_id: String,
+    request_id: String,
+    option_id: Option<String>,
+) -> Result<(), String> {
+    permission(&state, connection_id, request_id, option_id).await
+}
+
+pub async fn permission(
+    state: &Backend,
     connection_id: String,
     request_id: String,
     option_id: Option<String>,
@@ -1218,7 +1287,6 @@ mod tests {
             "/tmp",
             emit,
         )
-        .await
         .unwrap();
         (c, events)
     }
@@ -1251,9 +1319,8 @@ echo '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":2,"info":{"name":"fake
         ];
         // Discard all agent events: neither credentials nor diagnostics are printed.
         let emit: Emit = Arc::new(|_, _| {});
-        let first = spawn("kit-new".into(), "kit", &args, cwd, emit.clone())
-            .await
-            .expect("Kit launch failed");
+        let first =
+            spawn("kit-new".into(), "kit", &args, cwd, emit.clone()).expect("Kit launch failed");
         let created = initialize(&first, cwd, Attach::New, None, &[]).await;
         first.stop_and_wait().await;
         let created = created.expect("Kit initialize/session-new failed");
@@ -1261,7 +1328,6 @@ echo '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":2,"info":{"name":"fake
         assert!(created["configOptions"].is_array());
         let session_id = created["sessionId"].as_str().unwrap().to_owned();
         let second = spawn("kit-resume".into(), "kit", &args, cwd, emit.clone())
-            .await
             .expect("Kit relaunch failed");
         let resumed = initialize(&second, cwd, Attach::Resume, Some(session_id.clone()), &[]).await;
         second.stop_and_wait().await;
@@ -1269,9 +1335,8 @@ echo '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":2,"info":{"name":"fake
             resumed.expect("Kit session/resume failed")["sessionId"],
             session_id
         );
-        let fork = spawn("kit-fork".into(), "kit", &args, cwd, emit.clone())
-            .await
-            .expect("Kit relaunch failed");
+        let fork =
+            spawn("kit-fork".into(), "kit", &args, cwd, emit.clone()).expect("Kit relaunch failed");
         let forked = initialize(&fork, cwd, Attach::Fork, Some(session_id.clone()), &[]).await;
         fork.stop_and_wait().await;
         // Plugin hooks in a real `~/.kit` can refuse forks; that is not a client fault.
@@ -1302,9 +1367,8 @@ echo '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":2,"info":{"name":"fake
         )
         .await
         .expect("kit sessions rename failed");
-        let third = spawn("kit-list".into(), "kit", &args, cwd, emit.clone())
-            .await
-            .expect("Kit relaunch failed");
+        let third =
+            spawn("kit-list".into(), "kit", &args, cwd, emit.clone()).expect("Kit relaunch failed");
         let listed = list_sessions(&third, cwd).await;
         third.stop_and_wait().await;
         let listed = listed.expect("Kit session/list failed");
@@ -1315,9 +1379,8 @@ echo '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":2,"info":{"name":"fake
             .iter()
             .any(|session| session["sessionId"] == forked_id.as_str()
                 && session["title"] == "Named fork"));
-        let fourth = spawn("kit-delete".into(), "kit", &args, cwd, emit)
-            .await
-            .expect("Kit relaunch failed");
+        let fourth =
+            spawn("kit-delete".into(), "kit", &args, cwd, emit).expect("Kit relaunch failed");
         handshake(&fourth).await.expect("Kit initialize failed");
         fourth
             .request(

@@ -1,0 +1,502 @@
+use super::sessions::Sessions;
+use super::*;
+use serde_json::json;
+use std::path::PathBuf;
+use tokio::net::TcpListener;
+
+async fn directories(args: Value) -> Response {
+    let path = args["path"].as_str().ok_or("Missing path")?;
+    let base = if path.is_empty() {
+        std::env::home_dir().ok_or("No home directory")?
+    } else {
+        PathBuf::from(path)
+    };
+    let path = tokio::fs::canonicalize(base)
+        .await
+        .map_err(|e| e.to_string())?;
+    let mut entries = tokio::fs::read_dir(&path)
+        .await
+        .map_err(|e| e.to_string())?;
+    let mut directories = vec![];
+    while let Some(entry) = entries.next_entry().await.map_err(|e| e.to_string())? {
+        if entry.file_type().await.is_ok_and(|kind| kind.is_dir()) {
+            if let Ok(name) = entry.file_name().into_string() {
+                directories.push(name);
+            }
+        }
+    }
+    directories.sort();
+    Ok(json!({"path":path,"directories":directories}))
+}
+
+// The device, not the ephemeral mesh key, owns its history and display name.
+#[derive(Clone, Default, Serialize, serde::Deserialize, PartialEq)]
+struct Metadata {
+    name: String,
+    // Null is a tombstone: bootstrapping from a stale client must not resurrect a deletion.
+    catalog: BTreeMap<String, Value>,
+}
+
+#[cfg(not(test))]
+fn metadata_path() -> Result<PathBuf, String> {
+    #[cfg(target_os = "macos")]
+    let root = std::env::home_dir().map(|p| p.join("Library/Application Support"));
+    #[cfg(target_os = "windows")]
+    let root = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    let root = std::env::var_os("XDG_DATA_HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .or_else(|| std::env::home_dir().map(|p| p.join(".local/share")));
+    Ok(root
+        .ok_or("Missing application data directory")?
+        .join("com.danielkov.kernel/mesh-host.json"))
+}
+
+#[cfg(test)]
+fn metadata_path() -> Result<PathBuf, String> {
+    Ok(std::env::temp_dir().join(format!("kernel-mesh-{}.json", Uuid::new_v4())))
+}
+
+impl Metadata {
+    async fn load(path: &std::path::Path) -> Result<Self, String> {
+        match tokio::fs::read(path).await {
+            Ok(bytes) => {
+                serde_json::from_slice(&bytes).map_err(|e| format!("Invalid host metadata: {e}"))
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(e) => Err(format!("Could not read host metadata: {e}")),
+        }
+    }
+
+    async fn save(&self, path: &std::path::Path) -> io::Result<()> {
+        let bytes = serde_json::to_vec(self)?;
+        tokio::fs::create_dir_all(path.parent().unwrap()).await?;
+        let temp = path.with_extension(format!("{}.tmp", Uuid::new_v4()));
+        let mut options = tokio::fs::OpenOptions::new();
+        options.create_new(true).write(true);
+        #[cfg(unix)]
+        options.mode(0o600);
+        let mut file = options.open(&temp).await?;
+        use tokio::io::AsyncWriteExt;
+        let result = async {
+            file.write_all(&bytes).await?;
+            file.sync_all().await?;
+            drop(file);
+            tokio::fs::rename(&temp, path).await
+        }
+        .await;
+        if result.is_err() {
+            let _ = tokio::fs::remove_file(&temp).await;
+        }
+        result
+    }
+
+    async fn update(
+        &mut self,
+        path: &std::path::Path,
+        command: &str,
+        args: &Value,
+    ) -> Result<(), String> {
+        let mut next = self.clone();
+        if command == "mesh_info" {
+            let name = args["name"]
+                .as_str()
+                .ok_or("Expected a device name")?
+                .trim();
+            if name.chars().count() > 64 || name.chars().any(char::is_control) {
+                return Err("Device name must be a single line of at most 64 characters".into());
+            }
+            next.name = name.into();
+        } else {
+            if let Some(seed) = args["seed"].as_array() {
+                for item in seed {
+                    let key = item["key"].as_str().ok_or("Missing seed key")?;
+                    if !item["value"].is_object() {
+                        return Err("Invalid session seed".into());
+                    }
+                    next.catalog
+                        .entry(key.into())
+                        .or_insert_with(|| item["value"].clone());
+                }
+            }
+            if let Some(changes) = args["changes"].as_object() {
+                for (key, value) in changes {
+                    next.catalog.insert(key.clone(), value.clone());
+                }
+            }
+        }
+        if next != *self {
+            next.save(path)
+                .await
+                .map_err(|e| format!("Could not save host metadata: {e}"))?;
+            *self = next;
+        }
+        Ok(())
+    }
+}
+
+struct Server {
+    listener: TcpListener,
+    invites: Arc<pair::Invitations>,
+    node: Arc<Node>,
+    rx: mpsc::Receiver<(String, Body)>,
+    sessions: Arc<Sessions>,
+    metadata: Metadata,
+    path: PathBuf,
+}
+
+impl Server {
+    async fn bind(
+        bind: String,
+        key: String,
+        seeds: Vec<String>,
+        sessions: Arc<Sessions>,
+    ) -> Result<Self, String> {
+        let ip = address(&bind)?;
+        let (tx, rx) = mpsc::channel(128);
+        let node = Node::new(bind, key, tx)?;
+        for seed in seeds {
+            address(&seed)?;
+            node.graph.lock().unwrap().seeds.insert(seed);
+        }
+        let listener = TcpListener::bind((ip, PORT))
+            .await
+            .map_err(|e| format!("Cannot host on {ip}:{PORT}: {e}"))?;
+        let path = metadata_path()?;
+        Ok(Self {
+            listener,
+            invites: Default::default(),
+            sessions,
+            node,
+            rx,
+            metadata: Metadata::load(&path).await?,
+            path,
+        })
+    }
+
+    fn sweep(&mut self) {
+        let graph = self.node.graph.lock().unwrap();
+        self.sessions.sweep(&graph.routes);
+    }
+
+    async fn metadata(&mut self, command: &str, args: &Value) -> Response {
+        if args.get("name").is_some() || args.get("seed").is_some() || args.get("changes").is_some()
+        {
+            self.metadata.update(&self.path, command, args).await?;
+        }
+        if command == "mesh_info" {
+            Ok(json!({"name": self.metadata.name, "states": self.sessions.states()}))
+        } else {
+            Ok(Value::Array(
+                self.metadata
+                    .catalog
+                    .values()
+                    .filter(|v| !v.is_null())
+                    .cloned()
+                    .collect(),
+            ))
+        }
+    }
+
+    async fn dispatch(&mut self, from: String, body: Body) {
+        let Body::Call { id, command, args } = body else {
+            return;
+        };
+        // `from` may have been forwarded, so checking hello IDs alone is insufficient.
+        if Uuid::parse_str(&from).is_err() {
+            return;
+        }
+        let node = self.node.clone();
+        if matches!(command.as_str(), "mesh_catalog" | "mesh_info") {
+            let result = self.metadata(&command, &args).await;
+            tokio::spawn(async move {
+                let _ = node.send(from, Body::Reply { id, result }).await;
+            });
+            return;
+        }
+        let sessions = self.sessions.clone();
+        // A prompt can wait for a permission response on this same stream.
+        tokio::spawn(async move {
+            let result = if command == "mesh_directories" {
+                directories(args).await
+            } else {
+                sessions.dispatch(from.clone(), &command, args).await
+            };
+            let _ = node.send(from, Body::Reply { id, result }).await;
+        });
+    }
+
+    async fn run(mut self, stop: impl std::future::Future<Output = ()>) -> Result<(), String> {
+        self.sessions.attach_host(self.node.clone());
+        self.node.start();
+        let mut sweep = interval(Duration::from_secs(15));
+        tokio::pin!(stop);
+        let result = loop {
+            tokio::select! {
+                _ = &mut stop => break Ok(()),
+                accepted = self.listener.accept() => {
+                    let (mut socket, source) = match accepted {
+                        Ok(pair) => pair,
+                        Err(error) => break Err(error.to_string()),
+                    };
+                    if address(&source.ip().to_string()).is_err() { continue; }
+                    let node = self.node.clone();
+                    let invites=self.invites.clone();
+                    tokio::spawn(async move {
+                        use tokio::io::AsyncReadExt;
+                        match timeout(CONNECT, socket.read_u8()).await {
+                            Ok(Ok(pair::LINK)) => { let _ = node.link(socket, None).await; }
+                            Ok(Ok(pair::JOIN)) => { let _ = timeout(CONNECT,invites.redeem(&mut socket,&node.key)).await; }
+                            _ => (),
+                        }
+                    });
+                }
+                _ = sweep.tick() => self.sweep(),
+                Some((from, body)) = self.rx.recv() => self.dispatch(from, body).await,
+            }
+        };
+        self.node.stop.send_replace(true);
+        self.sessions.detach_host(&self.node);
+        result
+    }
+}
+
+// An explicitly managed daemon never reads or changes the desktop's membership.
+const SERVICE: &str = "com.danielkov.kernel.daemon";
+
+pub async fn serve(
+    addresses: Vec<String>,
+    key: Option<String>,
+    pair: bool,
+    forget: bool,
+) -> Result<(), String> {
+    if forget {
+        return membership::clear(SERVICE).await;
+    }
+    for id in &addresses {
+        address(id)?;
+    }
+    let fixed = addresses.first().cloned();
+    let managed = key.is_none();
+    let mut member = if let Some(key) = key {
+        if key.len() != 64 || !key.bytes().all(|c| c.is_ascii_hexdigit()) {
+            return Err("Set KERNEL_MESH_KEY to 32 random bytes in hex".into());
+        }
+        Membership {
+            key,
+            hosting: true,
+            peers: BTreeSet::new(),
+        }
+    } else if let Some(saved) = membership::load(SERVICE).await? {
+        saved
+    } else if pair {
+        Membership {
+            key: pair::random_key(),
+            hosting: true,
+            peers: BTreeSet::new(),
+        }
+    } else {
+        return Err("Use --pair once or set KERNEL_MESH_KEY".into());
+    };
+    member.peers.extend(addresses.into_iter().skip(1));
+    if managed {
+        membership::save(SERVICE, &member).await?;
+    }
+    let sessions = Sessions::start(|_| {});
+    let mut invite = pair;
+    let shutdown = tokio::signal::ctrl_c();
+    tokio::pin!(shutdown);
+    loop {
+        let Some(bind) = recovery::interface()
+            .await?
+            .filter(|ip| fixed.as_ref().is_none_or(|wanted| wanted == ip))
+        else {
+            tokio::select! {
+                _ = &mut shutdown => break,
+                _ = tokio::time::sleep(Duration::from_secs(3)) => continue,
+            }
+        };
+        member.peers.remove(&bind);
+        let server = Server::bind(
+            bind.clone(),
+            member.key.clone(),
+            member.peers.iter().cloned().collect(),
+            sessions.clone(),
+        )
+        .await?;
+        eprintln!("Kernel listening on {bind}:{PORT}");
+        if invite {
+            let code = server.invites.issue(&bind);
+            let qr = qrcode::QrCode::new(code.as_bytes()).map_err(|e| e.to_string())?;
+            eprintln!(
+                "Scan within two minutes to join this mesh:\n{}",
+                qr.render::<qrcode::render::unicode::Dense1x2>()
+                    .dark_color(qrcode::render::unicode::Dense1x2::Light)
+                    .light_color(qrcode::render::unicode::Dense1x2::Dark)
+                    .build()
+            );
+            invite = false;
+        }
+        let node = server.node.clone();
+        let mut exit = false;
+        server
+            .run(async {
+                loop {
+                    tokio::select! {
+                        _ = &mut shutdown => { exit = true; break; },
+                        _ = tokio::time::sleep(Duration::from_secs(5)) => (),
+                    }
+                    let peers = node.graph.lock().unwrap().seeds.clone();
+                    if peers != member.peers {
+                        let updated = Membership {
+                            peers,
+                            ..member.clone()
+                        };
+                        if !managed || membership::save(SERVICE, &updated).await.is_ok() {
+                            member = updated;
+                        }
+                    }
+                    if recovery::interface().await.ok().flatten().as_ref() != Some(&bind) {
+                        break;
+                    }
+                }
+            })
+            .await?;
+        if exit {
+            break;
+        }
+    }
+    sessions.shutdown().await;
+    Ok(())
+}
+
+// The desktop client uses the same protocol without needing Tailscale to
+// route a TCP connection to its own address. Leaving the mesh stops hosting.
+pub(super) async fn start_local(
+    client: &Arc<Node>,
+    bind: String,
+    sessions: Arc<Sessions>,
+) -> Result<(), String> {
+    let server = Server::bind(bind.clone(), client.key.clone(), vec![], sessions).await?;
+    let (a, b) = tokio::io::duplex(256 * 1024);
+    let (local, remote) = tokio::join!(client.link(a, Some(&bind)), server.node.link(b, None));
+    local.and(remote).map_err(|e| e.to_string())?;
+    client
+        .hosting
+        .set((bind, server.invites.clone()))
+        .map_err(|_| "Already hosting")?;
+    let mut stop = client.stop.subscribe();
+    tokio::spawn(server.run(async move {
+        let _ = stop.changed().await;
+    }));
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn catalog_and_rpc_on_an_embedded_host() {
+        let (tx, rx) = mpsc::channel(32);
+        let key = "c".repeat(64);
+        let address = "100.64.0.1".to_string();
+        let node = Node::new(address.clone(), key.clone(), tx).unwrap();
+        let sessions = Sessions::start(|_| {});
+        let path = metadata_path().unwrap();
+        let server = Server {
+            node: node.clone(),
+            sessions,
+            rx,
+            invites: Default::default(),
+            listener: TcpListener::bind("127.0.0.1:0").await.unwrap(),
+            metadata: Metadata::default(),
+            path: path.clone(),
+        };
+        let (stop, done) = oneshot::channel();
+        let task = tokio::spawn(server.run(async {
+            let _ = done.await;
+        }));
+        let (tx, _rx) = mpsc::channel(8);
+        let desktop = Node::new(Uuid::new_v4().to_string(), key.clone(), tx.clone()).unwrap();
+        let phone = Node::new(Uuid::new_v4().to_string(), key, tx).unwrap();
+        for client in [&desktop, &phone] {
+            let (a, b) = tokio::io::duplex(256 * 1024);
+            let (x, y) = tokio::join!(client.link(a, Some(&address)), node.link(b, None));
+            x.unwrap();
+            y.unwrap();
+        }
+        timeout(Duration::from_secs(3), async {
+            let discovery = desktop
+                .call(
+                    address.clone(),
+                    "discover_harnesses".into(),
+                    json!({"names":[]}),
+                )
+                .await
+                .unwrap();
+            assert_eq!(discovery, json!({}));
+            let name = "ø".repeat(64);
+            assert!(desktop
+                .call(
+                    address.clone(),
+                    "mesh_info".into(),
+                    json!({"name": "ø".repeat(65)})
+                )
+                .await
+                .is_err());
+            desktop
+                .call(address.clone(), "mesh_info".into(), json!({"name": name}))
+                .await
+                .unwrap();
+            assert_eq!(
+                phone
+                    .call(address.clone(), "mesh_info".into(), json!({}))
+                    .await
+                    .unwrap(),
+                json!({"name":name,"states":{}})
+            );
+            let changes = json!({"changes":{"session":{"title":"From desktop"}}});
+            desktop
+                .call(address.clone(), "mesh_catalog".into(), changes)
+                .await
+                .unwrap();
+            let entries = phone
+                .call(address, "mesh_catalog".into(), json!({}))
+                .await
+                .unwrap();
+            assert_eq!(entries[0]["title"], "From desktop");
+        })
+        .await
+        .unwrap();
+        stop.send(()).unwrap();
+        task.await.unwrap().unwrap();
+        let reloaded = Metadata::load(&path).await.unwrap();
+        assert_eq!(reloaded.name, "ø".repeat(64));
+        assert_eq!(reloaded.catalog["session"]["title"], "From desktop");
+        tokio::fs::remove_file(path).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn stale_seed_cannot_overwrite_or_resurrect_sessions() {
+        let path = metadata_path().unwrap();
+        let mut metadata = Metadata::default();
+        let seed = json!({"seed":[{"key":"a","value":{"title":"Original"}},{"key":"b","value":{"title":"Other"}}]});
+        metadata.update(&path, "mesh_catalog", &seed).await.unwrap();
+        assert_eq!(metadata.catalog["a"]["title"], "Original");
+        metadata
+            .update(
+                &path,
+                "mesh_catalog",
+                &json!({"changes":{"a":null,"b":{"title":"Edited"}}}),
+            )
+            .await
+            .unwrap();
+        let mut reloaded = Metadata::load(&path).await.unwrap();
+        reloaded.update(&path, "mesh_catalog", &seed).await.unwrap();
+        assert!(reloaded.catalog["a"].is_null());
+        assert_eq!(reloaded.catalog["b"]["title"], "Edited");
+        tokio::fs::remove_file(path).await.unwrap();
+    }
+}

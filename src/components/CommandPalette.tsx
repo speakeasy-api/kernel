@@ -98,6 +98,7 @@ export function CommandPalette({
           ))}
           {!shown.length && <p className="hint pad">Nothing matches.</p>}
         </div>
+        <button className="quiet sheet-close" onClick={onClose}>Close</button>
         <p className="hint dialog-hint">↑↓ to move · ↵ to run · esc to close</p>
       </div>
     </div>

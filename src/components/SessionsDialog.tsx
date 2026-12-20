@@ -112,6 +112,7 @@ export function SessionsDialog({
           )}
           {!shown.length && <p className="hint pad">No sessions.</p>}
         </div>
+        <button className="quiet sheet-close" onClick={onClose}>Close</button>
         <p className="hint dialog-hint">
           ↑↓ to move · ↵ to resume{canRename ? " · F2 to rename" : ""} · esc to close
         </p>
