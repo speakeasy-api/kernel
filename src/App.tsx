@@ -1231,19 +1231,24 @@ function App() {
                     selectedId={selectedId}
                     inline={inline}
                     expandThoughts={expandThoughts}
+                    collapseActivity={settings.collapseActivity}
+                    activityLive={!preview && (child
+                      ? shown.activity === "running"
+                      : working && !kernel.compacting && kernel.permissions.length === 0)}
                     now={now}
                     arrival={arrival}
                     onSelect={(id) => setPick(inline && id === selectedId ? null : id)}
-                  />
-                  {!child && working && kernel.permissions.length === 0 && (
-                    <div className="turn-live" role="status">
-                      <span className="spin" />
-                      <span>{kernel.compacting ? "Compacting context" : "Working"}</span>
-                      {kernel.root.turnStartedAt !== undefined && (
-                        <time>{formatDuration(now - kernel.root.turnStartedAt)}</time>
-                      )}
-                    </div>
-                  )}
+                  >
+                    {!child && working && kernel.permissions.length === 0 && (
+                      <div className="turn-live" role="status">
+                        <span className="spin" />
+                        <span>{kernel.compacting ? "Compacting context" : "Working"}</span>
+                        {kernel.root.turnStartedAt !== undefined && (
+                          <time>{formatDuration(now - kernel.root.turnStartedAt)}</time>
+                        )}
+                      </div>
+                    )}
+                  </Timeline>
                 </div>
               </TimelineViewport>
 

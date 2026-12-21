@@ -1,8 +1,7 @@
-import { Fragment, useMemo, useState } from "react";
+import { Fragment, useMemo, useState, type ReactNode } from "react";
 import {
   toolIsBackgrounded,
   toolIsRunning,
-  toolParent,
   type Content,
   type SessionReference,
   type Item,
@@ -25,31 +24,8 @@ import { CopyButton } from "./CopyButton";
 import { Icon } from "./Icon";
 import type { Versions } from "../lib/branches";
 import { ToolDetail } from "./ToolDetail";
-
-type Group =
-  | { kind: "tools"; key: string; tools: ToolCall[] }
-  | { kind: "item"; key: string; item: Exclude<Item, { kind: "tool" }> };
-
-/** Consecutive top-level calls share one table; nested calls render under their parent. */
-function groupItems(items: Item[]) {
-  const groups: Group[] = [];
-  const nested = new Map<string, ToolCall[]>();
-  items.forEach((item, position) => {
-    if (item.kind === "tool") {
-      const parent = toolParent(item.tool);
-      if (parent) {
-        nested.set(parent, [...(nested.get(parent) ?? []), item.tool]);
-        return;
-      }
-      const last = groups[groups.length - 1];
-      if (last?.kind === "tools") last.tools.push(item.tool);
-      else groups.push({ kind: "tools", key: `tools:${item.tool.toolCallId}`, tools: [item.tool] });
-      return;
-    }
-    groups.push({ kind: "item", key: `${item.kind}:${item.id}:${position}`, item });
-  });
-  return { groups, nested };
-}
+import { groupItems, type Group } from "../lib/timeline";
+import { ActivityGroup } from "./ActivityGroup";
 
 const statusGlyph: Record<string, string> = {
   pending: "·",
@@ -334,6 +310,9 @@ export function Timeline({
   selectedId,
   inline,
   expandThoughts,
+  collapseActivity,
+  activityLive,
+  children,
   now,
   arrival,
   onRewind,
@@ -346,6 +325,9 @@ export function Timeline({
   selectedId: string | null;
   inline: boolean;
   expandThoughts: boolean;
+  collapseActivity: boolean;
+  activityLive: boolean;
+  children?: ReactNode;
   now: number;
   arrival: (key: string) => Date;
   onRewind?: (cursor: string, content: Content[], turn: number, position: number) => void;
@@ -360,134 +342,159 @@ export function Timeline({
     }
     return points;
   }, [state.cursors]);
-  const { groups, nested } = useMemo(() => groupItems(state.items), [state.items]);
+  const { groups, nested } = useMemo(
+    () => groupItems(state.items, collapseActivity),
+    [state.items, collapseActivity],
+  );
   const [toggled, setToggled] = useState<Record<string, boolean>>({});
   let userTurn = 0;
+  function renderGroup(group: Group) {
+    if (group.kind === "tools") {
+      const when = formatTime(arrival(group.key));
+      const selected = group.tools.some((tool) => tool.toolCallId === selectedId);
+      const open = (inline && selected) || (toggled[group.key] ?? false);
+      const stats = open ? null : toolStats(group.tools.flatMap(toolDiffs));
+      const failed = group.tools.filter((tool) => tool.status === "failed").length;
+      return (
+        <div className="event tools" key={group.key} title={when}>
+          <button
+            type="button"
+            className={open ? "run-fold open" : "run-fold"}
+            aria-expanded={open}
+            onClick={() => {
+              if (inline && selected) onSelect(null);
+              setToggled((previous) => ({ ...previous, [group.key]: !open }));
+            }}
+          >
+            <Icon name="chevron" size={12} />
+            <span>{group.tools.length} tool {group.tools.length === 1 ? "call" : "calls"}</span>
+            <small>{runSummary(group.tools)}</small>
+            {stats && stats.added + stats.removed > 0 && (
+              <small className="stat">
+                <i>+{stats.added}</i> <u>−{stats.removed}</u>
+              </small>
+            )}
+            {failed > 0 && <small className="failed">{failed} failed</small>}
+          </button>
+          {open && (
+            <table className="tool-table">
+              <tbody>
+                {group.tools.map((tool) => {
+                  const selected = tool.toolCallId === selectedId;
+                  const calls = nested.get(tool.toolCallId) ?? [];
+                  return (
+                    <Fragment key={tool.toolCallId}>
+                      <ToolRow
+                        tool={tool}
+                        cwd={cwd}
+                        calls={calls.length}
+                        selected={selected}
+                        onSelect={() => onSelect(tool.toolCallId)}
+                      />
+                      {calls.length > 0 && (toolIsRunning(tool) || selected) && (
+                        <Lanes parent={tool} calls={calls} now={now} />
+                      )}
+                      {inline && selected && (
+                        <tr className="inline-detail">
+                          <td colSpan={4}>
+                            <ToolDetail tool={tool} cwd={cwd} variant="inline" />
+                          </td>
+                        </tr>
+                      )}
+                    </Fragment>
+                  );
+                })}
+              </tbody>
+            </table>
+          )}
+        </div>
+      );
+    }
+    const { item } = group;
+    const when = formatTime(arrival(group.key));
+    if (item.kind !== "message")
+      return <Marker key={group.key} item={item} when={when} />;
+    if (item.role === "thought")
+      return (
+        <div className="event thought-row" key={group.key} title={when}>
+          <Thought contents={item.content} expanded={expandThoughts} />
+        </div>
+      );
+    const turn = item.role === "user" ? userTurn++ : undefined;
+    const cursor = turn !== undefined && rewindPoints.get(item.id);
+    const versions = turn === undefined ? undefined : branches?.get(turn);
+    return (
+      <div className={`event ${item.role}`} key={group.key} data-turn={turn}>
+        <div className="event-body">
+          {item.content.map((content, i) => (
+            <AcpContent key={i} content={content} role={item.role === "user" ? "user" : "assistant"} cwd={cwd} />
+          ))}
+        </div>
+        <div className="event-meta" style={versions ? { opacity: 1 } : undefined}>
+          {versions && turn !== undefined && (
+            <>
+              <button
+                className="tool"
+                aria-label="Previous version"
+                title="Previous version"
+                style={{ transform: "rotate(180deg)" }}
+                disabled={!onBranch || versions.index === 0}
+                onClick={() => onBranch?.(versions.sessions[versions.index - 1], turn)}
+              >
+                <Icon name="chevron" size={13} />
+              </button>
+              <span>{versions.index + 1}/{versions.sessions.length}</span>
+              <button
+                className="tool"
+                aria-label="Next version"
+                title="Next version"
+                disabled={!onBranch || versions.index === versions.sessions.length - 1}
+                onClick={() => onBranch?.(versions.sessions[versions.index + 1], turn)}
+              >
+                <Icon name="chevron" size={13} />
+              </button>
+            </>
+          )}
+          <time>{when}</time>
+          {cursor && onRewind && (
+            <button
+              className="tool"
+              title="Edit from here. Sending creates a branch. Files stay unchanged."
+              aria-label="Rewind to before this message"
+              onClick={() => onRewind(cursor, item.content, turn, state.items.indexOf(item))}
+            >
+              <Icon name="fork" size={14} />
+            </button>
+          )}
+          <CopyButton text={() => item.content.map(contentText).join("\n\n")} />
+        </div>
+      </div>
+    );
+  }
+
+  const liveContext = activityLive && groups[groups.length - 1]?.kind === "context";
   return (
     <>
-      {groups.map((group) => {
-        if (group.kind === "tools") {
-          const when = formatTime(arrival(group.key));
-          const selected = group.tools.some((tool) => tool.toolCallId === selectedId);
-          const open = (inline && selected) || (toggled[group.key] ?? false);
-          const stats = open ? null : toolStats(group.tools.flatMap(toolDiffs));
-          const failed = group.tools.filter((tool) => tool.status === "failed").length;
-          return (
-            <div className="event tools" key={group.key} title={when}>
-              <button
-                type="button"
-                className={open ? "run-fold open" : "run-fold"}
-                aria-expanded={open}
-                onClick={() => {
-                  if (inline && selected) onSelect(null);
-                  setToggled((previous) => ({ ...previous, [group.key]: !open }));
-                }}
-              >
-                <Icon name="chevron" size={12} />
-                <span>{group.tools.length} tool {group.tools.length === 1 ? "call" : "calls"}</span>
-                <small>{runSummary(group.tools)}</small>
-                {stats && stats.added + stats.removed > 0 && (
-                  <small className="stat">
-                    <i>+{stats.added}</i> <u>−{stats.removed}</u>
-                  </small>
-                )}
-                {failed > 0 && <small className="failed">{failed} failed</small>}
-              </button>
-              {open && (
-                <table className="tool-table">
-                  <tbody>
-                    {group.tools.map((tool) => {
-                      const selected = tool.toolCallId === selectedId;
-                      const calls = nested.get(tool.toolCallId) ?? [];
-                      return (
-                        <Fragment key={tool.toolCallId}>
-                          <ToolRow
-                            tool={tool}
-                            cwd={cwd}
-                            calls={calls.length}
-                            selected={selected}
-                            onSelect={() => onSelect(tool.toolCallId)}
-                          />
-                          {calls.length > 0 && (toolIsRunning(tool) || selected) && (
-                            <Lanes parent={tool} calls={calls} now={now} />
-                          )}
-                          {inline && selected && (
-                            <tr className="inline-detail">
-                              <td colSpan={4}>
-                                <ToolDetail tool={tool} cwd={cwd} variant="inline" />
-                              </td>
-                            </tr>
-                          )}
-                        </Fragment>
-                      );
-                    })}
-                  </tbody>
-                </table>
-              )}
-            </div>
-          );
-        }
-        const { item } = group;
-        const when = formatTime(arrival(group.key));
-        if (item.kind !== "message")
-          return <Marker key={group.key} item={item} when={when} />;
-        if (item.role === "thought")
-          return (
-            <div className="event thought-row" key={group.key} title={when}>
-              <Thought contents={item.content} expanded={expandThoughts} />
-            </div>
-          );
-        const turn = item.role === "user" ? userTurn++ : undefined;
-        const cursor = turn !== undefined && rewindPoints.get(item.id);
-        const versions = turn === undefined ? undefined : branches?.get(turn);
+      {groups.map((group, index) => {
+        if (group.kind !== "context") return renderGroup(group);
+        const next = groups[index + 1];
+        const live = liveContext && !next;
+        const start = arrival(group.groups[0].key).getTime();
+        const end = next ? arrival(next.key).getTime() : live ? now : start;
         return (
-          <div className={`event ${item.role}`} key={group.key} data-turn={turn}>
-            <div className="event-body">
-              {item.content.map((content, i) => (
-                <AcpContent key={i} content={content} role={item.role === "user" ? "user" : "assistant"} cwd={cwd} />
-              ))}
-            </div>
-            <div className="event-meta" style={versions ? { opacity: 1 } : undefined}>
-              {versions && turn !== undefined && (
-                <>
-                  <button
-                    className="tool"
-                    aria-label="Previous version"
-                    title="Previous version"
-                    style={{ transform: "rotate(180deg)" }}
-                    disabled={!onBranch || versions.index === 0}
-                    onClick={() => onBranch?.(versions.sessions[versions.index - 1], turn)}
-                  >
-                    <Icon name="chevron" size={13} />
-                  </button>
-                  <span>{versions.index + 1}/{versions.sessions.length}</span>
-                  <button
-                    className="tool"
-                    aria-label="Next version"
-                    title="Next version"
-                    disabled={!onBranch || versions.index === versions.sessions.length - 1}
-                    onClick={() => onBranch?.(versions.sessions[versions.index + 1], turn)}
-                  >
-                    <Icon name="chevron" size={13} />
-                  </button>
-                </>
-              )}
-              <time>{when}</time>
-              {cursor && onRewind && (
-                <button
-                  className="tool"
-                  title="Edit from here. Sending creates a branch. Files stay unchanged."
-                  aria-label="Rewind to before this message"
-                  onClick={() => onRewind(cursor, item.content, turn, state.items.indexOf(item))}
-                >
-                  <Icon name="fork" size={14} />
-                </button>
-              )}
-              <CopyButton text={() => item.content.map(contentText).join("\n\n")} />
-            </div>
-          </div>
+          <ActivityGroup
+            key={group.key}
+            group={group}
+            cwd={cwd}
+            live={live}
+            elapsed={end - start}
+            inlineId={inline ? selectedId : null}
+          >
+            {group.groups.map(renderGroup)}
+          </ActivityGroup>
         );
       })}
+      {!liveContext && children}
     </>
   );
 }

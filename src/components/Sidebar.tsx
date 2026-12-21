@@ -159,6 +159,16 @@ function SettingsMenu({
           />
           <p className="hint">Narrow windows always show diffs inline.</p>
           <Segmented
+            label="Collapse activity"
+            value={settings.collapseActivity ? "on" : "off"}
+            options={[
+              ["on", "On"],
+              ["off", "Off"],
+            ]}
+            onChange={(value) => onChange({ collapseActivity: value === "on" })}
+          />
+          <p className="hint">Group tools and thoughts between agent messages into one expandable row.</p>
+          <Segmented
             label="Notifications"
             value={settings.notifications ? "on" : "off"}
             options={[

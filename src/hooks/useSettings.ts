@@ -6,12 +6,19 @@ export interface Settings {
   theme: Theme;
   diffPlacement: DiffPlacement;
   sidebarHidden: boolean;
+  collapseActivity: boolean;
   /** System notifications when a session finishes or needs the user. */
   notifications: boolean;
 }
 
 const storageKey = "kernel.settings.v1";
-const defaults: Settings = { theme: "system", diffPlacement: "inspector", sidebarHidden: false, notifications: true };
+const defaults: Settings = {
+  theme: "system",
+  diffPlacement: "inspector",
+  sidebarHidden: false,
+  collapseActivity: false,
+  notifications: true,
+};
 
 function readSettings(): Settings {
   try {
@@ -23,6 +30,7 @@ function readSettings(): Settings {
       diffPlacement: ["inspector", "inline"].includes(value?.diffPlacement)
         ? value.diffPlacement
         : defaults.diffPlacement,
+      collapseActivity: value?.collapseActivity === true,
       sidebarHidden: value?.sidebarHidden === true,
       notifications: value?.notifications !== false,
     };
