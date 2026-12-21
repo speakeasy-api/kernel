@@ -18,7 +18,7 @@ export interface Profile {
   options: SavedOption[];
 }
 
-export function captureOptions(connection: Connection): SavedOption[] {
+export function captureOptions(connection: Pick<Connection, "configOptions">): SavedOption[] {
   return sessionPickers(connection).map(option => ({
     configId: option.configId,
     name: option.name,

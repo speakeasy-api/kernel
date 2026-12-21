@@ -831,6 +831,28 @@ button.tool.on {
   font-size: 13.5px;
   color: var(--tx2);
 }
+.launch-pickers {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: 8px;
+  color: var(--tx2);
+  position: relative;
+}
+.launch-pickers .picker {
+  position: static;
+}
+.launch-pickers .picker:has(.picker-label) .picker-menu {
+  left: 50%;
+  transform: translateX(-50%);
+  max-width: calc(100vw - 32px);
+  max-height: 45vh;
+}
+.launch-pickers .picker-label {
+  display: inline;
+}
 .opening small {
   font: 11px var(--mono);
   color: var(--tx3);

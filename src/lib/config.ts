@@ -38,7 +38,7 @@ export function configLabel(option: ConfigOption) {
 
 export type Picker = ConfigOption;
 
-export function sessionPickers(connection: Connection): Picker[] {
+export function sessionPickers(connection: Pick<Connection, "configOptions">): Picker[] {
   const order = (picker: Picker) =>
     ["model", "thought_level", "mode"].indexOf(picker.category ?? "") + 1 || 9;
   return (connection.configOptions ?? [])

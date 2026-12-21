@@ -3,7 +3,7 @@ import { useMachines } from "./components/Machines";
 import { availableCommands, catalogFeatures } from "./lib/kernel";
 import { harnessName } from "./lib/registry";
 import { TimelineViewport } from "./components/TimelineViewport";
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { branchPoints, conversationKey, conversations, newBranch } from "./lib/branches";
 import { deleteRemote, providerAction, renameRemote, savePreference } from "./lib/harnessActions";
 import { useKernel, type Attach, type PendingSteer } from "./hooks/useKernel";
@@ -210,7 +210,8 @@ function App() {
   }, [offline, snapshot, active, liveKernel.ready, store, resumeError]);
 
   const [starting, setStarting] = useState(false);
-  const [switching, setSwitching] = useState<Harness>();
+  const [switchId, setSwitchId] = useState<string>();
+  const pickedModel = useRef<string | undefined>(undefined);
   const [initialDraft, setInitialDraft] = useState<string>();
   // Only seed the first mount. A later remount must respect edits and cleared drafts.
   useEffect(() => { if (initialDraft !== undefined) setInitialDraft(undefined); }, [initialDraft]);
@@ -250,7 +251,23 @@ function App() {
   const connected = !!kernel.connection;
   const working = kernel.status === "working";
   const opening = kernel.status === "connecting";
+  const launchId = switchId ?? (opening ? viewId : null);
+  const launch = useSyncExternalStore(store.subscribe, () => launchId ? store.get(launchId) : undefined);
+  const switching = switchId ? launch?.harness : undefined;
   const locked = interrupted || opening || !!switching || kernel.changing || branching;
+  const launchMenu = launch?.launchPickers?.length ? (
+    <div className="launch-pickers" key={launch.id}>
+      <small>Cached options · Refreshing…</small>
+      {launch.launchPickers.map(picker => (
+        <ConfigPicker key={picker.configId} picker={picker} disabled={interrupted} canSaveDefault={false}
+          openSignal={switchId && isModel(picker) ? 1 : undefined}
+          onSelect={value => {
+            if (isModel(picker)) pickedModel.current = launch.id;
+            store.chooseLaunchOption(launch.id, picker.configId, value);
+          }} />
+      ))}
+    </div>
+  ) : null;
   const showConnect = (!connected && !opening) || starting;
   const error = appError || kernel.error;
   const replacement = kernel.pendingModel && kernel.connection
@@ -353,7 +370,7 @@ function App() {
     setSnapshot(null);
     setResumeError("");
     setPickerSignal(undefined);
-    setSwitching(undefined);
+    setSwitchId(undefined);
     setInitialDraft(undefined);
     setPreview(undefined);
     setStarting(false);
@@ -395,7 +412,8 @@ function App() {
     const before = { viewId: viewRef.current, active };
     const opened = store.open(harness, attach, sessionId, profile?.options);
     // A harness switch has a usable frame. Keep it until ACP has a replacement.
-    if (!inPlace) {
+    if (inPlace) setSwitchId(opened.id);
+    else {
       viewRef.current = opened.id;
       setViewId(opened.id);
       resetView();
@@ -412,6 +430,8 @@ function App() {
         setActive(before.active);
       }
       throw e;
+    } finally {
+      if (inPlace) setSwitchId(current => current === opened.id ? undefined : current);
     }
     const reference: SessionReference = {
       harnessId: harness.harnessId,
@@ -551,16 +571,13 @@ function App() {
     if (locked || working || preview) return;
     setError("");
     const draft = active?.draft ? prompt.current?.value : undefined;
-    setSwitching(target);
+    pickedModel.current = undefined;
     void run(async () => {
-      try {
-        const connection = await startSession(target, true);
-        if (store.get(viewRef.current ?? "")?.connection !== connection) return;
-        setInitialDraft(draft);
+      const connection = await startSession(target, true);
+      if (store.get(viewRef.current ?? "")?.connection !== connection) return;
+      setInitialDraft(draft);
+      if (pickedModel.current !== connection.connectionId)
         setPickerSignal({ category: "model", nonce: Date.now() });
-      } finally {
-        setSwitching(current => current === target ? undefined : current);
-      }
     });
   }
 
@@ -1151,6 +1168,7 @@ function App() {
                   : "Starting a session"}
               </span>
               <small>{store.get(viewId ?? "")?.harness.cwd}</small>
+              {launchMenu}
             </div>
           ) : (
             <>
@@ -1351,6 +1369,7 @@ function App() {
                     onSummary={() => setPanel((p) => (p === "agents" ? "tool" : "agents"))}
                   />
                   {inline && hasRoster && panel === "agents" && rosterView}
+                  {switchId && launchMenu}
                   {kernel.pendingModel && !kernel.modelSwitch && (
                     <div className="model-recovery" role="alert">
                       <span>Could not restore {kernel.pendingModel.label}. {replacement && "Choose a replacement or keep the current model."}</span>

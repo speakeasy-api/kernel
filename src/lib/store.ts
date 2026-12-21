@@ -1,3 +1,5 @@
+import { PickerCache } from "./pickerCache";
+import type { Picker } from "./config";
 import { negotiateSession, type KernelSession } from "./kernel";
 import { accepts, captureOptions, isModel, readSettings, type SavedOption } from "./profiles";
 import { scoped, transport } from "./mesh";
@@ -75,6 +77,7 @@ export interface Live {
   compacting: boolean;
   changing: boolean;
   restoring?: boolean;
+  launchPickers?: Picker[];
   pendingModel?: { model: SavedOption; remaining: SavedOption[] };
   /** A customized draft cannot stand in for a fresh launch with defaults. */
   customized?: boolean;
@@ -212,7 +215,9 @@ export class SessionStore {
   private readonly invoke;
   private readonly events: string;
   private readonly settingsPrefix: string;
+  private readonly pickerCache: PickerCache;
   constructor(host = "") {
+    this.pickerCache = new PickerCache(host);
     this.settingsPrefix = scoped("kernel.session-options.v1:", host);
     const call = transport(host);
     this.invoke = host ? call : <T>(command: string, args: Record<string, unknown> = {}) =>
@@ -347,6 +352,9 @@ export class SessionStore {
     if (!live) return;
     const next = update(live);
     if (next === live) return;
+    if (next.connection && (!live.connection || next.connection.configOptions !== live.connection.configOptions)) {
+      this.pickerCache.update(next.harness, next.connection);
+    }
     this.lives.set(id, next);
     if (liveState(next) !== liveState(live) || liveKey(next) !== liveKey(live)) this.summaryVersion++;
     this.schedule();
@@ -565,6 +573,7 @@ export class SessionStore {
       harness,
       sessionId: attach === "resume" ? sessionId : undefined,
       lifecycle: "connecting",
+      launchPickers: reattachOnly ? undefined : this.pickerCache.read(harness),
       connection: null,
       root: emptySession(),
       children: {},
@@ -583,6 +592,15 @@ export class SessionStore {
     this.summaryVersion++;
     this.schedule();
     return { id, connection: this.handshake(id, harness, attach, sessionId, options, reattachOnly) };
+  }
+
+  chooseLaunchOption(id: string, configId: string, value: string) {
+    this.patch(id, live => {
+      if (live.lifecycle !== "connecting") return live;
+      const launchPickers = live.launchPickers?.map(picker =>
+        picker.configId === configId ? { ...picker, currentValue: value } : picker);
+      return { ...live, launchPickers };
+    });
   }
 
   private async handshake(id: string, harness: Harness, attach: Attach, sessionId?: string, options?: SavedOption[], reattachOnly = false) {
@@ -617,6 +635,7 @@ export class SessionStore {
         ...previous,
         connection,
         lifecycle: "connected",
+        launchPickers: undefined,
         historyTruncated: meshReplayTruncated ?? legacyNotice,
       }));
       const backlog = this.extras.get(id)?.backlog.splice(0) ?? [];
@@ -626,9 +645,13 @@ export class SessionStore {
       if (reattachOnly) return this.connected(id) ?? connection;
       const key = this.settingsPrefix + sessionKey({ ...harness, sessionId: connection.sessionId });
       const saved = attach === "resume" ? readSettings(key) : undefined;
-      const desired = options ?? saved?.options;
-      if (desired?.length) {
-        await this.restoreOptions(id, desired, saved?.customized ?? true);
+      // Only explicit clicks override saved settings. restoreOptions validates
+      // each against the live catalog, including changes caused by the model.
+      const picks = captureOptions({ configOptions: live.launchPickers?.filter(o => o.currentValue !== "") });
+      const desired = options ?? saved?.options ?? [];
+      if (desired.length || picks.length) {
+        const retained = desired.filter(o => !picks.some(p => p.configId === o.configId));
+        await this.restoreOptions(id, [...retained, ...picks], picks.length > 0 || (saved?.customized ?? true));
       } else if (attach !== "resume" || "savedAt" in harness) {
         // Older Kernel references predate snapshots. Start retaining them now.
         this.saveOptions(id, saved?.customized ?? false);

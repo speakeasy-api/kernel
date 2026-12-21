@@ -17,14 +17,17 @@ const options = captureOptions({ connectionId: "c", sessionId: "s", configOption
 const original = ["window", "localStorage"].map(key => [key, Object.getOwnPropertyDescriptor(globalThis, key)] as const);
 let calls: string[];
 let defaults: ConfigOption[];
+let unavailable = false;
 
 beforeEach(() => {
   calls = [];
+  unavailable = false;
   defaults = [model(), effort("low", false), toggle];
   const data = new Map<string, string>();
   let configOptions: ConfigOption[];
   async function invoke(_cmd: string, { command, args }: { command: string; args: any }) {
     if (command === "acp_connect") {
+      if (unavailable) throw new Error("Offline");
       configOptions = defaults;
       return { sessionId: "s", configOptions, capabilities: { session: { resume: {} } } };
     }
@@ -101,4 +104,82 @@ test("direct launch uses defaults; idle resume restores confirmed changes only i
   expect(calls).toEqual([]);
   await store.open(harness, "resume", "s").connection;
   expect(calls).toEqual(["toggle"]);
+});
+
+test("launch menus survive restart without carrying current settings into another session", async () => {
+  const first = new SessionStore();
+  const cold = first.open(harness);
+  expect(first.get(cold.id)?.launchPickers).toEqual([]);
+  await cold.connection;
+  await first.setConfigOption(cold.id, "m", "pro");
+  calls = [];
+
+  const store = new SessionStore();
+  const warm = store.open(harness);
+  expect(store.get(warm.id)?.connection).toBeNull();
+  expect(store.get(warm.id)?.launchPickers).toEqual([model(""), effort("", true)]);
+  expect((await warm.connection).configOptions).toEqual(defaults);
+  expect(store.get(warm.id)?.launchPickers).toBeUndefined();
+  expect(calls).toEqual([]);
+
+  const fresh = store.open(harness);
+  expect(store.get(fresh.id)?.launchPickers).toEqual([model(""), effort("", false)]);
+  await fresh.connection;
+});
+
+test("launch choices override profile values only after live validation, model first", async () => {
+  const store = new SessionStore();
+  defaults = [model(), effort("low", true), toggle];
+  await store.open(harness).connection;
+  defaults = [model(), effort("low", false), toggle];
+  const launch = store.open(harness, "new", undefined, captureOptions({ configOptions: defaults }));
+  store.chooseLaunchOption(launch.id, "effort", "high");
+  store.chooseLaunchOption(launch.id, "m", "pro");
+  expect(calls).toEqual([]);
+  await launch.connection;
+  expect(calls).toEqual(["m", "effort"]);
+  expect(store.get(launch.id)?.customized).toBe(true);
+});
+
+test("a removed cached choice is never sent and empty catalogs evict stale menus", async () => {
+  const store = new SessionStore();
+  await store.open(harness).connection;
+  defaults = [];
+  const launch = store.open(harness);
+  store.chooseLaunchOption(launch.id, "m", "pro");
+  await launch.connection;
+  expect(calls).toEqual([]);
+  expect(store.get(launch.id)?.pendingModel?.model.value).toBe("pro");
+  const next = store.open(harness);
+  expect(store.get(next.id)?.launchPickers).toEqual([]);
+  await next.connection;
+});
+
+test("cached menus are isolated by host and launch configuration", async () => {
+  const store = new SessionStore();
+  await store.open(harness).connection;
+  for (const overrides of [{ cwd: "/other" }, { args: ["--other"] }, { executable: "other" },
+    { additionalDirectories: ["/other"] }, { harnessId: "other" }]) {
+    const other = store.open({ ...harness, ...overrides });
+    expect(store.get(other.id)?.launchPickers).toEqual([]);
+    await other.connection;
+  }
+  const remote = new SessionStore("other");
+  const launch = remote.open(harness);
+  expect(remote.get(launch.id)?.launchPickers).toEqual([]);
+  await launch.connection;
+});
+
+test("a failed refresh preserves the menu but drops unconfirmed choices", async () => {
+  const store = new SessionStore();
+  await store.open(harness).connection;
+  unavailable = true;
+  const failed = store.open(harness);
+  store.chooseLaunchOption(failed.id, "m", "pro");
+  await expect(failed.connection).rejects.toThrow("Offline");
+  unavailable = false;
+  const retry = store.open(harness);
+  expect(store.get(retry.id)?.launchPickers?.[0]).toEqual(model(""));
+  await retry.connection;
+  expect(calls).toEqual([]);
 });
