@@ -3,7 +3,7 @@ import { useMachines } from "./components/Machines";
 import { availableCommands, catalogFeatures } from "./lib/kernel";
 import { harnessName } from "./lib/registry";
 import { TimelineViewport } from "./components/TimelineViewport";
-import { useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { branchPoints, conversationKey, conversations, newBranch } from "./lib/branches";
 import { deleteRemote, providerAction, renameRemote, savePreference } from "./lib/harnessActions";
 import { useKernel, type Attach, type PendingSteer } from "./hooks/useKernel";
@@ -84,6 +84,42 @@ interface Toast {
   text: string;
 }
 
+function ThreadToast({ toast, dismiss, onOpen }: {
+  toast: Toast;
+  dismiss: (id: number) => void;
+  onOpen: () => void;
+}) {
+  const [hovered, setHovered] = useState(false);
+  const [focused, setFocused] = useState(false);
+  useEffect(() => {
+    if (hovered || focused) return;
+    const timer = window.setTimeout(() => dismiss(toast.id), 8000);
+    return () => window.clearTimeout(timer);
+  }, [toast.id, dismiss, hovered, focused]);
+
+  return (
+    <div
+      className={`toast ${toast.kind}`}
+      onMouseEnter={() => setHovered(true)}
+      onMouseLeave={() => setHovered(false)}
+      onFocus={() => setFocused(true)}
+      onBlur={() => setFocused(false)}
+    >
+      <button className="toast-open" onClick={() => {
+        dismiss(toast.id);
+        onOpen();
+      }}>
+        <span className="cap">{attentionLabels[toast.kind]}</span>
+        <strong>{toast.title}</strong>
+        {toast.text && <span>{toast.text}</span>}
+      </button>
+      <button className="tool toast-close" aria-label="Dismiss notification" onClick={() => dismiss(toast.id)}>
+        <Icon name="x" />
+      </button>
+    </div>
+  );
+}
+
 // iOS shrinks only the visual viewport when the keyboard opens. Track the
 // visible rectangle so the prompt and any open sheet stay above the keyboard.
 function useKeyboardViewport() {
@@ -134,6 +170,9 @@ function App() {
   const [appError, setError] = useState("");
   const [toasts, setToasts] = useState<Toast[]>([]);
   const toastIds = useRef(0);
+  const dismissToast = useCallback((id: number) => {
+    setToasts((previous) => previous.filter((toast) => toast.id !== id));
+  }, []);
   const { settings, update: updateSettings, diffPlacement, narrow } = useSettings();
   // A drawer is transient: rotating the phone shouldn't change desktop settings.
   const [drawerOpen, setDrawerOpen] = useState(false);
@@ -816,7 +855,6 @@ function App() {
       ...previous.slice(-3),
       { id, liveId: event.live.id, kind: event.kind, title: name, text: event.text },
     ]);
-    setTimeout(() => setToasts((previous) => previous.filter((t) => t.id !== id)), 8000);
   };
   useEffect(() => {
     store.onAttention = (event) => onAttention.current(event);
@@ -1465,20 +1503,16 @@ function App() {
         {toasts.length > 0 && (
           <div className="toasts">
             {toasts.map((toast) => (
-              <button
+              <ThreadToast
                 key={toast.id}
-                className={`toast ${toast.kind}`}
-                onClick={() => {
-                  setToasts((previous) => previous.filter((t) => t.id !== toast.id));
+                toast={toast}
+                dismiss={dismissToast}
+                onOpen={() => {
                   const live = store.get(toast.liveId);
                   const reference = live && referenceOf(live);
                   if (live && reference) showLive(live.id, reference);
                 }}
-              >
-                <span className="cap">{attentionLabels[toast.kind]}</span>
-                <strong>{toast.title}</strong>
-                {toast.text && <span>{toast.text}</span>}
-              </button>
+              />
             ))}
           </div>
         )}
