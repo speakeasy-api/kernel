@@ -7,8 +7,8 @@ import {
   useState,
   type ReactNode,
 } from "react";
-import { invoke, scoped } from "../../lib/mesh";
-import { openUrl } from "@tauri-apps/plugin-opener";
+import { invoke, remote, scoped } from "../../lib/mesh";
+import { openPath, openUrl } from "@tauri-apps/plugin-opener";
 import ReactMarkdown, { defaultUrlTransform } from "react-markdown";
 import { common } from "lowlight";
 import rehypeHighlight from "rehype-highlight";
@@ -90,20 +90,51 @@ const highlight = [
   [rehypeHighlight, { detect: false, ignoreMissing: true, languages: { ...common, runlet } }],
 ] as never;
 
+function localPath(href: string) {
+  if (!/^file:\/\/|^\/(?!\/)/i.test(href)) return;
+  try {
+    const url = new URL(href, "file:///");
+    if (url.hostname || /%2f|%5c/i.test(url.pathname)) return;
+    const path = decodeURIComponent(url.pathname);
+    if (path.includes("\\") || path.includes("\0") || path.startsWith("//")) return;
+    return path.replace(/^\/([a-z]:\/)/i, "$1");
+  } catch {
+    return;
+  }
+}
+
+function MessageLink({ href = "", children }: { href?: string; children?: ReactNode }) {
+  const [failed, setFailed] = useState(false);
+  const path = localPath(href);
+  const external = /^(https?|mailto):/i.test(href);
+  if (!path && !external) return <>{children}</>;
+  return (
+    <>
+      {path && remote ? (
+        <span title={path}>{children}</span>
+      ) : (
+        <a
+          href={href}
+          title={path}
+          onClick={(event) => {
+            event.preventDefault();
+            setFailed(false);
+            void (path ? openPath(path) : openUrl(href)).catch(() => setFailed(true));
+          }}
+        >
+          {children}
+        </a>
+      )}
+      {path && <CopyButton className="copy-path" label="Copy path" text={() => path} />}
+      {failed && <span role="status"> Could not open link</span>}
+    </>
+  );
+}
+
 // Defined once: a new function here is a new component type to React, which
 // would unmount and reload every image and code block on each render.
 const components: Components = {
-  a: ({ href, children }) => (
-    <a
-      href={href}
-      onClick={(event) => {
-        event.preventDefault();
-        if (href && /^(https?|mailto):/i.test(href)) void openUrl(href);
-      }}
-    >
-      {children}
-    </a>
-  ),
+  a: MessageLink,
   table: ({ children }) => (
     <div className="table-scroll">
       <table>{children}</table>
@@ -128,7 +159,7 @@ const components: Components = {
 
 // Image sources are loaded by AgentImage, which accepts file:// URLs too.
 const urlTransform = (url: string, key: string) =>
-  key === "src" ? url : defaultUrlTransform(url);
+  key === "src" || (key === "href" && localPath(url)) ? url : defaultUrlTransform(url);
 
 /** Memoized: the timeline re-renders every second while a turn runs. */
 export const MarkdownMessage = memo(function MarkdownMessage({

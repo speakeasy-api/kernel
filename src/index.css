@@ -939,6 +939,15 @@ button.tool.on {
 .markdown em {
   font-style: italic;
 }
+.markdown .copy-path {
+  margin-left: 0.5em;
+  padding: 0;
+  background: none;
+  border: none;
+  font-size: 0.8em;
+  color: var(--tx2);
+  cursor: pointer;
+}
 .markdown a {
   color: var(--tx);
   text-decoration: underline;
