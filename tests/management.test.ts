@@ -14,15 +14,23 @@ async function fixture(run: (store: SessionStore, manager: SessionManagement, id
     setItem: (key: string, value: string) => values.set(key, value),
   };
   let sequence = 0;
+  const models = (currentValue: string) => [{
+    configId: "model", type: "select", name: "Model", currentValue,
+    options: [{ name: "Fast", value: "fast" }, { name: "Opus", value: "opus[1m]" }],
+  }];
   const invoke = async (command: string, call: { command: string; args: Record<string, unknown> }) => {
     if (command === "discover_harnesses") return { kit: "/bin/kit", claude: "/bin/claude", "claude-agent-acp": "/bin/adapter", codex: "/bin/codex" };
     expect(command).toBe("local_session");
     if (call.command === "acp_connect") return {
       sessionId: call.args.sessionId ?? `s${++sequence}`,
       management: call.args.management,
-      configOptions: [{ configId: "model", type: "select", name: "Model", currentValue: "fast" }],
+      configOptions: models("fast"),
       capabilities: { session: { resume: {} } },
     };
+    if (call.args.method === "session/set_config_option") {
+      const { value } = call.args.params as { value: string };
+      return { configOptions: models(value) };
+    }
     return null;
   };
   const originals = new Map<string, PropertyDescriptor | undefined>();
@@ -156,4 +164,39 @@ test("invalid child selectors never launch a fallback session", () =>
     }
     await expect(manager.execute(id, call("fork_session", { prompt: "Check", harness: "kit" }))).rejects.toThrow("inherit");
     expect(open).not.toHaveBeenCalled();
+  }));
+
+test("failed children report the cause, block prompts and allow explicit cleanup", () =>
+  fixture(async (store, manager, id) => {
+    const message = "API Error: Request rejected (429) · Rate limit exceeded.";
+    for (const action of ["close_session", "archive_session"]) {
+      const task = manager.execute(id, call("spawn_session", { prompt: "Check" }));
+      await Bun.sleep(0);
+      const child = store.all().find(live => live.id !== id)!;
+      const sessionId = child.connection!.sessionId;
+      const cleanup = () => manager.execute(id, call(action, { sessionId }));
+      await expect(cleanup()).rejects.toThrow("busy");
+      update(store, child.id, { sessionUpdate: "state_update", state: "idle", stopReason: "error", error: { message } });
+      await expect(task).rejects.toThrow(`Session ${sessionId}: ${message}`);
+      expect(await manager.execute(id, call("list_sessions"))).toContainEqual(expect.objectContaining({
+        sessionId, state: "error", error: { message, code: 429 },
+      }));
+      await expect(manager.execute(id, call("prompt_session", { sessionId, prompt: "Retry" }))).rejects.toThrow(message);
+      expect(await cleanup()).toMatchObject({ sessionId, status: action === "close_session" ? "closed" : "archived" });
+    }
+  }));
+
+test("spawn applies the requested model before prompting and never falls back on an unknown model", () =>
+  fixture(async (store, manager, id) => {
+    const prompt = spyOn(store, "managedPrompt");
+    const spawn = (model: string) => manager.execute(id, call("spawn_session", { harness: "claude", prompt: "Check", model }));
+    await expect(spawn("unknown")).rejects.toThrow("Available models: fast, opus[1m]");
+    expect(prompt).not.toHaveBeenCalled();
+    expect(store.all()).toHaveLength(1);
+    const task = spawn("opus");
+    await Bun.sleep(0);
+    const [childId] = prompt.mock.calls[0];
+    expect(store.get(childId)?.connection?.configOptions?.[0].currentValue).toBe("opus[1m]");
+    update(store, childId, { sessionUpdate: "state_update", state: "idle" });
+    await task;
   }));

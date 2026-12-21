@@ -1,10 +1,11 @@
 import { readArchive, readSessions, saveSession, setArchived, type Harness, type ManagementCall, type SessionReference } from "./acp";
 import { conversationKey } from "./branches";
+import { configSections } from "./config";
 import { catalogFeatures } from "./kernel";
 import { transport } from "./mesh";
-import { captureOptions, readProfiles, type Profile } from "./profiles";
+import { captureOptions, isModel, readProfiles, type Profile } from "./profiles";
 import { checkHarnesses, harnessBinaries, harnessId, launchPreset } from "./registry";
-import { isDormant, liveState, sessionKey, type Live, type SessionStore } from "./store";
+import { liveState, sessionKey, type Live, type SessionStore } from "./store";
 
 // A v2 session host keeps its original tool catalog until the session ends.
 const legacyTools = new Map([
@@ -62,6 +63,11 @@ async function selectedLaunch(args: ManagementCall["arguments"], cwd: string) {
   return { launch: launchPreset(choice, cwd), options: profile?.options ?? [] };
 }
 
+function sessionError(message: string) {
+  const status = /\b(?:HTTP(?: error)?|status(?: code)?|request rejected)[: (]+([45]\d{2})\b/i.exec(message);
+  return status ? { message, code: Number(status[1]) } : { message };
+}
+
 function reference(live: Live): SessionReference {
   if (!live.connection) throw new Error("Session is not connected.");
   const { executable, args, cwd, additionalDirectories, harnessId, parentKey } = live.harness;
@@ -95,6 +101,19 @@ export class SessionManagement {
         this.onError?.(String(error));
       }
     };
+  }
+
+  private async selectModel(id: string, requested: string) {
+    const picker = this.store.get(id)?.connection?.configOptions?.find(isModel);
+    if (!picker || picker.type !== "select") throw new Error("This harness does not expose a model selector.");
+    if (picker.currentValue === requested) return;
+    const values = configSections(picker).flatMap(section => section.options.map(option => option.value));
+    // Some harnesses expose the short model ID only with a context suffix.
+    const value = values.includes(requested) ? requested : `${requested}[1m]`;
+    if (!values.includes(value)) throw new Error(`Unknown model ${requested}. Available models: ${values.join(", ")}.`);
+    await this.store.setConfigOption(id, picker.configId, value);
+    if (this.store.get(id)?.connection?.configOptions?.find(isModel)?.currentValue !== value)
+      throw new Error(`Harness did not confirm the requested model ${value}.`);
   }
 
   private saved(live: Live) {
@@ -147,7 +166,8 @@ export class SessionManagement {
       const prompt = required(args, "prompt");
       const fork = name === "fork_session";
       const selecting = args.harness !== undefined || args.profile !== undefined;
-      if (fork && selecting) throw new Error("Forks inherit the current harness and settings.");
+      const model = args.model === undefined ? undefined : required(args, "model").trim();
+      if (fork && (selecting || model)) throw new Error("Forks inherit the current harness and settings.");
       if (fork && !caller.connection.features.fork) throw new Error("This harness cannot fork sessions.");
       const { executable, args: launchArgs, cwd, additionalDirectories, harnessId } = source;
       const { launch, options } = selecting ? await selectedLaunch(args, cwd) : {
@@ -156,10 +176,11 @@ export class SessionManagement {
       };
       const child: Harness = { ...launch, additionalDirectories, parentKey: conversationKey(source) };
       const opened = this.store.open(child, fork ? "fork" : "new", fork ? source.sessionId : undefined,
-        options, false, "child");
+        model ? options.filter(option => !isModel(option)) : options, false, "child");
       const connection = await opened.connection;
       const title = typeof args.name === "string" && args.name.trim() ? args.name.trim() : prompt.trim().split("\n")[0];
       try {
+        if (model) await this.selectModel(opened.id, model);
         saveSession({ ...child, sessionId: connection.sessionId, features: connection.features,
           savedAt: new Date().toISOString(), title: title.slice(0, 120) }, "");
       } catch (error) {
@@ -167,15 +188,22 @@ export class SessionManagement {
         throw error;
       }
       this.onChange?.();
-      const output = await this.store.managedPrompt(opened.id, prompt);
-      return { sessionId: connection.sessionId, output };
+      try {
+        const output = await this.store.managedPrompt(opened.id, prompt);
+        return { sessionId: connection.sessionId, output };
+      } catch (error) {
+        throw new Error(`Session ${connection.sessionId}: ${error instanceof Error ? error.message : String(error)}`);
+      }
     }
 
     const catalog = this.catalog();
     if (name === "list_sessions") {
       return catalog.map(({ session, live, sessionId, archived }) => ({
         sessionId, title: session.title, cwd: session.cwd, harness: session.harnessId ?? session.executable,
-        state: live ? liveState(live) : "inactive", archived, self: live?.id === id,
+        state: !live ? "inactive" : live.error && liveState(live) === "ready" ? "error" : liveState(live),
+        error: live?.error ? sessionError(live.error) : undefined,
+        blockedReason: live ? this.store.cleanupBlocker(live) : undefined,
+        archived, self: live?.id === id,
         resumable: catalogFeatures(session).resume,
         parentSessionId: session.parentKey ? catalog.find(row => conversationKey(row.session) === session.parentKey)?.sessionId : undefined,
       }));
@@ -186,6 +214,10 @@ export class SessionManagement {
     const { session, live, archived } = target;
     if (live?.id === id) throw new Error("Use archive_session with sessionId 'self' to archive this session.");
     if (archived) throw new Error("Restore this archived session in Kernel first.");
+    if (live && (name === "close_session" || name === "archive_session")) {
+      const blocker = this.store.cleanupBlocker(live);
+      if (blocker) throw new Error(blocker);
+    }
     switch (name) {
       case "prompt_session": {
         if (!live?.connection) throw new Error("Activate this session first.");
@@ -201,13 +233,12 @@ export class SessionManagement {
       }
       case "close_session":
         if (live) {
-          if (live.id === this.store.viewed || !isDormant(live)) throw new Error("Cannot close a visible or busy session.");
+          if (live.id === this.store.viewed) throw new Error("Cannot close a visible session.");
           await this.store.disconnect(live.id);
         }
         return { sessionId, status: "closed" };
       case "archive_session":
         if (!catalogFeatures(session).resume) throw new Error("This session cannot be resumed.");
-        if (live && !isDormant(live)) throw new Error("Wait for the session to finish before archiving it.");
         this.archive(session);
         return { sessionId, status: "archived" };
       default:

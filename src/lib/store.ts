@@ -156,24 +156,25 @@ export function liveState(live: Live): RowState {
   return isWorking(live) ? "working" : "ready";
 }
 
-/** Nothing running, queued, or waiting on the user: safe to disconnect and resume later. */
+// A completed error prevents unattended reuse, but is not work to cancel.
+function activityBlocker(live: Live): string | undefined {
+  if (live.lifecycle !== "connected") return `Session is ${live.lifecycle}.`;
+  if (live.permissions.length) return "Session is waiting for permission.";
+  if (live.elicitations.length || live.root.activity === "requires_action") return "Session is waiting for user input.";
+  if (live.compacting) return "Session is compacting its context.";
+  if (live.root.activity === "running") return "Session is busy running a turn.";
+  if (live.steers.length) return "Session has queued messages.";
+  if (live.pendingModel) return `Session needs a replacement for model ${live.pendingModel.model.label}.`;
+  if (live.modelSwitch) return "Session is waiting for confirmation of a model change.";
+  if (live.changing || live.restoring) return "Session settings are being applied.";
+  if (Object.values(live.agents).some(a => a.status === "working" || a.status === "starting"))
+    return "Session has active subagents.";
+  if (live.root.items.some(item => item.kind === "tool" && toolIsRunning(item.tool) &&
+    toolIsBackgrounded(item.tool) && !toolParent(item.tool))) return "Session has an active background tool.";
+}
+
 export function isDormant(live: Live) {
-  return (
-    live.lifecycle === "connected" &&
-    liveState(live) === "ready" &&
-    !live.steers.length &&
-    !live.modelSwitch &&
-    !live.changing && !live.restoring && !live.pendingModel &&
-    !live.error &&
-    !Object.values(live.agents).some((a) => a.status === "working" || a.status === "starting") &&
-    !live.root.items.some(
-      (item) =>
-        item.kind === "tool" &&
-        toolIsRunning(item.tool) &&
-        toolIsBackgrounded(item.tool) &&
-        !toolParent(item.tool),
-    )
-  );
+  return !live.error && !activityBlocker(live);
 }
 
 /** The idle sessions to disconnect, least recently touched first out. */
@@ -738,15 +739,20 @@ export class SessionStore {
     this.patch(id, (live) => ({ ...live, error }));
   }
 
+  cleanupBlocker(live: Live) {
+    const extras = this.extras.get(live.id);
+    if (extras?.stopping) return "Session is stopping a turn.";
+    return activityBlocker(live) ?? (extras?.managed ? "Session is busy finishing a managed turn." : undefined);
+  }
+
   /** V2 acknowledges insertion; v1 synthesizes idle from the response. In both
    * cases install the waiter before sending and settle on the root turn only. */
   managedPrompt(id: string, text: string): Promise<string> {
     const live = this.lives.get(id);
     const extras = this.extras.get(id);
     if (!live || !extras || !this.connected(id)) return Promise.reject(new Error("Session disconnected."));
-    if (!isDormant(live) || extras.managed || extras.stopping) {
-      return Promise.reject(new Error("Session is busy or needs attention."));
-    }
+    const blocker = live.error || this.cleanupBlocker(live);
+    if (blocker) return Promise.reject(new Error(blocker));
     return new Promise((resolve, reject) => {
       extras.managed = { resolve, reject };
       void this.prompt(id, [{ type: "text", text }]).catch(error => this.failTurn(id, String(error)));

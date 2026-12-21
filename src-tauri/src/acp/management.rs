@@ -179,7 +179,7 @@ fn tools(role: Role) -> Vec<Value> {
     if role == Role::Manager {
         add(
             "list_sessions",
-            "List active and inactive Kernel sessions, including child sessions.",
+            "List Kernel sessions, including children, errors and reasons a session is blocked.",
             json!({}),
             &[],
         );
@@ -191,6 +191,7 @@ fn tools(role: Role) -> Vec<Value> {
         );
         let mut fresh = spawn.clone();
         fresh["harness"] = json!({"type":"string","minLength":1,"description":"Harness ID from list_harnesses. Uses harness defaults."});
+        fresh["model"] = json!({"type":"string","minLength":1,"description":"Optional model ID to override the harness, inherited or profile model before prompting."});
         fresh["profile"] = json!({"type":"string","minLength":1,"description":"Saved profile ID from list_harnesses. Selects both harness and settings."});
         let wait =
             "Wait for its answer. For long tasks set the outer tool timeout_seconds to 3600.";
@@ -416,7 +417,7 @@ mod tests {
                 "archive_session"
             ]
         );
-        for selector in ["harness", "profile"] {
+        for selector in ["harness", "profile", "model"] {
             assert_eq!(
                 tools[2]["inputSchema"]["properties"][selector]["type"],
                 "string"
