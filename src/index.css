@@ -1230,9 +1230,6 @@ button.tool.on {
   font-size: 13px;
   color: var(--tx2);
 }
-.event.notice.error {
-  border-left-color: var(--red);
-}
 .event.notice strong {
   font-weight: 500;
   color: var(--tx2);
@@ -1244,12 +1241,38 @@ button.tool.on {
 .event.notice .raw {
   margin-top: 8px;
 }
-.event.notice.warning strong {
-  color: var(--tx);
+.event.notice.warning,
+.event.notice.error {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: 8px;
+  padding: 3px 0;
+  border: 0;
+  line-height: 1.5;
 }
-.event.notice.error strong,
-.event.notice.error summary {
-  color: var(--red);
+.event.notice > [role="img"] {
+  margin-top: 2px;
+  color: color-mix(in srgb, var(--syn-num) 50%, var(--tx2));
+}
+.event.notice.error > [role="img"] {
+  color: color-mix(in srgb, var(--red) 65%, var(--tx2));
+}
+.event.notice:is(.warning, .error) :is(strong, summary) {
+  color: color-mix(in srgb, var(--tx) 60%, var(--tx2));
+}
+.event.notice:is(.warning, .error) p {
+  color: var(--tx2);
+}
+.event.notice:is(.warning, .error) > div > p {
+  margin-top: 0;
+}
+.event.notice:is(.warning, .error) > div > strong + p {
+  margin-top: 2px;
+}
+.event.notice.error .raw {
+  margin-top: 4px;
+  padding: 0;
+  border: 0;
 }
 .event.notice details .markdown {
   margin-top: 8px;

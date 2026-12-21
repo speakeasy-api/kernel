@@ -12,6 +12,13 @@ export function ApprovalBolt({ applied = false }: { applied?: boolean }) {
 }
 
 const paths: Record<string, ReactNode> = {
+  warning: <path d="M8 1.75 15 14H1Z M8 6v3.5m0 1.5v1" strokeLinejoin="round" />,
+  error: (
+    <>
+      <circle cx="8" cy="8" r="6.25" />
+      <path d="m5.5 5.5 5 5m0-5-5 5" />
+    </>
+  ),
   sliders: <path d="M2 5h3m3 0h6M2 11h6m3 0h3M5 3.5h3v3H5zM8 9.5h3v3H8z" />,
   plus: <path d="M8 3v10M3 8h10" />,
   search: (

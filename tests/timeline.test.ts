@@ -1,5 +1,8 @@
 import { expect, test } from "bun:test";
-import type { Item, Role } from "../src/lib/acp";
+import { createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+import { Timeline } from "../src/components/Timeline";
+import { emptySession, type Item, type Role } from "../src/lib/acp";
 import { groupItems } from "../src/lib/timeline";
 
 function message(role: Role, id: string): Item {
@@ -43,6 +46,27 @@ test("messages, notices and turns break activity runs and stay visible", () => {
     expect(groups.map((row) => row.kind)).toEqual(["context", "item", "context"]);
     expect(groups[1]).toMatchObject({ item: boundary });
   }
+});
+
+test("timeline notices name severity without repeating it in visible text", () => {
+  const state = emptySession();
+  state.items = [
+    tool("a"),
+    { kind: "notice", id: "1", severity: "warning", title: "Retrying", description: "Provider busy" },
+    { kind: "notice", id: "2", severity: "error", title: "ERROR", description: "Connection lost" },
+    { kind: "local", id: "3", failed: true, title: "Usage", text: "Unavailable" },
+    { kind: "compaction", id: "4", status: "failed", startedAt: 0, error: "Timeout", summary: [] },
+    { kind: "notice", id: "5", severity: "info", title: "Restored" },
+  ];
+  const html = renderToStaticMarkup(createElement(Timeline, {
+    state, selectedId: null, inline: true, collapseActivity: true, expandThoughts: false,
+    activityLive: false, now: 0, arrival: () => new Date(0), onSelect: () => {},
+  }));
+  expect(html).toContain('role="img" aria-label="Warning"');
+  expect(html.match(/role="img" aria-label="Error"/g)).toHaveLength(3);
+  const text = html.replace(/<[^>]+>/g, " ");
+  expect(text).not.toMatch(/warning|error/i);
+  expect(text).toMatch(/Retrying.*Provider busy.*Connection lost.*Usage.*Unavailable.*Compaction failed: Timeout.*Restored/);
 });
 
 test("nested calls stay under their parent without introducing a context row", () => {

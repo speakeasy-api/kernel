@@ -245,6 +245,23 @@ function Thought({ contents, expanded }: { contents: Content[]; expanded: boolea
   );
 }
 
+function Notice({ when, severity, children }: {
+  when: string;
+  severity?: "warning" | "error";
+  children: ReactNode;
+}) {
+  return (
+    <div className={severity ? `event notice ${severity}` : "event notice"} title={when}>
+      {severity && (
+        <span role="img" aria-label={severity === "warning" ? "Warning" : "Error"}>
+          <Icon name={severity} size={15} />
+        </span>
+      )}
+      {children}
+    </div>
+  );
+}
+
 function Marker({ item, when }: { item: Exclude<Item, { kind: "tool" | "message" }>; when: string }) {
   switch (item.kind) {
     case "turn":
@@ -267,23 +284,26 @@ function Marker({ item, when }: { item: Exclude<Item, { kind: "tool" | "message"
           </span>
         </div>
       );
-    case "notice":
+    case "notice": {
+      const severity = item.severity === "warning" || item.severity === "error" ? item.severity : undefined;
+      const redundant = severity && item.title.trim().toLowerCase() === severity;
       return (
-        <div className={`event notice ${item.severity}`} title={when}>
+        <Notice when={when} severity={severity}>
           <div>
-            <strong>{item.title}</strong>
+            {item.title && !redundant && <strong>{item.title}</strong>}
             {item.description && <p>{item.description}</p>}
           </div>
-        </div>
+        </Notice>
       );
+    }
     case "compaction": {
       const failed = item.status === "failed" || !!item.error;
       const done = item.status !== "in_progress";
       return (
-        <div className={failed ? "event notice error" : "event notice"} title={when}>
+        <Notice when={when} severity={failed ? "error" : undefined}>
           <details>
             <summary>
-              ⇅{" "}
+              {!failed && "⇅ "}
               {!done
                 ? "Compacting context…"
                 : failed
@@ -295,17 +315,17 @@ function Marker({ item, when }: { item: Exclude<Item, { kind: "tool" | "message"
               <AcpContent key={i} content={content} />
             ))}
           </details>
-        </div>
+        </Notice>
       );
     }
     case "local":
       return (
-        <div className={item.failed ? "event notice error" : "event notice"} title={when}>
+        <Notice when={when} severity={item.failed ? "error" : undefined}>
           <div>
             <strong>{item.title}</strong>
             {item.text && <pre className="raw">{item.text}</pre>}
           </div>
-        </div>
+        </Notice>
       );
   }
 }
