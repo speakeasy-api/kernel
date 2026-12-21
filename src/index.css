@@ -1809,6 +1809,68 @@ code {
   border-color: var(--tx2);
 }
 
+/* Reserve the trailing edge for the primary action. */
+.composer-bar.compact > .picker {
+  flex: 1 1 0;
+  min-width: 0;
+}
+.composer-bar.compact .force-approval .picker-trigger span { display: none; }
+@container (max-width: 440px) {
+  .composer-bar .usage span { display: none; }
+  .composer-bar .usage, .composer-bar .elapsed { padding-inline: 3px; }
+}
+@container (max-width: 365px) {
+  .composer-bar .elapsed { display: none; }
+}
+@container (max-width: 290px) {
+  .composer-bar .usage { display: none; }
+}
+.composer-settings {
+  margin: auto auto 0;
+  width: min(100%, 480px);
+  max-width: 100%;
+  max-height: min(80dvh, var(--visible-height, 100dvh));
+  padding: 0;
+  background: var(--bg2);
+  border: 1px solid var(--line2);
+  color: var(--tx);
+  font: 13px var(--mono);
+}
+.composer-settings::backdrop { background: rgb(0 0 0 / 50%); }
+.composer-settings > div { padding: 6px 12px max(12px, env(safe-area-inset-bottom)); }
+.composer-settings header, .composer-settings .picker-trigger {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
+  max-width: none;
+  min-height: 44px;
+  padding-inline: 8px;
+  font: inherit;
+}
+.composer-settings header {
+  padding-right: 0;
+  border-bottom: 1px solid var(--line);
+}
+.composer-settings .picker-label {
+  display: block;
+  margin-right: auto;
+  color: var(--tx2);
+}
+.composer .composer-card .composer-bar .composer-settings .picker-menu {
+  position: static;
+  width: 100%;
+  box-shadow: none;
+}
+.composer-bar .composer-settings button.icon[aria-haspopup] {
+  width: 100%;
+  justify-content: flex-start;
+  padding-inline: 8px;
+  min-height: 44px;
+  border-top-color: var(--line);
+}
+
 /* config pickers */
 .picker {
   position: relative;
@@ -2614,18 +2676,8 @@ button.sheet-close {
   .composer-bar .usage, .elapsed { padding: 0 3px; }
   .picker-trigger { padding-inline: 4px; gap: 3px; }
   .picker-label, .suggestions-hint { display: none; }
-  /* Anchor menus to the whole prompt, including the rightmost effort picker. */
-  .composer-bar { container-type: normal; }
-  .composer-bar .picker { position: static; min-width: 44px; }
-  .composer-bar .picker:has(.harness-state) { flex: 1 1 100px; }
-  .composer-bar:has(.harness-switches) .picker:has(.harness-state) {
-    flex: 0 1 min(100px, 24%);
-  }
-  .harness-switches { position: static; }
+  .composer-bar .picker { position: static; }
   .composer-bar .picker-trigger { font-size: 12px; }
-  .composer-bar .picker:not(:has(.harness-state)) { flex-shrink: 0; max-width: 23%; }
-  .composer-bar { flex-wrap: wrap; }
-  .composer-bar .spacer { flex-grow: 0; margin-left: auto; }
   .composer .composer-card .composer-bar .picker-menu {
     inset: auto -1px calc(100% + 4px);
     width: auto;

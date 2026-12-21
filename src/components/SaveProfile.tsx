@@ -10,7 +10,8 @@ function sameHarness(saved: Profile["harness"], current: Harness) {
   return saved.executable === current.executable && JSON.stringify(saved.args) === JSON.stringify(current.args);
 }
 
-export function SaveProfile({ harness, connection, disabled }: {
+export function SaveProfile({ harness, connection, disabled, labeled }: {
+  labeled?: boolean;
   harness: Harness;
   connection: Connection;
   disabled: boolean;
@@ -67,6 +68,7 @@ export function SaveProfile({ harness, connection, disabled }: {
         <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinejoin="round" aria-hidden>
           <path d="M3.5 2h9v12L8 11l-4.5 3z" />
         </svg>
+        {labeled && "Save as profile"}
       </button>
       {createPortal(
         <dialog ref={dialog} className="save-profile" aria-labelledby="save-profile-title" onKeyDown={(event) => event.stopPropagation()}>

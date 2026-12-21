@@ -213,7 +213,8 @@ function ForceApproval({ label, onDisable }: { label: string; onDisable?: () => 
   );
 }
 
-function HarnessSwitches({ pickers, disabled, onToggle }: {
+function HarnessSwitches({ pickers, disabled, onToggle, stacked }: {
+  stacked: boolean;
   pickers: Picker[];
   disabled: (picker: Picker) => boolean;
   onToggle: (picker: Picker) => void;
@@ -224,6 +225,7 @@ function HarnessSwitches({ pickers, disabled, onToggle }: {
 
   // Measure the inline row even when collapsed so resizing works both ways.
   useLayoutEffect(() => {
+    if (stacked) return;
     const space = root.current!;
     const inline = row.current!;
     const measure = () => {
@@ -236,7 +238,7 @@ function HarnessSwitches({ pickers, disabled, onToggle }: {
     observer.observe(space);
     observer.observe(inline);
     return () => observer.disconnect();
-  }, []);
+  }, [stacked]);
 
   const switches = pickers.map((picker) => (
     <button
@@ -253,6 +255,7 @@ function HarnessSwitches({ pickers, disabled, onToggle }: {
       <span className="picker-switch" aria-hidden />
     </button>
   ));
+  if (stacked) return <>{switches}</>;
   return (
     <div className="harness-switches" ref={root} onKeyDown={onKeyDown}>
       <div className="switch-space" aria-hidden={compact}>
@@ -783,6 +786,55 @@ export function Composer({
     }
   }
 
+  const bar = useRef<HTMLDivElement>(null);
+  const settings = useRef<HTMLDialogElement>(null);
+  const [compact, setCompact] = useState(false);
+  useLayoutEffect(() => {
+    const element = bar.current!;
+    const measure = () => setCompact(element.clientWidth <= 740);
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(element);
+    return () => observer.disconnect();
+  }, []);
+
+  const selects = pickers.filter((picker) => picker.type === "select");
+  useLayoutEffect(() => {
+    if (pickerSignal && pickerSignal.category !== "model" &&
+        selects.some((picker) => picker.category === pickerSignal.category)) {
+      settings.current?.showModal();
+    }
+  }, [pickerSignal]);
+
+  const renderPicker = (picker: Picker) => (
+    <ConfigPicker
+      key={picker.configId}
+      picker={picker}
+      harness={picker.category === "model" ? harness : undefined}
+      onSwitchHarness={!editing && !preview && !attachments.length ? onSwitchHarness : undefined}
+      disabled={pickerDisabled(picker)}
+      openSignal={pickerSignal?.category === picker.category ? pickerSignal?.nonce : undefined}
+      canSaveDefault={caps.saveDefaults}
+      onSelect={(value, saveDefault) => onPick(picker, value, saveDefault)}
+    />
+  );
+  const options = (
+    <>
+      {selects.filter((picker) => picker.category !== "model").map(renderPicker)}
+      {switches.length ? (
+        <HarnessSwitches
+          stacked={compact}
+          pickers={switches}
+          disabled={pickerDisabled}
+          onToggle={(picker) => onPick(picker, !picker.currentValue, false)}
+        />
+      ) : !compact && <span className="spacer" />}
+      {pickers.length > 0 && (
+        <SaveProfile labeled={compact} harness={harness} connection={connection} disabled={locked} />
+      )}
+    </>
+  );
+
   const hasInput = !!draft.trim() || attachments.length > 0;
   const canSend = !locked && (editing ? !!draft.trim() : hasInput && (status === "ready" || working));
   return (
@@ -887,7 +939,7 @@ export function Composer({
           }
           rows={1}
         />
-      <div className="composer-bar">
+      <div ref={bar} className={compact ? "composer-bar compact" : "composer-bar"}>
         {remote && (
           <input
             ref={fileInput}
@@ -925,28 +977,31 @@ export function Composer({
             canSaveDefault={false}
           />
         )}
-        {pickers.filter((picker) => picker.type === "select").map((picker) => (
-          <ConfigPicker
-            key={picker.configId}
-            picker={picker}
-            harness={picker.category === "model" ? harness : undefined}
-            onSwitchHarness={!editing && !preview && !attachments.length ? onSwitchHarness : undefined}
-            disabled={pickerDisabled(picker)}
-            openSignal={pickerSignal?.category === picker.category ? pickerSignal?.nonce : undefined}
-            canSaveDefault={caps.saveDefaults}
-            onSelect={(value, saveDefault) => onPick(picker, value, saveDefault)}
-          />
-        ))}
-        {switches.length ? (
-          <HarnessSwitches
-            pickers={switches}
-            disabled={pickerDisabled}
-            onToggle={(picker) => onPick(picker, !picker.currentValue, false)}
-          />
-        ) : <span className="spacer" />}
-        {pickers.length > 0 && (
-          <SaveProfile harness={harness} connection={connection} disabled={locked} />
-        )}
+        {selects.filter((picker) => picker.category === "model").map(renderPicker)}
+        {compact && pickers.length > 0 ? (
+          <>
+            <button type="button" className="icon" aria-label="Configuration" aria-haspopup="dialog"
+              onClick={() => settings.current?.showModal()}>
+              <Icon name="sliders" />
+            </button>
+            <dialog ref={settings} className="composer-settings" aria-label="Configuration"
+              onClick={(event) => {
+                if (event.target === event.currentTarget) settings.current?.close();
+              }}
+              onKeyDown={(event) => event.stopPropagation()}>
+              <div>
+                <header>
+                  Configuration
+                  <button type="button" className="icon" aria-label="Close configuration"
+                    onClick={() => settings.current?.close()}>
+                    <Icon name="x" />
+                  </button>
+                </header>
+                {options}
+              </div>
+            </dialog>
+          </>
+        ) : options}
         {forceLabel && <ForceApproval label={forceLabel} onDisable={onDisableForce} />}
         {turnStartedAt !== undefined && (
           <span className="elapsed" title="Time since your last prompt">
@@ -954,7 +1009,7 @@ export function Composer({
           </span>
         )}
         <UsageMeter usage={usage} />
-        {working && (
+        {working && !(compact && hasInput) && (
           <button
             type="button"
             className="send stop"
