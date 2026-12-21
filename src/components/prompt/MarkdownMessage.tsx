@@ -104,6 +104,11 @@ const components: Components = {
       {children}
     </a>
   ),
+  table: ({ children }) => (
+    <div className="table-scroll">
+      <table>{children}</table>
+    </div>
+  ),
   pre: ({ children }) => {
     const code = Array.isArray(children) ? children[0] : children;
     const className = isValidElement<{ className?: string }>(code) ? code.props.className : "";
