@@ -167,7 +167,7 @@ function SettingsMenu({
             ]}
             onChange={(value) => onChange({ collapseActivity: value === "on" })}
           />
-          <p className="hint">Group tools and thoughts between agent messages into one expandable row.</p>
+          <p className="hint">Group tools, thoughts, and background results between agent messages into one expandable row.</p>
           <Segmented
             label="Notifications"
             value={settings.notifications ? "on" : "off"}

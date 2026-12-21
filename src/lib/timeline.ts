@@ -31,11 +31,13 @@ export interface ContextGroup {
   groups: Group[];
 }
 
-/** Only tools and thoughts fold. Messages, notices and turn boundaries stay visible. */
+/** Fold tools, thoughts and background results without crossing turn boundaries. */
 function groupActivity(groups: Group[]) {
   const rows: (Group | ContextGroup)[] = [];
   for (const group of groups) {
-    if (group.kind === "item" && (group.item.kind !== "message" || group.item.role !== "thought")) {
+    const activity = group.kind === "tools" || group.item.kind === "landed" ||
+      (group.item.kind === "message" && group.item.role === "thought");
+    if (!activity) {
       rows.push(group);
       continue;
     }

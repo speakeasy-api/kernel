@@ -10,6 +10,9 @@ function caption(group: Group, cwd?: string) {
     const tool = group.tools[group.tools.length - 1];
     return `${toolKind(tool)} ${toolTitle(tool, cwd)}`;
   }
+  if (group.item.kind === "landed") {
+    return `↩ ${group.item.title} ${group.item.failed ? "failed" : "finished"} after ${formatDuration(group.item.ms)}`;
+  }
   const text = group.item.kind === "message" ? group.item.content.map(contentText).join("\n") : "";
   return thoughtHeading(text) ?? "Thought";
 }
@@ -66,14 +69,18 @@ export function ActivityGroup({
 }) {
   const last = group.groups[group.groups.length - 1];
   const tools = group.groups.filter((row) => row.kind === "tools");
-  const thoughts = group.groups.length - tools.length;
+  const results = group.groups.flatMap((row) =>
+    row.kind === "item" && row.item.kind === "landed" ? [row.item] : [],
+  );
+  const thoughts = group.groups.length - tools.length - results.length;
   const failed = tools.reduce(
     (count, row) => count + row.tools.filter((tool) => tool.status === "failed").length,
-    0,
+    results.filter((result) => result.failed).length,
   );
   const counts = [
     tools.length && `${tools.length} tool group${tools.length === 1 ? "" : "s"}`,
     thoughts && `${thoughts} thought${thoughts === 1 ? "" : "s"}`,
+    results.length && `${results.length} background result${results.length === 1 ? "" : "s"}`,
   ].filter(Boolean).join(" · ");
 
   // Ctrl+O can select an inline tool while its enclosing group is folded.
@@ -92,7 +99,7 @@ export function ActivityGroup({
           <path d="M1 10L10 14L19 10" />
           <path d="M1 6L10 2L19 6L10 10Z" />
         </svg>
-        <ActivityLabel text={caption(last, cwd)} thought={last.kind === "item"} />
+        <ActivityLabel text={caption(last, cwd)} thought={last.kind === "item" && last.item.kind === "message"} />
         {failed > 0 && <small className="failed">{failed} failed</small>}
         <small className="activity-counts">{counts}</small>
         {(live || elapsed >= 500) && <time>{formatDuration(elapsed)}</time>}

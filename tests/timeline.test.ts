@@ -21,6 +21,16 @@ test("activity is opt-in and preserves the original tool groups and thoughts", (
   }
 });
 
+test("background results stay in order inside a single activity stack", () => {
+  const result: Item = { kind: "landed", id: "result", title: "Build", ms: 1200, failed: false };
+  const items = [tool("a"), result, tool("b"), { ...result, id: "error", failed: true }];
+  const original = groupItems(items).groups;
+  expect(original.map((row) => row.kind)).toEqual(["tools", "item", "tools", "item"]);
+  expect(groupItems(items, true).groups).toEqual([
+    { kind: "context", key: "context:tools:a", groups: original },
+  ]);
+});
+
 test("messages, notices and turns break activity runs and stay visible", () => {
   const boundaries: Item[] = [
     message("assistant", "update"),
