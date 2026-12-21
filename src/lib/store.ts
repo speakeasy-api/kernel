@@ -3,6 +3,7 @@ import { accepts, captureOptions, isModel, readSettings, type SavedOption } from
 import { scoped, transport } from "./mesh";
 import { listen } from "@tauri-apps/api/event";
 import {
+  readSessions,
   applyChildUpdate,
   applyUpdate,
   confirmUserMessage,
@@ -245,7 +246,14 @@ export class SessionStore {
       for (const event of payload) this.receive(event);
     });
     unsubscribe
-      .then((unlisten) => {
+      .then(async (unlisten) => {
+        if (!disposed && this.events === "acp-events") {
+          try {
+            await this.reattach();
+          } catch (error) {
+            console.error("Could not restore local sessions", error);
+          }
+        }
         if (disposed) unlisten();
         else {
           this.ready = true;
@@ -259,6 +267,21 @@ export class SessionStore {
       clearInterval(timer);
       void unsubscribe.then((unlisten) => unlisten()).catch(() => {});
     };
+  }
+
+  /** Subscribe after installing the listener so updates during replay enter the backlog. */
+  async reattach() {
+    const running = await this.invoke<(Harness & { sessionId: string })[]>("acp_running");
+    const saved = readSessions("");
+    // Each replay can include megabytes of media. Consume one at a time.
+    for (const session of running) {
+      if (this.find(session)) continue;
+      const reference = saved.find(s => sessionKey(s) === sessionKey(session));
+      const harness = { ...session, harnessId: reference?.harnessId };
+      // A process can exit between discovery and subscription. Never launch
+      // a replacement (or send a second prompt) during automatic recovery.
+      await this.open(harness, "resume", session.sessionId, undefined, true).connection.catch(() => {});
+    }
   }
 
   get(id: string) {
@@ -535,7 +558,7 @@ export class SessionStore {
    * Starts a session's agent. The record exists at once, so the caller can
    * show it connecting; `connection` settles when the agent has answered.
    */
-  open(harness: Harness, attach: Attach = "new", sessionId?: string, options?: SavedOption[]) {
+  open(harness: Harness, attach: Attach = "new", sessionId?: string, options?: SavedOption[], reattachOnly = false) {
     const id = crypto.randomUUID();
     this.lives.set(id, {
       id,
@@ -559,10 +582,10 @@ export class SessionStore {
     this.extras.set(id, { backlog: [], fileSearch: null, localIds: 0 });
     this.summaryVersion++;
     this.schedule();
-    return { id, connection: this.handshake(id, harness, attach, sessionId, options) };
+    return { id, connection: this.handshake(id, harness, attach, sessionId, options, reattachOnly) };
   }
 
-  private async handshake(id: string, harness: Harness, attach: Attach, sessionId?: string, options?: SavedOption[]) {
+  private async handshake(id: string, harness: Harness, attach: Attach, sessionId?: string, options?: SavedOption[], reattachOnly = false) {
     try {
       const wire = await this.invoke<Connection & {
         meshReplay?: AcpEvent[];
@@ -572,6 +595,7 @@ export class SessionStore {
         args: harness.args,
         cwd: harness.cwd,
         attach,
+        ...(reattachOnly && { reattachOnly }),
         sessionId: sessionId ?? null,
         additionalDirectories: harness.additionalDirectories ?? [],
         connectionId: id,
@@ -598,6 +622,8 @@ export class SessionStore {
       const backlog = this.extras.get(id)?.backlog.splice(0) ?? [];
       for (const event of legacyNotice ? meshReplay.slice(1) : meshReplay) this.apply(id, event, true);
       for (const event of backlog) this.apply(id, event, true);
+      // The running harness already owns its settings, even mid-turn.
+      if (reattachOnly) return this.connected(id) ?? connection;
       const key = this.settingsPrefix + sessionKey({ ...harness, sessionId: connection.sessionId });
       const saved = attach === "resume" ? readSettings(key) : undefined;
       const desired = options ?? saved?.options;

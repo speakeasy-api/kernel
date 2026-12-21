@@ -112,6 +112,9 @@ impl Backend {
             .cloned()
             .ok_or_else(|| "Connection is closed or unknown. Reconnect to the agent.".into())
     }
+    pub fn is_legacy(&self, id: &str) -> bool {
+        self.get(id).is_ok_and(|c| c.legacy().is_some())
+    }
     pub fn resolve_action(&self, id: String, request: Option<Value>) {
         self.outbox
             .push(json!({"connectionId":id,"kind":"action-resolved","data":{"requestId":request}}));

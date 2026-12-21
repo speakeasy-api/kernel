@@ -19,7 +19,7 @@ struct Viewer {
 #[derive(Default)]
 struct Activity {
     working: bool,
-    pending: BTreeSet<String>,
+    pending: BTreeMap<String, Value>,
 }
 
 impl Activity {
@@ -38,7 +38,7 @@ impl Activity {
             Some("turn-state") if data["active"] == true => self.working = true,
             Some("permission" | "elicitation") => {
                 if let Some(request) = data["requestId"].as_str() {
-                    self.pending.insert(request.into());
+                    self.pending.insert(request.into(), event.clone());
                 }
             }
             Some("action-resolved") => {
@@ -76,8 +76,22 @@ impl Live {
         let mut wire = self.wire.clone().ok_or("Session is still starting")?;
         wire["connectionId"] = json!(alias);
         wire["meshReplayTruncated"] = json!(self.truncated);
-        wire["meshReplay"] =
-            Value::Array(self.replay.iter().map(|(_, event)| event.clone()).collect());
+        let mut replay: Vec<_> = self.replay.iter().map(|(_, event)| event.clone()).collect();
+        // Truncating the transcript must not hide a running turn or lose an
+        // unanswered permission. Rebuild those from the live snapshot.
+        if self.truncated {
+            replay.retain(|event| {
+                !matches!(event["kind"].as_str(), Some("permission" | "elicitation"))
+            });
+            replay.extend(self.activity.pending.values().cloned());
+            if self.activity.working {
+                replay.push(json!({"kind":"turn-state", "data":{"active":true}}));
+            }
+        }
+        for event in &mut replay {
+            event["connectionId"] = json!(alias);
+        }
+        wire["meshReplay"] = Value::Array(replay);
         self.viewers.insert(
             client,
             Viewer {
@@ -106,6 +120,10 @@ impl Live {
 
 #[derive(Default)]
 pub(super) struct Sessions {
+    #[cfg(unix)]
+    proxy: Option<keeper::Proxy>,
+    #[cfg(unix)]
+    relay: Option<keeper::Relay>,
     backend: Backend,
     host: Mutex<Option<Arc<Node>>>,
     live: Mutex<HashMap<String, Live>>,
@@ -134,8 +152,44 @@ impl Sessions {
             .collect()
     }
 
+    pub async fn status(&self) -> Response {
+        #[cfg(unix)]
+        if let Some(proxy) = &self.proxy {
+            return proxy.call(keeper::Call::States).await;
+        }
+        Ok(json!(self.states()))
+    }
+
+    #[cfg(unix)]
+    pub fn desktop(emit: impl Fn(Vec<Value>) + Send + 'static) -> Arc<Self> {
+        Arc::new_cyclic(|weak| Self {
+            proxy: Some(keeper::Proxy::start(weak.clone(), emit)),
+            ..Self::default()
+        })
+    }
+
+    pub async fn send_remote(&self, client: String, events: Vec<Value>) {
+        let host = self.host.lock().unwrap().clone();
+        if let Some(node) = host {
+            let _ = node.send(client, Body::Events(Value::Array(events))).await;
+        }
+    }
+
     pub fn start(emit: impl Fn(Vec<Value>) + Send + 'static) -> Arc<Self> {
-        let sessions = Arc::new(Self::default());
+        Self::default().listen(emit)
+    }
+
+    #[cfg(unix)]
+    pub fn keeper(relay: keeper::Relay) -> Arc<Self> {
+        Self {
+            relay: Some(relay),
+            ..Self::default()
+        }
+        .listen(|_| {})
+    }
+
+    fn listen(self, emit: impl Fn(Vec<Value>) + Send + 'static) -> Arc<Self> {
+        let sessions = Arc::new(self);
         let mut events = host::events(&sessions.backend);
         let weak = Arc::downgrade(&sessions);
         tokio::spawn(async move {
@@ -159,13 +213,15 @@ impl Sessions {
                     break;
                 };
                 for (client, events) in sessions.distribute(batch) {
+                    #[cfg(unix)]
+                    if let Some(relay) = &sessions.relay {
+                        relay.send(client, events);
+                        continue;
+                    }
                     if client == LOCAL {
                         emit(events);
                     } else {
-                        let host = sessions.host.lock().unwrap().clone();
-                        if let Some(node) = host {
-                            let _ = node.send(client, Body::Events(Value::Array(events))).await;
-                        }
+                        sessions.send_remote(client, events).await;
                     }
                 }
             }
@@ -203,7 +259,11 @@ impl Sessions {
             // Registration and detach must take these locks in the same order:
             // a queued remote connect cannot outlive the mesh it arrived on.
             let host = self.host.lock().unwrap();
-            if client != LOCAL && host.is_none() {
+            #[cfg(unix)]
+            let detached = self.relay.is_some();
+            #[cfg(not(unix))]
+            let detached = false;
+            if !detached && client != LOCAL && host.is_none() {
                 return Err("Hosting stopped".into());
             }
             let mut live = self.live.lock().unwrap();
@@ -216,6 +276,9 @@ impl Sessions {
                 }) {
                     return existing.subscribe(client, alias);
                 }
+            }
+            if args["reattachOnly"] == true {
+                return Err("Session is no longer running".into());
             }
             live.insert(
                 id.clone(),
@@ -257,13 +320,50 @@ impl Sessions {
         }
     }
 
+    #[cfg(unix)]
+    pub fn empty(&self) -> bool {
+        self.live.lock().unwrap().is_empty()
+    }
+
+    fn running(&self) -> Value {
+        let live = self.live.lock().unwrap();
+        Value::Array(
+            live.values()
+                .filter_map(|s| {
+                    s.viewers.get(LOCAL)?;
+                    let wire = s.wire.as_ref()?;
+                    Some(json!({
+                        "sessionId": wire["sessionId"],
+                        "executable": s.launch[0],
+                        "args": s.launch[1],
+                        "cwd": s.launch[2],
+                        "additionalDirectories": s.launch[3]
+                    }))
+                })
+                .collect(),
+        )
+    }
+
     pub async fn dispatch(&self, client: String, command: &str, mut args: Value) -> Response {
+        #[cfg(unix)]
+        if let Some(proxy) = &self.proxy {
+            if client != LOCAL && self.host.lock().unwrap().is_none() {
+                return Err("Hosting stopped".into());
+            }
+            return proxy
+                .call(keeper::Call::Dispatch(client, command.into(), args))
+                .await;
+        }
+        if client == LOCAL && command == "acp_running" {
+            return Ok(self.running());
+        }
         let Some(alias) = args["connectionId"].as_str().map(String::from) else {
             return host::dispatch(&self.backend, command, args).await;
         };
         if command == "acp_connect" {
             return self.connect(client, alias, args).await;
         }
+        let prompt = command == "acp_request" && args["method"] == "session/prompt";
         let id = {
             let mut live = self.live.lock().unwrap();
             let (id, session) = live
@@ -271,6 +371,18 @@ impl Sessions {
                 .find(|(_, s)| s.viewers.get(&client).is_some_and(|v| v.alias == alias))
                 .ok_or("Session is not attached on this device")?;
             let id = id.clone();
+            // V1 has no turn-start notification or user echo. The initiating
+            // viewer renders these optimistically; retain them for new viewers.
+            if prompt && self.backend.is_legacy(&id) {
+                let params = &args["params"];
+                for update in [
+                    json!({"sessionUpdate":"user_message", "messageId":Uuid::new_v4().to_string(), "content":params["prompt"]}),
+                    json!({"sessionUpdate":"state_update", "state":"running"}),
+                ] {
+                    session.remember(&json!({"kind":"update", "connectionId":id,
+                        "data":{"sessionId":params["sessionId"], "update":update}}));
+                }
+            }
             if command == "acp_disconnect" {
                 session.viewers.remove(&client);
                 if !session.viewers.is_empty() {
@@ -282,7 +394,29 @@ impl Sessions {
         };
         args["connectionId"] = json!(id);
         let request = args.get("requestId").cloned();
+        let configure = command == "acp_request" && args["method"] == "session/set_config_option";
         let result = host::dispatch(&self.backend, command, args).await;
+        if configure {
+            if let Some(options) = result.as_ref().ok().and_then(|v| v.get("configOptions")) {
+                if let Some(wire) = self
+                    .live
+                    .lock()
+                    .unwrap()
+                    .get_mut(&id)
+                    .and_then(|s| s.wire.as_mut())
+                {
+                    wire["configOptions"] = options.clone();
+                }
+            }
+        }
+        if prompt && result.is_err() && self.backend.is_legacy(&id) {
+            if let Some(session) = self.live.lock().unwrap().get_mut(&id) {
+                if let Some(wire) = &session.wire {
+                    session.remember(&json!({"kind":"update", "connectionId":id,
+                        "data":{"sessionId":wire["sessionId"], "update":{"sessionUpdate":"state_update", "state":"idle"}}}));
+                }
+            }
+        }
         if result.is_ok() && matches!(command, "acp_permission" | "acp_elicitation" | "acp_cancel")
         {
             self.backend.resolve_action(id, request);
@@ -326,6 +460,11 @@ impl Sessions {
     }
 
     fn prune(self: &Arc<Self>, routes: Option<&Routes>) {
+        #[cfg(unix)]
+        if let Some(proxy) = &self.proxy {
+            proxy.prune(routes.cloned());
+            return;
+        }
         self.live.lock().unwrap().retain(|id, session| {
             session.viewers.retain(|client, v| {
                 if client == LOCAL {
@@ -359,6 +498,30 @@ impl Sessions {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn truncated_replay_keeps_live_turn_and_outstanding_actions_only() {
+        let mut live = Live {
+            activity: Activity::default(),
+            launch: Value::Null,
+            wire: Some(json!({"sessionId":"root"})),
+            viewers: HashMap::new(),
+            replay: VecDeque::new(),
+            size: 0,
+            truncated: true,
+        };
+        live.remember(&json!({"kind":"turn-state","data":{"active":true}}));
+        live.remember(&json!({"kind":"permission","data":{"requestId":"waiting"}}));
+        live.replay.clear();
+        live.remember(&json!({"kind":"elicitation","data":{"requestId":"done"}}));
+        live.remember(&json!({"kind":"action-resolved","data":{"requestId":"done"}}));
+        let wire = live.subscribe(LOCAL.into(), "new".into()).unwrap();
+        let replay = wire["meshReplay"].as_array().unwrap();
+        assert_eq!(replay.len(), 3);
+        assert_eq!(replay[1]["data"]["requestId"], "waiting");
+        assert_eq!(replay[2]["data"]["active"], true);
+        assert!(replay.iter().all(|event| event["connectionId"] == "new"));
+    }
 
     #[test]
     fn pending_actions_override_root_activity() {

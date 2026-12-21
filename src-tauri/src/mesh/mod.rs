@@ -5,6 +5,8 @@ mod recovery;
 pub(crate) use recovery::supervise;
 mod pair;
 use membership::Membership;
+#[cfg(all(desktop, unix))]
+pub(crate) mod keeper;
 #[cfg(desktop)]
 mod sessions;
 mod tailnet;
@@ -372,7 +374,11 @@ impl Client {
         self.sessions
             .get_or_init(|| {
                 let app = app.clone();
-                sessions::Sessions::start(move |events| {
+                #[cfg(unix)]
+                let start = sessions::Sessions::desktop;
+                #[cfg(not(unix))]
+                let start = sessions::Sessions::start;
+                start(move |events| {
                     let _ = app.emit("acp-events", events);
                 })
             })

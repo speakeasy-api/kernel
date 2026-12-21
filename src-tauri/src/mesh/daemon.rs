@@ -197,7 +197,7 @@ impl Server {
             self.metadata.update(&self.path, command, args).await?;
         }
         if command == "mesh_info" {
-            Ok(json!({"name": self.metadata.name, "states": self.sessions.states()}))
+            Ok(json!({"name": self.metadata.name, "states": self.sessions.status().await?}))
         } else {
             let sessions = Value::Array(
                 self.metadata

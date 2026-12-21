@@ -163,7 +163,17 @@ function App() {
   for (const session of references) {
     if (archivedConversations.has(conversationKey(session))) archivedKeys.add(sessionKey(session));
   }
-  const currentCatalog = useCatalog(conversations(references).filter((s) =>
+  // Non-resumable harnesses have no saved reference after a desktop restart.
+  const catalogReferences = [...references];
+  const known = new Set(references.map(sessionKey));
+  for (const live of store.all()) {
+    if (!live.connection) continue;
+    const reference = { ...live.harness, sessionId: live.connection.sessionId };
+    if (!known.has(sessionKey(reference))) catalogReferences.push({
+      ...reference, features: live.connection.features, savedAt: new Date(live.touchedAt).toISOString(),
+    });
+  }
+  const currentCatalog = useCatalog(conversations(catalogReferences).filter((s) =>
     catalogFeatures(s).resume || !!store.find(s),
   ), archivedKeys);
   const catalog = combineCatalogs(currentCatalog, host, machines.hosts, machines.filter);

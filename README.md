@@ -3,7 +3,9 @@
 A desktop and mobile ACP client with first-class support for Kit.
 Kernel provides the window; your harness owns models, credentials, tools, execution, and conversation history. There is no built-in agent runtime.
 
-Kernel negotiates **ACP v2 or v1** over stdio. It offers v2 first, including support for optional Kit extensions. Available commands, attachment types, steering, configuration and session actions depend on the connected harness. Sessions that cannot be resumed stay open until you disconnect or quit.
+Kernel negotiates **ACP v2 or v1** over stdio. It offers v2 first, including support for optional Kit extensions. Available commands, attachment types, steering, configuration and session actions depend on the connected harness.
+
+On macOS and Linux, quitting Kernel leaves local harnesses running in a detached session host. Reopen Kernel and select the session in the sidebar to pick up the same process, even if the harness has no resume support. The host keeps a bounded replay in memory, so older messages can be missing after reattachment. Disconnect a session to end its process when the last viewer leaves. Restarting the computer ends these processes. Windows still ends local harnesses on quit.
 
 ## Run locally
 

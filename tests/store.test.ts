@@ -348,3 +348,35 @@ test("force scope travels with the reply; replay and automatic approvals never s
     expect(store.get(id)?.root.autoApproved).toEqual(new Set(["b"]));
     expect(store.get(id)?.children.child.autoApproved).toEqual(new Set(["a"]));
   }));
+
+test("desktop recovery subscribes once to a running non-resumable session without sending input", async () => {
+  const original = Object.getOwnPropertyDescriptor(globalThis, "window");
+  const session = { ...live("a").harness, sessionId: "existing" };
+  const commands: string[] = [];
+  const invoke = async (_cmd: string, { command, args }: { command: string; args: Record<string, unknown> }) => {
+    commands.push(command);
+    if (command === "acp_running") return [session];
+    expect(args.reattachOnly).toBe(true);
+    expect(args.attach).toBe("resume");
+    return {
+      connectionId: args.connectionId, sessionId: session.sessionId, capabilities: {},
+      meshReplay: [{ kind: "update", data: {
+        sessionId: session.sessionId, update: { sessionUpdate: "state_update", state: "running" },
+      } }],
+    };
+  };
+  Object.defineProperty(globalThis, "window", {
+    configurable: true, value: { __TAURI_INTERNALS__: { invoke } },
+  });
+  try {
+    const store = new SessionStore();
+    await store.reattach();
+    await store.reattach();
+    expect(store.find(session)?.root.activity).toBe("running");
+    expect(store.find(session)?.connection?.features.resume).toBe(false);
+    expect(commands).toEqual(["acp_running", "acp_connect", "acp_running"]);
+  } finally {
+    if (original) Object.defineProperty(globalThis, "window", original);
+    else Reflect.deleteProperty(globalThis, "window");
+  }
+});

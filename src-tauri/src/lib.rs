@@ -160,3 +160,9 @@ pub fn daemon() -> Result<(), String> {
         .map_err(|e| e.to_string())?
         .block_on(mesh::daemon::serve(args, key, pair, forget))
 }
+
+#[cfg(all(desktop, unix))]
+pub fn session_host() -> std::io::Result<()> {
+    raise_descriptor_limit();
+    tokio::runtime::Runtime::new()?.block_on(mesh::keeper::serve())
+}

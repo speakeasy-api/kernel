@@ -118,7 +118,7 @@ async fn propagate_bridge_promote_and_withdraw() {
 }
 
 #[cfg(unix)]
-fn test_launch() -> Value {
+pub(super) fn test_launch() -> Value {
     let script = r#"read line
 echo '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":2,"info":{"name":"fake"},"capabilities":{}}}'
 read line
