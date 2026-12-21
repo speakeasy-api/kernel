@@ -8,7 +8,8 @@ interface Props {
   children: ReactNode;
 }
 
-const followDistance = 100;
+// Allow for fractional scrollTop while scrollHeight and clientHeight are rounded.
+const followDistance = 1;
 
 function nearBottom(node: HTMLDivElement) {
   return node.scrollHeight - node.clientHeight - node.scrollTop <= followDistance;
