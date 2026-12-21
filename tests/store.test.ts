@@ -264,7 +264,7 @@ test("force approval hides unknown harnesses and shows saved rules before the fi
 });
 
 test("force scope travels with the reply; replay and automatic approvals never submit a second reply", () =>
-  withTurn(async ({ store, id, calls }) => {
+  withTurn(async ({ store, id, calls, update }) => {
     let alerts = 0;
     store.onAttention = () => { alerts++; };
     const request = { connectionId: id, kind: "permission" as const, data: {
@@ -276,12 +276,21 @@ test("force scope travels with the reply; replay and automatic approvals never s
     await store.permission(id, "r", "once-1", "session");
     store["receive"]({ connectionId: id, kind: "approval-state",
       data: { global: false, harnesses: [], session: true, seen: true } });
-    store["receive"]({ connectionId: id, kind: "permission-auto", data: { sessionId: "s", title: "pwd" } });
+    update({ sessionUpdate: "tool_call", toolCallId: "a", title: "pwd" });
+    const approve = (sessionId: string, toolCallId?: string) => store["receive"]({
+      connectionId: id, kind: "permission-auto", data: { sessionId, title: "pwd", toolCallId },
+    });
+    approve("s", "b");
+    update({ sessionUpdate: "tool_call", toolCallId: "b", title: "pwd" });
+    approve("child", "a");
+    approve("s");
     expect(calls).toEqual([{ command: "acp_permission", args: {
       connectionId: id, requestId: "r", optionId: "once-1", forceScope: "session",
     } }]);
     expect(alerts).toBe(0);
     expect(activeApproval(store.get(id))).toBe("session");
     expect(store.get(id)?.permissions).toEqual([]);
-    expect(store.get(id)?.root.items.at(-1)).toMatchObject({ kind: "local", text: "pwd" });
+    expect(store.get(id)?.root.items.map(item => item.kind)).toEqual(["tool", "tool"]);
+    expect(store.get(id)?.root.autoApproved).toEqual(new Set(["b"]));
+    expect(store.get(id)?.children.child.autoApproved).toEqual(new Set(["a"]));
   }));

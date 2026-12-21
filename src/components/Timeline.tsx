@@ -21,7 +21,7 @@ import {
 } from "../lib/tools";
 import { AcpContent, contentText } from "./prompt/AcpContent";
 import { CopyButton } from "./CopyButton";
-import { Icon } from "./Icon";
+import { ApprovalBolt, Icon } from "./Icon";
 import type { Versions } from "../lib/branches";
 import { ToolDetail } from "./ToolDetail";
 import { groupItems, type Group } from "../lib/timeline";
@@ -38,12 +38,14 @@ function ToolRow({
   tool,
   cwd,
   calls,
+  autoApproved,
   selected,
   onSelect,
 }: {
   tool: ToolCall;
   cwd?: string;
   calls: number;
+  autoApproved: boolean;
   selected: boolean;
   onSelect: () => void;
 }) {
@@ -67,7 +69,10 @@ function ToolRow({
       }}
     >
       <td className="op">{toolKind(tool)}</td>
-      <td className="title">{toolTitle(tool, cwd)}</td>
+      <td className="title">
+        {autoApproved && <ApprovalBolt applied />}
+        {toolTitle(tool, cwd)}
+      </td>
       <td className="delta">
         {background ? (
           "◔ background"
@@ -89,7 +94,12 @@ function ToolRow({
 }
 
 /** A program's nested calls, as bars on the program's own clock. */
-function Lanes({ parent, calls, now }: { parent: ToolCall; calls: ToolCall[]; now: number }) {
+function Lanes({ parent, calls, now, approved }: {
+  parent: ToolCall;
+  calls: ToolCall[];
+  now: number;
+  approved: ReadonlySet<string>;
+}) {
   const start = parent.startedAt ?? now;
   const span = Math.max(1, (parent.finishedAt ?? now) - start);
   return (
@@ -100,7 +110,10 @@ function Lanes({ parent, calls, now }: { parent: ToolCall; calls: ToolCall[]; no
           const to = (call.finishedAt ?? now) - start;
           return (
             <div className="lane" key={call.toolCallId}>
-              <span className="lane-kind">{call.name ?? toolKind(call)}</span>
+              <span className="lane-kind">
+                {approved.has(call.toolCallId) && <ApprovalBolt applied />}
+                {call.name ?? toolKind(call)}
+              </span>
               <span className="lane-track">
                 <i
                   className={call.status === "failed" ? "failed" : toolIsRunning(call) ? "running" : undefined}
@@ -347,6 +360,10 @@ export function Timeline({
     [state.items, collapseActivity],
   );
   const [toggled, setToggled] = useState<Record<string, boolean>>({});
+  const approved = (tool: ToolCall) => state.autoApproved.has(tool.toolCallId);
+  const hasApproval = (group: Group) => group.kind === "tools" && group.tools.some(
+    tool => approved(tool) || nested.get(tool.toolCallId)?.some(approved),
+  );
   let userTurn = 0;
   function renderGroup(group: Group) {
     if (group.kind === "tools") {
@@ -375,6 +392,7 @@ export function Timeline({
               </small>
             )}
             {failed > 0 && <small className="failed">{failed} failed</small>}
+            {!open && hasApproval(group) && <ApprovalBolt applied />}
           </button>
           {open && (
             <table className="tool-table">
@@ -382,17 +400,19 @@ export function Timeline({
                 {group.tools.map((tool) => {
                   const selected = tool.toolCallId === selectedId;
                   const calls = nested.get(tool.toolCallId) ?? [];
+                  const showCalls = calls.length > 0 && (toolIsRunning(tool) || selected);
                   return (
                     <Fragment key={tool.toolCallId}>
                       <ToolRow
                         tool={tool}
                         cwd={cwd}
                         calls={calls.length}
+                        autoApproved={approved(tool) || (!showCalls && calls.some(approved))}
                         selected={selected}
                         onSelect={() => onSelect(tool.toolCallId)}
                       />
-                      {calls.length > 0 && (toolIsRunning(tool) || selected) && (
-                        <Lanes parent={tool} calls={calls} now={now} />
+                      {showCalls && (
+                        <Lanes parent={tool} calls={calls} now={now} approved={state.autoApproved} />
                       )}
                       {inline && selected && (
                         <tr className="inline-detail">
@@ -485,6 +505,7 @@ export function Timeline({
           <ActivityGroup
             key={group.key}
             group={group}
+            autoApproved={group.groups.some(hasApproval)}
             cwd={cwd}
             live={live}
             elapsed={end - start}

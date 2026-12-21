@@ -360,7 +360,11 @@ impl Connection {
                             .or_else(|| params["toolCall"]["title"].as_str())
                             .or_else(|| params["subject"]["command"].as_str())
                             .unwrap_or("Requested action");
-                        (self.emit)("permission-auto", json!({"sessionId":params["sessionId"],"title":title}));
+                        let call_id = params["subject"]["toolCall"]["toolCallId"].as_str()
+                            .or_else(|| params["toolCall"]["toolCallId"].as_str());
+                        (self.emit)("permission-auto", json!({
+                            "sessionId": params["sessionId"], "title": title, "toolCallId": call_id,
+                        }));
                         return Ok(());
                     }
                 }
@@ -1833,7 +1837,7 @@ done"#).await;
         *c.session.lock().unwrap() = Some("s".into());
         let rules = approvals::Approvals::default();
         rules.register(&c);
-        let ask = |id| json!({"jsonrpc":"2.0","id":id,"method":"session/request_permission","params":{"sessionId":"s","toolCall":{"title":"Write"},"options":[{"optionId":"always","kind":"allow_always"},{"optionId":"one","kind":"allow_once"}]}});
+        let ask = |id| json!({"jsonrpc":"2.0","id":id,"method":"session/request_permission","params":{"sessionId":"s","title":"Write","subject":{"type":"tool_call","toolCall":{"toolCallId":"a"}},"options":[{"optionId":"always","kind":"allow_always"},{"optionId":"one","kind":"allow_once"}]}});
         c.message(ask(1)).await.unwrap();
         let id = events_of(&events, "permission")[0]["requestId"]
             .as_str()
@@ -1856,7 +1860,7 @@ done"#).await;
         c.message(ask(2)).await.unwrap();
         assert_eq!(
             events_of(&events, "permission-auto"),
-            vec![json!({"sessionId":"s","title":"Write"})]
+            vec![json!({"sessionId":"s","title":"Write","toolCallId":"a"})]
         );
         assert_eq!(events_of(&events, "permission").len(), 1);
         assert!(c.permissions.lock().unwrap().is_empty());

@@ -9,7 +9,7 @@ import { formatCost, formatTokens, sessionPickers, type Picker } from "../lib/co
 import type { PendingSteer } from "../hooks/useKernel";
 import { ConfigPicker } from "./ConfigPicker";
 import { SaveProfile } from "./SaveProfile";
-import { Icon } from "./Icon";
+import { ApprovalBolt, Icon } from "./Icon";
 import "./ForceApproval.css";
 
 type Attachment =
@@ -192,9 +192,7 @@ function ForceApproval({ label, onDisable }: { label: string; onDisable?: () => 
         aria-expanded={open}
         onClick={() => setOpen(!open)}
       >
-        <svg viewBox="0 0 16 16" width="16" height="16" fill="currentColor" aria-hidden>
-          <path d="M9 1 2 9h5l-1 6 8-9H9z" />
-        </svg>
+        <ApprovalBolt />
         <span>Force approve</span>
       </button>
       {open && (

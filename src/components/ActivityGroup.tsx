@@ -1,7 +1,7 @@
 import { useLayoutEffect, useRef, type ReactNode } from "react";
 import type { ContextGroup, Group } from "../lib/timeline";
 import { formatDuration, thoughtHeading, toolKind, toolTitle } from "../lib/tools";
-import { Icon } from "./Icon";
+import { ApprovalBolt, Icon } from "./Icon";
 import { contentText } from "./prompt/AcpContent";
 import "./ActivityGroup.css";
 
@@ -49,6 +49,7 @@ function ActivityLabel({ text, thought }: { text: string; thought: boolean }) {
 
 export function ActivityGroup({
   group,
+  autoApproved,
   cwd,
   live,
   elapsed,
@@ -56,6 +57,7 @@ export function ActivityGroup({
   children,
 }: {
   group: ContextGroup;
+  autoApproved: boolean;
   cwd?: string;
   live: boolean;
   elapsed: number;
@@ -94,6 +96,7 @@ export function ActivityGroup({
         {failed > 0 && <small className="failed">{failed} failed</small>}
         <small className="activity-counts">{counts}</small>
         {(live || elapsed >= 500) && <time>{formatDuration(elapsed)}</time>}
+        {autoApproved && <ApprovalBolt applied />}
         <Icon name="chevron" size={12} />
       </summary>
       <div className="activity-body">{children}</div>

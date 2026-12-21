@@ -1014,6 +1014,20 @@ button.tool.on {
   font: 12.5px var(--mono);
   color: var(--tx2);
 }
+.auto-approved {
+  color: var(--amber);
+  flex: none;
+  vertical-align: -2px;
+}
+.activity-group[open] > summary .auto-approved {
+  display: none;
+}
+.run-fold .auto-approved {
+  margin-left: auto;
+}
+.tool-table .auto-approved {
+  margin-right: 6px;
+}
 .run-fold .icon-svg {
   flex: none;
   color: var(--tx3);

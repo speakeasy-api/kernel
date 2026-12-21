@@ -445,11 +445,19 @@ export class SessionStore {
       case "approval-state":
         this.patch(id, live => ({ ...live, approvals: event.data }));
         return;
-      case "permission-auto":
-        this.addLocal(id, {
-          kind: "local", id: crypto.randomUUID(), title: "Kernel auto-approved", text: event.data.title,
+      case "permission-auto": {
+        const { sessionId, toolCallId } = event.data;
+        if (!toolCallId) return;
+        // Permissions can arrive before the corresponding tool_call.
+        this.patch(id, (live) => {
+          const root = sessionId === current.sessionId;
+          const session = root ? live.root : live.children[sessionId] ?? emptySession();
+          if (session.autoApproved.has(toolCallId)) return live;
+          const next = { ...session, autoApproved: new Set(session.autoApproved).add(toolCallId) };
+          return root ? { ...live, root: next } : { ...live, children: { ...live.children, [sessionId]: next } };
         });
         return;
+      }
       case "permission":
         this.patch(id, (live) => ({
           ...live,

@@ -184,6 +184,7 @@ interface ForkCursor {
   forkable: boolean;
 }
 export interface SessionState {
+  autoApproved: ReadonlySet<string>;
   cursors: Map<string, ForkCursor>;
   items: Item[];
   plans: Plan[];
@@ -199,7 +200,7 @@ export type AcpEvent = { connectionId: string } & (
   | { kind: "update"; data: { sessionId: string; update: SessionUpdate } }
   | { kind: "action-resolved"; data: { requestId: string | null } }
   | { kind: "approval-state"; data: ApprovalState }
-  | { kind: "permission-auto"; data: { sessionId: string; title: string } }
+  | { kind: "permission-auto"; data: { sessionId: string; title: string; toolCallId?: string | null } }
   | { kind: "permission"; data: Permission }
   | { kind: "elicitation"; data: ElicitationRequest }
   | { kind: "elicitation-complete"; data: { elicitationId?: string } }
@@ -226,6 +227,7 @@ export type RuntimeEvent = { event: string } & Record<string, unknown>;
 
 export function emptySession(): SessionState {
   return {
+    autoApproved: new Set(),
     cursors: new Map(),
     items: [],
     plans: [],

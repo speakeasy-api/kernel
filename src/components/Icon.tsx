@@ -1,5 +1,16 @@
 import type { ReactNode } from "react";
 
+export function ApprovalBolt({ applied = false }: { applied?: boolean }) {
+  return (
+    <svg viewBox="0 0 16 16" width={applied ? 13 : 16} height={applied ? 13 : 16} fill="currentColor"
+      className={applied ? "auto-approved" : undefined} aria-hidden={!applied}
+      role={applied ? "img" : undefined}>
+      {applied && <title>Auto-approved by Kernel</title>}
+      <path d="M9 1 2 9h5l-1 6 8-9H9z" />
+    </svg>
+  );
+}
+
 const paths: Record<string, ReactNode> = {
   sliders: <path d="M2 5h3m3 0h6M2 11h6m3 0h3M5 3.5h3v3H5zM8 9.5h3v3H8z" />,
   plus: <path d="M8 3v10M3 8h10" />,
