@@ -79,6 +79,19 @@ test("spawn blocks through the child turn, preserves parentage, and archives onl
     expect(readArchive()).toHaveLength(0);
   }));
 
+test("legacy hosts can still manage sessions through the updated desktop", () =>
+  fixture(async (store, manager, id) => {
+    expect(await manager.execute(id, call("_krnl_list_sessions"))).toMatchObject([{ self: true }]);
+    const task = manager.execute(id, call("_krnl_spawn", { prompt: "Check" }));
+    await Bun.sleep(0);
+    const child = store.find(readSessions()[0])!;
+    await expect(manager.execute(child.id, call("_krnl_list_sessions"))).rejects.toThrow("Child");
+    await manager.execute(child.id, call("_krnl_archive", { sessionId: "self" }));
+    update(store, child.id, { sessionUpdate: "state_update", state: "idle" });
+    await task;
+    expect(readArchive()).toHaveLength(1);
+  }));
+
 test("active and inactive sessions can be listed, activated, prompted, closed, and archived", () =>
   fixture(async (store, manager, id) => {
     const sessionId = "other";

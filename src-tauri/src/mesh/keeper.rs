@@ -9,10 +9,10 @@ use serde::{de::DeserializeOwned, Deserialize};
 use std::{
     fs,
     os::unix::{
-        fs::{DirBuilderExt, MetadataExt},
+        fs::{DirBuilderExt, FileTypeExt, MetadataExt},
         process::CommandExt,
     },
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::Stdio,
     sync::Weak,
 };
@@ -26,6 +26,7 @@ pub(super) enum Call {
     Dispatch(String, String, Value),
     States,
     Prune(Option<Routes>),
+    Empty,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -36,7 +37,7 @@ enum Message {
 
 // Keep the socket name short even on macOS (sun_path is 104 bytes). Never
 // follow a symlink or trust a directory another local user can write to.
-fn endpoint(legacy: bool) -> io::Result<PathBuf> {
+fn socket_dir() -> io::Result<PathBuf> {
     let uid = unsafe { libc::geteuid() };
     let dir = PathBuf::from(format!("/tmp/kernel-acp-{uid}"));
     match fs::DirBuilder::new().mode(0o700).create(&dir) {
@@ -49,17 +50,56 @@ fn endpoint(legacy: bool) -> io::Result<PathBuf> {
             "Expected a private Kernel session directory",
         ));
     }
-    let prefix = if cfg!(debug_assertions) { "dev-" } else { "" };
-    let version = if legacy { 1 } else { 2 };
-    Ok(dir.join(format!("{prefix}v{version}.sock")))
+    Ok(dir)
 }
 
-async fn connect(legacy: bool) -> io::Result<UnixStream> {
-    let path = endpoint(legacy)?;
+const PREFIX: &str = if cfg!(debug_assertions) { "dev-" } else { "" };
+
+// Package versions can span many local builds. The desktop and its detached
+// host independently identify the signed executable, not the install path.
+fn endpoint() -> io::Result<PathBuf> {
+    let mut binary = fs::File::open(std::env::current_exe()?)?;
+    let mut hash = Sha256::new();
+    io::copy(&mut binary, &mut hash)?;
+    let digest = format!("{:x}", hash.finalize());
+    Ok(socket_dir()?.join(format!("{PREFIX}v3-{}.sock", &digest[..32])))
+}
+
+fn previous_host(name: &str, current: &Path) -> bool {
+    if current.file_name().is_some_and(|file| file == name) {
+        return false;
+    }
+    let Some(stem) = name
+        .strip_prefix(PREFIX)
+        .and_then(|n| n.strip_suffix(".sock"))
+    else {
+        return false;
+    };
+    matches!(stem, "v1" | "v2")
+        || stem
+            .strip_prefix("v3-")
+            .is_some_and(|id| id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
+fn previous_hosts(current: &Path) -> io::Result<Vec<PathBuf>> {
+    let mut paths = Vec::new();
+    for entry in fs::read_dir(current.parent().unwrap())? {
+        let entry = entry?;
+        if previous_host(&entry.file_name().to_string_lossy(), current)
+            && entry.file_type()?.is_socket()
+        {
+            paths.push(entry.path());
+        }
+    }
+    paths.sort();
+    Ok(paths)
+}
+
+async fn connect(path: &Path, legacy: bool) -> io::Result<UnixStream> {
     if legacy {
         return UnixStream::connect(path).await;
     }
-    if let Ok(stream) = UnixStream::connect(&path).await {
+    if let Ok(stream) = UnixStream::connect(path).await {
         return Ok(stream);
     }
     let mut command = std::process::Command::new(std::env::current_exe()?);
@@ -82,7 +122,7 @@ async fn connect(legacy: bool) -> io::Result<UnixStream> {
     });
     for _ in 0..100 {
         tokio::time::sleep(Duration::from_millis(30)).await;
-        if let Ok(stream) = UnixStream::connect(&path).await {
+        if let Ok(stream) = UnixStream::connect(path).await {
             return Ok(stream);
         }
     }
@@ -105,12 +145,12 @@ fn decode<T: DeserializeOwned>(line: Option<String>) -> io::Result<T> {
 }
 
 type Request = (Call, oneshot::Sender<Response>);
-// A running v1 host silently ignores MCP grants. Drain its existing sessions
-// through their original pipes, but only let a v2 host start new processes.
+// Old hosts may still own live pipes. They accept reattachments only; all
+// launches (including a resume after disconnect) belong to this build.
 pub(super) struct Proxy {
     current: Channel,
-    legacy: Option<Channel>,
-    legacy_viewers: Mutex<BTreeSet<(String, String)>>,
+    legacy: Vec<Channel>,
+    legacy_viewers: Mutex<HashMap<(String, String), usize>>,
 }
 
 impl Proxy {
@@ -119,37 +159,47 @@ impl Proxy {
         emit: impl Fn(Vec<Value>) + Send + Sync + 'static,
     ) -> Self {
         let emit = Arc::new(emit);
-        let legacy = endpoint(true)
-            .is_ok_and(|path| path.exists())
-            .then(|| Channel::start(sessions.clone(), emit.clone(), true));
+        let path = endpoint();
+        let legacy = path
+            .as_ref()
+            .ok()
+            .and_then(|p| previous_hosts(p).ok())
+            .unwrap_or_default()
+            .into_iter()
+            .map(|p| Channel::start(sessions.clone(), emit.clone(), Ok(p), true))
+            .collect();
         Self {
-            current: Channel::start(sessions, emit, false),
+            current: Channel::start(sessions, emit, path, false),
             legacy,
             legacy_viewers: Mutex::default(),
         }
     }
 
     pub async fn call(&self, call: Call) -> Response {
-        let Some(old) = &self.legacy else {
+        if self.legacy.is_empty() {
             return self.current.call(call).await;
-        };
+        }
         match &call {
             Call::States => {
                 let mut states = self.current.call(call).await?;
-                if let (Some(all), Ok(Value::Object(previous))) =
-                    (states.as_object_mut(), old.call(Call::States).await)
-                {
-                    all.extend(previous);
+                for old in &self.legacy {
+                    if let (Some(all), Ok(Value::Object(previous))) =
+                        (states.as_object_mut(), old.call(Call::States).await)
+                    {
+                        all.extend(previous);
+                    }
                 }
                 return Ok(states);
             }
             Call::Dispatch(client, command, _) if client == LOCAL && command == "acp_running" => {
                 let mut running = self.current.call(call).await?;
-                let query = Call::Dispatch(LOCAL.into(), "acp_running".into(), Value::Null);
-                if let (Some(all), Ok(Value::Array(previous))) =
-                    (running.as_array_mut(), old.call(query).await)
-                {
-                    all.extend(previous);
+                for old in &self.legacy {
+                    let query = Call::Dispatch(LOCAL.into(), "acp_running".into(), Value::Null);
+                    if let (Some(all), Ok(Value::Array(previous))) =
+                        (running.as_array_mut(), old.call(query).await)
+                    {
+                        all.extend(previous);
+                    }
                 }
                 return Ok(running);
             }
@@ -163,28 +213,41 @@ impl Proxy {
                         }
                         let mut probe = args.clone();
                         probe["reattachOnly"] = Value::Bool(true);
-                        if let Ok(wire) = old
-                            .call(Call::Dispatch(client.clone(), command.clone(), probe))
-                            .await
-                        {
-                            self.legacy_viewers.lock().unwrap().insert(key);
-                            return Ok(wire);
+                        for (index, old) in self.legacy.iter().enumerate() {
+                            if let Ok(wire) = old
+                                .call(Call::Dispatch(
+                                    client.clone(),
+                                    command.clone(),
+                                    probe.clone(),
+                                ))
+                                .await
+                            {
+                                self.legacy_viewers.lock().unwrap().insert(key, index);
+                                return Ok(wire);
+                            }
                         }
-                    } else if self.legacy_viewers.lock().unwrap().contains(&key) {
-                        if command == "acp_disconnect" {
-                            self.legacy_viewers.lock().unwrap().remove(&key);
+                    } else {
+                        let index = {
+                            let mut viewers = self.legacy_viewers.lock().unwrap();
+                            if command == "acp_disconnect" {
+                                viewers.remove(&key)
+                            } else {
+                                viewers.get(&key).copied()
+                            }
+                        };
+                        if let Some(index) = index {
+                            return self.legacy[index].call(call).await;
                         }
-                        return old.call(call).await;
                     }
                 }
             }
-            Call::Prune(_) => unreachable!("prune is fire-and-forget"),
+            Call::Prune(_) | Call::Empty => unreachable!("channel-only requests"),
         }
         self.current.call(call).await
     }
 
     pub fn prune(&self, routes: Option<Routes>) {
-        if let Some(old) = &self.legacy {
+        for old in &self.legacy {
             old.prune(routes.clone());
         }
         self.current.prune(routes);
@@ -196,6 +259,7 @@ impl Channel {
     fn start(
         sessions: Weak<Sessions>,
         emit: Arc<impl Fn(Vec<Value>) + Send + Sync + 'static>,
+        path: io::Result<PathBuf>,
         legacy: bool,
     ) -> Self {
         let (tx, mut rx) = mpsc::unbounded_channel::<Request>();
@@ -203,7 +267,14 @@ impl Channel {
             let mut pending = HashMap::new();
             let mut id = 0u64;
             while let Some(first) = rx.recv().await {
-                let mut stream = match connect(legacy).await {
+                let path = match &path {
+                    Ok(path) => path,
+                    Err(error) => {
+                        let _ = first.1.send(Err(error.to_string()));
+                        continue;
+                    }
+                };
+                let mut stream = match connect(path, legacy).await {
                     Ok(stream) => stream,
                     Err(e) => {
                         let _ = first.1.send(Err(e.to_string()));
@@ -220,8 +291,20 @@ impl Channel {
                 let (reader, mut writer) = stream.into_split();
                 let mut lines = BufReader::new(reader).lines();
                 let mut next = Some(first);
+                let mut retire = interval(Duration::from_secs(30));
+                retire.tick().await;
+                let mut probe = None;
+                let supports_empty = path
+                    .file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .starts_with(&format!("{PREFIX}v3-"));
+                let mut remote = false;
                 loop {
                     if let Some((call, reply)) = next.take() {
+                        if let Call::Dispatch(client, command, _) = &call {
+                            remote |= client != LOCAL && command == "acp_connect";
+                        }
                         id += 1;
                         pending.insert(id, reply);
                         if write(&mut writer, (id, call)).await.is_err() {
@@ -229,11 +312,26 @@ impl Channel {
                         }
                     }
                     tokio::select! {
+                        // Release drained sockets so the host's idle timeout can run.
+                        // v1/v2 only enumerate local sessions, so keep their pipe
+                        // open if a remote viewer could still be attached.
+                        _ = retire.tick(), if legacy && pending.is_empty() && probe.is_none() && (supports_empty || !remote) => {
+                            let query = if supports_empty { Call::Empty } else {
+                                Call::Dispatch(LOCAL.into(), "acp_running".into(), Value::Null)
+                            };
+                            probe = Some(id);
+                            if write(&mut writer, (0, query)).await.is_err() { break; }
+                        }
                         request = rx.recv() => {
                             if request.is_none() { return; }
                             next = request;
                         }
                         line = lines.next_line() => match line.and_then(decode) {
+                            Ok(Message::Reply(0, result)) => {
+                                if probe.take() == Some(id) && result.is_ok_and(|v| v == true || v.as_array().is_some_and(Vec::is_empty)) {
+                                    return;
+                                }
+                            }
                             Ok(Message::Reply(id, result)) => {
                                 if let Some(reply) = pending.remove(&id) { let _ = reply.send(result); }
                             }
@@ -304,6 +402,7 @@ async fn attached(stream: UnixStream, sessions: &Arc<Sessions>, relay: &Relay) -
                     });
                     continue;
                 }
+                Call::Empty => Value::Bool(sessions.empty()),
                 Call::States => serde_json::json!(sessions.states()),
                 Call::Prune(routes) => {
                     if let Some(routes) = routes {
@@ -324,7 +423,7 @@ async fn attached(stream: UnixStream, sessions: &Arc<Sessions>, relay: &Relay) -
 }
 
 pub(crate) async fn serve() -> io::Result<()> {
-    let path = endpoint(false)?;
+    let path = endpoint()?;
     let lock = fs::File::create(path.with_extension("lock"))?;
     lock.try_lock()?;
     let _ = fs::remove_file(&path);
@@ -344,7 +443,8 @@ pub(crate) async fn serve() -> io::Result<()> {
             Err(_) => continue,
         }
     }
-    fs::remove_file(path)
+    fs::remove_file(&path)?;
+    fs::remove_file(path.with_extension("lock"))
 }
 
 #[cfg(test)]
@@ -352,26 +452,47 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    #[test]
+    fn discovers_only_previous_builds_in_the_same_namespace() {
+        let current = format!("{PREFIX}v3-{}.sock", "a".repeat(32));
+        let previous = |name: &str| previous_host(name, Path::new(&current));
+        assert!(!previous(&current));
+        assert!(previous(&format!("{PREFIX}v3-{}.sock", "b".repeat(32))));
+        assert!(previous(&format!("{PREFIX}v1.sock")));
+        assert!(previous(&format!("{PREFIX}v2.sock")));
+        assert!(!previous(if PREFIX.is_empty() {
+            "dev-v2.sock"
+        } else {
+            "v2.sock"
+        }));
+        assert!(!previous(&format!("{PREFIX}v3-bad.sock")));
+    }
+
     #[tokio::test]
     async fn upgrade_reattaches_existing_sessions_and_only_launches_on_current_host() {
-        fn channel(legacy: bool) -> Channel {
+        fn channel(build: &'static str) -> Channel {
             let (tx, mut rx) = mpsc::unbounded_channel::<Request>();
             tokio::spawn(async move {
+                let mut live = true;
                 while let Some((call, reply)) = rx.recv().await {
                     let Call::Dispatch(_, command, args) = call else {
                         panic!()
                     };
                     let result = match command.as_str() {
-                        "acp_running" => Ok(json!([if legacy { "old" } else { "new" }])),
-                        "acp_connect" if legacy => {
+                        "acp_running" => Ok(json!([build])),
+                        "acp_connect" if build != "current" => {
                             assert_eq!(args["reattachOnly"], true);
-                            if args["sessionId"] == "old" {
-                                Ok(json!(true))
+                            if live && args["sessionId"] == build {
+                                Ok(json!(build))
                             } else {
                                 Err("absent".into())
                             }
                         }
-                        _ => Ok(json!(legacy)),
+                        "acp_disconnect" => {
+                            live = false;
+                            Ok(json!(build))
+                        }
+                        _ => Ok(json!(build)),
                     };
                     let _ = reply.send(result);
                 }
@@ -379,29 +500,32 @@ mod tests {
             Channel(tx)
         }
         let proxy = Proxy {
-            current: channel(false),
-            legacy: Some(channel(true)),
+            current: channel("current"),
+            legacy: vec![channel("first"), channel("second")],
             legacy_viewers: Mutex::default(),
         };
         let request =
             |command: &str, args| proxy.call(Call::Dispatch(LOCAL.into(), command.into(), args));
         assert_eq!(
             request("acp_running", Value::Null).await.unwrap(),
-            json!(["new", "old"])
+            json!(["current", "first", "second"])
         );
-        for (session, attach, legacy) in [
-            ("old", "resume", true),
-            ("new", "resume", false),
-            ("fresh", "new", false),
+        for (session, attach, owner) in [
+            ("first", "resume", "first"),
+            ("second", "resume", "second"),
+            ("second", "resume", "current"),
+            ("first", "resume", "current"),
+            ("fresh", "new", "current"),
+            ("branch", "fork", "current"),
         ] {
             let args = json!({"sessionId":session, "connectionId":session, "attach":attach});
-            assert_eq!(request("acp_connect", args).await.unwrap(), legacy);
+            assert_eq!(request("acp_connect", args).await.unwrap(), owner);
             for command in ["acp_request", "acp_disconnect"] {
                 assert_eq!(
                     request(command, json!({"connectionId":session}))
                         .await
                         .unwrap(),
-                    legacy
+                    owner
                 );
             }
         }

@@ -6,6 +6,17 @@ import { captureOptions, readProfiles, type Profile } from "./profiles";
 import { checkHarnesses, harnessBinaries, harnessId, launchPreset } from "./registry";
 import { isDormant, liveState, sessionKey, type Live, type SessionStore } from "./store";
 
+// A v2 session host keeps its original tool catalog until the session ends.
+const legacyTools = new Map([
+  ["_krnl_list_sessions", "list_sessions"],
+  ["_krnl_spawn", "spawn_session"],
+  ["_krnl_fork", "fork_session"],
+  ["_krnl_prompt", "prompt_session"],
+  ["_krnl_activate", "activate_session"],
+  ["_krnl_close", "close_session"],
+  ["_krnl_archive", "archive_session"],
+]);
+
 function required(args: ManagementCall["arguments"], key: string) {
   const value = args[key];
   if (typeof value !== "string" || !value.trim()) throw new Error(`Missing ${key}.`);
@@ -117,7 +128,8 @@ export class SessionManagement {
     });
   }
 
-  async execute(id: string, { name, arguments: args }: ManagementCall) {
+  async execute(id: string, { name: tool, arguments: args }: ManagementCall) {
+    const name = legacyTools.get(tool) ?? tool;
     const caller = this.store.get(id);
     if (!caller?.connection || !caller.management || !this.store.managementEnabled)
       throw new Error("Kernel session management is disabled.");
