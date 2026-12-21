@@ -12,6 +12,8 @@ import "./Sidebar.css";
 
 export type SessionState = "attention" | "working" | "unread" | "ready" | "idle";
 
+const workspaceOrder = new Intl.Collator(undefined, { sensitivity: "base" });
+
 function workspaceName(cwd: string) {
   return cwd.split(/[\\/]/).filter(Boolean).pop() ?? cwd;
 }
@@ -366,6 +368,9 @@ export function Sidebar({
   }, [width]);
   const [folded, setFolded] = useState(readFolded);
   const [expanded, setExpanded] = useState<string[]>([]);
+  const sortedWorkspaces = [...workspaces].sort(([a], [b]) =>
+    workspaceOrder.compare(workspaceName(a), workspaceName(b)) || a.localeCompare(b),
+  );
   const groups = new Map<string, SessionReference[]>();
   for (const cwd of workspaces.keys()) groups.set(cwd, []);
   for (const session of sessions) groups.get(session.cwd)?.push(session);
@@ -469,7 +474,7 @@ export function Sidebar({
             {busy.map(row)}
           </section>
         )}
-        {[...workspaces].map(([cwd, template]) => {
+        {sortedWorkspaces.map(([cwd, template]) => {
           const list = groups.get(cwd) ?? [];
           const closed = folded.includes(cwd);
           const hasActive = list.some(isActive);
