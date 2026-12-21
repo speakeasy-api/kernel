@@ -35,6 +35,9 @@ struct Metadata {
     name: String,
     // Null is a tombstone: bootstrapping from a stale client must not resurrect a deletion.
     catalog: BTreeMap<String, Value>,
+    // Conversation -> archived version. A restore blocks stale archive seeds.
+    #[serde(default)]
+    archives: BTreeMap<String, Option<String>>,
 }
 
 #[cfg(not(test))]
@@ -109,6 +112,21 @@ impl Metadata {
                         .or_insert_with(|| item["value"].clone());
                 }
             }
+            if let Some(seed) = args["archiveSeed"].as_object() {
+                for (key, value) in seed {
+                    let id = value.as_str().ok_or("Invalid archive seed")?;
+                    next.archives
+                        .entry(key.clone())
+                        .or_insert_with(|| Some(id.into()));
+                }
+            }
+            if let Some(changes) = args["archiveChanges"].as_object() {
+                for (key, value) in changes {
+                    let id = serde_json::from_value(value.clone())
+                        .map_err(|_| "Invalid archive change")?;
+                    next.archives.insert(key.clone(), id);
+                }
+            }
             if let Some(changes) = args["changes"].as_object() {
                 for (key, value) in changes {
                     next.catalog.insert(key.clone(), value.clone());
@@ -170,21 +188,30 @@ impl Server {
     }
 
     async fn metadata(&mut self, command: &str, args: &Value) -> Response {
-        if args.get("name").is_some() || args.get("seed").is_some() || args.get("changes").is_some()
+        if args.get("name").is_some()
+            || args.get("seed").is_some()
+            || args.get("changes").is_some()
+            || args["archiveSeed"].is_object()
+            || args["archiveChanges"].is_object()
         {
             self.metadata.update(&self.path, command, args).await?;
         }
         if command == "mesh_info" {
             Ok(json!({"name": self.metadata.name, "states": self.sessions.states()}))
         } else {
-            Ok(Value::Array(
+            let sessions = Value::Array(
                 self.metadata
                     .catalog
                     .values()
                     .filter(|v| !v.is_null())
                     .cloned()
                     .collect(),
-            ))
+            );
+            if args["includeArchives"] == true {
+                Ok(json!({"sessions": sessions, "archives": self.metadata.archives}))
+            } else {
+                Ok(sessions)
+            }
         }
     }
 
@@ -446,16 +473,19 @@ mod tests {
                     .unwrap(),
                 json!({"name":name,"states":{}})
             );
-            let changes = json!({"changes":{"session":{"title":"From desktop"}}});
+            let changes = json!({"changes":{"session":{"title":"From desktop"}}, "archiveChanges":{"root":"session"}});
             desktop
                 .call(address.clone(), "mesh_catalog".into(), changes)
                 .await
                 .unwrap();
             let entries = phone
-                .call(address, "mesh_catalog".into(), json!({}))
+                .call(address.clone(), "mesh_catalog".into(), json!({}))
                 .await
                 .unwrap();
             assert_eq!(entries[0]["title"], "From desktop");
+            let shared = phone.call(address, "mesh_catalog".into(), json!({"includeArchives":true})).await.unwrap();
+            assert_eq!(shared["sessions"], entries);
+            assert_eq!(shared["archives"]["root"], "session");
         })
         .await
         .unwrap();
@@ -471,20 +501,22 @@ mod tests {
     async fn stale_seed_cannot_overwrite_or_resurrect_sessions() {
         let path = metadata_path().unwrap();
         let mut metadata = Metadata::default();
-        let seed = json!({"seed":[{"key":"a","value":{"title":"Original"}},{"key":"b","value":{"title":"Other"}}]});
+        let seed = json!({"archiveSeed":{"root":"b"},"seed":[{"key":"a","value":{"title":"Original"}},{"key":"b","value":{"title":"Other"}}]});
         metadata.update(&path, "mesh_catalog", &seed).await.unwrap();
         assert_eq!(metadata.catalog["a"]["title"], "Original");
+        assert_eq!(metadata.archives["root"].as_deref(), Some("b"));
         metadata
             .update(
                 &path,
                 "mesh_catalog",
-                &json!({"changes":{"a":null,"b":{"title":"Edited"}}}),
+                &json!({"archiveChanges":{"root":null},"changes":{"a":null,"b":{"title":"Edited"}}}),
             )
             .await
             .unwrap();
         let mut reloaded = Metadata::load(&path).await.unwrap();
         reloaded.update(&path, "mesh_catalog", &seed).await.unwrap();
         assert!(reloaded.catalog["a"].is_null());
+        assert_eq!(reloaded.archives["root"], None);
         assert_eq!(reloaded.catalog["b"]["title"], "Edited");
         tokio::fs::remove_file(path).await.unwrap();
     }

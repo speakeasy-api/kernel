@@ -150,11 +150,13 @@ function App() {
     }
   }, [narrow, machines.showSessions]);
   const [references, setReferences] = useState(() => readSessions());
+  const [archive, setArchive] = useState(() => readArchive());
   useEffect(() => {
     const updated = readSessions(host);
+    const archived = readArchive(host);
+    setArchive(previous => JSON.stringify(archived) === JSON.stringify(previous) ? previous : archived);
     setReferences(previous => JSON.stringify(updated) === JSON.stringify(previous) ? previous : updated);
   }, [machines.revision, host]);
-  const [archive, setArchive] = useState(() => readArchive());
   const [archiveOpen, setArchiveOpen] = useState(false);
   const archivedConversations = new Set(archive.map(conversationKey));
   const archivedKeys = new Set(archive.map(sessionKey));

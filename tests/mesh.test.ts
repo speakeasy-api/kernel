@@ -107,3 +107,62 @@ test("existing Mac history seeds the host; equal session IDs stay separate acros
     }
   }
 });
+
+test("desktop archives migrate to the phone and restores survive stale desktop seeds", async () => {
+  const { syncCatalog } = await import("../src/lib/acp");
+  const storage = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
+  const browser = Object.getOwnPropertyDescriptor(globalThis, "window");
+  const data = new Map<string, string>();
+  const mac = "100.64.0.5";
+  const session = { executable: "kit", args: [], cwd: "/repo", sessionId: "s", title: "Thread", savedAt: "2026-06-01" };
+  const archives: Record<string, string | null> = {};
+  const sessions = new Map<string, typeof session>();
+  type Request = {
+    seed?: { key: string; value: typeof session }[];
+    archiveSeed?: Record<string, string>;
+    archiveChanges?: Record<string, string | null>;
+  };
+  Object.defineProperty(globalThis, "localStorage", { configurable: true, value: {
+    getItem: (key: string) => data.get(key) ?? null,
+    setItem: (key: string, value: string) => data.set(key, value),
+  }});
+  Object.defineProperty(globalThis, "window", { configurable: true, value: { __TAURI_INTERNALS__: {
+    invoke: async (_command: string, { args }: { args: Request }) => {
+      for (const item of args.seed ?? []) sessions.set(item.key, item.value);
+      for (const [root, id] of Object.entries(args.archiveSeed ?? {})) {
+        if (!(root in archives)) archives[root] = id;
+      }
+      Object.assign(archives, args.archiveChanges);
+      return { sessions: [...sessions.values()], archives: { ...archives } };
+    },
+  }}});
+  try {
+    setMachine("");
+    saveSession(session);
+    setArchived(session, true);
+    setMachine("", "group", mac);
+    await syncCatalog(mac, "", true);
+    setMachine(mac, "group");
+    await syncCatalog(mac, mac, true);
+    expect(readArchive()).toEqual([session]);
+    expect(readSessions()).toEqual([session]);
+    setArchived(session, false);
+    await Bun.sleep(0);
+    setMachine("", "group", mac);
+    await syncCatalog(mac, "", true);
+    expect(readArchive()).toEqual([]);
+
+    setMachine("", "group");
+    setArchived(session, true);
+    setMachine("", "group", mac);
+    await syncCatalog(mac, "", false);
+    await syncCatalog(mac, mac, false);
+    expect(readArchive(mac)).toEqual([session]);
+  } finally {
+    setMachine("");
+    for (const [key, original] of [["window", browser], ["localStorage", storage]] as const) {
+      if (original) Object.defineProperty(globalThis, key, original);
+      else Reflect.deleteProperty(globalThis, key);
+    }
+  }
+});

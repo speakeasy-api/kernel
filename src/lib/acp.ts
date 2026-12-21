@@ -688,10 +688,20 @@ export function readArchive(host = machine): SessionReference[] {
   return readReferences(archiveKey, host);
 }
 
+const archiveOutboxKey = "kernel.acp.archive-outbox.v1";
+function archiveRoot(s: SessionReference) {
+  return JSON.stringify([s.cwd, s.executable, s.branch?.root ?? s.sessionId]);
+}
+
 export function setArchived(session: SessionReference, archived: boolean) {
-  const sessions = readArchive().filter((s) => !sameSession(s, session));
+  const root = archiveRoot(session);
+  const sessions = readArchive().filter((s) => archiveRoot(s) !== root);
   if (archived) sessions.unshift(session);
   localStorage.setItem(scoped(archiveKey), JSON.stringify(sessions));
+  const target = machine || embedded;
+  if (target || localStorage.getItem(scoped(outboxKey)) !== null) {
+    queueChanges(target, { [root]: archived ? session.sessionId : null }, archiveOutboxKey);
+  }
   return sessions;
 }
 
@@ -777,9 +787,9 @@ type Changes = Record<string, SessionReference | null>;
 // Only catalog metadata is retryable. Never queue prompts or approvals:
 // they may already have run when the transport lost their response.
 const outboxKey = "kernel.acp.catalog-outbox.v1";
-function queueChanges(target: string, changes: Changes) {
-  const key = scoped(outboxKey);
-  const pending: Changes = JSON.parse(localStorage.getItem(key) ?? "{}");
+function queueChanges(target: string, changes: Changes | Record<string, string | null>, storage = outboxKey) {
+  const key = scoped(storage);
+  const pending = JSON.parse(localStorage.getItem(key) ?? "{}");
   localStorage.setItem(key, JSON.stringify({ ...pending, ...changes }));
   if (target) void syncCatalog(target, machine, false).catch(() => {});
 }
@@ -794,18 +804,46 @@ export async function syncCatalog(target: string, host: string, seed: boolean) {
     const outbox = scoped(outboxKey, host);
     const snapshot = localStorage.getItem(outbox);
     const changes: Changes | undefined = snapshot && snapshot !== "{}" ? JSON.parse(snapshot) : undefined;
-    const archived = new Set(readArchive(host).map(referenceKey));
+    const archiveOutbox = scoped(archiveOutboxKey, host);
+    const archiveSnapshot = localStorage.getItem(archiveOutbox);
+    const archiveChanges = archiveSnapshot && archiveSnapshot !== "{}" ? JSON.parse(archiveSnapshot) : undefined;
+    const archive = readArchive(host);
     const local = readReferences(storageKey, host);
-    const initial = seed || snapshot === null ? local.filter(s => !archived.has(referenceKey(s)))
-      .map(value => ({ key: referenceKey(value), value })) : undefined;
-    const shared = await transport(target)<SessionReference[]>("mesh_catalog", { seed: initial, changes });
-    if (queue !== scoped(storageKey, target) || localStorage.getItem(outbox) !== snapshot || (host === "" && target !== embedded)) return;
-    if (!Array.isArray(shared)) return;
-    const merged = new Map(shared.map(s => [referenceKey(s), s]));
-    for (const item of local) {
-      if (archived.has(referenceKey(item))) merged.set(referenceKey(item), item);
+    // Older clients skipped archived sessions when seeding. Publish both the
+    // missing references and their markers without overriding restores.
+    const bootstrap = seed || snapshot === null || archiveSnapshot === null;
+    const initial = bootstrap ? local.map(value => ({ key: referenceKey(value), value })) : undefined;
+    const archiveSeed = bootstrap ? Object.fromEntries(archive.map(s => [archiveRoot(s), s.sessionId])) : undefined;
+    type Catalog = { sessions: SessionReference[]; archives: Record<string, string | null> };
+    const shared = await transport(target)<Catalog | SessionReference[]>("mesh_catalog", {
+      seed: initial, changes, includeArchives: true, archiveSeed, archiveChanges,
+    });
+    if (queue !== scoped(storageKey, target) || localStorage.getItem(outbox) !== snapshot ||
+        localStorage.getItem(archiveOutbox) !== archiveSnapshot || (host === "" && target !== embedded)) return;
+    const sessions = Array.isArray(shared) ? shared : shared?.sessions;
+    if (!Array.isArray(sessions)) return;
+    const merged = new Map(sessions.map(s => [referenceKey(s), s]));
+    if (Array.isArray(shared)) {
+      // Legacy hosts cannot acknowledge archive edits. Retain them for upgrade.
+      if (archiveSnapshot === null) localStorage.setItem(archiveOutbox, "{}");
+      const archived = new Set(archive.map(referenceKey));
+      for (const item of local) {
+        if (archived.has(referenceKey(item))) merged.set(referenceKey(item), item);
+      }
     }
     const sorted = [...merged.values()].sort((a,b) => b.savedAt.localeCompare(a.savedAt));
+    if (!Array.isArray(shared)) {
+      const hidden = new Map<string, SessionReference>();
+      for (const session of sorted) {
+        const root = archiveRoot(session);
+        const id = shared.archives[root];
+        if (id != null && (!hidden.has(root) || session.sessionId === id)) hidden.set(root, session);
+      }
+      const encodedArchive = JSON.stringify([...hidden.values()]);
+      const archiveStorage = scoped(archiveKey, host);
+      if (localStorage.getItem(archiveStorage) !== encodedArchive) localStorage.setItem(archiveStorage, encodedArchive);
+      if (archiveSnapshot !== "{}") localStorage.setItem(archiveOutbox, "{}");
+    }
     const encoded = JSON.stringify(sorted);
     if (localStorage.getItem(key) !== encoded) localStorage.setItem(key, encoded);
     if (snapshot !== "{}") localStorage.setItem(outbox, "{}");
