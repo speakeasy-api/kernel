@@ -2,13 +2,53 @@ import { readArchive, readSessions, saveSession, setArchived, type Harness, type
 import { conversationKey } from "./branches";
 import { catalogFeatures } from "./kernel";
 import { transport } from "./mesh";
-import { captureOptions } from "./profiles";
+import { captureOptions, readProfiles, type Profile } from "./profiles";
+import { checkHarnesses, harnessBinaries, harnessId, launchPreset } from "./registry";
 import { isDormant, liveState, sessionKey, type Live, type SessionStore } from "./store";
 
 function required(args: ManagementCall["arguments"], key: string) {
   const value = args[key];
   if (typeof value !== "string" || !value.trim()) throw new Error(`Missing ${key}.`);
   return value;
+}
+
+async function installedHarnesses() {
+  const paths = await transport("")<Record<string, string>>("discover_harnesses", { names: harnessBinaries });
+  return checkHarnesses(paths).filter(choice => choice.executable);
+}
+
+function describeProfile({ id, name, options }: Profile) {
+  return { id, name, settings: Object.fromEntries(options.map(option => [option.configId, option.value])) };
+}
+
+async function listHarnesses(source: Harness) {
+  const profiles = readProfiles("");
+  const current = harnessId(source);
+  const choices = (await installedHarnesses()).map(({ id, name }) => ({
+    id, name, current: id === current,
+    profiles: profiles.filter(p => p.harness.harnessId === id).map(describeProfile),
+  }));
+  const custom = profiles.filter(p => !p.harness.harnessId).map(describeProfile);
+  return custom.length ? [...choices, { id: null, name: "Custom profiles", profiles: custom }] : choices;
+}
+
+async function selectedLaunch(args: ManagementCall["arguments"], cwd: string) {
+  if (args.profile !== undefined && args.harness !== undefined)
+    throw new Error("Choose either harness or profile, not both.");
+  let profile: Profile | undefined;
+  if (args.profile !== undefined) {
+    const id = required(args, "profile");
+    profile = readProfiles("").find(p => p.id === id);
+    if (!profile) throw new Error("Unknown profile. Use list_harnesses to find its ID.");
+    if (!profile.harness.harnessId) {
+      const { executable, args } = profile.harness;
+      return { launch: { executable, args, cwd }, options: profile.options };
+    }
+  }
+  const id = profile?.harness.harnessId ?? required(args, "harness");
+  const choice = (await installedHarnesses()).find(choice => choice.id === id);
+  if (!choice) throw new Error("Unknown or unavailable harness. Use list_harnesses to find its ID.");
+  return { launch: launchPreset(choice, cwd), options: profile?.options ?? [] };
 }
 
 function reference(live: Live): SessionReference {
@@ -82,7 +122,7 @@ export class SessionManagement {
     if (!caller?.connection || !caller.management || !this.store.managementEnabled)
       throw new Error("Kernel session management is disabled.");
     const source = this.saved(caller);
-    if (name === "_krnl_archive" && args.sessionId === "self") {
+    if (name === "archive_session" && args.sessionId === "self") {
       if (!caller.connection.features.resume) throw new Error("This session cannot be resumed.");
       this.store.deferArchive(id);
       return { status: "scheduled", after: "successful turn completion" };
@@ -90,16 +130,21 @@ export class SessionManagement {
     if (caller.management !== "manager" || source.parentKey)
       throw new Error("Child sessions can only archive themselves.");
 
-    if (name === "_krnl_spawn" || name === "_krnl_fork") {
+    if (name === "list_harnesses") return listHarnesses(source);
+    if (name === "spawn_session" || name === "fork_session") {
       const prompt = required(args, "prompt");
-      const fork = name === "_krnl_fork";
+      const fork = name === "fork_session";
+      const selecting = args.harness !== undefined || args.profile !== undefined;
+      if (fork && selecting) throw new Error("Forks inherit the current harness and settings.");
       if (fork && !caller.connection.features.fork) throw new Error("This harness cannot fork sessions.");
-      const { executable, args: launch, cwd, additionalDirectories, harnessId } = source;
-      const child: Harness = {
-        executable, args: launch, cwd, additionalDirectories, harnessId, parentKey: conversationKey(source),
+      const { executable, args: launchArgs, cwd, additionalDirectories, harnessId } = source;
+      const { launch, options } = selecting ? await selectedLaunch(args, cwd) : {
+        launch: { executable, args: launchArgs, cwd, harnessId },
+        options: captureOptions(caller.connection),
       };
+      const child: Harness = { ...launch, additionalDirectories, parentKey: conversationKey(source) };
       const opened = this.store.open(child, fork ? "fork" : "new", fork ? source.sessionId : undefined,
-        captureOptions(caller.connection), false, "child");
+        options, false, "child");
       const connection = await opened.connection;
       const title = typeof args.name === "string" && args.name.trim() ? args.name.trim() : prompt.trim().split("\n")[0];
       try {
@@ -115,7 +160,7 @@ export class SessionManagement {
     }
 
     const catalog = this.catalog();
-    if (name === "_krnl_list_sessions") {
+    if (name === "list_sessions") {
       return catalog.map(({ session, live, sessionId, archived }) => ({
         sessionId, title: session.title, cwd: session.cwd, harness: session.harnessId ?? session.executable,
         state: live ? liveState(live) : "inactive", archived, self: live?.id === id,
@@ -125,30 +170,30 @@ export class SessionManagement {
     }
     const sessionId = required(args, "sessionId");
     const target = catalog.find(row => row.sessionId === sessionId);
-    if (!target) throw new Error("Unknown session. Use _krnl_list_sessions to find its ID.");
+    if (!target) throw new Error("Unknown session. Use list_sessions to find its ID.");
     const { session, live, archived } = target;
-    if (live?.id === id) throw new Error("Use _krnl_archive with sessionId 'self' to archive this session.");
+    if (live?.id === id) throw new Error("Use archive_session with sessionId 'self' to archive this session.");
     if (archived) throw new Error("Restore this archived session in Kernel first.");
     switch (name) {
-      case "_krnl_prompt": {
+      case "prompt_session": {
         if (!live?.connection) throw new Error("Activate this session first.");
         const output = await this.store.managedPrompt(live.id, required(args, "prompt"));
         return { sessionId, output };
       }
-      case "_krnl_activate": {
+      case "activate_session": {
         if (!live) {
           if (!catalogFeatures(session).resume) throw new Error("This session cannot be resumed.");
           await this.store.open(session, "resume", session.sessionId).connection;
         } else if (!live.connection) throw new Error("Session is still connecting.");
         return { sessionId, status: "active" };
       }
-      case "_krnl_close":
+      case "close_session":
         if (live) {
           if (live.id === this.store.viewed || !isDormant(live)) throw new Error("Cannot close a visible or busy session.");
           await this.store.disconnect(live.id);
         }
         return { sessionId, status: "closed" };
-      case "_krnl_archive":
+      case "archive_session":
         if (!catalogFeatures(session).resume) throw new Error("This session cannot be resumed.");
         if (live && !isDormant(live)) throw new Error("Wait for the session to finish before archiving it.");
         this.archive(session);

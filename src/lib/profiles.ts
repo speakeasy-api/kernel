@@ -51,9 +51,9 @@ function validOptions(value: unknown): value is SavedOption[] {
 
 const profilesKey = "kernel.profiles.v1";
 
-export function readProfiles(): Profile[] {
+export function readProfiles(host?: string): Profile[] {
   try {
-    const data = JSON.parse(localStorage.getItem(scoped(profilesKey)) ?? "[]");
+    const data = JSON.parse(localStorage.getItem(scoped(profilesKey, host)) ?? "[]");
     return Array.isArray(data) ? data.filter(p => p && typeof p.id === "string" &&
       typeof p.name === "string" && typeof p.harness?.executable === "string" &&
       Array.isArray(p.harness.args) && p.harness.args.every((a: unknown) => typeof a === "string") &&

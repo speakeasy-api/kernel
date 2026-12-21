@@ -435,7 +435,7 @@ test("failed managed turns reject and discard deferred archive", async () => {
 test("only local connections request management; child resumes stay restricted and replay never runs tools", async () => {
   const original = Object.getOwnPropertyDescriptor(globalThis, "window");
   const roles: (string | undefined)[] = [];
-  const call = { requestId: "1", name: "_krnl_archive", arguments: { sessionId: "self" } };
+  const call = { requestId: "1", name: "archive_session", arguments: { sessionId: "self" } };
   const invoke = async (_cmd: string, { args }: { args: { management?: string } }) => {
     roles.push(args.management);
     return { sessionId: "s", capabilities: {}, management: args.management ?? null,

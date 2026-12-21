@@ -1,7 +1,8 @@
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
 import { readArchive, readSessions, saveSession, type SessionUpdate } from "../src/lib/acp";
 import { SessionManagement } from "../src/lib/management";
 import { setMachine } from "../src/lib/mesh";
+import { writeProfiles } from "../src/lib/profiles";
 import { SessionStore, sessionKey } from "../src/lib/store";
 
 const harness = { executable: "kit", cwd: "/w", args: ["acp"] };
@@ -14,10 +15,12 @@ async function fixture(run: (store: SessionStore, manager: SessionManagement, id
   };
   let sequence = 0;
   const invoke = async (command: string, call: { command: string; args: Record<string, unknown> }) => {
+    if (command === "discover_harnesses") return { kit: "/bin/kit", claude: "/bin/claude", "claude-agent-acp": "/bin/adapter", codex: "/bin/codex" };
     expect(command).toBe("local_session");
     if (call.command === "acp_connect") return {
       sessionId: call.args.sessionId ?? `s${++sequence}`,
       management: call.args.management,
+      configOptions: [{ configId: "model", type: "select", name: "Model", currentValue: "fast" }],
       capabilities: { session: { resume: {} } },
     };
     return null;
@@ -45,7 +48,7 @@ async function fixture(run: (store: SessionStore, manager: SessionManagement, id
 }
 
 function call(name: string, args = {}) {
-  return { requestId: crypto.randomUUID(), name: `_krnl_${name}`, arguments: args };
+  return { requestId: crypto.randomUUID(), name, arguments: args };
 }
 
 function update(store: SessionStore, id: string, update: SessionUpdate) {
@@ -56,7 +59,7 @@ function update(store: SessionStore, id: string, update: SessionUpdate) {
 test("spawn blocks through the child turn, preserves parentage, and archives only after its reply", () =>
   fixture(async (store, manager, id) => {
     const parent = readSessions()[0];
-    const task = manager.execute(id, call("spawn", { prompt: "Review", name: "Reviewer" }));
+    const task = manager.execute(id, call("spawn_session", { prompt: "Review", name: "Reviewer" }));
     setMachine("phone");
     await Bun.sleep(0);
     const child = readSessions("")[0];
@@ -65,9 +68,9 @@ test("spawn blocks through the child turn, preserves parentage, and archives onl
     expect(readSessions()).toHaveLength(0);
     const childId = store.find(child)!.id;
     expect(store.get(childId)?.management).toBe("child");
-    await expect(manager.execute(childId, call("spawn", { prompt: "again" }))).rejects.toThrow("Child");
-    await expect(manager.execute(childId, call("archive", { sessionId: parent.sessionId }))).rejects.toThrow("Child");
-    await manager.execute(childId, call("archive", { sessionId: "self" }));
+    await expect(manager.execute(childId, call("spawn_session", { prompt: "again" }))).rejects.toThrow("Child");
+    await expect(manager.execute(childId, call("archive_session", { sessionId: parent.sessionId }))).rejects.toThrow("Child");
+    await manager.execute(childId, call("archive_session", { sessionId: "self" }));
     expect(readArchive("")).toHaveLength(0);
     update(store, childId, { sessionUpdate: "agent_message", messageId: "a", content: [{ type: "text", text: "Done" }] });
     update(store, childId, { sessionUpdate: "state_update", state: "idle" });
@@ -83,18 +86,61 @@ test("active and inactive sessions can be listed, activated, prompted, closed, a
     saveSession(other);
     const execute = (name: string) => manager.execute(id, call(name, { sessionId, prompt: "Check" }));
     expect(await execute("list_sessions")).toMatchObject([{ state: "inactive" }, { self: true }]);
-    await expect(execute("prompt")).rejects.toThrow("Activate");
-    await execute("activate");
+    await expect(execute("prompt_session")).rejects.toThrow("Activate");
+    await execute("activate_session");
     const target = store.find(other)!.id;
-    const answer = execute("prompt");
-    await expect(execute("prompt")).rejects.toThrow("busy");
-    await expect(execute("close")).rejects.toThrow("busy");
+    const answer = execute("prompt_session");
+    await expect(execute("prompt_session")).rejects.toThrow("busy");
+    await expect(execute("close_session")).rejects.toThrow("busy");
     update(store, target, { sessionUpdate: "state_update", state: "idle", stopReason: "cancelled" });
     await expect(answer).rejects.toThrow("cancelled");
-    await execute("close");
+    await execute("close_session");
     expect(store.find(other)).toBeUndefined();
-    await execute("archive");
-    await expect(execute("activate")).rejects.toThrow("archived");
+    await execute("archive_session");
+    await expect(execute("activate_session")).rejects.toThrow("archived");
     store.managementEnabled = false;
     await expect(execute("list_sessions")).rejects.toThrow("disabled");
+  }));
+
+test("discover and launch local presets and profiles while viewing another host", () =>
+  fixture(async (store, manager, id) => {
+    const options = [{ configId: "model", type: "select", name: "Model", value: "fast", label: "Fast" }];
+    writeProfiles([
+      { id: "p1", name: "Reviewer", harness: { ...harness, harnessId: "claude" }, options },
+      { id: "p2", name: "Custom", harness: { executable: "/custom", args: ["--private"] }, options: [] },
+    ]);
+    setMachine("phone");
+    expect(await manager.execute(id, call("list_harnesses"))).toEqual([
+      { id: "kit", name: "Kit", current: true, profiles: [] },
+      { id: "claude", name: "Claude Code", current: false, profiles: [
+        { id: "p1", name: "Reviewer", settings: { model: "fast" } },
+      ] },
+      { id: null, name: "Custom profiles", profiles: [{ id: "p2", name: "Custom", settings: {} }] },
+    ]);
+    const open = spyOn(store, "open");
+    for (const [selector, executable, args, settings] of [
+      [{ harness: "claude" }, "/bin/adapter", [], []],
+      [{ profile: "p1" }, "/bin/adapter", [], options],
+      [{ profile: "p2" }, "/custom", ["--private"], []],
+      [{ harness: "kit" }, "/bin/kit", ["acp", "--protocol-version", "2", "--root", "/w"], []],
+    ] as const) {
+      const task = manager.execute(id, call("spawn_session", { prompt: "Check", ...selector }));
+      await Bun.sleep(0);
+      expect(open).toHaveBeenLastCalledWith(expect.objectContaining({ executable, args, cwd: "/w" }),
+        "new", undefined, settings, false, "child");
+      const child = store.find(readSessions("")[0])!;
+      await expect(manager.execute(child.id, call("list_harnesses"))).rejects.toThrow("Child");
+      update(store, child.id, { sessionUpdate: "state_update", state: "idle" });
+      await task;
+    }
+  }));
+
+test("invalid child selectors never launch a fallback session", () =>
+  fixture(async (store, manager, id) => {
+    const open = spyOn(store, "open");
+    for (const selector of [{ harness: "codex" }, { profile: "missing" }, { harness: "kit", profile: "p1" }]) {
+      await expect(manager.execute(id, call("spawn_session", { prompt: "Check", ...selector }))).rejects.toThrow();
+    }
+    await expect(manager.execute(id, call("fork_session", { prompt: "Check", harness: "kit" }))).rejects.toThrow("inherit");
+    expect(open).not.toHaveBeenCalled();
   }));

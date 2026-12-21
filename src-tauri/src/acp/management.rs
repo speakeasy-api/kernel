@@ -168,7 +168,7 @@ impl Backend {
 
 fn tools(role: Role) -> Vec<Value> {
     let target =
-        json!({"sessionId":{"type":"string","description":"Session ID from _krnl_list_sessions"}});
+        json!({"sessionId":{"type":"string","description":"Session ID from list_sessions"}});
     let prompt = json!({"type":"string","minLength":1});
     let spawn = json!({"name":{"type":"string"},"prompt":prompt});
     let mut tools = vec![];
@@ -178,21 +178,30 @@ fn tools(role: Role) -> Vec<Value> {
     };
     if role == Role::Manager {
         add(
-            "_krnl_list_sessions",
+            "list_sessions",
             "List active and inactive Kernel sessions, including child sessions.",
             json!({}),
             &[],
         );
+        add(
+            "list_harnesses",
+            "List installed local harnesses and saved profiles for spawn_session, including their IDs and settings.",
+            json!({}),
+            &[],
+        );
+        let mut fresh = spawn.clone();
+        fresh["harness"] = json!({"type":"string","minLength":1,"description":"Harness ID from list_harnesses. Uses harness defaults."});
+        fresh["profile"] = json!({"type":"string","minLength":1,"description":"Saved profile ID from list_harnesses. Selects both harness and settings."});
         let wait =
             "Wait for its answer. For long tasks set the outer tool timeout_seconds to 3600.";
         add(
-            "_krnl_spawn",
-            &format!("Start a fresh child in the same workspace and harness. {wait}"),
-            spawn.clone(),
+            "spawn_session",
+            &format!("Start a fresh child in this workspace. Pass either harness or profile from list_harnesses, or omit both to inherit this session’s harness and settings. {wait}"),
+            fresh,
             &["prompt"],
         );
         add(
-            "_krnl_fork",
+            "fork_session",
             &format!("Start a child with this session's saved context if supported. {wait}"),
             spawn,
             &["prompt"],
@@ -200,32 +209,32 @@ fn tools(role: Role) -> Vec<Value> {
         let mut message = target.clone();
         message["prompt"] = prompt;
         add(
-            "_krnl_prompt",
+            "prompt_session",
             &format!("Prompt another active session. {wait}"),
             message,
             &["sessionId", "prompt"],
         );
         add(
-            "_krnl_activate",
+            "activate_session",
             "Resume an inactive session in the background.",
             target.clone(),
             &["sessionId"],
         );
         add(
-            "_krnl_close",
+            "close_session",
             "Disconnect an idle session without archiving it.",
             target,
             &["sessionId"],
         );
         add(
-            "_krnl_archive",
+            "archive_session",
             "Archive an idle session by ID, or use 'self' to archive after your final reply.",
             json!({"sessionId":{"type":"string"}}),
             &["sessionId"],
         );
     } else {
         add(
-            "_krnl_archive",
+            "archive_session",
             "Archive this session after your final reply.",
             json!({"sessionId":{"type":"string","enum":["self"]}}),
             &["sessionId"],
@@ -390,16 +399,36 @@ mod tests {
         send(&mut socket, 2, "tools/list", json!({})).await;
         let list = response(&mut socket).await;
         let tools = list["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 7);
-        assert!(tools
+        let names: Vec<_> = tools
             .iter()
-            .all(|tool| tool["name"].as_str().unwrap().starts_with("_krnl_")));
+            .map(|tool| tool["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            names,
+            [
+                "list_sessions",
+                "list_harnesses",
+                "spawn_session",
+                "fork_session",
+                "prompt_session",
+                "activate_session",
+                "close_session",
+                "archive_session"
+            ]
+        );
+        for selector in ["harness", "profile"] {
+            assert_eq!(
+                tools[2]["inputSchema"]["properties"][selector]["type"],
+                "string"
+            );
+            assert!(tools[3]["inputSchema"]["properties"][selector].is_null());
+        }
         for id in [3, 4] {
             send(
                 &mut socket,
                 id,
                 "tools/call",
-                json!({"name":"_krnl_spawn","arguments":{"prompt":"Review"}}),
+                json!({"name":"spawn_session","arguments":{"prompt":"Review"}}),
             )
             .await;
         }
@@ -448,8 +477,8 @@ mod tests {
         send(&mut socket, 1, "tools/list", json!({})).await;
         let list = response(&mut socket).await;
         assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 1);
-        assert_eq!(list["result"]["tools"][0]["name"], "_krnl_archive");
-        for (name, target) in [("_krnl_spawn", "self"), ("_krnl_archive", "parent")] {
+        assert_eq!(list["result"]["tools"][0]["name"], "archive_session");
+        for (name, target) in [("spawn_session", "self"), ("archive_session", "parent")] {
             send(
                 &mut socket,
                 2,
@@ -464,13 +493,13 @@ mod tests {
             &mut socket,
             3,
             "tools/call",
-            json!({"name":"_krnl_archive","arguments":{"sessionId":"self"}}),
+            json!({"name":"archive_session","arguments":{"sessionId":"self"}}),
         )
         .await;
         let event = timeout(Duration::from_secs(2), rx.recv())
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(event["name"], "_krnl_archive");
+        assert_eq!(event["name"], "archive_session");
     }
 }
