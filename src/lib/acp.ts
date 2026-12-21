@@ -1,6 +1,8 @@
 import { scoped, embedded, transport, machine } from "./mesh";
 /** Shared session data, normalized at the process boundary before reduction. */
 export interface Harness {
+  /** Saved identity of the Kernel session that spawned this child. */
+  parentKey?: string;
   harnessId?: string;
   executable: string;
   args: string[];
@@ -196,7 +198,13 @@ export interface SessionState {
   turnStartedAt?: number;
   stopError?: string;
 }
+export interface ManagementCall {
+  requestId: string;
+  name: string;
+  arguments: Record<string, unknown>;
+}
 export type AcpEvent = { connectionId: string } & (
+  | { kind: "management"; data: ManagementCall }
   | { kind: "update"; data: { sessionId: string; update: SessionUpdate } }
   | { kind: "action-resolved"; data: { requestId: string | null } }
   | { kind: "approval-state"; data: ApprovalState }
@@ -693,14 +701,14 @@ function archiveRoot(s: SessionReference) {
   return JSON.stringify([s.cwd, s.executable, s.branch?.root ?? s.sessionId]);
 }
 
-export function setArchived(session: SessionReference, archived: boolean) {
+export function setArchived(session: SessionReference, archived: boolean, host = machine) {
   const root = archiveRoot(session);
-  const sessions = readArchive().filter((s) => archiveRoot(s) !== root);
+  const sessions = readArchive(host).filter((s) => archiveRoot(s) !== root);
   if (archived) sessions.unshift(session);
-  localStorage.setItem(scoped(archiveKey), JSON.stringify(sessions));
-  const target = machine || embedded;
-  if (target || localStorage.getItem(scoped(outboxKey)) !== null) {
-    queueChanges(target, { [root]: archived ? session.sessionId : null }, archiveOutboxKey);
+  localStorage.setItem(scoped(archiveKey, host), JSON.stringify(sessions));
+  const target = host || embedded;
+  if (target || localStorage.getItem(scoped(outboxKey, host)) !== null) {
+    queueChanges(target, { [root]: archived ? session.sessionId : null }, archiveOutboxKey, host);
   }
   return sessions;
 }
@@ -718,6 +726,7 @@ function readReferences(key: string, host = machine): SessionReference[] {
         typeof s.executable === "string" &&
         typeof s.cwd === "string" &&
         typeof s.savedAt === "string" &&
+        (s.parentKey === undefined || typeof s.parentKey === "string") &&
         (s.draft === undefined || typeof s.draft === "boolean") &&
         (s.branch === undefined || (typeof s.branch?.root === "string" &&
           Array.isArray(s.branch.path) && s.branch.path.every((pair: unknown) =>
@@ -730,12 +739,12 @@ function readReferences(key: string, host = machine): SessionReference[] {
     return [];
   }
 }
-function writeSessions(sessions: SessionReference[]) {
-  transient.set(scoped(storageKey), sessions.filter((s) => s.features?.resume === false));
+function writeSessions(sessions: SessionReference[], host = machine) {
+  transient.set(scoped(storageKey, host), sessions.filter((s) => s.features?.resume === false));
   const saved = sessions.filter((s) => s.features?.resume !== false);
-  const target = machine || embedded;
-  if (target || localStorage.getItem(scoped(outboxKey)) !== null) {
-    const before = new Map(readReferences(storageKey).map(s => [referenceKey(s), s]));
+  const target = host || embedded;
+  if (target || localStorage.getItem(scoped(outboxKey, host)) !== null) {
+    const before = new Map(readReferences(storageKey, host).map(s => [referenceKey(s), s]));
     const changes: Record<string, SessionReference | null> = {};
     for (const s of saved) {
       const key = referenceKey(s);
@@ -743,21 +752,22 @@ function writeSessions(sessions: SessionReference[]) {
       before.delete(key);
     }
     for (const key of before.keys()) changes[key] = null;
-    if (Object.keys(changes).length) queueChanges(target, changes);
+    if (Object.keys(changes).length) queueChanges(target, changes, outboxKey, host);
   }
-  localStorage.setItem(scoped(storageKey), JSON.stringify(saved));
+  localStorage.setItem(scoped(storageKey, host), JSON.stringify(saved));
   return sessions;
 }
 function sameSession(a: SessionReference, b: SessionReference) {
   return a.sessionId === b.sessionId && a.cwd === b.cwd && a.executable === b.executable;
 }
-export function saveSession(session: SessionReference): SessionReference[] {
-  const previous = readSessions();
+export function saveSession(session: SessionReference, host = machine): SessionReference[] {
+  const previous = readSessions(host);
   const existing = previous.find((s) => sameSession(s, session));
   const title = session.title ?? existing?.title;
   const next = { ...session };
   delete next.host;
   if (title) next.title = title;
+  if (existing?.parentKey) next.parentKey = existing.parentKey;
   if (existing?.branch) next.branch = existing.branch;
   const remaining = previous.filter((s) => !sameSession(s, session));
   // Keep one local conversation title, including on the unedited root. A
@@ -771,7 +781,7 @@ export function saveSession(session: SessionReference): SessionReference[] {
     }
   }
   // The catalog needs every reference to identify sessions started in Kernel.
-  return writeSessions([next, ...remaining]);
+  return writeSessions([next, ...remaining], host);
 }
 export function forgetSession(session: SessionReference): SessionReference[] {
   return writeSessions(readSessions().filter((s) => !sameSession(s, session)));
@@ -787,11 +797,11 @@ type Changes = Record<string, SessionReference | null>;
 // Only catalog metadata is retryable. Never queue prompts or approvals:
 // they may already have run when the transport lost their response.
 const outboxKey = "kernel.acp.catalog-outbox.v1";
-function queueChanges(target: string, changes: Changes | Record<string, string | null>, storage = outboxKey) {
-  const key = scoped(storage);
+function queueChanges(target: string, changes: Changes | Record<string, string | null>, storage: string, host: string) {
+  const key = scoped(storage, host);
   const pending = JSON.parse(localStorage.getItem(key) ?? "{}");
   localStorage.setItem(key, JSON.stringify({ ...pending, ...changes }));
-  if (target) void syncCatalog(target, machine, false).catch(() => {});
+  if (target) void syncCatalog(target, host, false).catch(() => {});
 }
 
 const syncing = new Set<string>();

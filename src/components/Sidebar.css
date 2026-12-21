@@ -47,6 +47,23 @@
 .sidebar .session[data-offline] .session-open small::before { content: "○ "; }
 .sidebar .device-detail { display: none; }
 .sidebar .session-rename { padding-inline: 16px; }
+.sidebar .session-children {
+  margin-inline-start: 23px;
+  border-inline-start: 1px solid var(--line2);
+}
+.management-settings {
+  border-top: 1px solid var(--line2);
+  margin-top: 16px;
+  padding-top: 14px;
+}
+.management-settings label {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font: 13px var(--sans);
+  cursor: pointer;
+}
+.management-settings .hint { margin-top: 8px; }
 
 @media (max-width: 1023px) {
   .app .sidebar { width: min(420px, 100%); }

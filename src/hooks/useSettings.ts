@@ -9,6 +9,7 @@ export interface Settings {
   collapseActivity: boolean;
   /** System notifications when a session finishes or needs the user. */
   notifications: boolean;
+  management: boolean;
 }
 
 const storageKey = "kernel.settings.v1";
@@ -18,6 +19,7 @@ const defaults: Settings = {
   sidebarHidden: false,
   collapseActivity: false,
   notifications: true,
+  management: false,
 };
 
 function readSettings(): Settings {
@@ -33,6 +35,7 @@ function readSettings(): Settings {
       collapseActivity: value?.collapseActivity === true,
       sidebarHidden: value?.sidebarHidden === true,
       notifications: value?.notifications !== false,
+      management: value?.management === true,
     };
   } catch {
     return defaults;

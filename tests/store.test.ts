@@ -380,3 +380,95 @@ test("desktop recovery subscribes once to a running non-resumable session withou
     else Reflect.deleteProperty(globalThis, "window");
   }
 });
+
+test("managed prompts await only this root turn's full final answer, before or after the prompt ack", () =>
+  withTurn(async ({ store, id, update }) => {
+    const idle = { sessionUpdate: "state_update", state: "idle" };
+    await expect(store.managedPrompt(id, "too soon")).rejects.toThrow("busy");
+    update(idle);
+    const output: string[] = [];
+    store.onIdleArchive = archived => output.push("archive:" + archived);
+    const pending = store.managedPrompt(id, "review").then(text => output.push(text));
+    store.deferArchive(id);
+    await expect(store.managedPrompt(id, "concurrent")).rejects.toThrow("busy");
+    update({ sessionUpdate: "agent_message", messageId: "progress", content: [{ type: "text", text: "working" }] });
+    store["receive"]({ connectionId: id, kind: "update", data: { sessionId: "nested", update: idle } });
+    await Promise.resolve();
+    expect(output).toEqual([]);
+    const long = "Here is my review. ".repeat(20);
+    for (const text of [long, "Done."]) {
+      update({ sessionUpdate: "agent_message_chunk", messageId: "answer", content: { type: "text", text } });
+    }
+    update(idle);
+    await pending;
+    expect(output).toEqual([long + "Done.", "archive:" + id]);
+    const next = store.managedPrompt(id, "follow up");
+    // V1 can deliver idle before acp_request resolves. Never return stale text.
+    update(idle);
+    expect(await next).toBe("");
+  }));
+
+test("failed managed turns reject and discard deferred archive", async () => {
+  for (const reason of ["cancelled", "error", "disconnect", "request", "stop", "exit"]) {
+    await withTurn(async ({ store, id, update }) => {
+      const idle = { sessionUpdate: "state_update", state: "idle" };
+      update(idle);
+      expect(() => store.deferArchive(id)).toThrow("No active turn");
+      let archived = false;
+      store.onIdleArchive = () => { archived = true; };
+      const pending = store.managedPrompt(id, "review");
+      store.deferArchive(id);
+      if (reason === "disconnect") void store.disconnect(id);
+      else if (reason === "exit") store["receive"]({ connectionId: id, kind: "exit", data: { message: "gone" } });
+      else if (reason === "stop") void store.cancel(id);
+      else if (reason !== "request") update({ ...idle, stopReason: reason });
+      const message = reason === "exit" ? "disconnect" : reason === "stop" ? "cancelled" : reason;
+      await expect(pending).rejects.toThrow(message);
+      update({ sessionUpdate: "state_update", state: "running" });
+      update(idle);
+      await Promise.resolve();
+      expect(archived).toBe(false);
+    }, false, reason === "request" ? "request failed" : undefined);
+  }
+});
+
+test("only local connections request management; child resumes stay restricted and replay never runs tools", async () => {
+  const original = Object.getOwnPropertyDescriptor(globalThis, "window");
+  const roles: (string | undefined)[] = [];
+  const call = { requestId: "1", name: "_krnl_archive", arguments: { sessionId: "self" } };
+  const invoke = async (_cmd: string, { args }: { args: { management?: string } }) => {
+    roles.push(args.management);
+    return { sessionId: "s", capabilities: {}, management: args.management ?? null,
+      meshReplay: [{ kind: "management", data: call }] };
+  };
+  Object.defineProperty(globalThis, "window", {
+    configurable: true, value: { __TAURI_INTERNALS__: { invoke } },
+  });
+  try {
+    const seen: string[] = [];
+    const harness = live("a").harness;
+    const child = { ...harness, parentKey: "p" };
+    const local = new SessionStore();
+    const remote = new SessionStore("remote");
+    await local.open(harness).connection;
+    await local.open(child, "resume", "s").connection;
+    local.managementEnabled = remote.managementEnabled = true;
+    local.onManagement = remote.onManagement = id => seen.push(id);
+    const resumed = local.open(child, "resume", "s");
+    await resumed.connection;
+    expect(local.get(resumed.id)?.management).toBe("child");
+    const fresh = local.open(child);
+    await fresh.connection;
+    expect(local.get(fresh.id)?.harness.parentKey).toBeUndefined();
+    await local.open(child, "new", undefined, undefined, false, "child").connection;
+    const elsewhere = remote.open(harness);
+    await elsewhere.connection;
+    expect(roles).toEqual([undefined, undefined, "child", "manager", "child", undefined]);
+    remote["receive"]({ connectionId: elsewhere.id, kind: "management", data: call });
+    local["receive"]({ connectionId: fresh.id, kind: "management", data: call });
+    expect(seen).toEqual([fresh.id]);
+  } finally {
+    if (original) Object.defineProperty(globalThis, "window", original);
+    else Reflect.deleteProperty(globalThis, "window");
+  }
+});

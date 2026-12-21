@@ -36,7 +36,7 @@ enum Message {
 
 // Keep the socket name short even on macOS (sun_path is 104 bytes). Never
 // follow a symlink or trust a directory another local user can write to.
-fn endpoint() -> io::Result<PathBuf> {
+fn endpoint(legacy: bool) -> io::Result<PathBuf> {
     let uid = unsafe { libc::geteuid() };
     let dir = PathBuf::from(format!("/tmp/kernel-acp-{uid}"));
     match fs::DirBuilder::new().mode(0o700).create(&dir) {
@@ -49,15 +49,16 @@ fn endpoint() -> io::Result<PathBuf> {
             "Expected a private Kernel session directory",
         ));
     }
-    Ok(dir.join(if cfg!(debug_assertions) {
-        "dev-v1.sock"
-    } else {
-        "v1.sock"
-    }))
+    let prefix = if cfg!(debug_assertions) { "dev-" } else { "" };
+    let version = if legacy { 1 } else { 2 };
+    Ok(dir.join(format!("{prefix}v{version}.sock")))
 }
 
-async fn connect() -> io::Result<UnixStream> {
-    let path = endpoint()?;
+async fn connect(legacy: bool) -> io::Result<UnixStream> {
+    let path = endpoint(legacy)?;
+    if legacy {
+        return UnixStream::connect(path).await;
+    }
     if let Ok(stream) = UnixStream::connect(&path).await {
         return Ok(stream);
     }
@@ -104,15 +105,105 @@ fn decode<T: DeserializeOwned>(line: Option<String>) -> io::Result<T> {
 }
 
 type Request = (Call, oneshot::Sender<Response>);
-pub(super) struct Proxy(mpsc::UnboundedSender<Request>);
+// A running v1 host silently ignores MCP grants. Drain its existing sessions
+// through their original pipes, but only let a v2 host start new processes.
+pub(super) struct Proxy {
+    current: Channel,
+    legacy: Option<Channel>,
+    legacy_viewers: Mutex<BTreeSet<(String, String)>>,
+}
+
 impl Proxy {
-    pub fn start(sessions: Weak<Sessions>, emit: impl Fn(Vec<Value>) + Send + 'static) -> Self {
+    pub fn start(
+        sessions: Weak<Sessions>,
+        emit: impl Fn(Vec<Value>) + Send + Sync + 'static,
+    ) -> Self {
+        let emit = Arc::new(emit);
+        let legacy = endpoint(true)
+            .is_ok_and(|path| path.exists())
+            .then(|| Channel::start(sessions.clone(), emit.clone(), true));
+        Self {
+            current: Channel::start(sessions, emit, false),
+            legacy,
+            legacy_viewers: Mutex::default(),
+        }
+    }
+
+    pub async fn call(&self, call: Call) -> Response {
+        let Some(old) = &self.legacy else {
+            return self.current.call(call).await;
+        };
+        match &call {
+            Call::States => {
+                let mut states = self.current.call(call).await?;
+                if let (Some(all), Ok(Value::Object(previous))) =
+                    (states.as_object_mut(), old.call(Call::States).await)
+                {
+                    all.extend(previous);
+                }
+                return Ok(states);
+            }
+            Call::Dispatch(client, command, _) if client == LOCAL && command == "acp_running" => {
+                let mut running = self.current.call(call).await?;
+                let query = Call::Dispatch(LOCAL.into(), "acp_running".into(), Value::Null);
+                if let (Some(all), Ok(Value::Array(previous))) =
+                    (running.as_array_mut(), old.call(query).await)
+                {
+                    all.extend(previous);
+                }
+                return Ok(running);
+            }
+            Call::Dispatch(client, command, args) => {
+                if let Some(alias) = args["connectionId"].as_str() {
+                    let key = (client.clone(), alias.to_owned());
+                    if command == "acp_connect" {
+                        self.legacy_viewers.lock().unwrap().remove(&key);
+                        if args["attach"] != "resume" {
+                            return self.current.call(call).await;
+                        }
+                        let mut probe = args.clone();
+                        probe["reattachOnly"] = Value::Bool(true);
+                        if let Ok(wire) = old
+                            .call(Call::Dispatch(client.clone(), command.clone(), probe))
+                            .await
+                        {
+                            self.legacy_viewers.lock().unwrap().insert(key);
+                            return Ok(wire);
+                        }
+                    } else if self.legacy_viewers.lock().unwrap().contains(&key) {
+                        if command == "acp_disconnect" {
+                            self.legacy_viewers.lock().unwrap().remove(&key);
+                        }
+                        return old.call(call).await;
+                    }
+                }
+            }
+            Call::Prune(_) => unreachable!("prune is fire-and-forget"),
+        }
+        self.current.call(call).await
+    }
+
+    pub fn prune(&self, routes: Option<Routes>) {
+        if let Some(old) = &self.legacy {
+            old.prune(routes.clone());
+        }
+        self.current.prune(routes);
+    }
+}
+
+struct Channel(mpsc::UnboundedSender<Request>);
+impl Channel {
+    fn start(
+        sessions: Weak<Sessions>,
+        emit: Arc<impl Fn(Vec<Value>) + Send + Sync + 'static>,
+        legacy: bool,
+    ) -> Self {
         let (tx, mut rx) = mpsc::unbounded_channel::<Request>();
         tokio::spawn(async move {
             let mut pending = HashMap::new();
             let mut id = 0u64;
             while let Some(first) = rx.recv().await {
-                let mut stream = match connect().await {
+                let mut stream = match connect(legacy).await {
                     Ok(stream) => stream,
                     Err(e) => {
                         let _ = first.1.send(Err(e.to_string()));
@@ -177,10 +268,12 @@ impl Proxy {
 #[derive(Default, Clone)]
 pub(super) struct Relay(Arc<Mutex<Option<mpsc::UnboundedSender<Message>>>>);
 impl Relay {
-    pub fn send(&self, client: String, events: Vec<Value>) {
-        if let Some(tx) = self.0.lock().unwrap().as_ref() {
-            let _ = tx.send(Message::Events(client, events));
-        }
+    pub fn send(&self, client: String, events: Vec<Value>) -> bool {
+        self.0
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|tx| tx.send(Message::Events(client, events)).is_ok())
     }
 }
 
@@ -231,7 +324,7 @@ async fn attached(stream: UnixStream, sessions: &Arc<Sessions>, relay: &Relay) -
 }
 
 pub(crate) async fn serve() -> io::Result<()> {
-    let path = endpoint()?;
+    let path = endpoint(false)?;
     let lock = fs::File::create(path.with_extension("lock"))?;
     lock.try_lock()?;
     let _ = fs::remove_file(&path);
@@ -244,6 +337,7 @@ pub(crate) async fn serve() -> io::Result<()> {
                 let (stream, _) = result?;
                 let _ = attached(stream, &sessions, &relay).await;
                 relay.0.lock().unwrap().take();
+                sessions.desktop_disconnected();
                 sessions.leave();
             }
             Err(_) if sessions.empty() => break,
@@ -257,6 +351,62 @@ pub(crate) async fn serve() -> io::Result<()> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[tokio::test]
+    async fn upgrade_reattaches_existing_sessions_and_only_launches_on_current_host() {
+        fn channel(legacy: bool) -> Channel {
+            let (tx, mut rx) = mpsc::unbounded_channel::<Request>();
+            tokio::spawn(async move {
+                while let Some((call, reply)) = rx.recv().await {
+                    let Call::Dispatch(_, command, args) = call else {
+                        panic!()
+                    };
+                    let result = match command.as_str() {
+                        "acp_running" => Ok(json!([if legacy { "old" } else { "new" }])),
+                        "acp_connect" if legacy => {
+                            assert_eq!(args["reattachOnly"], true);
+                            if args["sessionId"] == "old" {
+                                Ok(json!(true))
+                            } else {
+                                Err("absent".into())
+                            }
+                        }
+                        _ => Ok(json!(legacy)),
+                    };
+                    let _ = reply.send(result);
+                }
+            });
+            Channel(tx)
+        }
+        let proxy = Proxy {
+            current: channel(false),
+            legacy: Some(channel(true)),
+            legacy_viewers: Mutex::default(),
+        };
+        let request =
+            |command: &str, args| proxy.call(Call::Dispatch(LOCAL.into(), command.into(), args));
+        assert_eq!(
+            request("acp_running", Value::Null).await.unwrap(),
+            json!(["new", "old"])
+        );
+        for (session, attach, legacy) in [
+            ("old", "resume", true),
+            ("new", "resume", false),
+            ("fresh", "new", false),
+        ] {
+            let args = json!({"sessionId":session, "connectionId":session, "attach":attach});
+            assert_eq!(request("acp_connect", args).await.unwrap(), legacy);
+            for command in ["acp_request", "acp_disconnect"] {
+                assert_eq!(
+                    request(command, json!({"connectionId":session}))
+                        .await
+                        .unwrap(),
+                    legacy
+                );
+            }
+        }
+        assert!(proxy.legacy_viewers.lock().unwrap().is_empty());
+    }
 
     async fn viewer(sessions: Arc<Sessions>, relay: Relay) -> UnixStream {
         let (mut client, server) = UnixStream::pair().unwrap();

@@ -139,6 +139,11 @@ fn launch(args: &Value) -> Value {
 }
 
 impl Sessions {
+    #[cfg(unix)]
+    pub(super) fn desktop_disconnected(&self) {
+        self.backend.management_disconnected();
+    }
+
     pub fn states(&self) -> BTreeMap<String, &'static str> {
         self.live
             .lock()
@@ -161,7 +166,7 @@ impl Sessions {
     }
 
     #[cfg(unix)]
-    pub fn desktop(emit: impl Fn(Vec<Value>) + Send + 'static) -> Arc<Self> {
+    pub fn desktop(emit: impl Fn(Vec<Value>) + Send + Sync + 'static) -> Arc<Self> {
         Arc::new_cyclic(|weak| Self {
             proxy: Some(keeper::Proxy::start(weak.clone(), emit)),
             ..Self::default()
@@ -215,7 +220,9 @@ impl Sessions {
                 for (client, events) in sessions.distribute(batch) {
                     #[cfg(unix)]
                     if let Some(relay) = &sessions.relay {
-                        relay.send(client, events);
+                        if !relay.send(client, events) {
+                            sessions.desktop_disconnected();
+                        }
                         continue;
                     }
                     if client == LOCAL {
@@ -239,6 +246,23 @@ impl Sessions {
             let Some(session) = live.get_mut(id) else {
                 continue;
             };
+            // Commands are never replayable transcript entries. Only the local
+            // desktop may service them, even if the ACP session has mesh viewers.
+            if event["kind"] == "management" {
+                if let Some(viewer) = session.viewers.get(LOCAL) {
+                    let mut command = event;
+                    command["connectionId"] = json!(viewer.alias);
+                    deliveries.entry(LOCAL.into()).or_default().push(command);
+                } else if let Some(request) = event["data"]["requestId"].as_str() {
+                    let _ = self.backend.management_reply(
+                        id,
+                        request,
+                        Value::Null,
+                        Some("Kernel desktop is unavailable".into()),
+                    );
+                }
+                continue;
+            }
             session.remember(&event);
             for (client, viewer) in &session.viewers {
                 let mut copy = event.clone();
@@ -345,6 +369,12 @@ impl Sessions {
     }
 
     pub async fn dispatch(&self, client: String, command: &str, mut args: Value) -> Response {
+        if client != LOCAL
+            && (command == "acp_management_reply"
+                || (command == "acp_connect" && !args["management"].is_null()))
+        {
+            return Err("Kernel session management is local only".into());
+        }
         #[cfg(unix)]
         if let Some(proxy) = &self.proxy {
             if client != LOCAL && self.host.lock().unwrap().is_none() {
@@ -498,6 +528,37 @@ impl Sessions {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn management_is_local_and_never_replayed() {
+        let sessions = Sessions::default();
+        let mut live = Live {
+            activity: Activity::default(),
+            launch: Value::Null,
+            wire: Some(json!({"sessionId":"root"})),
+            viewers: HashMap::new(),
+            replay: VecDeque::new(),
+            size: 0,
+            truncated: false,
+        };
+        live.subscribe(LOCAL.into(), "desktop".into()).unwrap();
+        live.subscribe("phone".into(), "remote".into()).unwrap();
+        sessions.live.lock().unwrap().insert("id".into(), live);
+        let deliveries = sessions.distribute(vec![json!({
+            "connectionId":"id", "kind":"management", "data":{"requestId":"r"}
+        })]);
+        assert_eq!(deliveries.len(), 1);
+        assert_eq!(deliveries[LOCAL][0]["connectionId"], "desktop");
+        assert!(sessions.live.lock().unwrap()["id"].replay.is_empty());
+        for command in ["acp_connect", "acp_management_reply"] {
+            let args = json!({"connectionId":"remote", "management":"manager"});
+            let error = sessions
+                .dispatch("phone".into(), command, args)
+                .await
+                .unwrap_err();
+            assert!(error.contains("local only"));
+        }
+    }
 
     #[test]
     fn truncated_replay_keeps_live_turn_and_outstanding_actions_only() {

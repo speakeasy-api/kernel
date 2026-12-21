@@ -1,6 +1,8 @@
 #[cfg(desktop)]
 mod acp;
 #[cfg(desktop)]
+pub use acp::management::management_stdio;
+#[cfg(desktop)]
 mod discovery;
 #[cfg(desktop)]
 mod host;
@@ -115,6 +117,7 @@ pub fn run() {
             mesh::mesh_call,
             discovery::discover_harnesses,
             acp::acp_connect,
+            acp::acp_management_reply,
             acp::acp_request,
             acp::acp_cancel,
             acp::acp_disconnect,

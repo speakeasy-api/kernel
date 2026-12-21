@@ -1,6 +1,7 @@
 //! Newline-delimited ACP JSON-RPC. Negotiate once per child and expose a
 //! common session contract regardless of the peer's protocol version.
 mod approvals;
+pub(crate) mod management;
 mod v1;
 use serde_json::{json, Value};
 use std::{
@@ -150,6 +151,7 @@ struct Connection {
     session: Mutex<Option<String>>,
     children: Mutex<HashSet<String>>,
     protocol: OnceLock<Negotiated>,
+    management: OnceLock<management::Server>,
     shutdown: Mutex<Option<oneshot::Sender<()>>>,
     closed: AtomicBool,
     terminated: AtomicBool,
@@ -164,6 +166,9 @@ impl Connection {
     fn finish(&self, message: String) {
         if self.closed.swap(true, Ordering::SeqCst) {
             return;
+        }
+        if let Some(server) = self.management.get() {
+            server.stop();
         }
         for (_, reply) in self.pending.lock().unwrap().drain() {
             let _ = reply.tx.send(Err(message.clone()));
@@ -540,6 +545,7 @@ fn spawn(
         session: Mutex::new(None),
         children: Mutex::new(HashSet::new()),
         protocol: OnceLock::new(),
+        management: OnceLock::new(),
         shutdown: Mutex::new(Some(shutdown_tx)),
         closed: AtomicBool::new(false),
         terminated: AtomicBool::new(false),
@@ -659,6 +665,7 @@ pub async fn acp_connect(
     session_id: Option<String>,
     additional_directories: Vec<String>,
     connection_id: String,
+    management: Option<management::Role>,
 ) -> Result<Value, String> {
     let _ = state.outbox.app.set(app);
     connect(
@@ -670,8 +677,25 @@ pub async fn acp_connect(
         session_id,
         additional_directories,
         connection_id,
+        management,
     )
     .await
+}
+
+#[tauri::command]
+pub fn acp_management_reply(
+    state: tauri::State<'_, Backend>,
+    connection_id: String,
+    request_id: String,
+    result: Option<Value>,
+    error: Option<String>,
+) -> Result<(), String> {
+    state.management_reply(
+        &connection_id,
+        &request_id,
+        result.unwrap_or_default(),
+        error,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -684,6 +708,7 @@ pub async fn connect(
     session_id: Option<String>,
     additional_directories: Vec<String>,
     connection_id: String,
+    management: Option<management::Role>,
 ) -> Result<Value, String> {
     // The frontend names the connection so it can route replayed updates that
     // arrive before this command returns.
@@ -713,7 +738,18 @@ pub async fn connect(
         connections.insert(connection_id, c.clone());
         c
     };
-    let result = initialize(&c, &cwd, attach, session_id, &additional_directories).await;
+    let result = async {
+        if let Some(role) = management {
+            let server = management::Server::start(role, c.emit.clone())
+                .await
+                .map_err(|e| format!("Cannot start Kernel management: {e}"))?;
+            c.management
+                .set(server)
+                .map_err(|_| "Session management is already running")?;
+        }
+        initialize(&c, &cwd, attach, session_id, &additional_directories).await
+    }
+    .await;
     if result.is_err() {
         c.stop();
     }
@@ -823,6 +859,7 @@ async fn initialize(
     *c.session.lock().unwrap() = Some(id.into());
     Ok(json!({
         "connectionId": c.id,
+        "management": c.management.get().map(|s| s.role),
         "sessionId": id,
         "info": init["info"],
         "capabilities": init["capabilities"],
@@ -842,7 +879,7 @@ async fn attach_v2(
     let session = &init["capabilities"]["session"];
     let source = session_id.ok_or("Choose a session first");
     let mut forked_from = None;
-    let (method, params) = match attach {
+    let (method, mut params) = match attach {
         Attach::New => (
             "session/new",
             json!({"cwd":cwd,"additionalDirectories":additional_directories}),
@@ -873,6 +910,18 @@ async fn attach_v2(
                 }),
             )
         }
+        Attach::Fork
+            if c.management
+                .get()
+                .is_some_and(|server| server.role == management::Role::Child) =>
+        {
+            // A delegated fork must leave its live parent running. Request a
+            // snapshot directly rather than trying to acquire the parent lock.
+            (
+                "session/fork",
+                json!({"sessionId":source?,"cwd":cwd,"additionalDirectories":additional_directories}),
+            )
+        }
         Attach::Fork => {
             // Older Kit versions need the source live in this process.
             let id = source?;
@@ -889,6 +938,12 @@ async fn attach_v2(
             )
         }
     };
+    if let Some(server) = c.management.get() {
+        if !session["mcp"]["stdio"].is_object() {
+            return Err("This agent does not support stdio MCP session tools. Turn off session management and try again.".into());
+        }
+        server.inject(&mut params, true);
+    }
     let result = c.request(method, params, Some(REQUEST_TIMEOUT)).await?;
     if let Some(id) = forked_from {
         c.request(

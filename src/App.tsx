@@ -1,3 +1,4 @@
+import { SessionManagement } from "./lib/management";
 import { machine } from "./lib/mesh";
 import { useMachines } from "./components/Machines";
 import { availableCommands, catalogFeatures } from "./lib/kernel";
@@ -144,6 +145,10 @@ function useKeyboardViewport() {
   }, []);
 }
 
+// Bind once, before MachineRoot selects a remote viewer. Local agents keep running.
+const localStore = selectedStore;
+const management = new SessionManagement(localStore);
+
 function App() {
   const store = selectedStore;
   const machines = useMachines();
@@ -174,6 +179,9 @@ function App() {
     setToasts((previous) => previous.filter((toast) => toast.id !== id));
   }, []);
   const { settings, update: updateSettings, diffPlacement, narrow } = useSettings();
+  useLayoutEffect(() => {
+    localStore.managementEnabled = settings.management;
+  }, [settings.management]);
   // A drawer is transient: rotating the phone shouldn't change desktop settings.
   const [drawerOpen, setDrawerOpen] = useState(false);
   const sidebarHidden = narrow ? !drawerOpen : settings.sidebarHidden;
@@ -474,6 +482,7 @@ function App() {
     }
     const reference: SessionReference = {
       harnessId: harness.harnessId,
+      parentKey: attach === "new" ? undefined : harness.parentKey,
       features: {
         rename: connection.features.rename,
         resume: connection.features.resume,
@@ -585,9 +594,13 @@ function App() {
 
   async function startSession(harness: Harness, inPlace = false, profile?: Profile) {
     if (profile) return connect(harness, "new", undefined, inPlace, profile);
-    const draft = findDraft(references, harness);
+    const draft = findDraft(references.filter(s => !archivedKeys.has(sessionKey(s))), harness);
     if (draft && !store.hasCustomSettings(draft)) {
       const live = store.find(draft);
+      // A blank left open before opt-in does not have the management tools.
+      if (live && store.managementEnabled && !live.management) {
+        return connect(harness, "new", undefined, inPlace);
+      }
       if (live?.connection) {
         showLive(live.id, draft);
         return live.connection;
@@ -633,6 +646,22 @@ function App() {
       if (isActive(session)) await startSession(session);
     });
   }
+
+  useLayoutEffect(() => {
+    management.onError = setError;
+    management.onChange = archived => {
+      if (host) return;
+      setReferences(readSessions(""));
+      setArchive(readArchive(""));
+      if (archived && active && conversationKey(active) === conversationKey(archived)) {
+        void run(() => startSession(archived));
+      }
+    };
+    return () => {
+      management.onError = undefined;
+      management.onChange = undefined;
+    };
+  });
 
   function cancelPreview() {
     if (!active || !preview || branching) return;
@@ -1146,6 +1175,8 @@ function App() {
             footer={`${agent ? `${agent.name} ${agent.version}` : "kernel v2"} · ${kernel.liveCount} live`}
             settings={settings}
             onSettings={updateSettings}
+            managementEnabled={settings.management}
+            onManagementChange={host || machines.status.mobile ? undefined : management => updateSettings({ management })}
             onNew={() => { setDrawerOpen(false); setStarting(true); }}
             onNewIn={(session) => { setDrawerOpen(false); newIn(session); }}
             onPalette={() => { setDrawerOpen(false); setPaletteOpen(true); }}

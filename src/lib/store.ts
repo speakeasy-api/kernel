@@ -24,6 +24,7 @@ import {
   type ElicitationRequest,
   type Harness,
   type Item,
+  type ManagementCall,
   type ModelSwitchWarning,
   type Permission,
   type PromptBlock,
@@ -61,6 +62,7 @@ export interface ModelSwitch {
 export interface Live {
   id: string;
   harness: Harness;
+  management?: "manager" | "child";
   /** Known up front for a resume; otherwise set once the agent answers. */
   sessionId?: string;
   lifecycle: "connecting" | "connected" | "closing";
@@ -97,6 +99,8 @@ export interface Attention {
 }
 
 interface Extras {
+  managed?: { messageId?: string; resolve: (text: string) => void; reject: (error: Error) => void };
+  archiveAfterTurn?: boolean;
   steering?: ReturnType<typeof steeringMethod>;
   heldSteer?: string;
   stopping?: "sending" | "waiting";
@@ -229,6 +233,9 @@ export class SessionStore {
   summaryVersion = 0;
   viewed: string | null = null;
   onAttention?: (attention: Attention) => void;
+  managementEnabled = false;
+  onManagement?: (id: string, call: ManagementCall) => void;
+  onIdleArchive?: (id: string) => void;
   private lives = new Map<string, Live>();
   private extras = new Map<string, Extras>();
   private unread = new Set<string>();
@@ -282,7 +289,7 @@ export class SessionStore {
     for (const session of running) {
       if (this.find(session)) continue;
       const reference = saved.find(s => sessionKey(s) === sessionKey(session));
-      const harness = { ...session, harnessId: reference?.harnessId };
+      const harness = { ...session, harnessId: reference?.harnessId, parentKey: reference?.parentKey };
       // A process can exit between discovery and subscription. Never launch
       // a replacement (or send a second prompt) during automatic recovery.
       await this.open(harness, "resume", session.sessionId, undefined, true).connection.catch(() => {});
@@ -366,6 +373,7 @@ export class SessionStore {
 
   private drop(id: string) {
     if (!this.lives.delete(id)) return;
+    this.failTurn(id, "Session disconnected.");
     this.extras.delete(id);
     this.summaryVersion++;
     this.schedule();
@@ -405,6 +413,9 @@ export class SessionStore {
     const current = this.lives.get(id)?.connection;
     if (!current) return;
     switch (event.kind) {
+      case "management":
+        if (!replaying && this.events === "acp-events") this.onManagement?.(id, event.data);
+        return;
       case "update": {
         const { sessionId, update } = event.data;
         if (update.sessionUpdate === "subagent_update") {
@@ -443,6 +454,10 @@ export class SessionStore {
           }
           return;
         }
+        const managed = this.extras.get(id)?.managed;
+        if (managed && (update.sessionUpdate === "agent_message" || update.sessionUpdate === "agent_message_chunk")) {
+          managed.messageId = String(update.messageId ?? "");
+        }
         const before = this.lives.get(id)?.root;
         this.patch(id, (live) => {
           const root = applyUpdate(live.root, update);
@@ -461,6 +476,11 @@ export class SessionStore {
         // A turn just ended: the one moment a background session wants attention.
         if (!replaying && before && after && before.activity !== "idle" && after.activity === "idle") {
           this.patch(id, (live) => ({ ...live, touchedAt: Date.now() }));
+          if (after.stopError || update.stopReason === "cancelled") {
+            this.failTurn(id, after.stopError ?? "Turn cancelled.");
+          } else {
+            this.finishTurn(id, after);
+          }
           if (update.stopReason !== "cancelled" && !this.lives.get(id)?.steers.some((s) => s.blocks))
             this.attend(
               after.stopError ? "failed" : "done",
@@ -512,6 +532,7 @@ export class SessionStore {
       case "elicitation-complete":
         return;
       case "turn-state":
+        if (event.data.error) this.failTurn(id, event.data.error);
         this.patch(id, (live) => ({
           ...live,
           error: event.data.error ?? live.error,
@@ -550,6 +571,7 @@ export class SessionStore {
         return;
       }
       case "error":
+        this.failTurn(id, event.data.message);
         this.patch(id, (live) => ({ ...live, error: event.data.message }));
         return;
       case "exit": {
@@ -566,11 +588,22 @@ export class SessionStore {
    * Starts a session's agent. The record exists at once, so the caller can
    * show it connecting; `connection` settles when the agent has answered.
    */
-  open(harness: Harness, attach: Attach = "new", sessionId?: string, options?: SavedOption[], reattachOnly = false) {
+  open(
+    harness: Harness, attach: Attach = "new", sessionId?: string, options?: SavedOption[],
+    reattachOnly = false, role?: Live["management"],
+  ) {
     const id = crypto.randomUUID();
+    // A fresh launch can use a child's harness as a template without being its sibling.
+    if (attach === "new" && role !== "child" && harness.parentKey) {
+      harness = { ...harness, parentKey: undefined };
+    }
+    const management = this.events === "acp-events" && this.managementEnabled
+      ? role ?? (harness.parentKey ? "child" : "manager")
+      : undefined;
     this.lives.set(id, {
       id,
       harness,
+      management,
       sessionId: attach === "resume" ? sessionId : undefined,
       lifecycle: "connecting",
       launchPickers: reattachOnly ? undefined : this.pickerCache.read(harness),
@@ -606,6 +639,7 @@ export class SessionStore {
   private async handshake(id: string, harness: Harness, attach: Attach, sessionId?: string, options?: SavedOption[], reattachOnly = false) {
     try {
       const wire = await this.invoke<Connection & {
+        management?: Live["management"] | null;
         meshReplay?: AcpEvent[];
         meshReplayTruncated?: boolean;
       }>("acp_connect", {
@@ -614,6 +648,7 @@ export class SessionStore {
         cwd: harness.cwd,
         attach,
         ...(reattachOnly && { reattachOnly }),
+        management: this.lives.get(id)?.management,
         sessionId: sessionId ?? null,
         additionalDirectories: harness.additionalDirectories ?? [],
         connectionId: id,
@@ -636,11 +671,12 @@ export class SessionStore {
         connection,
         lifecycle: "connected",
         launchPickers: undefined,
+        management: this.events === "acp-events" ? wire.management ?? undefined : undefined,
         historyTruncated: meshReplayTruncated ?? legacyNotice,
       }));
       const backlog = this.extras.get(id)?.backlog.splice(0) ?? [];
       for (const event of legacyNotice ? meshReplay.slice(1) : meshReplay) this.apply(id, event, true);
-      for (const event of backlog) this.apply(id, event, true);
+      for (const event of backlog) this.apply(id, event, event.kind !== "management");
       // The running harness already owns its settings, even mid-turn.
       if (reattachOnly) return this.connected(id) ?? connection;
       const key = this.settingsPrefix + sessionKey({ ...harness, sessionId: connection.sessionId });
@@ -668,6 +704,7 @@ export class SessionStore {
   async disconnect(id: string) {
     const live = this.lives.get(id);
     if (!live || live.lifecycle === "closing") return;
+    this.failTurn(id, "Session disconnected.");
     this.patch(id, (previous) => ({
       ...previous,
       lifecycle: "closing",
@@ -699,6 +736,60 @@ export class SessionStore {
 
   setError(id: string, error: string) {
     this.patch(id, (live) => ({ ...live, error }));
+  }
+
+  /** V2 acknowledges insertion; v1 synthesizes idle from the response. In both
+   * cases install the waiter before sending and settle on the root turn only. */
+  managedPrompt(id: string, text: string): Promise<string> {
+    const live = this.lives.get(id);
+    const extras = this.extras.get(id);
+    if (!live || !extras || !this.connected(id)) return Promise.reject(new Error("Session disconnected."));
+    if (!isDormant(live) || extras.managed || extras.stopping) {
+      return Promise.reject(new Error("Session is busy or needs attention."));
+    }
+    return new Promise((resolve, reject) => {
+      extras.managed = { resolve, reject };
+      void this.prompt(id, [{ type: "text", text }]).catch(error => this.failTurn(id, String(error)));
+    });
+  }
+
+  deferArchive(id: string) {
+    const extras = this.extras.get(id);
+    if (!extras || !this.connected(id) || this.lives.get(id)?.root.activity === "idle") {
+      throw new Error("No active turn to archive.");
+    }
+    extras.archiveAfterTurn = true;
+  }
+
+  private failTurn(id: string, message: string) {
+    const extras = this.extras.get(id);
+    if (!extras) return;
+    extras.managed?.reject(new Error(message));
+    extras.managed = undefined;
+    extras.archiveAfterTurn = false;
+  }
+
+  private finishTurn(id: string, root: SessionState) {
+    const extras = this.extras.get(id);
+    if (!extras) return;
+    if (extras.managed) {
+      const { messageId, resolve } = extras.managed;
+      const reply = root.items.find(item =>
+        item.kind === "message" && item.role === "assistant" && item.id === messageId);
+      const blocks = reply?.kind === "message" ? reply.content : [];
+      resolve(blocks.filter(c => c.type === "text").map(c => c.text).join("\n"));
+      extras.managed = undefined;
+    }
+    if (extras.archiveAfterTurn) {
+      extras.archiveAfterTurn = false;
+      // Let the result consumer run before the archive handler detaches the session.
+      queueMicrotask(() => {
+        const live = this.lives.get(id);
+        if (live?.lifecycle === "connected" && live.root.activity === "idle" && !live.steers.length) {
+          this.onIdleArchive?.(id);
+        }
+      });
+    }
   }
 
   async prompt(id: string, blocks: PromptBlock[]) {
@@ -747,6 +838,7 @@ export class SessionStore {
       }
       // A late cancellation error must not mark the replacement turn idle.
       if (sequence !== extras.localIds) return;
+      this.failTurn(id, String(e));
       this.patch(id, (live) => ({
         ...live,
         error: String(e),
@@ -928,7 +1020,12 @@ export class SessionStore {
   async cancel(id: string) {
     // An explicit Stop must not restart with locally queued input.
     this.patch(id, live => ({ ...live, steers: live.steers.filter(s => !s.blocks) }));
-    if (!this.extras.get(id)?.stopping) await this.stopTurn(id);
+    const extras = this.extras.get(id);
+    if (!extras || extras.stopping) return;
+    const sequence = extras.localIds;
+    await this.stopTurn(id);
+    // Some agents acknowledge cancellation before emitting their final idle update.
+    if (sequence === extras.localIds) this.failTurn(id, "Turn cancelled.");
   }
 
   private async stopTurn(id: string) {

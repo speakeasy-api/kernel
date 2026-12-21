@@ -3,7 +3,8 @@ import { catalogFeatures } from "../lib/kernel";
 import { harnessName } from "../lib/registry";
 import { machine } from "../lib/mesh";
 import { sessionKey, store as selectedStore } from "../lib/store";
-import { useEffect, useRef, useState } from "react";
+import { Fragment, useEffect, useRef, useState } from "react";
+import { sessionFamilies } from "../lib/branches";
 import type { ApprovalRules, SessionReference } from "../lib/acp";
 import type { Settings } from "../hooks/useSettings";
 import { HarnessIcon } from "./HarnessIcon";
@@ -114,10 +115,17 @@ function ApprovalSettings() {
   );
 }
 
+interface ManagementSettings {
+  managementEnabled: boolean;
+  onManagementChange?: (enabled: boolean) => void;
+}
+
 function SettingsMenu({
   settings,
   onChange,
-}: {
+  managementEnabled,
+  onManagementChange,
+}: ManagementSettings & {
   settings: Settings;
   onChange: (next: Partial<Settings>) => void;
 }) {
@@ -180,6 +188,22 @@ function SettingsMenu({
             onChange={(value) => onChange({ notifications: value === "on" })}
           />
           <p className="hint">Sent when a session finishes or needs you and Kernel is in the background.</p>
+          {onManagementChange && (
+            <section className="management-settings">
+              <label>
+                <input
+                  type="checkbox"
+                  checked={managementEnabled}
+                  aria-describedby="management-hint"
+                  onChange={(event) => onManagementChange(event.target.checked)}
+                />
+                Session management
+              </label>
+              <p className="hint" id="management-hint">
+                Allow agents to spawn subagents and prompt, close or archive other local sessions. Applies to new connections.
+              </p>
+            </section>
+          )}
           <ApprovalSettings />
         </div>
       )}
@@ -305,7 +329,7 @@ function readWidth() {
 }
 
 const foldedKey = "kernel.sidebar.folded.v1";
-// Longer workspaces show this many sessions until asked for the rest.
+// Keep each parent and its children together when truncating a workspace.
 const shownPerWorkspace = 6;
 
 function readFolded(): string[] {
@@ -326,6 +350,8 @@ export function Sidebar({
   footer,
   settings,
   onSettings,
+  managementEnabled,
+  onManagementChange,
   onNew,
   onNewIn,
   onPalette,
@@ -335,7 +361,7 @@ export function Sidebar({
   onRename,
   onFork,
   onArchive,
-}: {
+}: ManagementSettings & {
   sessions: SessionReference[];
   workspaces: ReadonlyMap<string, SessionReference>;
   active: SessionReference | null;
@@ -371,18 +397,17 @@ export function Sidebar({
   const sortedWorkspaces = [...workspaces].sort(([a], [b]) =>
     workspaceOrder.compare(workspaceName(a), workspaceName(b)) || a.localeCompare(b),
   );
-  const groups = new Map<string, SessionReference[]>();
+  const groups = new Map<string, SessionReference[][]>();
   for (const cwd of workspaces.keys()) groups.set(cwd, []);
-  for (const session of sessions) groups.get(session.cwd)?.push(session);
+  for (const family of sessionFamilies(sessions)) groups.get(family[0].cwd)?.push(family);
   const isActive = (session: SessionReference) => !!active && rowId(session) === rowId(active);
-  const visible = (session: SessionReference, index: number) =>
-    expanded.includes(session.cwd) || index < shownPerWorkspace || isActive(session);
+  const visible = (family: SessionReference[], index: number) =>
+    expanded.includes(family[0].cwd) || index < shownPerWorkspace || family.some(isActive);
   // Keep activity from collapsed or truncated groups in reach, without duplicating visible rows.
   const rank: Record<SessionState, number> = { attention: 0, unread: 1, working: 2, ready: 3, idle: 3 };
   const busy = [...groups.values()]
-    .flatMap((list) => list.filter((session, i) =>
-      rank[stateOf(session)] < 3 && (folded.includes(session.cwd) || !visible(session, i)),
-    ))
+    .flatMap((list) => list.filter((family, i) => folded.includes(family[0].cwd) || !visible(family, i)).flat())
+    .filter((session) => rank[stateOf(session)] < 3)
     .sort((a, b) => rank[stateOf(a)] - rank[stateOf(b)]);
   const row = (session: SessionReference) => (
     <SessionRow
@@ -475,11 +500,13 @@ export function Sidebar({
           </section>
         )}
         {sortedWorkspaces.map(([cwd, template]) => {
-          const list = groups.get(cwd) ?? [];
+          const families = groups.get(cwd) ?? [];
+          const list = families.flat();
           const closed = folded.includes(cwd);
           const hasActive = list.some(isActive);
           const live = list.find((session) => stateOf(session) !== "idle");
-          const shown = list.filter(visible);
+          const shown = families.filter(visible);
+          const hiddenCount = list.length - shown.flat().length;
           return (
             <section key={cwd}>
               <h2 className="cap" title={cwd}>
@@ -504,13 +531,22 @@ export function Sidebar({
                   <Icon name="plus" size={14} />
                 </button>
               </h2>
-              {!closed && shown.map((session) => row(session))}
-              {!closed && list.length > shown.length && (
+              {!closed && shown.map(([parent, ...children]) => (
+                <Fragment key={rowId(parent)}>
+                  {row(parent)}
+                  {children.length > 0 && (
+                    <div className="session-children" role="group" aria-label={`Subagents of ${parent.title ?? parent.sessionId}`}>
+                      {children.map(row)}
+                    </div>
+                  )}
+                </Fragment>
+              ))}
+              {!closed && hiddenCount > 0 && (
                 <button
                   className="quiet show-more"
                   onClick={() => setExpanded((previous) => [...previous, cwd])}
                 >
-                  Show {list.length - shown.length} more
+                  Show {hiddenCount} more
                 </button>
               )}
             </section>
@@ -519,7 +555,12 @@ export function Sidebar({
       </nav>
       <footer className="sidebar-foot">
         <span title={footer}>{sessions.length} {sessions.length === 1 ? "session" : "sessions"}</span>
-        <SettingsMenu settings={settings} onChange={onSettings} />
+        <SettingsMenu
+          settings={settings}
+          onChange={onSettings}
+          managementEnabled={managementEnabled}
+          onManagementChange={onManagementChange}
+        />
       </footer>
     </aside>
   );

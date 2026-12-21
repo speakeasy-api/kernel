@@ -59,6 +59,9 @@ impl Adapter {
         directories: &[String],
     ) -> Result<Value, String> {
         let mut params = json!({"cwd":cwd,"mcpServers":[]});
+        if let Some(server) = c.management.get() {
+            server.inject(&mut params, false);
+        }
         if !directories.is_empty() {
             params["additionalDirectories"] = json!(directories);
         }

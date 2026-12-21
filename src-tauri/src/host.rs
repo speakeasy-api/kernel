@@ -48,9 +48,16 @@ pub async fn dispatch(state: &acp::Backend, command: &str, args: Value) -> Resul
                 args.optional("sessionId")?,
                 args.take("additionalDirectories")?,
                 args.take("connectionId")?,
+                serde_json::from_value(args.0["management"].take()).map_err(|e| e.to_string())?,
             )
             .await
         }
+        "acp_management_reply" => state.management_reply(
+            &args.take::<String>("connectionId")?,
+            &args.take::<String>("requestId")?,
+            args.0["result"].take(),
+            args.optional("error")?,
+        )?,
         "acp_request" => {
             return acp::request(
                 state,

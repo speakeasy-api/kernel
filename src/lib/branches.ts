@@ -16,6 +16,27 @@ export function conversations(references: SessionReference[]) {
   });
 }
 
+// The catalog is newest first. Activity in a child moves the whole family up.
+// A child whose parent is archived or filtered out remains a normal row.
+export function sessionFamilies(sessions: SessionReference[]) {
+  const parents = new Map<string, SessionReference>();
+  for (const session of sessions) {
+    if (session.parentKey) continue;
+    const host = session.host ?? "";
+    parents.set(`${host}:${sessionKey(session)}`, session);
+    if (session.branch) parents.set(`${host}:${conversationKey(session)}`, session);
+  }
+  const families = new Map<SessionReference, SessionReference[]>();
+  for (const session of sessions) {
+    const parent = session.parentKey && parents.get(`${session.host ?? ""}:${session.parentKey}`);
+    const root = parent || session;
+    const family = families.get(root) ?? [root];
+    if (parent) family.push(session);
+    families.set(root, family);
+  }
+  return [...families.values()];
+}
+
 export interface Versions {
   index: number;
   sessions: SessionReference[];

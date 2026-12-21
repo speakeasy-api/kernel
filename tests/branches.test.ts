@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { branchPoints, conversations, newBranch } from "../src/lib/branches";
+import { branchPoints, conversations, newBranch, sessionFamilies } from "../src/lib/branches";
 import { type SessionReference, readSessions, saveSession } from "../src/lib/acp";
 import { catalogKey, mergeCatalog } from "../src/hooks/useCatalog";
 import { sessionKey } from "../src/lib/store";
@@ -7,6 +7,21 @@ import { sessionKey } from "../src/lib/store";
 const root: SessionReference = {
   executable: "kit", args: [], cwd: "/work", sessionId: "root", title: "Project", savedAt: "2026-05-01",
 };
+
+test("subagents follow their parent in recency order without crossing hosts", () => {
+  const child = { ...root, sessionId: "worker", parentKey: sessionKey(root) };
+  const sibling = { ...child, sessionId: "reviewer" };
+  const other = { ...root, host: "remote" };
+  expect(sessionFamilies([child, other, root, sibling])).toEqual([[root, child, sibling], [other]]);
+  expect(sessionFamilies([child, other])).toEqual([[child], [other]]);
+});
+
+test("a child stays under the visible continuation of its parent", () => {
+  const { sessions, fork } = family();
+  const next = fork(root, 0, "edit");
+  const child = { ...root, sessionId: "worker", parentKey: sessionKey(root) };
+  expect(sessionFamilies(conversations([...sessions, child]))).toEqual([[next, child]]);
+});
 
 function family() {
   const sessions = [root];
