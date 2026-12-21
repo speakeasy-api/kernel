@@ -28,6 +28,36 @@ function live(id: string, patch: Partial<Live> = {}): Live {
   };
 }
 
+test("partial history is informational and preserves genuine replay errors", async () => {
+  const original = Object.getOwnPropertyDescriptor(globalThis, "window");
+  const legacy = { kind: "error", data: {
+    message: "Only the latest part of this live session is available. Disconnect all viewers and resume for full history.",
+  } };
+  const failure = { kind: "error", data: { message: "Agent failed" } };
+  try {
+    for (const replay of [
+      { meshReplayTruncated: true, meshReplay: [] },
+      { meshReplay: [legacy] },
+      { meshReplay: [legacy, failure] },
+    ]) {
+      const invoke = async () => ({ sessionId: "s", capabilities: {}, ...replay });
+      Object.defineProperty(globalThis, "window", {
+        configurable: true, value: { __TAURI_INTERNALS__: { invoke } },
+      });
+      const store = new SessionStore();
+      const { id, connection } = store.open(live("a").harness);
+      await connection;
+      const state = store.get(id)!;
+      expect(state.historyTruncated).toBe(true);
+      expect(state.error).toBe(replay.meshReplay.includes(failure) ? "Agent failed" : "");
+      expect(isDormant(state)).toBe(!state.error);
+    }
+  } finally {
+    if (original) Object.defineProperty(globalThis, "window", original);
+    else Reflect.deleteProperty(globalThis, "window");
+  }
+});
+
 test("steers appear before acknowledgement and keep submission order", async () => {
   const original = Object.getOwnPropertyDescriptor(globalThis, "window");
   const replies: ((value: { messageId: string }) => void)[] = [];

@@ -59,6 +59,7 @@ export function useKernel(viewId: string | null) {
     modelSwitch: live?.modelSwitch ?? null,
     storage: live?.storage ?? healthy,
     compacting: live?.compacting ?? false,
+    historyTruncated: live?.historyTruncated,
     error: live?.error ?? "",
     summaries: store.summaries(),
     liveCount: store.all().length,

@@ -77,6 +77,7 @@ export interface Live {
   pendingModel?: { model: SavedOption; remaining: SavedOption[] };
   /** A customized draft cannot stand in for a fresh launch with defaults. */
   customized?: boolean;
+  historyTruncated?: boolean;
   error: string;
   /** Last time it was looked at or did something; the oldest idle ones hibernate. */
   touchedAt: number;
@@ -558,7 +559,10 @@ export class SessionStore {
 
   private async handshake(id: string, harness: Harness, attach: Attach, sessionId?: string, options?: SavedOption[]) {
     try {
-      const wire = await this.invoke<Connection & { meshReplay?: AcpEvent[] }>("acp_connect", {
+      const wire = await this.invoke<Connection & {
+        meshReplay?: AcpEvent[];
+        meshReplayTruncated?: boolean;
+      }>("acp_connect", {
         executable: harness.executable,
         args: harness.args,
         cwd: harness.cwd,
@@ -572,13 +576,22 @@ export class SessionStore {
         await this.invoke("acp_disconnect", { connectionId: id }).catch(() => {});
         throw new Error("The session was closed while it was connecting.");
       }
-      const { meshReplay = [], ...handshake } = wire;
+      const { meshReplay = [], meshReplayTruncated, ...handshake } = wire;
+      // Older hosts prepend a synthetic error to a partial replay.
+      const first = meshReplay[0];
+      const legacyNotice = meshReplayTruncated === undefined && first?.kind === "error" &&
+        first.data.message === "Only the latest part of this live session is available. Disconnect all viewers and resume for full history.";
       const connection = negotiateSession(harness, handshake);
       const extras = this.extras.get(id);
       if (extras) extras.steering = steeringMethod(wire);
-      this.patch(id, (previous) => ({ ...previous, connection, lifecycle: "connected" }));
+      this.patch(id, (previous) => ({
+        ...previous,
+        connection,
+        lifecycle: "connected",
+        historyTruncated: meshReplayTruncated ?? legacyNotice,
+      }));
       const backlog = this.extras.get(id)?.backlog.splice(0) ?? [];
-      for (const event of meshReplay) this.apply(id, event, true);
+      for (const event of legacyNotice ? meshReplay.slice(1) : meshReplay) this.apply(id, event, true);
       for (const event of backlog) this.apply(id, event, true);
       const key = this.settingsPrefix + sessionKey({ ...harness, sessionId: connection.sessionId });
       const saved = attach === "resume" ? readSettings(key) : undefined;

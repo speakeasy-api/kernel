@@ -1196,7 +1196,10 @@ function App() {
                 items={shown.items}
               >
                 <div className="column">
-                  {!preview && shown.items.length === 0 && kernel.permissions.length === 0 && (
+                  {kernel.historyTruncated && !child && (
+                    <p className="hint">Earlier messages aren’t available in this live view.</p>
+                  )}
+                  {!preview && (!kernel.historyTruncated || child) && shown.items.length === 0 && kernel.permissions.length === 0 && (
                     <div className="empty">
                       <h2>{child ? "No activity yet" : "What are we working on?"}</h2>
                       <p className="hint">

@@ -75,12 +75,9 @@ impl Live {
     fn subscribe(&mut self, client: String, alias: String) -> Response {
         let mut wire = self.wire.clone().ok_or("Session is still starting")?;
         wire["connectionId"] = json!(alias);
-        let mut replay = Vec::new();
-        if self.truncated {
-            replay.push(json!({"kind":"error","data":{"message":"Only the latest part of this live session is available. Disconnect all viewers and resume for full history."}}));
-        }
-        replay.extend(self.replay.iter().map(|(_, event)| event.clone()));
-        wire["meshReplay"] = Value::Array(replay);
+        wire["meshReplayTruncated"] = json!(self.truncated);
+        wire["meshReplay"] =
+            Value::Array(self.replay.iter().map(|(_, event)| event.clone()).collect());
         self.viewers.insert(
             client,
             Viewer {
