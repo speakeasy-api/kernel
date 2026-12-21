@@ -27,7 +27,7 @@ import {
   type ToolCall,
 } from "./lib/acp";
 import { agentSummary } from "./lib/agents";
-import { ensureNotifications, notify, setBadge } from "./lib/notify";
+import { ensureNotifications, listenForThreadClicks, notify, setBadge, type ThreadTarget } from "./lib/notify";
 import { liveState, missingSession, sessionKey, store as selectedStore, type Attention, type Live } from "./lib/store";
 import { parseLocalCommand, type LocalCommand } from "./lib/commands";
 import { isModel, type Profile } from "./lib/profiles";
@@ -828,6 +828,25 @@ function App() {
     if (compose) void run(() => kernel.detachCompose(compose.toolCallId));
   }
 
+  const openNotification = useRef<(target: ThreadTarget) => void>(() => {});
+  openNotification.current = (target) => {
+    // Only open known sessions. A live ID can expire when a session hibernates.
+    const live = target.host === host ? store.get(target.liveId) : undefined;
+    const session = (live && referenceOf(live)) ??
+      readSessions(target.host).find(s => sessionKey(s) === target.key);
+    if (!session) {
+      setError("This notification’s thread is no longer available.");
+      return;
+    }
+    setPaletteOpen(false);
+    setArchiveOpen(false);
+    machines.setOpen(false);
+    resume({ ...session, host: target.host });
+  };
+  useEffect(() => {
+    if (!machines.status.mobile) return listenForThreadClicks(target => openNotification.current(target));
+  }, [machines.status.mobile]);
+
   // Sessions report from the background; how loudly depends on where the user is.
   const onAttention = useRef<(event: Attention) => void>(() => {});
   onAttention.current = (event) => {
@@ -847,7 +866,9 @@ function App() {
     if (focused && viewed) return;
     if (!focused) {
       if (settings.notifications)
-        void notify(`${attentionLabels[event.kind]} · ${name}`, event.text);
+        void notify(`${attentionLabels[event.kind]} · ${name}`, event.text, {
+          host, liveId: event.live.id, key: reference && sessionKey(reference),
+        });
       return;
     }
     const id = ++toastIds.current;
