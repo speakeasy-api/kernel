@@ -109,6 +109,17 @@ fn resolve(dirs: &[PathBuf], name: &str) -> Option<String> {
     None
 }
 
+/// Prefer the same Claude CLI the picker discovered over the adapter's bundled CLI.
+pub(crate) fn claude_for_adapter(adapter: &str, path: &std::ffi::OsStr) -> Option<String> {
+    if Path::new(adapter).file_stem()? != "claude-agent-acp" {
+        return None;
+    }
+    let dirs: Vec<_> = env::split_paths(path)
+        .filter(|dir| dir.is_absolute())
+        .collect();
+    resolve(&dirs, "claude")
+}
+
 /// Only inspect files; refreshing the picker never runs any of the candidates.
 #[tauri::command]
 pub async fn discover_harnesses(names: Vec<String>) -> Result<HashMap<String, String>, String> {
@@ -136,6 +147,23 @@ mod tests {
         assert_eq!(resolve(&dirs, binary.to_str().unwrap()), None);
         assert_eq!(resolve(&dirs, "../kit"), None);
         assert_eq!(resolve(&dirs, "not-a-real-harness"), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn only_claude_adapter_gets_local_cli_when_available() {
+        let dir = env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.as_os_str();
+        assert_eq!(claude_for_adapter("claude-agent-acp", path), None);
+        let cli = dir.join("claude");
+        std::os::unix::fs::symlink(env::current_exe().unwrap(), &cli).unwrap();
+        assert_eq!(claude_for_adapter("codex-acp", path), None);
+        assert_eq!(
+            claude_for_adapter("/bin/claude-agent-acp", path).as_deref(),
+            cli.to_str()
+        );
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[cfg(unix)]

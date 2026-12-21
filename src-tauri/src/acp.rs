@@ -515,8 +515,14 @@ fn spawn(
     let mut command = Command::new(executable);
     #[cfg(unix)]
     command.process_group(0);
+    let path = crate::discovery::search_path();
+    if std::env::var_os("CLAUDE_CODE_EXECUTABLE").is_none() {
+        if let Some(cli) = crate::discovery::claude_for_adapter(executable, &path) {
+            command.env("CLAUDE_CODE_EXECUTABLE", cli);
+        }
+    }
     let mut child = command
-        .env("PATH", crate::discovery::search_path())
+        .env("PATH", path)
         .args(args)
         .current_dir(cwd)
         .env("KIT_RUNTIME_EVENTS", "1")
