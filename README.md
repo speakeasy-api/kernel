@@ -16,6 +16,8 @@ bun install
 bun run tauri dev
 ```
 
+On macOS, use `bun run install:macos` to build and install the signed app in `/Applications`. It moves the build into place without keeping a second app bundle. Restart Kernel when ready to use the new build.
+
 Choose a workspace, select a harness and start a session. Sign in with the harness CLI first. Kernel checks executable availability without starting agents. **Manage harnesses** changes which choices appear; **Refresh** rescans after installation. Available choices come first. The defaults are:
 
 | Harness | Required commands |

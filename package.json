@@ -8,6 +8,7 @@
     "build": "tsc && vite build",
     "preview": "vite preview",
     "tauri": "tauri",
+    "install:macos": "tauri build --bundles app && python3 scripts/install-macos.py",
     "test": "bun test tests"
   },
   "dependencies": {
