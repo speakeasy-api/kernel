@@ -30,8 +30,7 @@ test("fields follow Kit's order and link Other to its question", () => {
 });
 
 test("a required question accepts its Other text instead of a choice", () => {
-  const custom = { ...schema, required: ["question_0"] };
-  const fields = formFields(custom);
+  const fields = formFields({ ...schema, required: [] });
   expect(validateForm(fields, {}).question_0).toContain("custom answer");
   expect(validateForm(fields, { question_0_custom: "abc" })).toEqual({});
   expect(validateForm(fields, { question_0: ["tui"] })).toEqual({});
@@ -39,7 +38,7 @@ test("a required question accepts its Other text instead of a choice", () => {
 
 test("constraints are enforced", () => {
   const fields = formFields(schema);
-  const base = { question_1: "small" };
+  const base = { question_1: "small", question_0: ["acp"] };
   expect(validateForm(fields, {}).question_1).toBeDefined();
   expect(validateForm(fields, { ...base, count: "2.5" }).count).toContain("whole");
   expect(validateForm(fields, { ...base, count: "9" }).count).toContain("at most");
@@ -52,4 +51,16 @@ test("content is typed and omits blanks", () => {
   expect(
     formContent(fields, { question_1: "small", question_0: [], question_0_custom: "  ", count: "2", agree: false }),
   ).toEqual({ question_1: "small", count: 2, agree: false });
+});
+
+test("ACP choices preserve optional descriptions without Kit metadata", () => {
+  const option = { const: "hold", title: "Hold", description: "Review before sending." };
+  const fields = formFields({ properties: {
+    queue: { type: "string", oneOf: [option] },
+    actions: { type: "array", items: { anyOf: [option] } },
+  } });
+  for (const field of fields) {
+    expect(field.options[0]).toEqual({ value: "hold", label: "Hold", description: option.description });
+    expect(field.required).toBe(false);
+  }
 });

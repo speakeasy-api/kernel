@@ -1412,73 +1412,143 @@ code {
   margin: 0 auto 8px;
 }
 .question-form {
-  display: grid;
-  gap: 12px;
-  max-height: 44vh;
-  overflow-y: auto;
-  padding: 16px 18px;
+  display: flex;
+  flex-direction: column;
+  max-height: 56vh;
   border: 1px solid var(--amber);
   background: var(--amber-wash);
+  overflow-wrap: anywhere;
 }
-.question-form > .cap,
+/* Keep the bottom dock stable when switching between short and long questions. */
+.question-form:has(.question-progress) {
+  height: min(480px, 56vh);
+}
+.question-header,
+.question-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 12px 18px;
+}
+.question-header .cap,
 .gate.model-switch .cap {
   color: var(--amber);
+}
+.question-header small,
+.question-option kbd {
+  font: 11px var(--mono);
+  color: var(--tx2);
+  white-space: nowrap;
+}
+.question-progress {
+  display: flex;
+  gap: 4px;
+  margin: 0 18px 12px;
+}
+.question-progress span {
+  flex: 1;
+  height: 2px;
+  background: var(--line2);
+}
+.question-progress .active {
+  background: var(--amber);
+}
+.question-body {
+  flex: 1 1 auto;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  outline: none;
+  padding: 0 18px 12px;
 }
 .question-message {
   font-size: 14px;
   flex: 1 0 100%;
 }
-.question-fields {
-  display: grid;
-  gap: 14px;
+.question-body p,
+.question-option span {
+  white-space: pre-wrap;
 }
-.question {
-  display: grid;
-  gap: 6px;
+.question-body fieldset {
+  min-width: 0;
+  margin-top: 12px;
 }
-.question + .question {
-  margin-top: 10px;
+.question-body legend {
+  font: 15px/1.45 var(--mono);
 }
-.question-label {
-  font-weight: 500;
-  font-size: 13.5px;
+.question-description,
+.question-option small {
+  display: block;
+  margin-top: 3px;
+  font-size: 13px;
+  line-height: 1.5;
+  color: var(--tx2);
+}
+.question-options {
+  margin-top: 12px;
+  border: 1px solid var(--line2);
 }
 .question-option {
   display: grid;
-  grid-template-columns: 16px minmax(0, 1fr);
-  gap: 2px 8px;
+  grid-template-columns: auto minmax(0, 1fr) auto;
   align-items: center;
-  font-size: 13.5px;
-  color: var(--tx2);
+  gap: 12px;
+  padding: 9px 12px;
   cursor: pointer;
+}
+.question-option + .question-option {
+  border-top: 1px solid var(--line2);
+}
+.question-option:hover {
+  background: var(--bg3);
+}
+.question-option:has(:checked),
+.question-other:has(input:not(:placeholder-shown)) {
+  color: var(--amber);
+  background: var(--amber-wash);
+  box-shadow: inset 2px 0 var(--amber);
+}
+.question-options:has(> :focus-visible),
+.question-option:focus-within {
+  outline: 1px solid var(--amber);
+  outline-offset: -1px;
 }
 .question-option input {
   width: auto;
+  min-width: 0;
   accent-color: var(--amber);
 }
-.question-option small {
-  grid-column: 2;
-  font-size: 12px;
-  color: var(--tx3);
+.question-other {
+  cursor: text;
+}
+.question-other input,
+.question-input {
+  color: var(--tx);
+  outline: none;
 }
 .question-input {
-  padding: 6px 0;
-  border-bottom: 1px solid var(--line2);
-  font-size: 13.5px;
-  resize: vertical;
+  display: block;
+  width: 100%;
+  padding: 8px 12px;
+  resize: none;
 }
-.question-input:focus {
-  border-color: var(--tx2);
+.question-footer {
+  flex-wrap: wrap;
+  border-top: 1px solid var(--line2);
 }
-.question-error {
+.question-footer p {
+  flex: 1 0 100%;
+  color: var(--tx2);
+}
+.question-error,
+.question-footer .question-error {
   font-size: 12.5px;
   color: var(--red);
 }
-.question-form .gate-actions {
-  justify-self: start;
-  position: sticky;
-  bottom: -16px;
-  background: var(--bg);
+@media (max-width: 520px) {
+  .question-footer .gate-actions button { padding: 7px; }
+  .question-footer kbd { display: none; }
+  .question-footer { padding: 8px; }
 }
 .composer.read-only .hint {
   max-width: var(--col);
@@ -2642,7 +2712,8 @@ button.sheet-close {
   .picker-trigger { min-height: 42px; }
   .composer textarea { max-height: min(180px, var(--visible-height, 100dvh) * 0.25); }
   .suggestions { max-height: min(320px, var(--visible-height, 100dvh) * 0.42); }
-  .pending, .question-form, .gate.model-switch {
+  .question-form { max-height: calc(var(--visible-height, 100dvh) * 0.58); }
+  .pending, .gate.model-switch {
     max-height: calc(var(--visible-height, 100dvh) * 0.45);
     overflow-y: auto;
   }

@@ -71,7 +71,7 @@ export function formFields(schema: ElicitationRequest["requestedSchema"]): FormF
       description: property.description as string | null | undefined,
       kind,
       options: kind === "multi" ? multi : single,
-      required: required.has(name),
+      required: required.has(name) || customs.has(name),
       minimum: property.minimum as number | null | undefined,
       maximum: property.maximum as number | null | undefined,
       minLength: property.minLength as number | null | undefined,
