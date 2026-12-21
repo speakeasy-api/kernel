@@ -137,7 +137,7 @@ struct Negotiated {
 struct Connection {
     harness_key: String,
     approvals: OnceLock<approvals::Approvals>,
-    force_session: AtomicBool,
+    cwd: String,
     seen_permission: AtomicBool,
     id: String,
     stdin: AsyncMutex<ChildStdin>,
@@ -527,7 +527,7 @@ fn spawn(
     let c = Arc::new(Connection {
         harness_key: json!([executable, args]).to_string(),
         approvals: OnceLock::new(),
-        force_session: AtomicBool::new(false),
+        cwd: cwd.to_owned(),
         seen_permission: AtomicBool::new(false),
         id,
         stdin: AsyncMutex::new(child.stdin.take().unwrap()),
@@ -990,7 +990,34 @@ pub async fn request(
     params: Value,
 ) -> Result<Value, String> {
     let c = state.get(&connection_id)?;
-    session_request(&c, &method, params).await
+    let result = session_request(&c, &method, params).await;
+    // A worker can disappear while its router stays alive. Retire the shared
+    // connection so resume cannot attach another viewer to the dead worker.
+    if let Err(error) = &result {
+        if matches!(
+            method.as_str(),
+            "session/prompt" | "session/set_config_option" | "kernel/steer"
+        ) && missing_session(error)
+        {
+            c.finish(error.clone());
+            c.stop();
+        }
+    }
+    result
+}
+
+fn missing_session(error: &str) -> bool {
+    error
+        .strip_prefix("Agent error: ")
+        .and_then(|json| serde_json::from_str::<Value>(json).ok())
+        .is_some_and(|err| {
+            err["code"] == -32002
+                && err["message"].as_str().is_some_and(|message| {
+                    message
+                        .to_ascii_lowercase()
+                        .starts_with("session not found")
+                })
+        })
 }
 
 async fn session_request(c: &Connection, method: &str, mut params: Value) -> Result<Value, String> {
@@ -1522,6 +1549,43 @@ echo '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":2,"info":{"name":"fake
             .iter()
             .any(|session| session["sessionId"] == session_id.as_str()));
         std::fs::remove_dir_all(&dir).ok();
+    }
+    #[tokio::test]
+    async fn missing_session_retires_a_still_running_router() {
+        let (c, events) = fake(&format!(
+            r#"{INIT}read line
+echo '{{"jsonrpc":"2.0","id":2,"result":{{"sessionId":"s1"}}}}'
+read line
+echo '{{"jsonrpc":"2.0","id":3,"error":{{"code":-32002,"message":"Not initialized"}}}}'
+read line
+echo '{{"jsonrpc":"2.0","id":4,"error":{{"code":-32002,"message":"Session not found: s1"}}}}'
+read line
+"#
+        ))
+        .await;
+        initialize(&c, "/tmp", Attach::New, None, &[])
+            .await
+            .unwrap();
+        let backend = Backend::default();
+        backend
+            .connections
+            .lock()
+            .unwrap()
+            .insert("router".into(), c.clone());
+        let send = || {
+            request(
+                &backend,
+                "router".into(),
+                "session/prompt".into(),
+                json!({"sessionId":"s1","prompt":[{"type":"text","text":"hello"}]}),
+            )
+        };
+        assert!(send().await.unwrap_err().contains("Not initialized"));
+        assert!(backend.get("router").is_ok());
+        let error = send().await.unwrap_err();
+        assert!(missing_session(&error));
+        assert!(backend.get("router").is_err());
+        assert_eq!(events_of(&events, "exit"), vec![json!({"message":error})]);
     }
     #[tokio::test]
     async fn negotiates_v2_and_returns_capabilities() {

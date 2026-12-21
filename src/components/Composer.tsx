@@ -321,7 +321,7 @@ export function Composer({
   pickerSignal?: { category: string; nonce: number };
   editing: PendingSteer | null;
   inputRef: React.RefObject<HTMLTextAreaElement | null>;
-  onSend: (blocks: PromptBlock[]) => void;
+  onSend: (blocks: PromptBlock[]) => void | Promise<void | "session-lost">;
   onSteer: (blocks: PromptBlock[]) => Promise<unknown>;
   /** Returns true when the text was a client command and has been handled. */
   onLocal: (text: string) => boolean;
@@ -636,6 +636,7 @@ export function Composer({
       }
     }
     recall.current = -1;
+    composerBusy.current = false;
     saveDraft(draftKey, "");
     setDraft("");
     setCaret(0);
@@ -692,7 +693,13 @@ export function Composer({
     }
     const sending = blocks();
     clear();
-    onSend(sending);
+    void onSend(sending)?.then(result => {
+      if (result !== "session-lost" || composerBusy.current) return;
+      composerBusy.current = true;
+      setDraft(draft);
+      setAttachments(attachments);
+      setMentions(mentions);
+    }).catch(error => onError(String(error)));
   }
 
   function deleteBack(pattern: RegExp, target: HTMLTextAreaElement) {

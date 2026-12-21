@@ -28,7 +28,7 @@ import {
 } from "./lib/acp";
 import { agentSummary } from "./lib/agents";
 import { ensureNotifications, notify, setBadge } from "./lib/notify";
-import { liveState, sessionKey, store as selectedStore, type Attention, type Live } from "./lib/store";
+import { liveState, missingSession, sessionKey, store as selectedStore, type Attention, type Live } from "./lib/store";
 import { parseLocalCommand, type LocalCommand } from "./lib/commands";
 import { isModel, type Profile } from "./lib/profiles";
 import { ConfigPicker } from "./components/ConfigPicker";
@@ -574,8 +574,7 @@ function App() {
 
   function send(blocks: PromptBlock[]) {
     if (!preview) {
-      void kernel.prompt(blocks);
-      return;
+      return kernel.prompt(blocks);
     }
     if (!active || locked || kernel.status !== "ready") return;
     const cursor = kernel.root.cursors.get(preview.cursor);
@@ -768,7 +767,14 @@ function App() {
     if (reference && archivedKeys.has(sessionKey(reference))) return;
     const name = reference?.title ?? workspaceOf(event.live.harness.cwd);
     const viewed = event.live.id === viewRef.current;
-    if (event.kind === "exit" && viewed) setError(event.text);
+    if (event.kind === "exit" && viewed) {
+      if (missingSession(event.text) && kernel.connection && active?.sessionId === kernel.connection.sessionId) {
+        setSnapshot(kernel);
+        setResumeError(catalogFeatures(active).resume
+          ? "The agent lost this session. Retry to reload its history. Nothing will be resent."
+          : "The agent lost this session and cannot resume it.");
+      } else setError(event.text);
+    }
     const focused = document.hasFocus();
     if (focused && viewed) return;
     if (!focused) {

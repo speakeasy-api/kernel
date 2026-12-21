@@ -214,7 +214,7 @@ export function PermissionGate({
           <summary>Force approve all</summary>
           <p>
             Kernel will approve this request and future permission requests without asking,
-            including destructive commands.
+            including destructive commands. This stays on when you resume the session.
           </p>
           <div className="force-scopes">
             <button disabled={disabled} onClick={() => onForce(id, "session")}>

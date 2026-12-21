@@ -9,13 +9,41 @@ use std::{
     sync::{atomic::Ordering, Arc, Mutex, Weak},
 };
 
+#[derive(Clone, Deserialize, Serialize, PartialEq, Eq, PartialOrd, Ord)]
+struct SessionKey {
+    harness: String,
+    cwd: String,
+    session_id: String,
+}
+
+impl SessionKey {
+    fn from_connection(c: &Connection) -> Option<Self> {
+        // Child permission requests follow the root session, including during replay.
+        let session_id = c.session.lock().unwrap().clone()?;
+        if session_id.trim().is_empty() {
+            return None;
+        }
+        Some(Self {
+            harness: c.harness_key.clone(),
+            cwd: c.cwd.clone(),
+            session_id,
+        })
+    }
+}
+
 #[derive(Clone, Default, Deserialize, Serialize)]
 struct Rules {
     global: bool,
     harnesses: BTreeSet<String>,
+    #[serde(default)]
+    sessions: BTreeSet<SessionKey>,
 }
 
 impl Rules {
+    fn session_enabled(&self, c: &Connection) -> bool {
+        SessionKey::from_connection(c).is_some_and(|key| self.sessions.contains(&key))
+    }
+
     fn load(path: &Path) -> io::Result<Self> {
         match fs::read(path) {
             Ok(bytes) => Ok(serde_json::from_slice(&bytes)?),
@@ -98,7 +126,7 @@ impl Approvals {
         }
         policy.rules.global
             || policy.rules.harnesses.contains(&c.harness_key)
-            || c.force_session.load(Ordering::Relaxed)
+            || policy.rules.session_enabled(c)
     }
 
     pub(super) fn set(
@@ -113,9 +141,12 @@ impl Approvals {
         match scope {
             "session" => {
                 let c = c.ok_or("Missing connection for session approval")?;
-                c.force_session.store(enabled, Ordering::Relaxed);
-                policy.emit(c);
-                return Ok(());
+                let key = SessionKey::from_connection(c).ok_or("Missing session identity")?;
+                if enabled {
+                    rules.sessions.insert(key);
+                } else {
+                    rules.sessions.remove(&key);
+                }
             }
             "global" => rules.global = enabled,
             "harness" => {
@@ -147,9 +178,9 @@ impl Approvals {
 
 impl Policy {
     fn snapshot(&self, c: Option<&Connection>) -> Value {
-        let mut state = json!(self.rules);
+        let mut state = json!({"global": self.rules.global, "harnesses": self.rules.harnesses});
         if let Some(c) = c {
-            state["session"] = json!(c.force_session.load(Ordering::Relaxed));
+            state["session"] = json!(self.rules.session_enabled(c));
             state["seen"] = json!(c.seen_permission.load(Ordering::Relaxed));
         }
         state
@@ -209,6 +240,53 @@ mod tests {
         ] {
             assert!(allow_once(&options).is_none());
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn session_approval_survives_reconnect_and_restart_only_for_the_same_identity() {
+        let path = std::env::temp_dir().join(format!("kernel-{}.json", uuid::Uuid::new_v4()));
+        fs::write(&path, br#"{"global":false,"harnesses":[]}"#).unwrap();
+        let open = || Approvals::open(Ok(path.clone()));
+        let connect = |policy: &Approvals, cwd: &str, script: &str, session: &str| {
+            let c = super::super::spawn(
+                uuid::Uuid::new_v4().to_string(),
+                "/bin/sh",
+                &["-c".into(), script.into()],
+                cwd,
+                Arc::new(|_, _| {}),
+            )
+            .unwrap();
+            policy.register(&c);
+            *c.session.lock().unwrap() = Some(session.into());
+            c
+        };
+        let rules = open();
+        let original = connect(&rules, "/tmp", "read line", "s");
+        assert!(!rules.should_approve(&original));
+        rules.set("session", true, Some(&original), None).unwrap();
+        original.stop();
+
+        let rules = open();
+        let resumed = connect(&rules, "/tmp", "read line", "s");
+        let state = rules.0.lock().unwrap().snapshot(Some(&resumed));
+        assert_eq!(
+            state,
+            json!({"session":true,"seen":false,"global":false,"harnesses":[]})
+        );
+        assert!(rules.should_approve(&resumed));
+        for other in [
+            connect(&rules, "/tmp", "read line", "fork"),
+            connect(&rules, "/", "read line", "s"),
+            connect(&rules, "/tmp", "read other", "s"),
+        ] {
+            assert!(!rules.should_approve(&other));
+            other.stop();
+        }
+        rules.set("session", false, Some(&resumed), None).unwrap();
+        assert!(!open().should_approve(&resumed));
+        resumed.stop();
+        fs::remove_file(path).unwrap();
     }
 
     #[test]

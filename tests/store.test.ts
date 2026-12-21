@@ -89,12 +89,31 @@ test("steers appear before acknowledgement and keep submission order", async () 
   }
 });
 
+test("a lost session detaches once and returns the prompt for manual retry", async () => {
+  for (const exitFirst of [true, false]) {
+    await withTurn(async ({ store, id, calls }) => {
+      const exits: string[] = [];
+      store.onAttention = event => exits.push(event.kind);
+      const pending = store.prompt(id, [{ type: "text", text: "hello" }]);
+      const exit = () => store["receive"]({ connectionId: id, kind: "exit", data: { message: lostSession } });
+      if (exitFirst) exit();
+      expect(await pending).toBe("session-lost");
+      if (!exitFirst) exit();
+      expect(store.get(id)).toBeUndefined();
+      expect(exits).toEqual(["exit"]);
+      expect(calls.filter(call => call.args.method === "session/prompt")).toHaveLength(1);
+    }, false, lostSession);
+  }
+});
+
+const lostSession = 'Agent error: {"code":-32002,"message":"Session not found: s"}';
+
 async function withTurn(run: (context: {
   store: SessionStore;
   id: string;
   update: (update: SessionUpdate) => void;
   calls: { command: string; args: { method?: string; params?: unknown } }[];
-}) => Promise<void>, native: boolean | "kit" | "inserted" = false) {
+}) => Promise<void>, native: boolean | "kit" | "inserted" = false, promptError?: string) {
   let finish: (() => void) | undefined;
   const original = Object.getOwnPropertyDescriptor(globalThis, "window");
   const calls: { command: string; args: { method?: string; params?: unknown } }[] = [];
@@ -105,6 +124,7 @@ async function withTurn(run: (context: {
       capabilities: native ? { session: { prompt: { delivery: { steer: {} } } } } : {},
     };
     calls.push(call);
+    if (call.args.method === "session/prompt" && promptError) throw promptError;
     if (call.args.method === "kernel/steer" && !finish) {
       return new Promise((resolve, reject) => {
         finish = () => native === "inserted" ? resolve({ messageId: "original" })
@@ -282,6 +302,10 @@ test("force approval hides unknown harnesses and shows saved rules before the fi
   const first = live("a", { harness, approvals });
   expect(activeApproval(live("kit", { approvals: { ...approvals, session: false } }))).toBeUndefined();
   expect(activeApproval(first)).toBe("global");
+  const resumed = { ...approvals, harnesses: [] };
+  expect(activeApproval(live("resumed", { harness, approvals: resumed }))).toBe("global");
+  resumed.global = false;
+  expect(activeApproval(live("resumed", { harness, approvals: resumed }))).toBe("session");
   approvals.seen = true;
   expect(activeApproval(first)).toBe("global");
   approvals.global = false;

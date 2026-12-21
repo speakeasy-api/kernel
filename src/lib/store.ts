@@ -114,8 +114,8 @@ export function activeApproval(live?: Live): ForceScope | "global" | undefined {
   const { approvals, harness } = live;
   const key = JSON.stringify([harness.executable, harness.args]);
   const saved = approvals.harnesses.includes(key);
-  // A saved harness rule is visible before the first tool call in a new session.
-  if (approvals.global && (approvals.seen || saved)) return "global";
+  // Saved rules are visible before the first tool call after reconnecting.
+  if (approvals.global && (approvals.seen || saved || approvals.session)) return "global";
   if (saved) return "harness";
   if (approvals.session) return "session";
 }
@@ -190,6 +190,11 @@ function lastReply(state: SessionState) {
     if (item.kind === "message" && item.role === "user") break;
   }
   return "";
+}
+
+export function missingSession(error: unknown) {
+  const agent = parseAgentError(error);
+  return agent?.code === -32002 && typeof agent.message === "string" && /^session not found/i.test(agent.message);
 }
 
 function permissionText(permission: Permission) {
@@ -681,6 +686,16 @@ export class SessionStore {
       const messageId = result?.messageId;
       if (messageId) this.patchRoot(id, (root) => confirmUserMessage(root, localId, messageId));
     } catch (e) {
+      if (missingSession(e)) {
+        // Exit and the failed request can arrive in either order. Older hosts
+        // only reject the request, so detach from those explicitly too.
+        if (this.lives.get(id)?.lifecycle === "connected") {
+          this.attend("exit", id, String(e));
+          this.drop(id);
+          void this.invoke("acp_disconnect", { connectionId: id }).catch(() => {});
+        }
+        return "session-lost" as const;
+      }
       // A late cancellation error must not mark the replacement turn idle.
       if (sequence !== extras.localIds) return;
       this.patch(id, (live) => ({
