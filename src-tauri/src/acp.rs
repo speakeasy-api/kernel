@@ -146,6 +146,7 @@ struct Connection {
     id: String,
     stdin: AsyncMutex<ChildStdin>,
     pending: Mutex<HashMap<u64, Reply>>,
+    session_updates: AtomicU64,
     permissions: Mutex<HashMap<String, Permission>>,
     elicitations: Mutex<HashMap<String, Value>>,
     session: Mutex<Option<String>>,
@@ -314,6 +315,7 @@ impl Connection {
                         }
                         adapter.update(&mut event);
                     }
+                    self.session_updates.fetch_add(1, Ordering::Relaxed);
                     (self.emit)("update", event);
                 }
                 "kit/turn/state" => (self.emit)("turn-state", params.clone()),
@@ -546,6 +548,7 @@ fn spawn(
         id,
         stdin: AsyncMutex::new(child.stdin.take().unwrap()),
         pending: Mutex::new(HashMap::new()),
+        session_updates: AtomicU64::new(0),
         permissions: Mutex::new(HashMap::new()),
         elicitations: Mutex::new(HashMap::new()),
         session: Mutex::new(None),
@@ -863,7 +866,7 @@ async fn initialize(
         .as_str()
         .ok_or("Agent did not return a sessionId")?;
     *c.session.lock().unwrap() = Some(id.into());
-    Ok(json!({
+    let mut wire = json!({
         "connectionId": c.id,
         "management": c.management.get().map(|s| s.role),
         "sessionId": id,
@@ -871,7 +874,13 @@ async fn initialize(
         "capabilities": init["capabilities"],
         "authMethods": init["authMethods"],
         "configOptions": result["configOptions"],
-    }))
+    });
+    // Kit sends the inherited prefix before the fork reply, but our batched
+    // event stream can reach the webview after this command returns.
+    if matches!(attach, Attach::Rewind(_)) {
+        wire["rewindUpdates"] = json!(c.session_updates.load(Ordering::Relaxed));
+    }
+    Ok(wire)
 }
 
 async fn attach_v2(
@@ -1833,6 +1842,7 @@ read line
 case "$line" in *session/fork*'"sessionId":"old"'*) ;; *) exit 1;; esac
 case "$line" in *'"cursorId":"cur-1"'*) ;; *) exit 1;; esac
 case "$line" in *'"kit/fork/replay":true'*) ;; *) exit 1;; esac
+echo '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"branch","update":{{"sessionUpdate":"agent_message","messageId":"prior"}}}}}}'
 echo '{{"jsonrpc":"2.0","id":2,"result":{{"sessionId":"branch"}}}}'
 read line
 "#
@@ -1843,6 +1853,7 @@ read line
             .await
             .unwrap();
         assert_eq!(result["sessionId"], "branch");
+        assert_eq!(result["rewindUpdates"], 1);
         c.stop();
     }
     #[tokio::test]

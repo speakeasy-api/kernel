@@ -58,6 +58,49 @@ test("partial history is informational and preserves genuine replay errors", asy
   }
 });
 
+test("rewind waits for the inherited transcript before sending the correction", async () => {
+  const original = Object.getOwnPropertyDescriptor(globalThis, "window");
+  const invoke = async (_cmd: string, { command }: { command: string }) => command === "acp_connect"
+    ? { sessionId: "branch", capabilities: {}, rewindUpdates: 2 }
+    : { messageId: "correction" };
+  Object.defineProperty(globalThis, "window", {
+    configurable: true, value: { __TAURI_INTERNALS__: { invoke } },
+  });
+  try {
+    for (const timing of ["early", "split", "late", "exit"]) {
+      const store = new SessionStore();
+      const { id, connection } = store.open(live("a").harness, { rewind: "cursor" }, "source");
+      const replay = (messageId: string) => store["receive"]({
+        connectionId: id, kind: "update", data: { sessionId: "branch", update: {
+          sessionUpdate: "agent_message", messageId, content: [{ type: "text", text: messageId }],
+        } },
+      });
+      const sent = connection.then(() => store.prompt(id, [{ type: "text", text: "edited" }]));
+      if (timing === "early" || timing === "split") replay("first");
+      if (timing === "early") replay("last");
+      store["receive"]({ connectionId: id, kind: "turn-state", data: { active: false } });
+      await Bun.sleep(0);
+      if (timing === "exit") {
+        store["receive"]({ connectionId: id, kind: "exit", data: { message: "gone" } });
+        await expect(sent).rejects.toThrow("gone");
+        expect(store.get(id)).toBeUndefined();
+        continue;
+      }
+      if (timing !== "early") {
+        expect(store.get(id)?.lifecycle).toBe("connecting");
+        if (timing === "late") replay("first");
+        replay("last");
+      }
+      await sent;
+      expect(store.get(id)?.root.items.map(item => item.kind === "message" && item.id))
+        .toEqual(["first", "last", "correction"]);
+    }
+  } finally {
+    if (original) Object.defineProperty(globalThis, "window", original);
+    else Reflect.deleteProperty(globalThis, "window");
+  }
+});
+
 test("steers appear before acknowledgement and keep submission order", async () => {
   const original = Object.getOwnPropertyDescriptor(globalThis, "window");
   const replies: ((value: { messageId: string }) => void)[] = [];

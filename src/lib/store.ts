@@ -105,6 +105,7 @@ interface Extras {
   heldSteer?: string;
   stopping?: "sending" | "waiting";
   backlog: AcpEvent[];
+  rewind?: { remaining: number; finish: (error?: Error) => void };
   fileSearch: boolean | null;
   localIds: number;
 }
@@ -375,6 +376,7 @@ export class SessionStore {
   private drop(id: string) {
     if (!this.lives.delete(id)) return;
     this.failTurn(id, "Session disconnected.");
+    this.extras.get(id)?.rewind?.finish(new Error("Session disconnected during rewind."));
     this.extras.delete(id);
     this.summaryVersion++;
     this.schedule();
@@ -399,6 +401,9 @@ export class SessionStore {
     // Until the agent answers, the session these updates belong to is unknown.
     if (live.lifecycle === "connecting") {
       extras.backlog.push(event);
+      const rewind = extras.rewind;
+      if (rewind && event.kind === "update" && --rewind.remaining === 0) rewind.finish();
+      if (event.kind === "exit") rewind?.finish(new Error(event.data.message));
       return;
     }
     this.apply(live.id, event, false);
@@ -641,6 +646,7 @@ export class SessionStore {
     try {
       const wire = await this.invoke<Connection & {
         management?: Live["management"] | null;
+        rewindUpdates?: number;
         meshReplay?: AcpEvent[];
         meshReplayTruncated?: boolean;
       }>("acp_connect", {
@@ -654,12 +660,22 @@ export class SessionStore {
         additionalDirectories: harness.additionalDirectories ?? [],
         connectionId: id,
       });
+      const { rewindUpdates, meshReplay = [], meshReplayTruncated, ...handshake } = wire;
+      // Only the initiating viewer receives the prefix as streamed updates.
+      // Reattached viewers get a separate (possibly truncated) mesh replay.
+      if (typeof attach === "object" && rewindUpdates) {
+        try {
+          await this.waitForRewind(id, rewindUpdates);
+        } catch (error) {
+          await this.invoke("acp_disconnect", { connectionId: id }).catch(() => {});
+          throw error;
+        }
+      }
       const live = this.lives.get(id);
       if (!live || live.lifecycle === "closing") {
         await this.invoke("acp_disconnect", { connectionId: id }).catch(() => {});
         throw new Error("The session was closed while it was connecting.");
       }
-      const { meshReplay = [], meshReplayTruncated, ...handshake } = wire;
       // Older hosts prepend a synthetic error to a partial replay.
       const first = meshReplay[0];
       const legacyNotice = meshReplayTruncated === undefined && first?.kind === "error" &&
@@ -700,6 +716,29 @@ export class SessionStore {
       this.drop(id);
       throw e;
     }
+  }
+
+  private async waitForRewind(id: string, expected: number) {
+    const extras = this.extras.get(id);
+    if (!extras) throw new Error("Session disconnected during rewind.");
+    // Keep the connection pending until the event stream catches up to the
+    // fork reply. The caller sends the correction as soon as open resolves.
+    let remaining = expected;
+    for (const event of extras.backlog) {
+      if (event.kind === "exit") throw new Error(event.data.message);
+      if (event.kind === "update") remaining--;
+    }
+    if (remaining <= 0) return;
+    await new Promise<void>((resolve, reject) => {
+      const finish = (error?: Error) => {
+        clearTimeout(timer);
+        extras.rewind = undefined;
+        if (error) reject(error);
+        else resolve();
+      };
+      const timer = setTimeout(() => finish(new Error("Timed out loading the rewound conversation.")), 30_000);
+      extras.rewind = { remaining, finish };
+    });
   }
 
   async disconnect(id: string) {
