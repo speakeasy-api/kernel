@@ -3,7 +3,7 @@ import { machine } from "./lib/mesh";
 import { useMachines } from "./components/Machines";
 import { availableCommands, catalogFeatures } from "./lib/kernel";
 import { harnessName } from "./lib/registry";
-import { TimelineViewport } from "./components/TimelineViewport";
+import { TimelineViewport, type TimelinePosition } from "./components/TimelineViewport";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { branchPoints, conversationKey, conversations, newBranch } from "./lib/branches";
 import { deleteRemote, providerAction, renameRemote, savePreference } from "./lib/harnessActions";
@@ -50,7 +50,7 @@ import { ArchiveDialog } from "./components/ArchiveDialog";
 import { SessionsDialog } from "./components/SessionsDialog";
 import { TerminalsContext } from "./components/TerminalsContext";
 import { ToolDetail } from "./components/ToolDetail";
-import { PermissionGate, Timeline, permissionShortcuts } from "./components/Timeline";
+import { PermissionGate, Timeline, type ScrollToTurn, permissionShortcuts } from "./components/Timeline";
 import { formatAge, formatDuration } from "./lib/tools";
 
 function isTyping(target: EventTarget | null) {
@@ -290,6 +290,11 @@ function App() {
   const [pickerSignal, setPickerSignal] = useState<{ category: string; nonce: number }>();
   const [now, setNow] = useState(Date.now());
   const timeline = useRef<HTMLDivElement>(null);
+  const [positions] = useState(() => new Map<string, TimelinePosition>());
+  const timelineKey = JSON.stringify([
+    host, active?.executable, active?.cwd, kernel.connection?.sessionId ?? viewId, viewing, preview?.cursor,
+  ]);
+  const scrollToTurn = useRef<ScrollToTurn>(null);
   const prompt = useRef<HTMLTextAreaElement>(null);
   const dock = useRef<HTMLDivElement>(null);
   const roster = useRef<HTMLDivElement>(null);
@@ -329,10 +334,7 @@ function App() {
 
   useLayoutEffect(() => {
     if (!active || !jump.current || jump.current.key !== sessionKey(active)) return;
-    const node = timeline.current?.querySelector<HTMLElement>(`[data-turn="${jump.current.turn}"]`);
-    if (!node) return;
-    node.scrollIntoView({ block: "center" });
-    jump.current = null;
+    if (scrollToTurn.current?.(jump.current.turn)) jump.current = null;
   }, [active, shown.items]);
   const summary = agentSummary(kernel.agents);
   const features = kernel.connection?.features;
@@ -1312,7 +1314,12 @@ function App() {
               )}
 
               <TimelineViewport
-                key={JSON.stringify([active?.draft ? active.cwd : kernel.connection?.sessionId, viewing, preview?.cursor])}
+                key={timelineKey}
+                position={positions.get(timelineKey)}
+                onLeave={saved => {
+                  if (saved) positions.set(timelineKey, saved);
+                  else positions.delete(timelineKey);
+                }}
                 viewport={timeline}
                 items={shown.items}
               >
@@ -1341,6 +1348,7 @@ function App() {
                     </div>
                   )}
                   <Timeline
+                    scrollToTurn={scrollToTurn}
                     state={shown}
                     branches={child || preview ? undefined : branches}
                     onBranch={canBranch ? (session, turn) => {

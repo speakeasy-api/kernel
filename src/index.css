@@ -724,11 +724,14 @@ button.tool.on {
   flex: 1;
   min-height: 0;
   overflow-y: auto;
+  overflow-anchor: none;
   padding: 24px var(--edge) 28px;
 }
 .event {
   margin-top: 14px;
   overflow-wrap: anywhere;
+}
+.timeline-row[data-latest] > .event {
   animation: rise 0.16s ease-out;
 }
 @keyframes rise {
@@ -743,7 +746,12 @@ button.tool.on {
   align-items: flex-end;
   margin-top: 28px;
 }
-.column > .event:first-child {
+.timeline-row {
+  position: absolute;
+  inset-inline: 0;
+  display: flow-root;
+}
+.timeline-row[data-index="0"] > .event {
   margin-top: 0;
 }
 .event.user .event-body {

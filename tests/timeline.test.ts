@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { Timeline } from "../src/components/Timeline";
+import { TimelineViewport } from "../src/components/TimelineViewport";
 import { emptySession, type Item, type Role } from "../src/lib/acp";
 import { groupItems } from "../src/lib/timeline";
 
@@ -46,6 +47,43 @@ test("messages, notices and turns break activity runs and stay visible", () => {
     expect(groups.map((row) => row.kind)).toEqual(["context", "item", "context"]);
     expect(groups[1]).toMatchObject({ item: boundary });
   }
+});
+
+test("long histories stamp every arrival but mount only a window of messages", () => {
+  const state = emptySession();
+  state.items = Array.from({ length: 1000 }, (_, i) => message(i % 2 ? "assistant" : "user", String(i)));
+  const arrivals = new Set<string>();
+  const html = renderToStaticMarkup(createElement(Timeline, {
+    state, selectedId: null, inline: false, collapseActivity: true, expandThoughts: false,
+    activityLive: false, now: 0, onSelect: () => {},
+    arrival: (key) => {
+      arrivals.add(key);
+      return new Date(0);
+    },
+  }));
+  expect(arrivals.size).toBe(state.items.length);
+  expect(html).toContain('data-turn="0"');
+  expect(html.match(/class="timeline-row"/g)!.length).toBeLessThan(50);
+});
+
+test("returning to a timeline uses both its saved offset and measured row heights", () => {
+  const state = emptySession();
+  state.items = Array.from({ length: 100 }, (_, i) => message("user", String(i)));
+  const first = groupItems(state.items).groups[0];
+  const html = renderToStaticMarkup(createElement(TimelineViewport, {
+    viewport: { current: null }, items: state.items, onLeave: () => {},
+    position: {
+      offset: 5500,
+      measurements: [{ key: first.key, index: 0, start: 0, size: 3300, end: 3300, lane: 0 }],
+    },
+    children: createElement(Timeline, {
+      state, selectedId: null, inline: false, collapseActivity: true, expandThoughts: false,
+      activityLive: false, now: 0, arrival: () => new Date(0), onSelect: () => {},
+    }),
+  }));
+  // The tall first row and twenty estimated rows precede the saved position.
+  expect(html).toContain('data-turn="21"');
+  expect(html).not.toContain('data-turn="0"');
 });
 
 test("timeline notices name severity without repeating it in visible text", () => {

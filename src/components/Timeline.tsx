@@ -1,4 +1,6 @@
-import { Fragment, useMemo, useState, type ReactNode } from "react";
+import { useVirtualizer } from "@tanstack/react-virtual";
+import { Fragment, useCallback, useContext, useImperativeHandle, useMemo, useRef, useState, type ReactNode, type Ref } from "react";
+import { TimelineScroll } from "./TimelineViewport";
 import {
   toolIsBackgrounded,
   toolIsRunning,
@@ -337,7 +339,10 @@ function runSummary(tools: ToolCall[]) {
   return [...counts].map(([kind, count]) => `${kind} ${count}`).join(" · ");
 }
 
+export type ScrollToTurn = (turn: number) => boolean;
+
 export function Timeline({
+  scrollToTurn,
   state,
   cwd,
   selectedId,
@@ -353,6 +358,7 @@ export function Timeline({
   onBranch,
   onSelect,
 }: {
+  scrollToTurn?: Ref<ScrollToTurn>;
   state: SessionState;
   cwd?: string;
   selectedId: string | null;
@@ -384,7 +390,41 @@ export function Timeline({
   const hasApproval = (group: Group) => group.kind === "tools" && group.tools.some(
     tool => approved(tool) || nested.get(tool.toolCallId)?.some(approved),
   );
-  let userTurn = 0;
+  // Stamp the entire replay and number turns before windowing the rendered rows.
+  const { turns, turnRows } = useMemo(() => {
+    const turns = new Map<string, number>();
+    const turnRows: number[] = [];
+    groups.forEach((group, index) => {
+      arrival(group.key);
+      if (group.kind === "context") {
+        for (const entry of group.groups) arrival(entry.key);
+      } else if (group.kind === "item" && group.item.kind === "message" && group.item.role === "user") {
+        turns.set(group.key, turnRows.length);
+        turnRows.push(index);
+      }
+    });
+    return { turns, turnRows };
+  }, [groups, arrival]);
+  const list = useRef<HTMLDivElement>(null);
+  const scroll = useContext(TimelineScroll);
+  const rows = useVirtualizer({
+    count: groups.length,
+    getScrollElement: () => list.current?.closest<HTMLDivElement>(".timeline") ?? null,
+    getItemKey: useCallback((index: number) => groups[index].key, [groups]),
+    estimateSize: () => 110,
+    initialOffset: scroll?.position?.offset,
+    initialMeasurementsCache: scroll?.position?.measurements,
+    initialRect: { width: 800, height: 800 },
+    overscan: 6,
+  });
+  useImperativeHandle(scroll?.rows, () => rows, [rows]);
+  useImperativeHandle(scrollToTurn, () => (turn) => {
+    const index = turnRows[turn];
+    if (index === undefined) return false;
+    rows.scrollToIndex(index, { align: "center" });
+    return true;
+  }, [rows, turnRows]);
+
   function renderGroup(group: Group) {
     if (group.kind === "tools") {
       const when = formatTime(arrival(group.key));
@@ -460,7 +500,7 @@ export function Timeline({
           <Thought contents={item.content} expanded={expandThoughts} />
         </div>
       );
-    const turn = item.role === "user" ? userTurn++ : undefined;
+    const turn = turns.get(group.key);
     const cursor = turn !== undefined && rewindPoints.get(item.id);
     const versions = turn === undefined ? undefined : branches?.get(turn);
     return (
@@ -513,28 +553,44 @@ export function Timeline({
   }
 
   const liveContext = activityLive && groups[groups.length - 1]?.kind === "context";
+  function renderRow(index: number) {
+    const group = groups[index];
+    if (group.kind !== "context") return renderGroup(group);
+    const next = groups[index + 1];
+    const live = liveContext && !next;
+    const start = arrival(group.groups[0].key).getTime();
+    const end = next ? arrival(next.key).getTime() : live ? now : start;
+    return (
+      <ActivityGroup
+        key={group.key}
+        group={group}
+        autoApproved={group.groups.some(hasApproval)}
+        cwd={cwd}
+        live={live}
+        elapsed={end - start}
+        inlineId={inline ? selectedId : null}
+      >
+        {group.groups.map(renderGroup)}
+      </ActivityGroup>
+    );
+  }
+
   return (
     <>
-      {groups.map((group, index) => {
-        if (group.kind !== "context") return renderGroup(group);
-        const next = groups[index + 1];
-        const live = liveContext && !next;
-        const start = arrival(group.groups[0].key).getTime();
-        const end = next ? arrival(next.key).getTime() : live ? now : start;
-        return (
-          <ActivityGroup
-            key={group.key}
-            group={group}
-            autoApproved={group.groups.some(hasApproval)}
-            cwd={cwd}
-            live={live}
-            elapsed={end - start}
-            inlineId={inline ? selectedId : null}
+      <div ref={list} style={{ position: "relative", height: rows.getTotalSize() }}>
+        {rows.getVirtualItems().map(({ key, index, start }) => (
+          <div
+            key={key}
+            className="timeline-row"
+            data-latest={index === groups.length - 1 || undefined}
+            data-index={index}
+            ref={rows.measureElement}
+            style={{ top: start }}
           >
-            {group.groups.map(renderGroup)}
-          </ActivityGroup>
-        );
-      })}
+            {renderRow(index)}
+          </div>
+        ))}
+      </div>
       {!liveContext && children}
     </>
   );
