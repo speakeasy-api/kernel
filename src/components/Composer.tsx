@@ -1,3 +1,5 @@
+import { createPortal } from "react-dom";
+import { isModel } from "../lib/profiles";
 import { useEffect, useLayoutEffect, useRef, useState, type FormEvent } from "react";
 import { invoke, remote, scoped } from "../lib/mesh";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
@@ -279,34 +281,7 @@ function HarnessSwitches({ pickers, disabled, onToggle, stacked }: {
   );
 }
 
-export function Composer({
-  connection,
-  draftKey: storageKey,
-  initialDraft,
-  forceLabel,
-  onDisableForce,
-  preview,
-  harness,
-  onSwitchHarness,
-  status,
-  locked,
-  localCommands,
-  commands,
-  usage,
-  turnStartedAt,
-  pickerSignal,
-  editing,
-  inputRef,
-  onSend,
-  onSteer,
-  onLocal,
-  onCancel,
-  onPick,
-  onSaveEdit,
-  onEndEdit,
-  searchFiles,
-  onError,
-}: {
+interface ComposerProps {
   connection: KernelSession;
   draftKey: string;
   initialDraft?: string;
@@ -314,7 +289,13 @@ export function Composer({
   onDisableForce?: () => void;
   preview?: Content[];
   harness: Harness;
+  sessionKey: string;
   onSwitchHarness: (target: Harness) => void;
+  switching?: {
+    harness: Harness;
+    model?: Picker;
+    select: (id: string, value: string) => void;
+  };
   status: string;
   locked: boolean;
   localCommands: Command[];
@@ -334,6 +315,72 @@ export function Composer({
   onEndEdit: () => void;
   searchFiles: (query: string, activation: number) => Promise<string[]>;
   onError: (message: string) => void;
+}
+
+export function Composer(props: ComposerProps) {
+  // Drafts and attachments belong to one session. Keep the model picker mounted
+  // across harness switches and move its portal host into the new toolbar.
+  const [modelHost] = useState(() => document.createElement("div"));
+  const [hasAttachments, setHasAttachments] = useState(false);
+  const { connection, switching, pickerSignal, editing, preview } = props;
+  const model = switching ? switching.model
+    : connection.configOptions?.find(picker => picker.type === "select" && isModel(picker));
+  const canSwitch = !editing && !preview && !hasAttachments;
+  return (
+    <>
+      {createPortal(
+        <ConfigPicker
+          picker={model}
+          harness={switching?.harness ?? props.harness}
+          switching={!!switching}
+          onSwitchHarness={canSwitch ? props.onSwitchHarness : undefined}
+          disabled={switching ? !model : props.locked || props.status === "working" || (!model && !canSwitch)}
+          openSignal={pickerSignal?.category === "model" ? pickerSignal.nonce : undefined}
+          canSaveDefault={!switching && !!model && connection.features.saveDefaults}
+          onSelect={(value, saveDefault) => {
+            if (!model) return;
+            if (switching) switching.select(model.configId, value);
+            else props.onPick(model, value, saveDefault);
+          }}
+        />,
+        modelHost,
+      )}
+      <SessionComposer key={props.sessionKey} {...props} modelHost={modelHost} onAttachments={setHasAttachments} />
+    </>
+  );
+}
+
+function SessionComposer({
+  connection,
+  draftKey: storageKey,
+  initialDraft,
+  forceLabel,
+  onDisableForce,
+  preview,
+  harness,
+  modelHost,
+  onAttachments,
+  status,
+  locked,
+  localCommands,
+  commands,
+  usage,
+  turnStartedAt,
+  pickerSignal,
+  editing,
+  inputRef,
+  onSend,
+  onSteer,
+  onLocal,
+  onCancel,
+  onPick,
+  onSaveEdit,
+  onEndEdit,
+  searchFiles,
+  onError,
+}: ComposerProps & {
+  modelHost: HTMLDivElement;
+  onAttachments: (present: boolean) => void;
 }) {
   const { cwd } = harness;
   const draftKey = scoped(storageKey);
@@ -367,6 +414,13 @@ export function Composer({
     locked || (working && (picker.category ?? picker.configId) !== "mode");
   const known = completionCommands(commands, localCommands);
 
+  const modelSlot = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    modelSlot.current!.append(modelHost);
+    return () => modelHost.remove();
+  }, [modelHost]);
+  useLayoutEffect(() => onAttachments(attachments.length > 0), [attachments.length, onAttachments]);
+
   // A switch can unmount the composer immediately after the last keystroke.
   useEffect(() => {
     if (!preview && !editing && parked.current === null && !original.current) saveDraft(draftKey, draft);
@@ -386,7 +440,9 @@ export function Composer({
       original.current = null;
     }
     recall.current = -1;
-    if (!touch || preview) inputRef.current?.focus();
+    const search = modelHost.querySelector<HTMLInputElement>(".picker-search");
+    if (search) search.focus({ preventScroll: true });
+    else if (!touch || preview) inputRef.current?.focus();
   }, [preview]);
 
   // Older WebKit lacks `field-sizing`, so the box is grown by hand there.
@@ -810,8 +866,6 @@ export function Composer({
     <ConfigPicker
       key={picker.configId}
       picker={picker}
-      harness={picker.category === "model" ? harness : undefined}
-      onSwitchHarness={!editing && !preview && !attachments.length ? onSwitchHarness : undefined}
       disabled={pickerDisabled(picker)}
       openSignal={pickerSignal?.category === picker.category ? pickerSignal?.nonce : undefined}
       canSaveDefault={caps.saveDefaults}
@@ -820,7 +874,7 @@ export function Composer({
   );
   const options = (
     <>
-      {selects.filter((picker) => picker.category !== "model").map(renderPicker)}
+      {selects.filter((picker) => !isModel(picker)).map(renderPicker)}
       {switches.length ? (
         <HarnessSwitches
           stacked={compact}
@@ -841,7 +895,6 @@ export function Composer({
     <form
       className={dragging ? "composer dragging" : "composer"}
       onSubmit={submit}
-      inert={connecting}
       aria-busy={connecting}
     >
       <div
@@ -852,6 +905,7 @@ export function Composer({
       >
         {suggestions.length > 0 && (
           <ul
+            inert={connecting}
             className="suggestions"
             role="listbox"
             aria-label={commandQuery !== undefined ? "Commands" : "Files"}
@@ -884,7 +938,7 @@ export function Composer({
           </ul>
         )}
         {attachments.length > 0 && (
-          <ul className="attachments" aria-label="Attachments">
+          <ul inert={connecting} className="attachments" aria-label="Attachments">
             {attachments.map((attachment) => (
               <li
                 key={attachment.key}
@@ -963,46 +1017,41 @@ export function Composer({
             type="button"
             className="icon"
             title={remote ? "Attach media" : "Attach files (or paste / drop them)"}
+            disabled={connecting}
             aria-label="Attach files"
             onClick={() => void choose()}
           >
             <Icon name="plus" />
           </button>
         )}
-        {!pickers.some((p) => p.category === "model" && p.type === "select") && (
-          <ConfigPicker
-            harness={harness}
-            onSwitchHarness={onSwitchHarness}
-            disabled={locked || working || !!editing || !!preview || attachments.length > 0}
-            canSaveDefault={false}
-          />
-        )}
-        {selects.filter((picker) => picker.category === "model").map(renderPicker)}
-        {compact && pickers.length > 0 ? (
-          <>
-            <button type="button" className="icon" aria-label="Configuration" aria-haspopup="dialog"
-              onClick={() => settings.current?.showModal()}>
-              <Icon name="sliders" />
-            </button>
-            <dialog ref={settings} className="composer-settings" aria-label="Configuration"
-              onClick={(event) => {
-                if (event.target === event.currentTarget) settings.current?.close();
-              }}
-              onKeyDown={(event) => event.stopPropagation()}>
-              <div>
-                <header>
-                  Configuration
-                  <button type="button" className="icon" aria-label="Close configuration"
-                    onClick={() => settings.current?.close()}>
-                    <Icon name="x" />
-                  </button>
-                </header>
-                {options}
-              </div>
-            </dialog>
-          </>
-        ) : options}
-        {forceLabel && <ForceApproval label={forceLabel} onDisable={onDisableForce} />}
+        <div className="model-slot" ref={modelSlot} />
+        <div className="contents" inert={connecting}>
+          {compact && pickers.length > 0 ? (
+            <>
+              <button type="button" className="icon" aria-label="Configuration" aria-haspopup="dialog"
+                onClick={() => settings.current?.showModal()}>
+                <Icon name="sliders" />
+              </button>
+              <dialog ref={settings} className="composer-settings" aria-label="Configuration"
+                onClick={(event) => {
+                  if (event.target === event.currentTarget) settings.current?.close();
+                }}
+                onKeyDown={(event) => event.stopPropagation()}>
+                <div>
+                  <header>
+                    Configuration
+                    <button type="button" className="icon" aria-label="Close configuration"
+                      onClick={() => settings.current?.close()}>
+                      <Icon name="x" />
+                    </button>
+                  </header>
+                  {options}
+                </div>
+              </dialog>
+            </>
+          ) : options}
+          {forceLabel && <ForceApproval label={forceLabel} onDisable={onDisableForce} />}
+        </div>
         {turnStartedAt !== undefined && (
           <span className="elapsed" title="Time since your last prompt">
             {elapsed(Math.max(0, now - turnStartedAt))}

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { readVisibility, useDiscovery } from "../hooks/useDiscovery";
 import type { Harness } from "../lib/acp";
 import { harnessId, harnessName, launchPreset } from "../lib/registry";
@@ -13,7 +13,8 @@ import {
 // Long lists (Kit advertises hundreds of models) get a filter field.
 const searchThreshold = 10;
 
-function HarnessBar({ current, query, onSwitch }: {
+function HarnessBar({ current, query, switching, onSwitch }: {
+  switching: boolean;
   query: string;
   current: Harness;
   onSwitch?: (target: Harness) => void;
@@ -21,25 +22,33 @@ function HarnessBar({ current, query, onSwitch }: {
   const { choices, checking, failed, refresh } = useDiscovery();
   const enabled = readVisibility();
   const id = harnessId(current);
-  const others = choices.filter((choice) =>
-    choice.executable && enabled.includes(choice.id) && choice.id !== id,
+  const tabs = choices.filter(choice =>
+    choice.id === id || (choice.executable && enabled.includes(choice.id)),
   );
+  const count = tabs.length + (id ? 0 : 1);
   const needle = query.trim().toLowerCase();
-  const matches = others.filter((choice) => choice.name.toLowerCase().includes(needle));
   const message = checking ? "Checking harnesses…"
-    : !others.length ? "No other enabled harnesses installed."
-    : !onSwitch ? "Finish editing or remove attachments to switch."
+    : count === 1 ? "No other enabled harnesses installed."
+    : !onSwitch && !switching ? "Finish editing or remove attachments to switch."
     : null;
   return (
-    <div className="picker-harnesses" data-layout={others.length >= 4 ? "rail" : others.length === 3 ? "four" : "compact"} role="group" aria-label="Harness">
+    <div
+      className="picker-harnesses"
+      data-layout={count >= 5 ? "rail" : count === 4 ? "four" : "compact"}
+      role="group"
+      aria-label="Harness"
+      aria-busy={switching}
+    >
       <div>
-        <span aria-current="true"><HarnessIcon harness={current} />{harnessName(current)}</span>
-        {matches.map((choice) => (
+        {!id && <span aria-current="true"><HarnessIcon harness={current} />{harnessName(current)}</span>}
+        {tabs.map((choice) => (
           <button
             key={choice.id}
             type="button"
-            disabled={!onSwitch}
-            title={"draft" in current && current.draft
+            aria-current={choice.id === id ? "true" : undefined}
+            disabled={choice.id === id || switching || !onSwitch}
+            data-match={choice.name.toLowerCase().includes(needle)}
+            title={choice.id === id ? undefined : "draft" in current && current.draft
               ? `Switch to ${choice.name}`
               : `Open a separate ${choice.name} chat in this workspace`}
             onClick={() => onSwitch?.({
@@ -62,6 +71,7 @@ export function ConfigPicker({
   picker,
   harness,
   onSwitchHarness,
+  switching = false,
   disabled,
   openSignal,
   canSaveDefault,
@@ -69,6 +79,7 @@ export function ConfigPicker({
 }: {
   picker?: Picker;
   harness?: Harness;
+  switching?: boolean;
   onSwitchHarness?: (target: Harness) => void;
   disabled: boolean;
   /** Changes when a command such as `/model` asks this picker to open. */
@@ -82,13 +93,14 @@ export function ConfigPicker({
   const [index, setIndex] = useState(0);
   const root = useRef<HTMLDivElement>(null);
   const list = useRef<HTMLDivElement>(null);
+  const search = useRef<HTMLInputElement>(null);
   useEffect(() => {
     if (openSignal) setOpen(true);
   }, [openSignal]);
   const sections = useMemo(() => picker ? configSections(picker) : [], [picker]);
   const total = sections.reduce((sum, s) => sum + s.options.length, 0);
   const searchLabel = harness
-    ? picker ? "Search models and harnesses" : "Search harnesses"
+    ? "Search models and harnesses"
     : picker && total > searchThreshold ? `Filter ${total} ${configLabel(picker).toLowerCase()}s` : undefined;
 
   const visible = useMemo(() => {
@@ -107,7 +119,14 @@ export function ConfigPicker({
   }, [sections, query, harness]);
   const flat = visible.flatMap((section) => section.options);
 
-  useEffect(() => {
+  const harnessKey = harness && (harnessId(harness) ?? harness.executable);
+  useLayoutEffect(() => {
+    setSaveDefault(false);
+    search.current?.focus({ preventScroll: true });
+    if (list.current) list.current.scrollTop = 0;
+  }, [harnessKey]);
+
+  useLayoutEffect(() => {
     if (!open) {
       setQuery("");
       setSaveDefault(false);
@@ -116,14 +135,13 @@ export function ConfigPicker({
     if (!searchLabel && !query) list.current?.focus();
     const current = flat.findIndex((o) => o.value === picker?.currentValue);
     setIndex(current >= 0 && !query ? current : 0);
-    // Only on open and filter changes; keyboard movement owns the index after.
-  }, [open, query]);
+  }, [open, query, harnessKey, picker?.currentValue, switching]);
 
   useEffect(() => {
     list.current
       ?.querySelector<HTMLElement>(`[data-index="${index}"]`)
       ?.scrollIntoView({ block: "nearest" });
-  }, [index, open]);
+  }, [index, open, harnessKey, switching]);
 
   useEffect(() => {
     if (!open) return;
@@ -135,6 +153,7 @@ export function ConfigPicker({
   }, [open]);
 
   function choose(value: string) {
+    if (disabled) return;
     setOpen(false);
     setQuery("");
     if (value !== picker?.currentValue || saveDefault) onSelect?.(value, saveDefault);
@@ -160,7 +179,7 @@ export function ConfigPicker({
     } else if (event.key === "Enter") {
       event.preventDefault();
       if (flat[index]) choose(flat[index].value);
-      else root.current?.querySelector<HTMLButtonElement>(".picker-harnesses button:enabled")?.focus();
+      else root.current?.querySelector<HTMLButtonElement>('.picker-harnesses button[data-match="true"]:enabled')?.focus();
     }
   }
 
@@ -185,13 +204,12 @@ export function ConfigPicker({
       {open && (
         <div className="picker-menu" role="dialog" aria-label={picker?.name ?? "Switch harness"}>
           {harness && (
-            <HarnessBar current={harness} query={query} onSwitch={disabled || !onSwitchHarness ? undefined : (target) => {
-              setOpen(false);
-              onSwitchHarness(target);
-            }} />
+            <HarnessBar current={harness} query={query} switching={switching}
+              onSwitch={disabled ? undefined : onSwitchHarness} />
           )}
           {searchLabel && (
             <input
+              ref={search}
               autoFocus
               className="picker-search"
               value={query}
@@ -200,7 +218,7 @@ export function ConfigPicker({
               onChange={(event) => setQuery(event.target.value)}
             />
           )}
-          {picker && <div
+          {(picker || harness) && <div
             className="picker-list"
             role="listbox"
             ref={list}
@@ -218,6 +236,7 @@ export function ConfigPicker({
                       type="button"
                       key={option.value}
                       role="option"
+                      disabled={disabled}
                       data-index={i}
                       aria-selected={option.value === picker?.currentValue}
                       className={i === index ? "active" : undefined}
@@ -232,7 +251,9 @@ export function ConfigPicker({
                 })}
               </div>
             ))}
-            {!flat.length && <p className="hint pad">{harness ? `No matching models in ${harnessName(harness)}.` : "No matches."}</p>}
+            {switching && !picker && <p className="hint pad" role="status">Loading models…</p>}
+            {!switching && !picker && harness && <p className="hint pad">No models available in {harnessName(harness)}.</p>}
+            {picker && !flat.length && <p className="hint pad">{harness ? `No matching models in ${harnessName(harness)}.` : "No matches."}</p>}
           </div>}
           {canSaveDefault && (
             <label className="picker-default">

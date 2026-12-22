@@ -258,7 +258,7 @@ function App() {
 
   const [starting, setStarting] = useState(false);
   const [switchId, setSwitchId] = useState<string>();
-  const pickedModel = useRef<string | undefined>(undefined);
+  const [composerKey, setComposerKey] = useState(0);
   const [initialDraft, setInitialDraft] = useState<string>();
   // Only seed the first mount. A later remount must respect edits and cleared drafts.
   useEffect(() => { if (initialDraft !== undefined) setInitialDraft(undefined); }, [initialDraft]);
@@ -302,16 +302,13 @@ function App() {
   const launch = useSyncExternalStore(store.subscribe, () => launchId ? store.get(launchId) : undefined);
   const switching = switchId ? launch?.harness : undefined;
   const locked = interrupted || opening || !!switching || kernel.changing || branching;
-  const launchMenu = launch?.launchPickers?.length ? (
+  const launchOptions = launch?.launchPickers?.filter(picker => !switching || !isModel(picker));
+  const launchMenu = launch && launchOptions?.length ? (
     <div className="launch-pickers" key={launch.id}>
       <small>Cached options · Refreshing…</small>
-      {launch.launchPickers.map(picker => (
+      {launchOptions.map(picker => (
         <ConfigPicker key={picker.configId} picker={picker} disabled={interrupted} canSaveDefault={false}
-          openSignal={switchId && isModel(picker) ? 1 : undefined}
-          onSelect={value => {
-            if (isModel(picker)) pickedModel.current = launch.id;
-            store.chooseLaunchOption(launch.id, picker.configId, value);
-          }} />
+          onSelect={value => store.chooseLaunchOption(launch.id, picker.configId, value)} />
       ))}
     </div>
   ) : null;
@@ -428,7 +425,8 @@ function App() {
   }
 
   /** Puts a session that is already live on screen. */
-  function showLive(id: string, reference: SessionReference) {
+  function showLive(id: string, reference: SessionReference, inPlace = false) {
+    if (!inPlace) setComposerKey(key => key + 1);
     viewRef.current = id;
     setViewId(id);
     setActive(reference);
@@ -509,7 +507,7 @@ function App() {
     } catch {
       setError("Connected, but the session reference could not be saved in local storage.");
     }
-    if (inPlace && viewRef.current === viewId) showLive(opened.id, savedReference);
+    if (inPlace && viewRef.current === viewId) showLive(opened.id, savedReference, true);
     else if (viewRef.current === opened.id) setActive(savedReference);
     catalog.refresh();
     void ensureNotifications();
@@ -602,7 +600,7 @@ function App() {
         return connect(harness, "new", undefined, inPlace);
       }
       if (live?.connection) {
-        showLive(live.id, draft);
+        showLive(live.id, draft, inPlace);
         return live.connection;
       }
       if (catalogFeatures(draft).resume) {
@@ -623,13 +621,10 @@ function App() {
     if (locked || working || preview) return;
     setError("");
     const draft = active?.draft ? prompt.current?.value : undefined;
-    pickedModel.current = undefined;
     void run(async () => {
       const connection = await startSession(target, true);
       if (store.get(viewRef.current ?? "")?.connection !== connection) return;
       setInitialDraft(draft);
-      if (pickedModel.current !== connection.connectionId)
-        setPickerSignal({ category: "model", nonce: Date.now() });
     });
   }
 
@@ -1474,7 +1469,8 @@ function App() {
                   )}
                   {!kernel.pendingModel && kernel.connection && active && active.sessionId === kernel.connection.sessionId && (
                     <Composer
-                      key={sessionKey(active)}
+                      key={composerKey}
+                      sessionKey={sessionKey(active)}
                       preview={preview?.content}
                       draftKey={active.draft
                         ? `kernel.workspace-draft.v1:${JSON.stringify([active.executable, active.cwd])}`
@@ -1486,6 +1482,11 @@ function App() {
                         : kernel.forceScope === "session" ? "This session" : undefined}
                       onDisableForce={() => void run(kernel.disableForce)}
                       onSwitchHarness={switchHarness}
+                      switching={switching && launch ? {
+                        harness: switching,
+                        model: launch.launchPickers?.find(isModel),
+                        select: (id, value) => store.chooseLaunchOption(launch.id, id, value),
+                      } : undefined}
                       status={switching ? "connecting" : kernel.status}
                       initialDraft={initialDraft}
                       locked={locked}

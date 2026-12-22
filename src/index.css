@@ -1944,7 +1944,10 @@ code {
 }
 
 /* Reserve the trailing edge for the primary action. */
-.composer-bar.compact > .picker {
+.model-slot, .model-slot > div {
+  display: contents;
+}
+.composer-bar.compact .model-slot .picker {
   flex: 1 1 0;
   min-width: 0;
 }
@@ -2106,6 +2109,14 @@ code {
   right: 0;
   max-width: 100cqw;
 }
+.picker-menu:has(.picker-harnesses) {
+  height: min(440px, 60vh);
+  max-width: calc(100cqw - 36px);
+}
+.picker-menu:has(.picker-harnesses) .picker-list {
+  flex: 1;
+  min-height: 0;
+}
 .picker-menu:has(.picker-harnesses[data-layout="four"]) {
   width: min(380px, 100cqw - 36px);
 }
@@ -2166,7 +2177,18 @@ code {
   color: inherit;
   opacity: 1;
 }
-.picker-harnesses span,
+.picker-harnesses[aria-busy="true"] button {
+  opacity: 1;
+  cursor: progress;
+}
+.picker-harnesses button[data-match="false"]:not([aria-current]) {
+  opacity: 0.55;
+}
+.picker-harnesses button[aria-current="true"] {
+  cursor: default;
+  opacity: 1;
+}
+.picker-harnesses [aria-current="true"],
 .picker-harnesses button:hover:not(:disabled) {
   color: var(--tx);
   background: var(--bg3);
@@ -2816,6 +2838,7 @@ button.sheet-close {
   .composer .composer-card .composer-bar .picker-menu {
     inset: auto -1px calc(100% + 4px);
     width: auto;
+    max-width: none;
     max-height: min(440px, var(--visible-height, 100dvh) * 0.58);
   }
   .usage > span:first-of-type { display: none; }
