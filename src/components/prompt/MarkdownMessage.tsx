@@ -1,3 +1,4 @@
+import { ExpandableImage, ImageViewer } from "./ExpandableImage";
 import {
   createContext,
   isValidElement,
@@ -16,6 +17,7 @@ import remarkGfm from "remark-gfm";
 import type { Components } from "react-markdown";
 import { runlet } from "../../lib/highlight";
 import { CopyButton } from "../CopyButton";
+import { MermaidDiagram } from "./MermaidDiagram";
 
 interface MarkdownMessageProps {
   content: string;
@@ -80,7 +82,7 @@ function AgentImage({ src, alt }: { src?: string; alt?: string }) {
   const shown = remote ? src : local;
   if (failed || !shown) return <span className="muted">{alt || src}</span>;
   return (
-    <img className="content-image" src={shown} alt={alt ?? ""} onError={() => setFailed(true)} />
+    <ExpandableImage className="content-image" src={shown} alt={alt ?? ""} onError={() => setFailed(true)} />
   );
 }
 
@@ -103,30 +105,90 @@ function localPath(href: string) {
   }
 }
 
+function fileKind(path: string) {
+  if (/\.(png|jpe?g|gif|webp|svg)$/i.test(path)) return "image";
+  if (/\.html?$/i.test(path)) return "html";
+  if (/\.pdf$/i.test(path)) return "pdf";
+  return "file";
+}
+
+function FileIcon({ kind }: { kind: ReturnType<typeof fileKind> }) {
+  const paths = {
+    html: "M2 4h20v16H2z M2 9h20 M6 6.5h1 M10 6.5h1",
+    image: "M2 3h20v18H2z M2 17l6-6 5 5 3-3 6 6 M16 8h1",
+    file: "M5 2h9l5 5v15H5z M14 2v6h5 M9 13h6 M9 17h4",
+    pdf: "M5 2h9l5 5v15H5z M14 2v6h5 M8 17q7-12 4-8t4 6q-7-2-8 2",
+  };
+  return (
+    <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+      strokeWidth="1.7" strokeLinejoin="round" strokeLinecap="round">
+      <path d={paths[kind]} />
+    </svg>
+  );
+}
+
 function MessageLink({ href = "", children }: { href?: string; children?: ReactNode }) {
+  const cwd = useContext(CwdContext);
+  const relative = cwd && !/^(?:[\w+.-]+:|[/#?])/.test(href) && /\.\w+$/.test(href.split(/[?#]/)[0]);
+  const path = relative ? localPath(`${cwd.replace(/\/$/, "")}/${href}`) : localPath(href);
+  if (path) return <FileLink key={scoped(path)} path={path} href={href}>{children}</FileLink>;
+  if (!/^(https?|mailto):/i.test(href)) return <>{children}</>;
+  return <OpenLink href={href} open={() => openUrl(href)}>{children}</OpenLink>;
+}
+
+function OpenLink({ open, children, ...props }: {
+  open: () => Promise<void>;
+  href: string;
+  children: ReactNode;
+  title?: string;
+  className?: string;
+}) {
   const [failed, setFailed] = useState(false);
-  const path = localPath(href);
-  const external = /^(https?|mailto):/i.test(href);
-  if (!path && !external) return <>{children}</>;
   return (
     <>
-      {path && remote ? (
-        <span title={path}>{children}</span>
-      ) : (
-        <a
-          href={href}
-          title={path}
-          onClick={(event) => {
-            event.preventDefault();
-            setFailed(false);
-            void (path ? openPath(path) : openUrl(href)).catch(() => setFailed(true));
-          }}
-        >
-          {children}
-        </a>
-      )}
-      {path && <CopyButton className="copy-path" label="Copy path" text={() => path} />}
+      <a {...props} onClick={(event) => {
+        event.preventDefault();
+        setFailed(false);
+        void open().catch(() => setFailed(true));
+      }}>{children}</a>
       {failed && <span role="status"> Could not open link</span>}
+    </>
+  );
+}
+
+function FileLink({ path, href, children }: { path: string; href: string; children: ReactNode }) {
+  const kind = fileKind(path);
+  const [thumbnail, setThumbnail] = useState<string>();
+  const [expanded, setExpanded] = useState(false);
+  useEffect(() => {
+    if (kind !== "image") return;
+    let cancelled = false;
+    void loadPreview(path).then((url) => {
+      if (url && !cancelled) setThumbnail(url);
+    });
+    return () => { cancelled = true; };
+  }, [kind, path]);
+
+  const className = `file-link file-${kind}`;
+  const label = <>
+    {thumbnail ? <img src={thumbnail} alt="" onError={() => setThumbnail(undefined)} /> : <FileIcon kind={kind} />}
+    {children}
+  </>;
+  async function open() {
+    if (thumbnail) setExpanded(true);
+    else await openPath(path);
+  }
+  return (
+    <>
+      {remote && !thumbnail ? (
+        <span className={className} title={path}>{label}</span>
+      ) : (
+        <OpenLink href={href} title={path} className={className} open={open}>{label}</OpenLink>
+      )}
+      <CopyButton className="copy-path" label="Copy path" text={() => path} />
+      {expanded && thumbnail && (
+        <ImageViewer src={thumbnail} alt={nodeText(children) || path} close={() => setExpanded(false)} />
+      )}
     </>
   );
 }
@@ -150,7 +212,11 @@ const components: Components = {
           <span>{language ?? "text"}</span>
           <CopyButton text={() => nodeText(children).replace(/\n$/, "")} />
         </header>
-        <pre>{children}</pre>
+        {language?.toLowerCase() === "mermaid" ? (
+          <MermaidDiagram source={nodeText(children)} />
+        ) : (
+          <pre>{children}</pre>
+        )}
       </div>
     );
   },
