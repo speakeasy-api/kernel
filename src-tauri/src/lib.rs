@@ -11,7 +11,7 @@ mod mesh;
 #[cfg(desktop)]
 use tauri::Manager;
 
-#[cfg(all(desktop, not(test)))]
+#[cfg(desktop)]
 fn data_dir() -> Result<std::path::PathBuf, String> {
     #[cfg(target_os = "macos")]
     let root = std::env::home_dir().map(|p| p.join("Library/Application Support"));

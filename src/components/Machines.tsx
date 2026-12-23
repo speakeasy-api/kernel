@@ -2,7 +2,8 @@ import { createContext, useContext, useEffect, useRef, useState, type ReactNode 
 import { invoke } from "@tauri-apps/api/core";
 import { useSettings } from "../hooks/useSettings";
 import { machine, setMachine, transport, type MeshStatus } from "../lib/mesh";
-import { syncCatalog, type SessionReference } from "../lib/acp";
+import type { Profile } from "../lib/profiles";
+import { syncCatalog, type Harness, type SessionReference } from "../lib/acp";
 import { selectStore, removeHost } from "../lib/store";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { QRCodeSVG } from "qrcode.react";
@@ -16,11 +17,15 @@ interface Info {
   name: string;
   states: Record<string, 'attention' | 'working'>;
 }
-interface Action {
-  kind: 'resume' | 'fork' | 'new' | 'rename' | 'archive';
+type Action = {
+  kind: "launch";
+  session: Harness & { host: string };
+  profile?: Profile;
+} | {
+  kind: 'resume' | 'fork' | 'rename' | 'archive';
   session: SessionReference;
   name?: string;
-}
+};
 
 function nameKey(network: string, id: string) {
   return `mesh:${network}:${id}:name`;
@@ -190,15 +195,20 @@ export function Machines() {
   </button>;
 }
 
-export function HostPicker() {
-  const { hosts, label, online, filter, setFilter, choose } = useMachines();
-  if (hosts.length < 2) return null;
-  return <label className="connect-row"><span className="cap">Run on</span>
-    <select value={machine} onChange={event => {
-      if (filter !== null) setFilter(event.target.value);
-      choose(event.target.value);
-    }}>
-      {hosts.map(id => <option key={id} value={id} disabled={!online(id)}>{label(id)}</option>)}
+export function HostPicker({ host, onSelect, disabled }: {
+  host: string;
+  onSelect: (host: string) => void;
+  disabled: boolean;
+}) {
+  const { hosts, label, online, info, status } = useMachines();
+  if (hosts.length < 2 && hosts.includes(host) && !host) return null;
+  return <label className="connect-row launch-host"><span className="cap">Run on</span>
+    <select value={host} disabled={disabled} onChange={event => onSelect(event.target.value)}>
+      {!hosts.includes(host) && <option value={host} disabled>{label(host)} · Offline</option>}
+      {hosts.map(id => <option key={id} value={id} disabled={!online(id)}>
+        {label(id)}{!id && status.hosting && info[status.hosting]?.name ? ` · ${info[status.hosting].name}` : ""}
+        {!online(id) ? " · Offline" : ""}
+      </option>)}
     </select>
   </label>;
 }

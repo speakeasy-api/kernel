@@ -63,8 +63,8 @@ export function readProfiles(host?: string): Profile[] {
   }
 }
 
-export function writeProfiles(profiles: Profile[]) {
-  localStorage.setItem(scoped(profilesKey), JSON.stringify(profiles));
+export function writeProfiles(profiles: Profile[], host?: string) {
+  localStorage.setItem(scoped(profilesKey, host), JSON.stringify(profiles));
 }
 
 // Each session owns its values independently of the originating profile.

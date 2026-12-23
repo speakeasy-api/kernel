@@ -215,10 +215,26 @@ impl Server {
         }
     }
 
-    async fn dispatch(&mut self, from: String, body: Body) {
+    async fn dispatch(
+        &mut self,
+        from: String,
+        body: Body,
+        store: &Result<Arc<workspaces::Store>, String>,
+    ) {
         let Body::Call { id, command, args } = body else {
             return;
         };
+        if command == "workspace_catalog" && address(&from).is_ok() {
+            let node = self.node.clone();
+            let result = store
+                .as_ref()
+                .map_err(Clone::clone)
+                .and_then(|s| s.advertise());
+            tokio::spawn(async move {
+                let _ = node.send(from, Body::Reply { id, result }).await;
+            });
+            return;
+        }
         // `from` may have been forwarded, so checking hello IDs alone is insufficient.
         if Uuid::parse_str(&from).is_err() {
             return;
@@ -232,10 +248,16 @@ impl Server {
             return;
         }
         let sessions = self.sessions.clone();
+        let store = store.clone();
         // A prompt can wait for a permission response on this same stream.
         tokio::spawn(async move {
             let result = if command == "mesh_directories" {
                 directories(args).await
+            } else if command.starts_with("workspace_") {
+                match store {
+                    Ok(store) => store.command(&command, args).await,
+                    Err(error) => Err(error),
+                }
             } else {
                 sessions.dispatch(from.clone(), &command, args).await
             };
@@ -244,6 +266,7 @@ impl Server {
     }
 
     async fn run(mut self, stop: impl std::future::Future<Output = ()>) -> Result<(), String> {
+        let store = workspaces::Store::attach(self.node.clone());
         self.sessions.attach_host(self.node.clone());
         self.node.start();
         let mut sweep = interval(Duration::from_secs(15));
@@ -269,7 +292,7 @@ impl Server {
                     });
                 }
                 _ = sweep.tick() => self.sweep(),
-                Some((from, body)) = self.rx.recv() => self.dispatch(from, body).await,
+                Some((from, body)) = self.rx.recv() => self.dispatch(from, body, &store).await,
             }
         };
         self.node.stop.send_replace(true);
@@ -318,6 +341,9 @@ pub async fn serve(
     forget: bool,
 ) -> Result<(), String> {
     if forget {
+        if let Some(member) = membership::load(SERVICE).await? {
+            workspaces::leave(&member.key).await?;
+        }
         return membership::clear(SERVICE).await;
     }
     for id in &addresses {

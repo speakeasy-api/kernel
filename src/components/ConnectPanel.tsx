@@ -1,23 +1,27 @@
-import { HostPicker } from "./Machines";
+import { WorkspacePicker, useWorkspace, workspaceTarget } from "./WorkspacePicker";
+import type { WorkspaceChoice } from "../lib/workspaces";
+import { HostPicker, useMachines } from "./Machines";
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
 import { readVisibility, useDiscovery, visibilityKey } from "../hooks/useDiscovery";
 import { ChoiceRail } from "./ChoiceRail";
 import { isModel, readProfiles, writeProfiles, type Profile } from "../lib/profiles";
-import type { Harness } from "../lib/acp";
+import { readSessions, type Harness, type SessionReference } from "../lib/acp";
 import {
+  harnessId,
   harnessName,
   launchPreset,
   type HarnessChoice,
 } from "../lib/registry";
-import { invoke, remote } from "../lib/mesh";
+import { machine, transport } from "../lib/mesh";
 import { Icon } from "./Icon";
 import "./HarnessPicker.css";
 import "./RemoteWorkspace.css";
 
 type Directory = { path: string; directories: string[] };
 
-function RemoteWorkspace({ cwd, onSelect, disabled }: {
+function RemoteWorkspace({ host, cwd, onSelect, disabled }: {
+  host: string;
   cwd: string;
   onSelect: (path: string) => void;
   disabled: boolean;
@@ -30,11 +34,11 @@ function RemoteWorkspace({ cwd, onSelect, disabled }: {
   useEffect(() => {
     if (path === null) return;
     let cancelled = false;
-    invoke<Directory>("mesh_directories", { path })
+    transport(host)<Directory>("mesh_directories", { path })
       .then((result) => { if (!cancelled) setFolder(result); })
       .catch((reason) => { if (!cancelled) setError(String(reason)); });
     return () => { cancelled = true; };
-  }, [path]);
+  }, [host, path]);
 
   function browse(next: string) {
     setError(undefined);
@@ -124,7 +128,7 @@ function HarnessInfo({ choice, checking, failed }: {
   );
 }
 
-function ManageProfiles({ profiles, onSave }: { profiles: Profile[]; onSave: (next: Profile[]) => void }) {
+function ManageProfiles({ host, profiles, onSave }: { host: string; profiles: Profile[]; onSave: (next: Profile[]) => void }) {
   const dialog = useRef<HTMLDialogElement>(null);
   const [draft, setDraft] = useState(profiles);
   const [error, setError] = useState("");
@@ -137,7 +141,7 @@ function ManageProfiles({ profiles, onSave }: { profiles: Profile[]; onSave: (ne
       return;
     }
     try {
-      writeProfiles(next);
+      writeProfiles(next, host);
       dialog.current?.close();
       onSave(next);
     } catch {
@@ -200,31 +204,49 @@ function ProfileInfo({ profile, unavailable }: { profile: Profile; unavailable: 
   );
 }
 
-export function ConnectPanel({
-  defaultCwd,
-  recent,
-  locked,
-  ready,
-  connecting,
-  onStart,
-  onClose,
-  run,
-}: {
+interface ConnectProps {
   defaultCwd: string;
-  /** Workspaces that already hold sessions, most recent first. */
+  template?: SessionReference;
   recent: string[];
-  locked: boolean;
   ready: boolean;
   connecting: boolean;
   onStart: (harness: Harness, profile?: Profile) => Promise<unknown>;
   onClose?: () => void;
   run: (action: () => Promise<unknown>) => void;
+}
+
+interface LaunchTarget {
+  host: string;
+  workspace?: WorkspaceChoice;
+  preset?: string;
+}
+
+export function ConnectPanel(props: ConnectProps) {
+  const [target, setTarget] = useState<LaunchTarget>({ host: props.template?.host ?? machine });
+  // Only the workspace ID travels across machines. Re-discover executables,
+  // profiles and paths for the target without changing the active session.
+  return <ConnectForm {...props} key={target.host} {...target} onTarget={setTarget} />;
+}
+
+function ConnectForm({ host, workspace, preset, onTarget, template, defaultCwd, recent, ready, connecting, onStart, onClose, run }: ConnectProps & LaunchTarget & {
+  onTarget: (target: LaunchTarget) => void;
 }) {
-  const { choices, checking, failed, refresh } = useDiscovery();
+  const machines = useMachines();
+  const remote = !!host;
+  const initial = template && (template.host ?? machine) === host ? template : undefined;
+  const [path, setPath] = useState(workspace ? "" : initial?.cwd ?? (machine === host ? defaultCwd : ""));
+  const [submitting, setSubmitting] = useState(false);
+  const locked = !machines.online(host) || submitting;
+  const sync = useWorkspace(machines.online(host) ? host || machines.status.hosting : null, workspace);
+  const target = workspaceTarget(sync, path);
+  const cwd = target.cwd;
+  const [folders] = useState(() => host === machine ? recent : [...new Set(readSessions(host).map(s => s.cwd))].slice(0, 6));
+  const { choices, checking, failed, refresh } = useDiscovery(host);
   const [enabled, setEnabled] = useState(readVisibility);
-  const [profiles, setProfiles] = useState(readProfiles);
-  const [selection, setSelection] = useState<string>();
+  const [profiles, setProfiles] = useState(() => readProfiles(host));
+  const [selection, setSelection] = useState(() => preset ?? (template ? harnessId(template) ?? "custom" : undefined));
   const menu = useRef<HTMLDialogElement>(null);
+  const form = useRef<HTMLFormElement>(null);
   const shown = choices.filter((choice) => enabled.includes(choice.id));
   const profile = profiles.find((item) => selection === "profile:" + item.id);
   const selected = profile
@@ -234,10 +256,9 @@ export function ConnectPanel({
   const custom = !profile && (selection === "custom" || (!selected && !checking));
   const customProfile = profile && !profile.harness.harnessId;
   const unavailable = !custom && !customProfile && (checking || failed || !selected?.executable);
-  const [cwd, setCwd] = useState(defaultCwd);
-  const [executable, setExecutable] = useState("");
-  const [args, setArgs] = useState("[]");
-  const [extraDirs, setExtraDirs] = useState("");
+  const [executable, setExecutable] = useState(initial?.executable ?? "");
+  const [args, setArgs] = useState(JSON.stringify(initial?.args ?? []));
+  const [extraDirs, setExtraDirs] = useState(initial?.additionalDirectories?.join("\n") ?? "");
 
   function toggle(id: string, visible: boolean) {
     const next = visible ? [...enabled, id] : enabled.filter((item) => item !== id);
@@ -252,7 +273,7 @@ export function ConnectPanel({
 
   function submit(event: FormEvent) {
     event.preventDefault();
-    if (unavailable || !ready || locked) return;
+    if (unavailable || !ready || locked || target.blocked) return;
     run(async () => {
       let launch: Harness;
       if (customProfile) {
@@ -274,12 +295,18 @@ export function ConnectPanel({
       };
       if (!harness.cwd.trim() || !harness.executable.trim())
         throw new Error("Choose a workspace and executable first.");
-      await onStart(harness, profile);
+      setSubmitting(true);
+      try {
+        await target.check();
+        if (!form.current) return;
+        if (host === machine) await onStart(harness, profile);
+        else machines.choose(host, { kind: "launch", session: { ...harness, host }, profile });
+      } finally { setSubmitting(false); }
     });
   }
 
   return (
-    <form className="connect" autoCapitalize="none" autoCorrect="off" spellCheck={false} onSubmit={submit}>
+    <form ref={form} className="connect" autoCapitalize="none" autoCorrect="off" spellCheck={false} onSubmit={submit}>
       <div className="connect-head" data-tauri-drag-region>
         <h1 data-tauri-drag-region>Start a session</h1>
         {onClose && (
@@ -289,10 +316,56 @@ export function ConnectPanel({
         )}
       </div>
 
-      <HostPicker />
+      <HostPicker host={host} disabled={sync.pending || submitting}
+        onSelect={next => onTarget({ host: next, workspace: target.selected, preset: selection && selected?.id })} />
+      <WorkspacePicker sync={sync} path={path} label={machines.label(host)} disabled={locked} onClear={() => setPath("")}>
+        <div className="field-with-action">
+          <input
+            id="workspace"
+            autoFocus={!path && !remote && !workspace}
+            value={path}
+            aria-label={remote ? "Remote folder" : "Folder"}
+            disabled={locked}
+            onChange={(event) => setPath(event.target.value)}
+            placeholder="/path/to/project"
+          />
+          {remote ? (
+            <RemoteWorkspace host={host} cwd={path} onSelect={setPath} disabled={locked} />
+          ) : (
+            <button
+              type="button"
+              disabled={locked}
+              onClick={() =>
+                run(async () => {
+                  const path = await open({ directory: true, multiple: false });
+                  if (typeof path === "string") setPath(path);
+                })
+              }
+            >
+              Choose…
+            </button>
+          )}
+        </div>
+        {folders.length > 0 && (
+          <div className="recent">
+            {folders.map((path) => (
+              <button
+                type="button"
+                key={path}
+                className={path === cwd ? "on" : undefined}
+                title={path}
+                disabled={locked}
+                onClick={() => setPath(path)}
+              >
+                {path.split(/[\\/]/).filter(Boolean).pop() ?? path}
+              </button>
+            ))}
+          </div>
+        )}
+      </WorkspacePicker>
       {profiles.length > 0 && (
         <fieldset className="connect-row harness-picker" disabled={locked} aria-label="Profiles">
-          <ChoiceRail title="Profiles" actions={<ManageProfiles profiles={profiles} onSave={setProfiles} />}>
+          <ChoiceRail title="Profiles" actions={<ManageProfiles host={host} profiles={profiles} onSave={setProfiles} />}>
             {profiles.map((item) => {
               const preset = item.harness.harnessId;
               const missing = !!preset && !choices.find((choice) => choice.id === preset)?.executable;
@@ -370,54 +443,6 @@ export function ConnectPanel({
       </fieldset>
 
       <div className="connect-row">
-        <label className="cap" htmlFor="workspace">
-          {remote ? "Remote workspace" : "Workspace"}
-        </label>
-        <div className="field-with-action">
-          <input
-            id="workspace"
-            autoFocus={!defaultCwd && !remote}
-            value={cwd}
-            disabled={locked}
-            onChange={(event) => setCwd(event.target.value)}
-            placeholder="/path/to/project"
-          />
-          {remote ? (
-            <RemoteWorkspace cwd={cwd} onSelect={setCwd} disabled={locked} />
-          ) : (
-            <button
-              type="button"
-              disabled={locked}
-              onClick={() =>
-                run(async () => {
-                  const path = await open({ directory: true, multiple: false });
-                  if (typeof path === "string") setCwd(path);
-                })
-              }
-            >
-              Choose…
-            </button>
-          )}
-        </div>
-        {recent.length > 1 && (
-          <div className="recent">
-            {recent.map((path) => (
-              <button
-                type="button"
-                key={path}
-                className={path === cwd ? "on" : undefined}
-                title={path}
-                disabled={locked}
-                onClick={() => setCwd(path)}
-              >
-                {path.split(/[\\/]/).filter(Boolean).pop() ?? path}
-              </button>
-            ))}
-          </div>
-        )}
-      </div>
-
-      <div className="connect-row">
         <label className="cap" htmlFor="additional-directories">
           Additional directories
         </label>
@@ -474,7 +499,7 @@ export function ConnectPanel({
       <div className="connect-row actions">
         <button
           className="primary"
-          disabled={!ready || locked || unavailable || !cwd.trim() || (custom && !executable.trim())}
+          disabled={!ready || locked || target.blocked || unavailable || !cwd.trim() || (custom && !executable.trim())}
         >
           {connecting ? "Connecting…" : "Start session"}
           {!connecting && <kbd>↵</kbd>}

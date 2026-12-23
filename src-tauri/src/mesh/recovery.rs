@@ -86,7 +86,7 @@ impl Runtime {
         Ok(())
     }
 
-    fn disconnect(&mut self) {
+    pub(super) fn disconnect(&mut self) {
         if let Some(node) = self.node.take() {
             node.stop.send_replace(true);
             let mut graph = node.graph.lock().unwrap();

@@ -19,6 +19,8 @@ pub(crate) mod keeper;
 mod sessions;
 mod tailnet;
 mod wire;
+#[cfg(desktop)]
+mod workspaces;
 
 use serde::Serialize;
 use serde_json::Value;
@@ -177,7 +179,7 @@ impl Node {
             .pending
             .insert(id.clone(), (to.clone(), tx));
         let limit = match command.as_str() {
-            "mesh_info" | "mesh_catalog" => 12,
+            "mesh_info" | "mesh_catalog" | "workspace_catalog" => 12,
             "acp_request" => 3600,
             _ => 360,
         };
@@ -545,6 +547,19 @@ pub async fn mesh_leave(
     client: tauri::State<'_, Client>,
 ) -> Result<(), String> {
     let mut runtime = client.runtime.lock().await;
+    #[cfg(desktop)]
+    {
+        runtime.restore(&app).await?;
+        if let Some(key) = runtime
+            .member
+            .as_ref()
+            .filter(|m| m.hosting)
+            .map(|m| m.key.clone())
+        {
+            runtime.disconnect();
+            workspaces::leave(&key).await?;
+        }
+    }
     membership::clear(&app.config().identifier).await?;
     runtime.forget();
     #[cfg(desktop)]
