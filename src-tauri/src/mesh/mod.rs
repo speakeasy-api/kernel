@@ -1,5 +1,13 @@
 #[cfg(desktop)]
 pub mod daemon;
+#[cfg(desktop)]
+pub mod discovery;
+#[cfg(desktop)]
+pub mod provision;
+#[cfg(desktop)]
+pub mod requests;
+#[cfg(desktop)]
+use requests::outgoing;
 mod membership;
 mod recovery;
 pub(crate) use recovery::supervise;
@@ -363,6 +371,8 @@ impl Node {
 }
 #[derive(Default)]
 pub struct Client {
+    #[cfg(desktop)]
+    approval: Mutex<Option<(String, oneshot::Sender<bool>)>>,
     runtime: tokio::sync::Mutex<recovery::Runtime>,
     #[cfg(desktop)]
     sessions: std::sync::OnceLock<Arc<sessions::Sessions>>,
@@ -464,6 +474,15 @@ pub async fn mesh_join(
     client: tauri::State<'_, Client>,
     code: Option<String>,
 ) -> Result<String, String> {
+    join(app, client, code, false).await
+}
+
+async fn join(
+    app: tauri::AppHandle,
+    client: tauri::State<'_, Client>,
+    code: Option<String>,
+    host_after_pairing: bool,
+) -> Result<String, String> {
     let local = recovery::interface()
         .await?
         .ok_or("Connect Tailscale to use the device mesh.")?;
@@ -478,7 +497,7 @@ pub async fn mesh_join(
             host.clone(),
             Membership {
                 key,
-                hosting: false,
+                hosting: host_after_pairing,
                 peers: BTreeSet::from([host]),
             },
         )
@@ -500,7 +519,7 @@ pub async fn mesh_join(
     // network drops before the authenticated link can be established.
     runtime.member = Some(desired);
     runtime.reconcile(&app, &client, Some(&local)).await;
-    if host == local && runtime.status(Some(local)).hosting.is_none() {
+    if (host_after_pairing || host == local) && runtime.status(Some(local)).hosting.is_none() {
         return Err(runtime
             .warning
             .clone()

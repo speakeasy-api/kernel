@@ -8,6 +8,7 @@ import { openUrl } from "@tauri-apps/plugin-opener";
 import { QRCodeSVG } from "qrcode.react";
 import { PairScanner } from "./PairScanner";
 import "./Machines.css";
+import { ConnectMachine, MachineDiscovery, PairingRequests, type Peer } from "./MachineDiscovery";
 
 const standalone: MeshStatus = { mobile: false, local: null, hosting: null, inviting: false, joined: false, known: [], reconnecting: false, hosts: {} };
 interface Info {
@@ -161,6 +162,7 @@ export function MachineRoot({ children }: { children: ReactNode }) {
   useEffect(() => { if (open) dialog.current?.showModal(); }, [open]);
   if (!loaded) return <div className="machine-setup">{failure || "Opening Kernel…"}</div>;
   return <Mesh.Provider value={state}>
+    {!status.mobile && <PairingRequests refresh={state.refresh} />}
     {status.mobile && !machine ? <main className="machine-setup"><Setup /></main> :
       <div key={machine ? `${status.network}:${machine}` : "local"} style={{ display: "contents" }}>{children}</div>}
     <dialog ref={dialog} className="machine-dialog" onClose={() => setOpen(false)} onKeyDown={e => e.stopPropagation()}>
@@ -200,6 +202,18 @@ export function HostPicker() {
   </label>;
 }
 
+function CopyInvitation({ code }: { code: string }) {
+  const [copied, setCopied] = useState(false);
+  const [manual, setManual] = useState(false);
+  async function copy() {
+    try { await navigator.clipboard.writeText(code); setCopied(true); }
+    catch { setManual(true); }
+  }
+  return manual ? <label className="machine-name">Copy this invitation
+    <input readOnly value={code} onFocus={e => e.target.select()} />
+  </label> : <button onClick={() => void copy()}>{copied ? "Invitation copied" : "Copy invitation"}</button>;
+}
+
 function MachineList({ close }: { close?: () => void }) {
   const { status, choose, refresh, setFilter, filter, info, label, online, hosts } = useMachines();
   const [editing, setEditing] = useState<{ id: string; code?: string }>();
@@ -207,6 +221,7 @@ function MachineList({ close }: { close?: () => void }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [invite, setInvite] = useState("");
+  const [connecting, setConnecting] = useState<Peer>();
   const [hosting, setHosting] = useState(false);
   const showing = useRef(false);
   function hideCode() {
@@ -242,11 +257,13 @@ function MachineList({ close }: { close?: () => void }) {
   }
   async function join(code: string) {
     const match = /^kernel:pair:v1:([\d.]+):[a-f0-9]{64}$/i.exec(code.trim());
-    if (!match) { setError("Scan a Kernel pairing code."); return; }
+    if (!match) { setError("Scan a Kernel QR code or paste a complete invitation."); return; }
     setError("");
     setName("");
-    setEditing({ id: match[1], code });
+    setEditing({ id: match[1], code: code.trim() });
   }
+  if (connecting) return <ConnectMachine peer={connecting} paired={hosts.includes(connecting.ip)}
+    hosting={!!status.hosting} refresh={refresh} back={() => setConnecting(undefined)} />;
   if (editing) return <form className="machine-name" onSubmit={event => {
     event.preventDefault();
     void run(async () => {
@@ -277,7 +294,8 @@ function MachineList({ close }: { close?: () => void }) {
     {local && <p className="machine-address">Tailscale <code>{local}</code></p>}
     {invite ? <div className="pair-actions">
       <QRCodeSVG value={invite} size={240} marginSize={4} level="M" title="Single-use Kernel pairing code" />
-      <p>Open Kernel on your other device and tap <strong>Scan QR code</strong>. This code works once for two minutes.</p>
+      <p>On your other device, scan this code or paste the invitation in Machines. Keep this window open. The invitation works once and expires in two minutes.</p>
+      <CopyInvitation code={invite} />
       <button className="primary" onClick={() => select(status.hosting!)}>Open this host</button>
       <button className="quiet" onClick={() => { hideCode(); setInvite(""); }}>Hide code</button>
     </div> : <>
@@ -295,12 +313,15 @@ function MachineList({ close }: { close?: () => void }) {
             <span>{label(id)}</span>
             <small>{!id ? target ? `Hosting · ${info[target]?.name || target}` : "Local" : !path ? "Offline" : path.length === 1 ? "Direct" : `Via ${label(path[0])}`}</small>
           </button>
+          {!mobile && local && id && <button aria-label={`Manage ${label(id)} over SSH`} onClick={() =>
+            setConnecting({ name: label(id), ip: id, os: "", online: online(id) })}>SSH</button>}
           {target && online(id) && <button onClick={() => {
             setName(info[target]?.name || "");
             setEditing({ id: target });
           }}>Rename</button>}
         </div>;
       })}
+      {!mobile && local && !hosting && !busy && <MachineDiscovery hosts={[...hosts, local]} select={setConnecting} />}
       <div className="pair-actions">
         {!local ? <>
           <strong>Tailscale isn’t connected</strong>
@@ -325,11 +346,21 @@ function MachineList({ close }: { close?: () => void }) {
           {!joined && !hosting && <>
             <p>On the computer you want to connect to, open <strong>All machines → Host this computer</strong> to show its pairing code.</p>
             <PairScanner mobile={mobile} join={join} />
+            <details className="machine-invitation">
+              <summary>Paste invitation</summary>
+              <form className="machine-name" onSubmit={event => {
+                event.preventDefault();
+                void join(String(new FormData(event.currentTarget).get("code")));
+              }}>
+                <label>Invitation<span><input type="password" name="code" required autoComplete="off" /></span></label>
+                <button>Review invitation</button>
+              </form>
+            </details>
           </>}
         </>}
         {error && <p role="alert">{error}</p>}
       </div>
-      {joined && <p className="mesh-forget">Leaving forgets this pairing on this device. You’ll need a new QR code to rejoin.</p>}
+      {joined && <p className="mesh-forget">Leaving forgets this pairing on this device. You’ll need a new invitation to rejoin.</p>}
       {joined && <button disabled={busy} onClick={() => void run(async () => {
         await invoke("mesh_leave");
         await refresh();

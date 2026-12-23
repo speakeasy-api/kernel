@@ -1,0 +1,23 @@
+.machine-discovery { margin-top: 14px; }
+.machine-discovery .quiet { min-height: 36px; }
+.discovery-peers { max-height: min(34vh, 260px); overflow-y: auto; }
+.discovery-peers button {
+  width: 100%;
+  justify-content: space-between;
+  padding: 9px;
+  border-width: 1px 0 0;
+  text-align: left;
+}
+.discovery-peers button:hover:not(:disabled) { background: var(--bg3); }
+.discovery-peers span { white-space: normal; overflow-wrap: anywhere; color: var(--tx); }
+.discovery-peers small { display: block; font: 11px/1.6 var(--mono); }
+.machine-connect { display: grid; gap: 12px; overflow-wrap: anywhere; }
+.machine-connect .machine-address { margin: 0; }
+.machine-connect [role=status] { white-space: pre-wrap; color: var(--tx); }
+.machine-connect button { min-height: 40px; justify-content: center; }
+.connection-method { display: flex; }
+.connection-method button { flex: 1; }
+.connection-method button[aria-pressed=true] { color: var(--tx); }
+.machine-connect label span:focus-within, .machine-invitation label span:focus-within { border-color: var(--tx); }
+.machine-invitation summary { cursor: pointer; padding: 10px; text-align: center; }
+.machine-invitation button { min-height: 42px; justify-content: center; }

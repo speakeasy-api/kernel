@@ -31,9 +31,16 @@ Kernel looks on `PATH` and in common CLI install directories. For other location
 
 ## Connect machines over Tailscale
 
+Connect both devices to the same tailnet. Allow TCP `47631` to each host over Tailscale. In **All machines**, desktop Kernel uses the local Tailscale CLI to list devices. Online means connected to Tailscale; it doesn't imply Kernel is installed or paired. Select **Connect** next to a machine and choose a method:
+
+- **In Kernel:** Open Kernel on the other computer before it joins a mesh. Allow TCP `47632` to that computer over Tailscale. Send a pairing request, check the requesting machine's name and IP, and approve within 90 seconds. Both computers will host sessions.
+- **Over SSH:** Use an existing passwordless SSH login with a verified host key for the Tailscale IP. Enter the remote username and check the connection to see Kernel and harness versions or availability. Install or update from a computer with the same OS and CPU architecture (signed macOS app or Linux binary), then choose **Pair installed host**. Pairing uses the remote user's credential store and enables a login service (LaunchAgent on macOS, systemd user service on Linux). The remote user needs a login session with an accessible keychain or Secret Service. The daemon and desktop app have separate memberships; only one can host on the same address. Use **SSH** beside a paired host to check or update it. Updating restarts its managed daemon.
+
+### QR code or invitation
+
 1. Install [Tailscale](https://tailscale.com/download) and connect both devices to the same tailnet. Kernel detects the active Tailscale IPv4 address. If it can’t identify one, **Machines** offers a download link and automatically checks again. Local desktop sessions do not require Tailscale.
 2. On the first computer choose **All machines → Host this computer → Start hosting and show QR code**. Allow incoming TCP on port `47631` over Tailscale. The QR is a single-use invitation, valid for two minutes. Closing it cancels the invitation. Use **Show pairing QR code** to invite another device.
-3. In Kernel on the other device, choose **Scan QR code** and allow camera access. You can also choose an image of the code. The QR contains a temporary pairing token, not the mesh key. To share a second computer, join it first, then choose **Host this computer** on that computer.
+3. In Kernel on the other device, choose **Scan QR code** and allow camera access. You can also choose an image of the code, or use **Copy invitation** on the host and paste it into Machines on the other computer. The QR contains a temporary pairing token, not the mesh key. To share a second computer, join it first, then choose **Host this computer** on that computer.
 4. After scanning, enter an optional machine name (up to 64 characters) or leave it blank to use its Tailscale IP. Choose **Rename** under **All machines** to change it for everyone.
 5. **All machines** combines the existing Kernel session history of every hosting computer. Only remote rows show the machine name. Filter by computer, or choose **Run on** when starting a session. Host names, activity and session listings refresh every three seconds. Opening a shared resumable session attaches to the existing harness and replays up to the latest 16 MiB or 30,000 events. The last viewer disconnecting closes that process. A lost connection has a two-minute grace period.
 

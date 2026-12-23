@@ -281,6 +281,36 @@ impl Server {
 // An explicitly managed daemon never reads or changes the desktop's membership.
 const SERVICE: &str = "com.danielkov.kernel.daemon";
 
+/// Receive the single-use invitation on stdin, never in argv or a service file.
+pub async fn enroll() -> Result<(), String> {
+    use std::io::Read;
+    let mut code = String::new();
+    std::io::stdin()
+        .take(257)
+        .read_to_string(&mut code)
+        .map_err(|e| e.to_string())?;
+    if code.len() > 256 {
+        return Err("Invitation too long".into());
+    }
+    pair::parse(&code)?;
+    if membership::load(SERVICE).await?.is_some() {
+        return Err(
+            "Daemon is already enrolled. Stop it and use --daemon --forget before changing meshes."
+                .into(),
+        );
+    }
+    let (host, key) = pair::join(&code).await?;
+    membership::save(
+        SERVICE,
+        &Membership {
+            key,
+            hosting: true,
+            peers: BTreeSet::from([host]),
+        },
+    )
+    .await
+}
+
 pub async fn serve(
     addresses: Vec<String>,
     key: Option<String>,

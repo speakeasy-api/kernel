@@ -99,6 +99,8 @@ pub fn run() {
     let builder = tauri::Builder::default()
         .manage(mesh::Client::default())
         .setup(|app| {
+            #[cfg(desktop)]
+            mesh::requests::listen(app.handle().clone());
             mesh::supervise(app.handle().clone());
             Ok(())
         })
@@ -111,6 +113,10 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             mesh::mesh_status,
             mesh::mesh_invite,
+            mesh::discovery::mesh_discover,
+            mesh::requests::mesh_request,
+            mesh::requests::mesh_respond,
+            mesh::provision::mesh_provision,
             mesh::local_session,
             mesh::mesh_join,
             mesh::mesh_leave,
@@ -154,6 +160,11 @@ pub fn run() {
 #[cfg(desktop)]
 pub fn daemon() -> Result<(), String> {
     let mut args = std::env::args().skip(2).collect::<Vec<_>>();
+    if args == ["--enroll"] {
+        return tokio::runtime::Runtime::new()
+            .map_err(|e| e.to_string())?
+            .block_on(mesh::daemon::enroll());
+    }
     let pair = args.iter().any(|s| s == "--pair");
     let forget = args.iter().any(|s| s == "--forget");
     args.retain(|s| s != "--pair" && s != "--forget");

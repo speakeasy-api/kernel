@@ -23,7 +23,7 @@ pub(crate) fn random_key() -> String {
     hex
 }
 
-fn parse(code: &str) -> Result<(&str, &str), String> {
+pub(super) fn parse(code: &str) -> Result<(&str, &str), String> {
     let (ip, token) = code
         .trim()
         .strip_prefix(PREFIX)
@@ -56,6 +56,15 @@ impl Invitations {
 
     pub fn cancel(&self) {
         self.0.lock().unwrap().take();
+    }
+
+    pub fn cancel_if_current(&self, code: &str) {
+        if let Ok((_, token)) = parse(code) {
+            self.0
+                .lock()
+                .unwrap()
+                .take_if(|(current, _)| current == token);
+        }
     }
 
     pub fn active(&self) -> bool {
