@@ -14,15 +14,14 @@
 .workspace-replica [role=status] { min-width: 0; overflow-wrap: anywhere; }
 .workspace-actions { display: flex; flex-wrap: wrap; gap: 6px; }
 .workspace-replica [data-ready=true] { color: var(--grn); }
-.workspace-replica code, .workspace-share > code { overflow-wrap: anywhere; font-size: 12px; color: var(--tx); }
+.workspace-replica code, .workspace-picker > code { overflow-wrap: anywhere; font-size: 12px; color: var(--tx); }
 .workspace-picker [role=alert], .workspace-issue { margin-top: 8px; font-size: 12px; overflow-wrap: anywhere; color: var(--red); }
 .workspace-issue { color: var(--tx2); }
-.workspace-share p { line-height: 1.55; }
-.workspace-share code { font-size: 12px; }
-.workspace-share > code { line-height: 1.6; }
+.workspace-picker > p { line-height: 1.55; }
+.workspace-picker summary { cursor: pointer; color: var(--tx2); font-size: 12px; }
+.workspace-picker > code { line-height: 1.6; }
 @media (max-width: 600px) {
   .workspace-heading button, .workspace-replica button { min-height: 38px; }
-  .workspace-share footer button { padding-inline: 10px; }
 }
 .workspace-limits label { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 .workspace-limits label input { flex: none; width: 110px; background: var(--bg3); border: 1px solid var(--line2); padding: 7px; }

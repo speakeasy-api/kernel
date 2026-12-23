@@ -1,14 +1,13 @@
 import { WorkspacePicker, useWorkspace, workspaceTarget } from "./WorkspacePicker";
-import type { WorkspaceChoice } from "../lib/workspaces";
+import { prepareWorkspace, type WorkspaceChoice, type WorkspaceSource } from "../lib/workspaces";
 import { HostPicker, useMachines } from "./Machines";
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
 import { readVisibility, useDiscovery, visibilityKey } from "../hooks/useDiscovery";
 import { ChoiceRail } from "./ChoiceRail";
 import { isModel, readProfiles, writeProfiles, type Profile } from "../lib/profiles";
-import { readSessions, type Harness, type SessionReference } from "../lib/acp";
+import { readSessions, type Harness } from "../lib/acp";
 import {
-  harnessId,
   harnessName,
   launchPreset,
   type HarnessChoice,
@@ -206,7 +205,6 @@ function ProfileInfo({ profile, unavailable }: { profile: Profile; unavailable: 
 
 interface ConnectProps {
   defaultCwd: string;
-  template?: SessionReference;
   recent: string[];
   ready: boolean;
   connecting: boolean;
@@ -218,33 +216,34 @@ interface ConnectProps {
 interface LaunchTarget {
   host: string;
   workspace?: WorkspaceChoice;
+  source?: WorkspaceSource;
   preset?: string;
 }
 
 export function ConnectPanel(props: ConnectProps) {
-  const [target, setTarget] = useState<LaunchTarget>({ host: props.template?.host ?? machine });
+  const [target, setTarget] = useState<LaunchTarget>({ host: machine });
   // Only the workspace ID travels across machines. Re-discover executables,
   // profiles and paths for the target without changing the active session.
   return <ConnectForm {...props} key={target.host} {...target} onTarget={setTarget} />;
 }
 
-function ConnectForm({ host, workspace, preset, onTarget, template, defaultCwd, recent, ready, connecting, onStart, onClose, run }: ConnectProps & LaunchTarget & {
+function ConnectForm({ host, workspace, preset, onTarget, source, defaultCwd, recent, ready, connecting, onStart, onClose, run }: ConnectProps & LaunchTarget & {
   onTarget: (target: LaunchTarget) => void;
 }) {
   const machines = useMachines();
   const remote = !!host;
-  const initial = template && (template.host ?? machine) === host ? template : undefined;
-  const [path, setPath] = useState(workspace ? "" : initial?.cwd ?? (machine === host ? defaultCwd : ""));
+  const [path, setPath] = useState(workspace || source || machine !== host ? "" : defaultCwd);
+  const [origin, setOrigin] = useState(source);
   const [submitting, setSubmitting] = useState(false);
   const locked = !machines.online(host) || submitting;
   const sync = useWorkspace(machines.online(host) ? host || machines.status.hosting : null, workspace);
   const target = workspaceTarget(sync, path);
-  const cwd = target.cwd;
+  const cwd = origin?.path ?? target.replica?.path ?? path;
   const [folders] = useState(() => host === machine ? recent : [...new Set(readSessions(host).map(s => s.cwd))].slice(0, 6));
   const { choices, checking, failed, refresh } = useDiscovery(host);
   const [enabled, setEnabled] = useState(readVisibility);
   const [profiles, setProfiles] = useState(() => readProfiles(host));
-  const [selection, setSelection] = useState(() => preset ?? (template ? harnessId(template) ?? "custom" : undefined));
+  const [selection, setSelection] = useState(preset);
   const menu = useRef<HTMLDialogElement>(null);
   const form = useRef<HTMLFormElement>(null);
   const shown = choices.filter((choice) => enabled.includes(choice.id));
@@ -256,9 +255,9 @@ function ConnectForm({ host, workspace, preset, onTarget, template, defaultCwd, 
   const custom = !profile && (selection === "custom" || (!selected && !checking));
   const customProfile = profile && !profile.harness.harnessId;
   const unavailable = !custom && !customProfile && (checking || failed || !selected?.executable);
-  const [executable, setExecutable] = useState(initial?.executable ?? "");
-  const [args, setArgs] = useState(JSON.stringify(initial?.args ?? []));
-  const [extraDirs, setExtraDirs] = useState(initial?.additionalDirectories?.join("\n") ?? "");
+  const [executable, setExecutable] = useState("");
+  const [args, setArgs] = useState("[]");
+  const [extraDirs, setExtraDirs] = useState("");
 
   function toggle(id: string, visible: boolean) {
     const next = visible ? [...enabled, id] : enabled.filter((item) => item !== id);
@@ -275,30 +274,33 @@ function ConnectForm({ host, workspace, preset, onTarget, template, defaultCwd, 
     event.preventDefault();
     if (unavailable || !ready || locked || target.blocked) return;
     run(async () => {
-      let launch: Harness;
-      if (customProfile) {
-        launch = { ...profile.harness, cwd };
-      } else if (selected) {
-        launch = launchPreset(selected, cwd);
-      } else {
-        const parsed: unknown = JSON.parse(args);
-        if (!Array.isArray(parsed) || !parsed.every((arg) => typeof arg === "string"))
+      let parsed: string[] = [];
+      if (custom) {
+        const values: unknown = JSON.parse(args);
+        if (!Array.isArray(values) || !values.every(arg => typeof arg === "string"))
           throw new Error("Arguments must be a JSON array of strings.");
-        launch = { cwd, executable: executable.trim(), args: parsed };
+        parsed = values;
       }
-      const harness = {
-        ...launch,
-        additionalDirectories: extraDirs
-          .split("\n")
-          .map((line) => line.trim())
-          .filter(Boolean),
-      };
-      if (!harness.cwd.trim() || !harness.executable.trim())
-        throw new Error("Choose a workspace and executable first.");
       setSubmitting(true);
       try {
-        await target.check();
-        if (!form.current) return;
+        const active = () => !!form.current;
+        if (origin && !sync.host) throw new Error("The destination is offline.");
+        const directory = origin && sync.host
+          ? await prepareWorkspace(origin, sync.host, active)
+          : await target.directory(active);
+        if (!active() || directory === undefined) return;
+        const launch = customProfile ? { ...profile.harness, cwd: directory }
+          : selected ? launchPreset(selected, directory)
+          : { cwd: directory, executable: executable.trim(), args: parsed };
+        const harness = {
+          ...launch,
+          additionalDirectories: extraDirs
+            .split("\n")
+            .map((line) => line.trim())
+            .filter(Boolean),
+        };
+        if (!harness.cwd.trim() || !harness.executable.trim())
+          throw new Error("Choose a workspace and executable first.");
         if (host === machine) await onStart(harness, profile);
         else machines.choose(host, { kind: "launch", session: { ...harness, host }, profile });
       } finally { setSubmitting(false); }
@@ -317,7 +319,18 @@ function ConnectForm({ host, workspace, preset, onTarget, template, defaultCwd, 
       </div>
 
       <HostPicker host={host} disabled={sync.pending || submitting}
-        onSelect={next => onTarget({ host: next, workspace: target.selected, preset: selection && selected?.id })} />
+        onSelect={next => {
+          const source = origin ?? (sync.host && !target.selected && path.trim()
+            ? { host: sync.host, path } : undefined);
+          onTarget({ host: next, workspace: target.selected, source, preset: selection && selected?.id });
+        }} />
+      {origin ? <div className="connect-row workspace-picker">
+        <div className="workspace-heading"><span className="cap">Workspace</span>
+          <button type="button" disabled={locked} onClick={() => setOrigin(undefined)}>Change folder</button>
+        </div>
+        <code>{origin.path}</code>
+        {origin.host !== sync.host && <p>Starting here syncs this folder with all mesh hosts, including hidden files unless excluded by .stignore.</p>}
+      </div> :
       <WorkspacePicker sync={sync} path={path} label={machines.label(host)} disabled={locked} onClear={() => setPath("")}>
         <div className="field-with-action">
           <input
@@ -362,7 +375,7 @@ function ConnectForm({ host, workspace, preset, onTarget, template, defaultCwd, 
             ))}
           </div>
         )}
-      </WorkspacePicker>
+      </WorkspacePicker>}
       {profiles.length > 0 && (
         <fieldset className="connect-row harness-picker" disabled={locked} aria-label="Profiles">
           <ChoiceRail title="Profiles" actions={<ManageProfiles host={host} profiles={profiles} onSave={setProfiles} />}>
@@ -499,10 +512,10 @@ function ConnectForm({ host, workspace, preset, onTarget, template, defaultCwd, 
       <div className="connect-row actions">
         <button
           className="primary"
-          disabled={!ready || locked || target.blocked || unavailable || !cwd.trim() || (custom && !executable.trim())}
+          disabled={!ready || locked || target.blocked || unavailable || (origin && !sync.host) || (!target.selected && !cwd.trim()) || (custom && !executable.trim())}
         >
-          {connecting ? "Connecting…" : "Start session"}
-          {!connecting && <kbd>↵</kbd>}
+          {submitting ? "Preparing workspace…" : connecting ? "Connecting…" : "Start session"}
+          {!connecting && !submitting && <kbd>↵</kbd>}
         </button>
         {!!profiles.length && !custom && (
           <span className="launch-summary" aria-live="polite">

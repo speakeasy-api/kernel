@@ -256,7 +256,7 @@ function App() {
     return () => { cancelled = true; };
   }, [offline, snapshot, active, liveKernel.ready, store, resumeError]);
 
-  const [starting, setStarting] = useState<boolean | SessionReference>(false);
+  const [starting, setStarting] = useState(false);
   const [switchId, setSwitchId] = useState<string>();
   const [composerKey, setComposerKey] = useState(0);
   const [initialDraft, setInitialDraft] = useState<string>();
@@ -317,8 +317,7 @@ function App() {
       ))}
     </div>
   ) : null;
-  const showConnect = (!connected && !opening) || !!starting;
-  const template = typeof starting === "object" ? starting : undefined;
+  const showConnect = (!connected && !opening) || starting;
   const error = appError || kernel.error;
   const replacement = kernel.pendingModel && kernel.connection
     ? sessionPickers(kernel.connection).find(option => isModel(option) && option.type === "select")
@@ -632,8 +631,10 @@ function App() {
   }
 
   function newIn(template: SessionReference) {
-    if (machines.status.hosting || machines.hosts.length > 1 || template.host) setStarting(template);
-    else void run(() => startSession(template));
+    const target = template.host ?? host;
+    if (!machines.online(target)) setError(`${machines.label(target)} is offline.`);
+    else if (target === host) void run(() => startSession(template));
+    else machines.choose(target, { kind: "launch", session: { ...template, host: target } });
   }
 
   function archiveSession(session: SessionReference) {
@@ -1237,8 +1238,6 @@ function App() {
           </div>}
           {showConnect ? (
             <ConnectPanel
-              key={template ? JSON.stringify([template.host, template.cwd, template.executable]) : "new"}
-              template={template}
               defaultCwd={active?.cwd ?? references[0]?.cwd ?? ""}
               recent={[...currentCatalog.workspaces.keys()].slice(0, 6)}
               ready={liveKernel.ready}

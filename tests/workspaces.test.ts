@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { launchDirectory, resolveWorkspace, type Workspace } from "../src/lib/workspaces";
+import { prepareWorkspace, waitForWorkspace, launchDirectory, resolveWorkspace, type Workspace } from "../src/lib/workspaces";
 
 const source: Workspace = {
   id: "one", name: "Film", path: "/home/a/Film", state: "Ready", ready: true,
@@ -27,4 +27,14 @@ test("recheck replica readiness and path at session launch", () => {
     { workspaces: [{ ...target, paused: true }] },
     { workspaces: [{ ...target, ready: false, state: "Waiting for first sync" }] },
   ]) expect(() => launchDirectory(list, source, target.path)).toThrow();
+});
+
+
+test("switching back to the original host needs no workspace service", async () => {
+  const folder = { host: "book", path: source.path };
+  expect(await prepareWorkspace(folder, "book", () => true)).toBe(source.path);
+});
+
+test("closing the launch form stops waiting for the remote copy", async () => {
+  expect(await waitForWorkspace("mini", source, () => false)).toBeUndefined();
 });
