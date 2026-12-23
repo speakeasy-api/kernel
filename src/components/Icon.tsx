@@ -12,6 +12,11 @@ export function ApprovalBolt({ applied = false }: { applied?: boolean }) {
 }
 
 const paths: Record<string, ReactNode> = {
+  monitor: <path d="M1.5 2.5h13v9h-13zM8 11.5v2.5M5 14h6" />,
+  phone: <path d="M4 1.5h8v13H4zM7 12h2" />,
+  grid: <path d="M2 2h4.5v4.5H2zM9.5 2H14v4.5H9.5zM2 9.5h4.5V14H2zM9.5 9.5H14V14H9.5z" />,
+  qr: <path d="M2 2h4v4H2zM10 2h4v4h-4zM2 10h4v4H2zM10 9v2h2v3h2M14 9v2M9 14h1" />,
+  refresh: <path d="M14 6a6 6 0 1 0 0 4M14 2v4h-4" />,
   warning: <path d="M8 1.75 15 14H1Z M8 6v3.5m0 1.5v1" strokeLinejoin="round" />,
   error: (
     <>

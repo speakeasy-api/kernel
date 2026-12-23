@@ -6,6 +6,7 @@ import { syncCatalog, type SessionReference } from "../lib/acp";
 import { selectStore, removeHost } from "../lib/store";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { QRCodeSVG } from "qrcode.react";
+import { Icon } from "./Icon";
 import { PairScanner } from "./PairScanner";
 import "./Machines.css";
 import { ConnectMachine, MachineDiscovery, PairingRequests, type Peer } from "./MachineDiscovery";
@@ -222,6 +223,7 @@ function MachineList({ close }: { close?: () => void }) {
   const [error, setError] = useState("");
   const [invite, setInvite] = useState("");
   const [connecting, setConnecting] = useState<Peer>();
+  const [leaving, setLeaving] = useState(false);
   const [hosting, setHosting] = useState(false);
   const showing = useRef(false);
   function hideCode() {
@@ -287,9 +289,22 @@ function MachineList({ close }: { close?: () => void }) {
       <button className="primary" disabled={busy}>{editing.code ? "Pair device" : "Save name"}</button></footer>
   </form>;
   const { mobile, local, joined } = status;
+  if (leaving && joined) return <div className="machine-name machine-leave">
+    <h2>{status.hosting ? "Stop hosting and leave?" : "Leave this mesh?"}</h2>
+    <p>{status.hosting && "Other devices will lose access to this computer. "}You’ll need a new invitation to rejoin.</p>
+    {error && <p role="alert">{error}</p>}
+    <footer>
+      <button disabled={busy} onClick={() => setLeaving(false)}>Cancel</button>
+      <button disabled={busy} onClick={() => void run(async () => {
+        await invoke("mesh_leave");
+        await refresh();
+        close?.();
+      })}>Leave mesh</button>
+    </footer>
+  </div>;
   return <div className="machine-list">
-    <header><h2>{invite ? "Pair a device" : mobile && !joined ? "Connect a computer" : "Machines"}</h2>
-      {close && <button onClick={close}>Close</button>}
+    <header className="machine-title"><h2 tabIndex={-1} autoFocus>{invite ? "Pair a device" : mobile && !joined ? "Connect a computer" : "Machines"}</h2>
+      {close && <button aria-label="Close" onClick={close}><Icon name="x" size={19} /></button>}
     </header>
     {local && <p className="machine-address">Tailscale <code>{local}</code></p>}
     {invite ? <div className="pair-actions">
@@ -300,28 +315,39 @@ function MachineList({ close }: { close?: () => void }) {
       <button className="quiet" onClick={() => { hideCode(); setInvite(""); }}>Hide code</button>
     </div> : <>
       {status.warning && <p role="alert">{status.warning}</p>}
-      {hosts.length > 0 && <button aria-pressed={filter === null} onClick={() => { setFilter(null); close?.(); }}>All machines</button>}
-      {hosts.map(id => {
-        const target = id || status.hosting;
-        const path = status.hosts[id];
-        return <div className="machine-entry" key={id}>
-          <button disabled={!online(id)} aria-pressed={filter === id} onClick={() => {
-            setFilter(id);
-            if (id !== machine) choose(id);
-            close?.();
-          }}>
-            <span>{label(id)}</span>
-            <small>{!id ? target ? `Hosting · ${info[target]?.name || target}` : "Local" : !path ? "Offline" : path.length === 1 ? "Direct" : `Via ${label(path[0])}`}</small>
-          </button>
-          {!mobile && local && id && <button aria-label={`Manage ${label(id)} over SSH`} onClick={() =>
-            setConnecting({ name: label(id), ip: id, os: "", online: online(id) })}>SSH</button>}
-          {target && online(id) && <button onClick={() => {
-            setName(info[target]?.name || "");
-            setEditing({ id: target });
-          }}>Rename</button>}
-        </div>;
-      })}
-      {!mobile && local && !hosting && !busy && <MachineDiscovery hosts={[...hosts, local]} select={setConnecting} />}
+      {hosts.length > 0 && <div className="machine-hosts">
+        <button className="machine-all" aria-pressed={filter === null} onClick={() => { setFilter(null); close?.(); }}>
+          <Icon name="grid" />All machines{filter === null && <Icon name="check" />}
+        </button>
+        {hosts.map(id => {
+          const target = id || status.hosting;
+          const path = status.hosts[id];
+          return <div className="machine-entry" key={id}>
+            <button disabled={!online(id)} aria-pressed={filter === id} onClick={() => {
+              setFilter(id);
+              if (id !== machine) choose(id);
+              close?.();
+            }}>
+              <Icon name="monitor" />
+              <span>{label(id)}
+                <small>{!id ? target ? `Hosting · ${info[target]?.name || target}` : "Local" : !path ? "Offline" : path.length === 1 ? "Direct" : `Via ${label(path[0])}`}</small>
+              </span>
+              {filter === id && <Icon name="check" />}
+            </button>
+            {!mobile && local && id && <button aria-label={`Manage ${label(id)} over SSH`} onClick={() =>
+              setConnecting({ name: label(id), ip: id, os: "", online: online(id) })}>SSH</button>}
+            {target && online(id) && <button aria-label={`Rename ${label(id)}`} title="Rename" onClick={() => {
+              setName(info[target]?.name || "");
+              setEditing({ id: target });
+            }}><Icon name="pencil" /></button>}
+          </div>;
+        })}
+      </div>}
+      {!mobile && local && !hosting && !busy && <MachineDiscovery hosts={[...hosts, local]} select={peer => {
+        if (!/ios|android/i.test(peer.os)) setConnecting(peer);
+        else if (status.hosting) void run(showCode);
+        else setHosting(true);
+      }} />}
       <div className="pair-actions">
         {!local ? <>
           <strong>Tailscale isn’t connected</strong>
@@ -332,9 +358,7 @@ function MachineList({ close }: { close?: () => void }) {
           <button onClick={() => void refresh()}>Check again</button>
         </> : busy ? <p role="status">Connecting…</p> : <>
           {joined && (status.reconnecting || !Object.keys(status.hosts).length) && <p>Reconnecting to your machines…</p>}
-          {!mobile && (status.hosting ? (
-            <button className="primary" onClick={() => void run(showCode)}>Show pairing QR code</button>
-          ) : hosting ? <>
+          {!mobile && !status.hosting && (hosting ? <>
             <p>Paired devices can run commands as you on this computer. Only pair devices you trust.</p>
             <button className="primary" onClick={() => void run(async () => {
               await invoke("mesh_join", { code: null });
@@ -360,12 +384,12 @@ function MachineList({ close }: { close?: () => void }) {
         </>}
         {error && <p role="alert">{error}</p>}
       </div>
-      {joined && <p className="mesh-forget">Leaving forgets this pairing on this device. You’ll need a new invitation to rejoin.</p>}
-      {joined && <button disabled={busy} onClick={() => void run(async () => {
-        await invoke("mesh_leave");
-        await refresh();
-        close?.();
-      })}>{status.hosting ? "Stop hosting and leave mesh" : "Leave mesh"}</button>}
+      {joined && !hosting && <footer className="machine-footer">
+        <button disabled={busy} onClick={() => { setError(""); setLeaving(true); }}>Leave mesh</button>
+        {local && status.hosting && <button disabled={busy} onClick={() => void run(showCode)}>
+          <Icon name="qr" />Pair with QR code
+        </button>}
+      </footer>}
     </>}
   </div>;
 }

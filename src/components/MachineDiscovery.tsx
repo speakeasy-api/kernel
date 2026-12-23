@@ -3,6 +3,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { sendNotification } from "@tauri-apps/plugin-notification";
 import { ensureNotifications } from "../lib/notify";
+import { Icon } from "./Icon";
 import "./MachineDiscovery.css";
 
 export interface Peer {
@@ -31,16 +32,23 @@ export function MachineDiscovery({ hosts, select }: { hosts: string[]; select: (
   }, [revision]);
 
   const available = peers.filter(peer => !hosts.includes(peer.ip));
+  const offline = available.filter(peer => !peer.online);
+  const row = (peer: Peer) => <button key={peer.ip} disabled={!peer.online} onClick={() => select(peer)}>
+    <Icon name={/ios|android/i.test(peer.os) ? "phone" : "monitor"} />
+    <span>{peer.name}<small>{peer.os} · {peer.ip}</small></span>
+    {peer.online && <span className="peer-action">Connect <Icon name="chevron" size={13} /></span>}
+  </button>;
   return <section className="machine-discovery">
     <header><h3 className="cap">Discovered on Tailscale</h3>
-      <button className="quiet" disabled={pending} onClick={() => setRevision(n => n + 1)}>{pending ? "Checking…" : "Refresh"}</button>
+      <button title="Refresh" aria-label="Refresh machines" disabled={pending} onClick={() => setRevision(n => n + 1)}><Icon name="refresh" size={15} /></button>
     </header>
-    {error ? <p role="alert">{error}</p> : !pending && !available.length && <p>No other machines found.</p>}
+    {error ? <p role="alert">{error}</p> : pending ? <p role="status">Checking Tailscale…</p> : !available.length && <p>No other machines found.</p>}
     <div className="discovery-peers">
-      {available.map(peer => <button key={peer.ip} disabled={!peer.online} onClick={() => select(peer)}>
-        <span>{peer.name}<small>{peer.os} · {peer.ip}</small></span>
-        {peer.online ? "Connect" : "Offline"}
-      </button>)}
+      {available.filter(peer => peer.online).map(row)}
+      {offline.length > 0 && <details>
+        <summary><Icon name="chevron" size={14} />Offline ({offline.length})</summary>
+        {offline.map(row)}
+      </details>}
     </div>
   </section>;
 }
