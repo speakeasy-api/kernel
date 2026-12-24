@@ -1,12 +1,10 @@
-import { WorkspacePicker, useWorkspace, workspaceTarget } from "./WorkspacePicker";
-import { prepareWorkspace, type WorkspaceChoice, type WorkspaceSource } from "../lib/workspaces";
-import { HostPicker, useMachines } from "./Machines";
+import { useMachines } from "./Machines";
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
 import { readVisibility, useDiscovery, visibilityKey } from "../hooks/useDiscovery";
 import { ChoiceRail } from "./ChoiceRail";
 import { isModel, readProfiles, writeProfiles, type Profile } from "../lib/profiles";
-import { readSessions, type Harness } from "../lib/acp";
+import { type Harness } from "../lib/acp";
 import {
   harnessName,
   launchPreset,
@@ -213,39 +211,19 @@ interface ConnectProps {
   run: (action: () => Promise<unknown>) => void;
 }
 
-interface LaunchTarget {
-  host: string;
-  workspace?: WorkspaceChoice;
-  source?: WorkspaceSource;
-  preset?: string;
-}
-
-export function ConnectPanel(props: ConnectProps) {
-  const [target, setTarget] = useState<LaunchTarget>({ host: machine });
-  // Only the workspace ID travels across machines. Re-discover executables,
-  // profiles and paths for the target without changing the active session.
-  return <ConnectForm {...props} key={target.host} {...target} onTarget={setTarget} />;
-}
-
-function ConnectForm({ host, workspace, preset, onTarget, source, defaultCwd, recent, ready, connecting, onStart, onClose, run }: ConnectProps & LaunchTarget & {
-  onTarget: (target: LaunchTarget) => void;
-}) {
+export function ConnectPanel({ defaultCwd, recent, ready, connecting, onStart, onClose, run }: ConnectProps) {
+  const host = machine;
   const machines = useMachines();
   const remote = !!host;
-  const [path, setPath] = useState(workspace || source || machine !== host ? "" : defaultCwd);
-  const [origin, setOrigin] = useState(source);
+  const [path, setPath] = useState(defaultCwd);
   const [submitting, setSubmitting] = useState(false);
   const locked = !machines.online(host) || submitting;
-  const sync = useWorkspace(machines.online(host) ? host || machines.status.hosting : null, workspace);
-  const target = workspaceTarget(sync, path);
-  const cwd = origin?.path ?? target.replica?.path ?? path;
-  const [folders] = useState(() => host === machine ? recent : [...new Set(readSessions(host).map(s => s.cwd))].slice(0, 6));
+  const [folders] = useState(() => recent);
   const { choices, checking, failed, refresh } = useDiscovery(host);
   const [enabled, setEnabled] = useState(readVisibility);
   const [profiles, setProfiles] = useState(() => readProfiles(host));
-  const [selection, setSelection] = useState(preset);
+  const [selection, setSelection] = useState<string>();
   const menu = useRef<HTMLDialogElement>(null);
-  const form = useRef<HTMLFormElement>(null);
   const shown = choices.filter((choice) => enabled.includes(choice.id));
   const profile = profiles.find((item) => selection === "profile:" + item.id);
   const selected = profile
@@ -272,7 +250,7 @@ function ConnectForm({ host, workspace, preset, onTarget, source, defaultCwd, re
 
   function submit(event: FormEvent) {
     event.preventDefault();
-    if (unavailable || !ready || locked || target.blocked) return;
+    if (unavailable || !ready || locked) return;
     run(async () => {
       let parsed: string[] = [];
       if (custom) {
@@ -283,15 +261,9 @@ function ConnectForm({ host, workspace, preset, onTarget, source, defaultCwd, re
       }
       setSubmitting(true);
       try {
-        const active = () => !!form.current;
-        if (origin && !sync.host) throw new Error("The destination is offline.");
-        const directory = origin && sync.host
-          ? await prepareWorkspace(origin, sync.host, active)
-          : await target.directory(active);
-        if (!active() || directory === undefined) return;
-        const launch = customProfile ? { ...profile.harness, cwd: directory }
-          : selected ? launchPreset(selected, directory)
-          : { cwd: directory, executable: executable.trim(), args: parsed };
+        const launch = customProfile ? { ...profile.harness, cwd: path }
+          : selected ? launchPreset(selected, path)
+          : { cwd: path, executable: executable.trim(), args: parsed };
         const harness = {
           ...launch,
           additionalDirectories: extraDirs
@@ -301,14 +273,13 @@ function ConnectForm({ host, workspace, preset, onTarget, source, defaultCwd, re
         };
         if (!harness.cwd.trim() || !harness.executable.trim())
           throw new Error("Choose a workspace and executable first.");
-        if (host === machine) await onStart(harness, profile);
-        else machines.choose(host, { kind: "launch", session: { ...harness, host }, profile });
+        await onStart(harness, profile);
       } finally { setSubmitting(false); }
     });
   }
 
   return (
-    <form ref={form} className="connect" autoCapitalize="none" autoCorrect="off" spellCheck={false} onSubmit={submit}>
+    <form className="connect" autoCapitalize="none" autoCorrect="off" spellCheck={false} onSubmit={submit}>
       <div className="connect-head" data-tauri-drag-region>
         <h1 data-tauri-drag-region>Start a session</h1>
         {onClose && (
@@ -318,24 +289,12 @@ function ConnectForm({ host, workspace, preset, onTarget, source, defaultCwd, re
         )}
       </div>
 
-      <HostPicker host={host} disabled={sync.pending || submitting}
-        onSelect={next => {
-          const source = origin ?? (sync.host && !target.selected && path.trim()
-            ? { host: sync.host, path } : undefined);
-          onTarget({ host: next, workspace: target.selected, source, preset: selection && selected?.id });
-        }} />
-      {origin ? <div className="connect-row workspace-picker">
-        <div className="workspace-heading"><span className="cap">Workspace</span>
-          <button type="button" disabled={locked} onClick={() => setOrigin(undefined)}>Change folder</button>
-        </div>
-        <code>{origin.path}</code>
-        {origin.host !== sync.host && <p>Starting here syncs this folder with all mesh hosts, including hidden files unless excluded by .stignore.</p>}
-      </div> :
-      <WorkspacePicker sync={sync} path={path} label={machines.label(host)} disabled={locked} onClear={() => setPath("")}>
+      <div className="connect-row">
+        <label className="cap" htmlFor="workspace">Workspace</label>
         <div className="field-with-action">
           <input
             id="workspace"
-            autoFocus={!path && !remote && !workspace}
+            autoFocus={!path && !remote}
             value={path}
             aria-label={remote ? "Remote folder" : "Folder"}
             disabled={locked}
@@ -361,21 +320,21 @@ function ConnectForm({ host, workspace, preset, onTarget, source, defaultCwd, re
         </div>
         {folders.length > 0 && (
           <div className="recent">
-            {folders.map((path) => (
+            {folders.map((folder) => (
               <button
                 type="button"
-                key={path}
-                className={path === cwd ? "on" : undefined}
-                title={path}
+                key={folder}
+                className={folder === path ? "on" : undefined}
+                title={folder}
                 disabled={locked}
-                onClick={() => setPath(path)}
+                onClick={() => setPath(folder)}
               >
-                {path.split(/[\\/]/).filter(Boolean).pop() ?? path}
+                {folder.split(/[\\/]/).filter(Boolean).pop() ?? folder}
               </button>
             ))}
           </div>
         )}
-      </WorkspacePicker>}
+      </div>
       {profiles.length > 0 && (
         <fieldset className="connect-row harness-picker" disabled={locked} aria-label="Profiles">
           <ChoiceRail title="Profiles" actions={<ManageProfiles host={host} profiles={profiles} onSave={setProfiles} />}>
@@ -512,14 +471,14 @@ function ConnectForm({ host, workspace, preset, onTarget, source, defaultCwd, re
       <div className="connect-row actions">
         <button
           className="primary"
-          disabled={!ready || locked || target.blocked || unavailable || (origin && !sync.host) || (!target.selected && !cwd.trim()) || (custom && !executable.trim())}
+          disabled={!ready || locked || unavailable || !path.trim() || (custom && !executable.trim())}
         >
-          {submitting ? "Preparing workspace…" : connecting ? "Connecting…" : "Start session"}
+          {submitting || connecting ? "Connecting…" : "Start session"}
           {!connecting && !submitting && <kbd>↵</kbd>}
         </button>
         {!!profiles.length && !custom && (
           <span className="launch-summary" aria-live="polite">
-            {profile ? profile.name + " · " + harnessName({ ...profile.harness, cwd })
+            {profile ? profile.name + " · " + harnessName({ ...profile.harness, cwd: path })
               : selected && selected.name + " · Harness defaults"}
           </span>
         )}

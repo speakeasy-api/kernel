@@ -2,6 +2,9 @@ import { providerRetry, type ProviderRetry } from "./providerRetry";
 import { scoped, embedded, transport, machine } from "./mesh";
 /** Shared session data, normalized at the process boundary before reduction. */
 export interface Harness {
+  workspaceId?: string;
+  workspaceName?: string;
+  environmentId?: string;
   /** Saved identity of the Kernel session that spawned this child. */
   parentKey?: string;
   harnessId?: string;

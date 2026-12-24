@@ -2,6 +2,7 @@ import { catalogFeatures } from "../lib/kernel";
 import { useCallback, useEffect, useState } from "react";
 import { invoke } from "../lib/mesh";
 import { sessionKey } from "../lib/store";
+import { preferTemplate, workspaceIndex, workspaceKey } from "../lib/workspaceIdentity";
 import { conversationKey, conversations } from "../lib/branches";
 import { readArchive, readSessions, type Harness, type SessionReference } from "../lib/acp";
 
@@ -102,23 +103,33 @@ export function useCatalog(references: SessionReference[], archived: Set<string>
 // apply archives within that namespace before combining workspace rows.
 export function combineCatalogs(current: ReturnType<typeof useCatalog>, selected: string, hosts: string[], filter: string | null) {
   const sessions: SessionReference[] = [];
-  const workspaces = new Map<string, SessionReference>();
+  const templates: SessionReference[] = [];
   for (const host of hosts) {
     if (filter !== null && filter !== host) continue;
     let rows = current.sessions;
-    if (host !== selected) {
+    if (host === selected) {
+      for (const row of current.workspaces.values()) templates.push({ ...row, host });
+    } else {
       const archived = new Set(readArchive(host).map(conversationKey));
-      rows = conversations(readSessions(host)).filter(s =>
+      const references = conversations(readSessions(host));
+      // The original checkout may only have a blank draft when the first
+      // published conversation ran on a different machine.
+      for (const row of references) if (row.draft) templates.push({ ...row, host });
+      rows = references.filter(s =>
         !s.draft && !!s.title?.trim() && !archived.has(conversationKey(s)));
     }
     for (const row of rows) sessions.push({ ...row, host });
   }
   sessions.sort((a, b) => b.savedAt.localeCompare(a.savedAt));
-  for (const session of sessions) {
-    if (!workspaces.has(session.cwd)) workspaces.set(session.cwd, session);
+  const identify = workspaceIndex([...sessions, ...templates]);
+  const workspaces = new Map<string, SessionReference>();
+  const visible = sessions.map(identify);
+  for (const row of [...visible, ...templates.map(identify)]) {
+    const key = workspaceKey(row);
+    const previous = workspaces.get(key);
+    if (!previous || preferTemplate(row, previous, selected)) {
+      workspaces.set(key, row);
+    }
   }
-  if (filter === null || filter === selected) {
-    for (const [cwd, template] of current.workspaces) workspaces.set(cwd, { ...template, host: selected });
-  }
-  return { ...current, sessions, workspaces };
+  return { ...current, sessions: visible, workspaces };
 }

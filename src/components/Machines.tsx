@@ -195,24 +195,6 @@ export function Machines() {
   </button>;
 }
 
-export function HostPicker({ host, onSelect, disabled }: {
-  host: string;
-  onSelect: (host: string) => void;
-  disabled: boolean;
-}) {
-  const { hosts, label, online, info, status } = useMachines();
-  if (hosts.length < 2 && hosts.includes(host) && !host) return null;
-  return <label className="connect-row launch-host"><span className="cap">Run on</span>
-    <select value={host} disabled={disabled} onChange={event => onSelect(event.target.value)}>
-      {!hosts.includes(host) && <option value={host} disabled>{label(host)} · Offline</option>}
-      {hosts.map(id => <option key={id} value={id} disabled={!online(id)}>
-        {label(id)}{!id && status.hosting && info[status.hosting]?.name ? ` · ${info[status.hosting].name}` : ""}
-        {!online(id) ? " · Offline" : ""}
-      </option>)}
-    </select>
-  </label>;
-}
-
 function CopyInvitation({ code }: { code: string }) {
   const [copied, setCopied] = useState(false);
   const [manual, setManual] = useState(false);

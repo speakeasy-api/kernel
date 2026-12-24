@@ -1,361 +1,577 @@
-//! The mesh transports only workspace identities and index watermarks. Native
-//! directories, block exchange and offline reconciliation belong to Syncthing.
-mod catalog;
-mod engine;
+//! Point-in-time transfers. Only the two hosts exchange content; the controller
+//! can be a phone. No listener, watcher or background writes to a checkout.
+mod folder;
+mod git;
+mod legacy;
+mod review;
 
 use super::{address, Node, Response};
-use catalog::{folders, Folder, Offer};
-use engine::Engine;
+use base64::{engine::general_purpose::STANDARD, Engine};
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::BTreeMap,
+    collections::HashMap,
+    fs,
+    io::{Read, Seek, SeekFrom},
     path::{Path, PathBuf},
-    sync::{Arc, RwLock},
-    time::Duration,
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
 };
-use tokio::{sync::Mutex, task::JoinSet};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use uuid::Uuid;
 
-type Peers = BTreeMap<String, Offer>;
+const CHUNK: usize = 2 * 1024 * 1024;
+const BLOCK: usize = 128 * 1024;
 
-// Serialize service creation with explicit mesh departure, including across a
-// listener replacement. Routine RPCs never take this lock.
-static LIFECYCLE: Mutex<()> = Mutex::const_new(());
+// Git negotiates objects itself. For directory snapshots, the receiver offers
+// hashes from its previous archive at the same offsets. A null block copies
+// local bytes; the provider verifies the complete archive before extraction.
+fn fingerprints(bytes: &[u8]) -> Vec<String> {
+    bytes
+        .chunks(BLOCK)
+        .map(|block| STANDARD.encode(Sha256::digest(block)))
+        .collect()
+}
+
+fn encode_blocks(bytes: &[u8], known: &Value) -> Value {
+    let blocks = bytes
+        .chunks(BLOCK)
+        .enumerate()
+        .map(|(index, block)| {
+            if known
+                .get(index)
+                .is_some_and(|hash| *hash == STANDARD.encode(Sha256::digest(block)))
+            {
+                Value::Null
+            } else {
+                Value::String(STANDARD.encode(block))
+            }
+        })
+        .collect();
+    Value::Array(blocks)
+}
+
+fn decode_blocks(reply: Value, previous: &[u8], expected: usize) -> Result<Vec<u8>, String> {
+    let blocks = reply.as_array().ok_or("Missing snapshot data")?;
+    if blocks.len() != expected.div_ceil(BLOCK) {
+        return Err("Incomplete workspace transfer".into());
+    }
+    let mut bytes = Vec::with_capacity(expected);
+    for block in blocks {
+        let start = bytes.len();
+        let end = (start + BLOCK).min(expected);
+        if block.is_null() {
+            bytes.extend_from_slice(
+                previous
+                    .get(start..end)
+                    .ok_or("Missing cached snapshot data")?,
+            );
+        } else {
+            STANDARD
+                .decode_vec(block.as_str().ok_or("Invalid snapshot data")?, &mut bytes)
+                .map_err(|e| e.to_string())?;
+        }
+        if bytes.len() != end {
+            return Err("Incomplete workspace transfer".into());
+        }
+    }
+    Ok(bytes)
+}
 
 fn profile(key: &str) -> Result<PathBuf, String> {
     let mesh = format!("{:x}", Sha256::digest(key.as_bytes()));
     Ok(crate::data_dir()?.join("workspaces").join(mesh))
 }
-
 pub(super) async fn leave(key: &str) -> Result<(), String> {
-    let _guard = LIFECYCLE.lock().await;
-    Engine::stop_existing(&profile(key)?).await
+    legacy::stop(&profile(key)?).await
 }
 
-#[derive(Default)]
-struct State {
-    engine: Option<Engine>,
-    peers: Peers,
-    error: Option<String>,
+#[derive(Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+enum Provider {
+    Git,
+    Folder,
+}
+impl Provider {
+    fn detect(root: &Path) -> Self {
+        if root.join(".git").exists() {
+            Self::Git
+        } else {
+            Self::Folder
+        }
+    }
+    fn capture(self, root: &Path, output: &Path, have: Option<&str>) -> Response {
+        match self {
+            Self::Git => git::capture(root, output, have),
+            Self::Folder => folder::capture(root, output, have),
+        }
+    }
+    fn cached(self, cache: &Path) -> Option<String> {
+        match self {
+            Self::Git => git::cached(cache),
+            Self::Folder => folder::cached(cache),
+        }
+    }
+    fn prepare(self, cache: &Path, dest: &Path, input: &Path, meta: &Value) -> Result<(), String> {
+        match self {
+            Self::Git => git::prepare(cache, dest, input, meta),
+            Self::Folder => folder::prepare(cache, dest, input, meta),
+        }
+    }
+}
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Project {
+    workspace_id: Uuid,
+    workspace_name: String,
+    provider: Provider,
+}
+#[derive(Clone, Serialize, Deserialize)]
+struct Record {
+    project: Project,
+    root: PathBuf,
+    base: Option<String>,
+    environment: Uuid,
+}
+struct Export {
+    dir: tempfile::TempDir,
+    owner: String,
+    used: Instant,
 }
 
 pub(super) struct Store {
     node: Arc<Node>,
     home: PathBuf,
     root: PathBuf,
-    state: Mutex<State>,
-    // Serving another host must not wait on our own outgoing requests.
-    offer: RwLock<Offer>,
+    records: Mutex<Vec<Record>>,
+    exports: Mutex<HashMap<Uuid, Export>>,
+    jobs: Mutex<HashMap<Uuid, String>>,
+    install: tokio::sync::Mutex<()>,
 }
-
+fn io(e: std::io::Error) -> String {
+    e.to_string()
+}
+fn decode<T: serde::de::DeserializeOwned>(value: &Value) -> Result<T, String> {
+    serde_json::from_value(value.clone()).map_err(|e| e.to_string())
+}
+fn directory(args: &Value) -> Result<PathBuf, String> {
+    let path = Path::new(args["path"].as_str().ok_or("Missing workspace path")?);
+    if !path.is_absolute() {
+        return Err("Choose an absolute project directory.".into());
+    }
+    let path = path.canonicalize().map_err(io)?;
+    let home = std::env::home_dir().ok_or("Missing home directory")?;
+    let storage = crate::data_dir()?;
+    if !path.is_dir()
+        || home.starts_with(&path)
+        || storage.starts_with(&path)
+        || path.starts_with(&storage)
+        || home.join("Kernel Environments").starts_with(&path)
+    {
+        return Err("Choose a project directory outside Kernel storage.".into());
+    }
+    Ok(path)
+}
+fn private_dir(path: &Path) -> Result<(), String> {
+    let mut builder = fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.recursive(true).create(path).map_err(io)?;
+    if !path.symlink_metadata().map_err(io)?.is_dir() {
+        return Err("Expected a private workspace directory.".into());
+    }
+    Ok(())
+}
 impl Store {
-    pub(super) fn attach(node: Arc<Node>) -> Result<Arc<Self>, String> {
-        let store = Arc::new(Self {
-            home: profile(&node.key)?,
-            root: std::env::home_dir()
-                .ok_or("Missing home directory")?
-                .join("Kernel Workspaces"),
-            state: Mutex::default(),
-            offer: RwLock::default(),
+    pub(super) async fn attach(node: Arc<Node>) -> Result<Arc<Self>, String> {
+        let home = profile(&node.key)?;
+        legacy::stop(&home).await?;
+        let root = std::env::home_dir()
+            .ok_or("Missing home directory")?
+            .join("Kernel Environments");
+        Self::open(node, home, root)
+    }
+    fn open(node: Arc<Node>, home: PathBuf, root: PathBuf) -> Result<Arc<Self>, String> {
+        let mut records = vec![];
+        let index = home.join("environments");
+        if index.exists() {
+            for entry in fs::read_dir(index).map_err(io)? {
+                let path = entry.map_err(io)?.path();
+                if path.extension().is_some_and(|s| s == "json") {
+                    records.push(
+                        serde_json::from_slice(&fs::read(path).map_err(io)?)
+                            .map_err(|e| e.to_string())?,
+                    );
+                }
+            }
+        }
+        Ok(Arc::new(Self {
+            home,
+            root,
             node,
-        });
-        #[cfg(not(test))]
-        tokio::spawn(store.clone().run());
-        Ok(store)
+            records: Mutex::new(records),
+            exports: Mutex::default(),
+            jobs: Mutex::default(),
+            install: tokio::sync::Mutex::new(()),
+        }))
+    }
+    // A linked Git worktree can live outside the checkout's parent directory.
+    // Resolve only a real gitdir pointing back to this worktree, never a name.
+    fn main_checkout(path: &Path) -> Option<PathBuf> {
+        let marker = path.join(".git");
+        let metadata = marker.symlink_metadata().ok()?;
+        if !metadata.is_file() || metadata.len() > 8192 {
+            return None;
+        }
+        let pointer = fs::read_to_string(&marker).ok()?;
+        let admin = path
+            .join(pointer.trim_end().strip_prefix("gitdir: ")?)
+            .canonicalize()
+            .ok()?;
+        let worktrees = admin.parent()?;
+        if worktrees.file_name()? != "worktrees" || worktrees.parent()?.file_name()? != ".git" {
+            return None;
+        }
+        let backlink = admin.join("gitdir");
+        let metadata = backlink.symlink_metadata().ok()?;
+        if !metadata.is_file() || metadata.len() > 8192 {
+            return None;
+        }
+        let back = fs::read_to_string(backlink).ok()?;
+        if admin.join(back.trim_end()).canonicalize().ok()? != marker.canonicalize().ok()? {
+            return None;
+        }
+        Some(worktrees.parent()?.parent()?.to_owned())
     }
 
-    pub(super) fn advertise(&self) -> Response {
-        serde_json::to_value(&*self.offer.read().unwrap()).map_err(|e| e.to_string())
-    }
-
-    async fn discover(&self) -> Peers {
-        let mut requests = JoinSet::new();
-        for ip in self
-            .node
-            .graph
+    fn record(&self, path: &Path) -> Option<Record> {
+        let id = path
+            .strip_prefix(&self.root)
+            .ok()?
+            .iter()
+            .next()?
+            .to_str()?
+            .parse::<Uuid>()
+            .ok()?;
+        self.records
             .lock()
             .unwrap()
-            .routes
-            .keys()
-            .filter(|id| address(id).is_ok())
-        {
-            let (node, ip) = (self.node.clone(), ip.clone());
-            requests.spawn(async move {
-                let reply = node
-                    .call(ip.clone(), "workspace_catalog".into(), Value::Null)
-                    .await
-                    .ok()?;
-                Some((ip, serde_json::from_value::<Offer>(reply).ok()?))
-            });
-        }
-        let mut peers = Peers::new();
-        while let Some(result) = requests.join_next().await {
-            if let Ok(Some((ip, offer))) = result {
-                if !offer.device.is_empty() {
-                    peers.insert(ip, offer);
-                }
-            }
-        }
-        peers
+            .iter()
+            .find(|r| r.environment == id)
+            .cloned()
     }
 
-    async fn run(self: Arc<Self>) {
-        let mut stop = self.node.stop.subscribe();
-        while !*stop.borrow() {
-            let peers =
-                tokio::select! { _ = stop.changed()=>break, peers = self.discover()=>peers };
-            {
-                let mut state = self.state.lock().await;
-                state.peers = peers;
-                state.error = self
-                    .update(&mut state, "reconcile", Value::Null)
-                    .await
-                    .err();
-                if state.error.is_some() {
-                    *self.offer.write().unwrap() = Offer::default();
-                }
-            }
-            tokio::select! { _ = stop.changed()=>break, _ = tokio::time::sleep(Duration::from_secs(5))=>{} }
+    fn project(&self, path: &Path) -> (Project, Option<Record>) {
+        let main = Self::main_checkout(path);
+        let root = main.as_deref().unwrap_or(path);
+        if let Some(record) = self.record(root) {
+            return (record.project.clone(), Some(record));
         }
+        let mut digest = Sha256::new();
+        digest.update(self.node.id.as_bytes());
+        digest.update([0]);
+        digest.update(root.as_os_str().as_encoded_bytes());
+        let id = Uuid::from_slice(&digest.finalize()[..16]).unwrap();
+        (
+            Project {
+                workspace_id: id,
+                workspace_name: root
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into_owned(),
+                provider: Provider::detect(path),
+            },
+            None,
+        )
     }
 
-    pub(super) async fn command(&self, command: &str, args: Value) -> Response {
-        let mut state = self.state.lock().await;
-        let result = self.update(&mut state, command, args).await;
-        if command == "workspace_list" {
-            return Ok(match result {
-                Ok(rows) => json!({"workspaces":rows,"error":state.error}),
-                Err(error) => json!({"workspaces":[],"error":error}),
-            });
-        }
-        result
-    }
-
-    async fn update(&self, state: &mut State, command: &str, args: Value) -> Response {
-        if *self.node.stop.borrow() {
-            return Err("Host stopped".into());
-        }
-        if state.engine.is_none() {
-            if command != "workspace_add"
-                && !self.home.exists()
-                && state.peers.values().all(|p| p.folders.is_empty())
-            {
-                return match command {
-                    "workspace_list" | "reconcile" => Ok(json!([])),
-                    _ => Err("Workspace not found.".into()),
-                };
-            }
-            let _guard = LIFECYCLE.lock().await;
-            if *self.node.stop.borrow() {
-                return Err("Host stopped".into());
-            }
-            state.engine = Some(Engine::start(&self.home, &self.node.id).await?);
-        }
-        let api = state.engine.as_ref().unwrap();
-        let mut config = match api.get("/rest/config").await {
-            Ok(config) => config,
-            Err(e) => {
-                state.engine = None;
-                return Err(e);
-            }
+    pub(super) fn identify(&self, value: &mut Value) {
+        let rows = if value.is_array() {
+            value
+        } else {
+            &mut value["sessions"]
         };
-        folders(&config)?;
+        let Some(rows) = rows.as_array_mut() else {
+            return;
+        };
+        let mut projects = HashMap::new();
+        for row in rows {
+            if let Some(cwd) = row["cwd"].as_str() {
+                let (project, record) = projects.entry(cwd.to_owned()).or_insert_with(|| {
+                    let path = Path::new(cwd);
+                    self.project(&path.canonicalize().unwrap_or_else(|_| path.to_owned()))
+                });
+                if let Some(record) = record {
+                    row["environmentId"] = json!(record.environment);
+                }
+                row["workspaceId"] = json!(project.workspace_id);
+                row["workspaceName"] = json!(project.workspace_name);
+            }
+        }
+    }
+    pub(super) async fn export(
+        self: Arc<Self>,
+        from: String,
+        command: String,
+        args: Value,
+    ) -> Response {
+        tokio::task::spawn_blocking(move || self.export_blocking(from, &command, args))
+            .await
+            .map_err(|e| e.to_string())?
+    }
+    fn export_blocking(self: &Arc<Self>, from: String, command: &str, args: Value) -> Response {
         match command {
-            "workspace_add" => {
-                let path = Path::new(args["path"].as_str().ok_or("Missing workspace directory")?);
-                let path =
-                    catalog::validate_source(path, &crate::data_dir()?, &self.root, &config)?;
-                let name = args["name"].as_str().ok_or("Missing workspace name")?;
-                let id = Uuid::new_v4();
-                catalog::register(&mut config, id, name, &path)?;
-                self.mark_ready(id)?;
-                api.put("/rest/config", &config).await?;
-                Ok(json!(id))
+            "workspace_export_info" => Ok(json!(self.project(&directory(&args)?).0)),
+            "workspace_export_begin" => {
+                let path = directory(&args)?;
+                let project = self.project(&path).0;
+                if json!(project) != args["project"] {
+                    return Err("Workspace changed. Try again.".into());
+                }
+                let dir = tempfile::tempdir().map_err(io)?;
+                let output = dir.path().join("snapshot");
+                let meta = project
+                    .provider
+                    .capture(&path, &output, args["have"].as_str())?;
+                let size = output.metadata().map_err(io)?.len();
+                let token = Uuid::new_v4();
+                self.exports.lock().unwrap().insert(
+                    token,
+                    Export {
+                        owner: from,
+                        dir,
+                        used: Instant::now(),
+                    },
+                );
+                Ok(json!({"token":token,"size":size,"meta":meta}))
             }
-            "workspace_limits" => {
-                catalog::set_limits(&mut config, &args)?;
-                api.put("/rest/config", &config).await?;
+            "workspace_export_read" | "workspace_export_end" => {
+                let token = decode::<Uuid>(&args["token"])?;
+                let mut exports = self.exports.lock().unwrap();
+                let entry = exports
+                    .get_mut(&token)
+                    .filter(|e| e.owner == from)
+                    .ok_or("Workspace transfer expired.")?;
+                if command == "workspace_export_end" {
+                    exports.remove(&token);
+                    return Ok(Value::Null);
+                }
+                entry.used = Instant::now();
+                let mut file = fs::File::open(entry.dir.path().join("snapshot")).map_err(io)?;
+                drop(exports);
+                file.seek(SeekFrom::Start(
+                    args["offset"].as_u64().ok_or("Missing offset")?,
+                ))
+                .map_err(io)?;
+                let mut buf = Vec::new();
+                file.take(CHUNK as u64).read_to_end(&mut buf).map_err(io)?;
+                Ok(encode_blocks(&buf, &args["known"]))
+            }
+            _ => Err("Unknown workspace request".into()),
+        }
+    }
+    pub(super) fn sweep(&self) {
+        self.exports
+            .lock()
+            .unwrap()
+            .retain(|_, entry| entry.used.elapsed() < Duration::from_secs(600));
+    }
+    fn progress(&self, id: Uuid, text: &str) -> Result<(), String> {
+        let mut jobs = self.jobs.lock().unwrap();
+        let job = jobs
+            .get_mut(&id)
+            .ok_or("Workspace preparation cancelled.")?;
+        *job = text.to_owned();
+        Ok(())
+    }
+    pub(super) async fn command(self: Arc<Self>, command: &str, args: Value) -> Response {
+        if command == "workspace_review" {
+            return tokio::task::spawn_blocking(move || {
+                let path = directory(&args)?;
+                let record = self.project(&path).1;
+                review::review(&path, record.as_ref().and_then(|r| r.base.as_deref()))
+            })
+            .await
+            .map_err(|e| e.to_string())?;
+        }
+        let id = decode::<Uuid>(&args["id"])?;
+        match command {
+            "workspace_progress" => Ok(json!(self.jobs.lock().unwrap().get(&id))),
+            "workspace_cancel" => {
+                self.jobs.lock().unwrap().remove(&id);
                 Ok(Value::Null)
             }
-            "workspace_pause" | "workspace_scan" => {
-                let id = args["id"]
-                    .as_str()
-                    .ok_or("Missing workspace ID")?
-                    .parse::<Uuid>()
-                    .map_err(|e| e.to_string())?
-                    .to_string();
-                let folder = config["folders"]
-                    .as_array_mut()
-                    .ok_or("Missing workspace list")?
-                    .iter_mut()
-                    .find(|f| f["id"] == id)
-                    .ok_or("Unknown workspace")?;
-                if command == "workspace_pause" {
-                    folder["paused"] =
-                        json!(args["paused"].as_bool().ok_or("Expected a pause setting")?);
-                    api.put(&format!("/rest/config/folders/{id}"), folder)
-                        .await?;
-                } else {
-                    api.post(&format!("/rest/db/scan?folder={id}")).await?;
+            "workspace_prepare" => {
+                let source = args["host"].as_str().ok_or("Missing source host")?;
+                address(source)?;
+                if source == self.node.id {
+                    return Err("Select a different execution host.".into());
                 }
-                Ok(Value::Null)
-            }
-            "workspace_list" | "reconcile" => {
-                if command == "reconcile" {
-                    self.reconcile(api, &mut config, &state.peers).await?;
-                }
-                self.status(api, &config, &state.peers).await
+                self.jobs
+                    .lock()
+                    .unwrap()
+                    .insert(id, "Checking workspace…".into());
+                let result = self.prepare(id, source, &args["path"]).await;
+                self.jobs.lock().unwrap().remove(&id);
+                result
             }
             _ => Err("Unknown workspace action".into()),
         }
     }
-
-    async fn reconcile(
+    async fn prepare(self: &Arc<Self>, id: Uuid, source: &str, path: &Value) -> Response {
+        let info = self
+            .node
+            .call(
+                source.into(),
+                "workspace_export_info".into(),
+                json!({"path":path}),
+            )
+            .await?;
+        let project = decode::<Project>(&info)?;
+        let name = &project.workspace_name;
+        if name.is_empty() || name == "." || name == ".." || name.contains(['/', '\\', '\0']) {
+            return Err("Invalid project name".into());
+        }
+        let provider = project.provider;
+        let cache = self
+            .home
+            .join("cache")
+            .join(project.workspace_id.to_string());
+        private_dir(cache.parent().unwrap())?;
+        self.progress(id, "Checking cached revision…")?;
+        let lookup = cache.clone();
+        let have = tokio::task::spawn_blocking(move || provider.cached(&lookup))
+            .await
+            .map_err(|e| e.to_string())?;
+        self.progress(id, "Capturing working changes…")?;
+        let export = self
+            .node
+            .call(
+                source.into(),
+                "workspace_export_begin".into(),
+                json!({"project":info,"path":path,"have":have}),
+            )
+            .await?;
+        let token = &export["token"];
+        let temp = tempfile::tempdir().map_err(io)?;
+        let input = temp.path().join("snapshot");
+        let previous = if matches!(provider, Provider::Folder)
+            && have.is_some()
+            && export["meta"]["reuse"] != true
+        {
+            tokio::fs::File::open(cache.join("snapshot")).await.ok()
+        } else {
+            None
+        };
+        let transfer = self
+            .download(
+                id,
+                source,
+                token,
+                &input,
+                previous,
+                export["size"].as_u64().ok_or("Missing snapshot size")?,
+            )
+            .await;
+        let _ = self
+            .node
+            .call(
+                source.into(),
+                "workspace_export_end".into(),
+                json!({"token":token}),
+            )
+            .await;
+        transfer?;
+        self.progress(id, "Preparing independent checkout…")?;
+        let _lock = self.install.lock().await;
+        self.progress(id, "Creating working directory…")?;
+        private_dir(&self.root)?;
+        let environment = Uuid::new_v4();
+        let parent = self.root.join(environment.to_string());
+        fs::create_dir(&parent).map_err(io)?;
+        let dest = parent.join(name);
+        let record = Record {
+            project: project.clone(),
+            root: dest.clone(),
+            base: export["meta"]["head"].as_str().map(str::to_owned),
+            environment,
+        };
+        let index = self.home.join("environments");
+        let install = tokio::task::spawn_blocking(move || {
+            let _temp = temp;
+            provider.prepare(&cache, &dest, &input, &export["meta"])?;
+            private_dir(&index)?;
+            let temp = index.join(format!("{environment}.tmp"));
+            fs::write(
+                &temp,
+                serde_json::to_vec(&record).map_err(|e| e.to_string())?,
+            )
+            .map_err(io)?;
+            fs::rename(temp, index.join(format!("{environment}.json"))).map_err(io)?;
+            Ok::<_, String>(record)
+        })
+        .await
+        .map_err(|e| e.to_string())?;
+        let record = match install {
+            Ok(r) => r,
+            Err(e) => {
+                let _ = fs::remove_dir_all(parent);
+                return Err(e);
+            }
+        };
+        let mut result = json!(project);
+        result["cwd"] = json!(record.root);
+        result["environmentId"] = json!(environment);
+        self.records.lock().unwrap().push(record);
+        Ok(result)
+    }
+    async fn download(
         &self,
-        api: &Engine,
-        config: &mut Value,
-        peers: &Peers,
+        id: Uuid,
+        source: &str,
+        token: &Value,
+        input: &Path,
+        mut previous: Option<tokio::fs::File>,
+        size: u64,
     ) -> Result<(), String> {
-        let mut changed = false;
-        for (ip, peer) in peers {
-            changed |= catalog::add_device(config, ip, &peer.device)?;
-            for folder in &peer.folders {
-                if folders(config)?
-                    .iter()
-                    .any(|f| f["id"] == folder.id.to_string())
-                {
-                    continue;
-                }
-                catalog::label(&folder.name)?;
-                let path = catalog::destination(&self.root, folder)?;
-                catalog::register(config, folder.id, &folder.name, &path)?;
-                // Keep the initial watermark even if the supplying host goes
-                // offline between the last file transfer and our next poll.
-                let watermark = json!([peer.device, folder.sequence]);
-                std::fs::write(
-                    self.home.join(format!("{}.seed", folder.id)),
-                    watermark.to_string(),
+        let mut file = tokio::fs::File::create(input).await.map_err(io)?;
+        let mut offset = 0;
+        while offset < size {
+            self.progress(
+                id,
+                &format!(
+                    "Transferring {:.1} / {:.1} MiB",
+                    offset as f64 / 1048576.,
+                    size as f64 / 1048576.
+                ),
+            )?;
+            let mut cached = Vec::new();
+            if let Some(file) = previous.as_mut() {
+                file.take(CHUNK as u64)
+                    .read_to_end(&mut cached)
+                    .await
+                    .map_err(io)?;
+            }
+            let known = fingerprints(&cached);
+            let bytes = self
+                .node
+                .call(
+                    source.into(),
+                    "workspace_export_read".into(),
+                    json!({"token":token,"offset":offset,"known":known}),
                 )
-                .map_err(|e| e.to_string())?;
-                changed = true;
-            }
+                .await?;
+            let bytes = decode_blocks(bytes, &cached, (size - offset).min(CHUNK as u64) as usize)?;
+            file.write_all(&bytes).await.map_err(io)?;
+            offset += bytes.len() as u64;
         }
-        if changed {
-            api.put("/rest/config", config).await?;
-        }
-        Ok(())
+        file.flush().await.map_err(io)
     }
-
-    fn seed_received(&self, id: Uuid, db: &Value) -> bool {
-        let Ok(bytes) = std::fs::read(self.home.join(format!("{id}.seed"))) else {
-            return false;
-        };
-        let Ok((device, sequence)) = serde_json::from_slice::<(String, u64)>(&bytes) else {
-            return false;
-        };
-        db["remoteSequence"][&device].as_u64().unwrap_or_default() >= sequence
-    }
-
-    fn mark_ready(&self, id: Uuid) -> Result<(), String> {
-        std::fs::write(self.home.join(format!("{id}.ready")), []).map_err(|e| e.to_string())
-    }
-
-    async fn status(&self, api: &Engine, config: &Value, peers: &Peers) -> Response {
-        let system = api.get("/rest/system/status").await?;
-        let mut offer = Offer {
-            device: system["myID"]
-                .as_str()
-                .ok_or("Missing workspace device identity")?
-                .to_owned(),
-            folders: vec![],
-        };
-        let mut rows = Vec::new();
-        for folder in folders(config)? {
-            let id = folder["id"]
-                .as_str()
-                .ok_or("Missing folder ID")?
-                .parse::<Uuid>()
-                .map_err(|e| e.to_string())?;
-            let name = folder["label"].as_str().unwrap_or_default();
-            let paused = folder["paused"] == true;
-            let db = if paused {
-                Value::Null
-            } else {
-                api.get(&format!("/rest/db/status?folder={id}")).await?
-            };
-            let hydrated = self.home.join(format!("{id}.ready")).exists();
-            let seeded = hydrated || self.seed_received(id, &db);
-            let state = progress(&db, id, peers, paused, seeded);
-            let ready = state == "Ready";
-            if ready {
-                if !hydrated {
-                    self.mark_ready(id)?;
-                }
-                offer.folders.push(Folder {
-                    id,
-                    name: name.into(),
-                    sequence: db["sequence"].as_u64().unwrap_or(0),
-                });
-            }
-            let online = peers
-                .values()
-                .filter(|peer| peer.folders.iter().any(|f| f.id == id))
-                .count();
-            rows.push(json!({
-                "id": id, "name": name, "path": folder["path"],
-                "ready": ready, "state": state, "paused": paused,
-                "files": db["globalFiles"].as_u64().unwrap_or_default(),
-                "bytes": db["globalBytes"].as_u64().unwrap_or_default(),
-                "neededBytes": db["needBytes"].as_u64().unwrap_or_default(),
-                "replicas": folder["devices"].as_array().map_or(1,Vec::len),
-                "otherReady": online,
-                "limits": {
-                    "reserve":folder["minDiskFree"]["value"],
-                    "days":folder["versioning"]["params"]["cleanoutDays"].as_str().and_then(|s|s.parse::<u64>().ok()).unwrap_or(0),
-                    "upload":config["options"]["maxSendKbps"],
-                    "download":config["options"]["maxRecvKbps"],
-                }
-            }));
-        }
-        *self.offer.write().unwrap() = offer;
-        Ok(Value::Array(rows))
-    }
-}
-
-// A brand-new, empty destination can report idle before it has seen even one
-// remote index. Require evidence of a complete index before the first launch.
-// After that, an up-to-date replica must remain usable without its creator.
-fn progress(db: &Value, id: Uuid, peers: &Peers, paused: bool, hydrated: bool) -> String {
-    if paused {
-        return "Paused".into();
-    }
-    if let Some(error) = db["error"].as_str().filter(|s| !s.is_empty()) {
-        return error.to_owned();
-    }
-    if db["errors"].as_u64().unwrap_or(0) > 0 {
-        return "Some files could not sync".into();
-    }
-    if db["state"] != "idle" || db["needTotalItems"] != 0 {
-        return "Syncing".into();
-    }
-    let mut indexed = hydrated;
-    for peer in peers.values() {
-        if let Some(folder) = peer.folders.iter().find(|f| f.id == id) {
-            if db["remoteSequence"][&peer.device]
-                .as_u64()
-                .unwrap_or_default()
-                < folder.sequence
-            {
-                return "Waiting for peer index".into();
-            }
-            indexed = true;
-        }
-    }
-    if !indexed {
-        return "Waiting for first sync".into();
-    }
-    "Ready".into()
 }
 
 #[cfg(test)]

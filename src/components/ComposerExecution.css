@@ -1,0 +1,39 @@
+.composer-execution {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 38px;
+  max-width: 160px;
+  padding: 6px;
+  border-radius: 5px;
+  color: var(--tx2);
+}
+.composer-execution span { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.composer-execution svg { flex-shrink: 0; }
+.composer-execution svg:last-of-type { transform: rotate(90deg); }
+.composer-execution select {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  opacity: 0;
+  cursor: pointer;
+}
+.composer-execution:has(select:disabled) { opacity: 0.5; }
+.composer-execution:hover, .composer-execution:focus-within { color: var(--tx); background: var(--bg3); }
+.composer-execution:has(select:focus-visible) { outline: 1px solid currentColor; }
+.composer-preparation {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  font: 12px var(--mono);
+  color: var(--tx2);
+  overflow-wrap: anywhere;
+}
+.composer-preparation button { padding: 4px 8px; flex: none; }
+@container (max-width: 450px) {
+  .composer-execution { min-height: 42px; justify-content: center; }
+  .composer-execution span, .composer-execution svg:last-of-type { display: none; }
+}

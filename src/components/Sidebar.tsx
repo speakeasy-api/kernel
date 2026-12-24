@@ -4,6 +4,7 @@ import { harnessName } from "../lib/registry";
 import { machine } from "../lib/mesh";
 import { sessionKey, store as selectedStore } from "../lib/store";
 import { Fragment, useEffect, useRef, useState } from "react";
+import { workspaceKey, workspaceName } from "../lib/workspaceIdentity";
 import { sessionFamilies } from "../lib/branches";
 import type { ApprovalRules, SessionReference } from "../lib/acp";
 import type { Settings } from "../hooks/useSettings";
@@ -14,10 +15,6 @@ import "./Sidebar.css";
 export type SessionState = "attention" | "working" | "unread" | "ready" | "idle";
 
 const workspaceOrder = new Intl.Collator(undefined, { sensitivity: "base" });
-
-function workspaceName(cwd: string) {
-  return cwd.split(/[\\/]/).filter(Boolean).pop() ?? cwd;
-}
 
 function Segmented<T extends string>({
   label,
@@ -394,19 +391,19 @@ export function Sidebar({
   }, [width]);
   const [folded, setFolded] = useState(readFolded);
   const [expanded, setExpanded] = useState<string[]>([]);
-  const sortedWorkspaces = [...workspaces].sort(([a], [b]) =>
-    workspaceOrder.compare(workspaceName(a), workspaceName(b)) || a.localeCompare(b),
+  const sortedWorkspaces = [...workspaces].sort(([a, first], [b, second]) =>
+    workspaceOrder.compare(workspaceName(first), workspaceName(second)) || a.localeCompare(b),
   );
   const groups = new Map<string, SessionReference[][]>();
   for (const cwd of workspaces.keys()) groups.set(cwd, []);
-  for (const family of sessionFamilies(sessions)) groups.get(family[0].cwd)?.push(family);
+  for (const family of sessionFamilies(sessions)) groups.get(workspaceKey(family[0]))?.push(family);
   const isActive = (session: SessionReference) => !!active && rowId(session) === rowId(active);
   const visible = (family: SessionReference[], index: number) =>
-    expanded.includes(family[0].cwd) || index < shownPerWorkspace || family.some(isActive);
+    expanded.includes(workspaceKey(family[0])) || index < shownPerWorkspace || family.some(isActive);
   // Keep activity from collapsed or truncated groups in reach, without duplicating visible rows.
   const rank: Record<SessionState, number> = { attention: 0, unread: 1, working: 2, ready: 3, idle: 3 };
   const busy = [...groups.values()]
-    .flatMap((list) => list.filter((family, i) => folded.includes(family[0].cwd) || !visible(family, i)).flat())
+    .flatMap((list) => list.filter((family, i) => folded.includes(workspaceKey(family[0])) || !visible(family, i)).flat())
     .filter((session) => rank[stateOf(session)] < 3)
     .sort((a, b) => rank[stateOf(a)] - rank[stateOf(b)]);
   const row = (session: SessionReference) => (
@@ -509,22 +506,22 @@ export function Sidebar({
           const hiddenCount = list.length - shown.flat().length;
           return (
             <section key={cwd}>
-              <h2 className="cap" title={cwd}>
+              <h2 className="cap" title={template.cwd}>
                 <button
                   className={closed ? "workspace" : "workspace open"}
                   aria-expanded={!closed}
                   onClick={() => fold(cwd)}
                 >
                   <Icon name="chevron" size={10} />
-                  <span>{workspaceName(cwd)}</span>
+                  <span>{workspaceName(template)}</span>
                   {closed && (hasActive || live) && (
                     <HarnessIcon harness={live ?? list[0]} state={stateOf(live ?? list[0])} size={12} />
                   )}
                 </button>
                 <button
                   className="tool"
-                  title={`New session in ${workspaceName(cwd)}`}
-                  aria-label={`New session in ${workspaceName(cwd)}`}
+                  title={`New session in ${workspaceName(template)}`}
+                  aria-label={`New session in ${workspaceName(template)}`}
                   disabled={disabled}
                   onClick={() => onNewIn(template)}
                 >

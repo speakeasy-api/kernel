@@ -1322,9 +1322,16 @@ export let store = new SessionStore();
 const stores = new Map([["", store]]);
 const detach = new Map<string, () => void>();
 export function selectStore(host: string) {
-  store = stores.get(host) ?? new SessionStore(host);
-  stores.set(host, store);
-  if (!detach.has(host)) detach.set(host, store.start());
+  store = hostStore(host);
+}
+
+// Subscribe before launching without moving the current view. If preparation
+// fails, the user still has their original draft and live connection.
+export function hostStore(host: string) {
+  const target = stores.get(host) ?? new SessionStore(host);
+  stores.set(host, target);
+  if (!detach.has(host)) detach.set(host, target.start());
+  return target;
 }
 
 export function removeHost(host: string) {

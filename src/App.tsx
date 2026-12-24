@@ -1,6 +1,9 @@
 import { agentNotice } from "./lib/agentMessage";
 import { SessionManagement } from "./lib/management";
 import { machine } from "./lib/mesh";
+import { destinationHarness, environmentHarness, environmentPrompt, prepareEnvironment } from "./lib/workspaces";
+import { workspaceName } from "./lib/workspaceIdentity";
+import { EnvironmentChanges } from "./components/EnvironmentChanges";
 import { useMachines } from "./components/Machines";
 import { availableCommands, catalogFeatures } from "./lib/kernel";
 import { harnessName } from "./lib/registry";
@@ -30,9 +33,9 @@ import {
 } from "./lib/acp";
 import { agentSummary } from "./lib/agents";
 import { ensureNotifications, listenForThreadClicks, notify, setBadge, type ThreadTarget } from "./lib/notify";
-import { liveState, missingSession, sessionKey, store as selectedStore, type Attention, type Live } from "./lib/store";
+import { hostStore, liveState, missingSession, sessionKey, store as selectedStore, type Attention, type Live } from "./lib/store";
 import { parseLocalCommand, type LocalCommand } from "./lib/commands";
-import { isModel, type Profile } from "./lib/profiles";
+import { captureOptions, isModel, type Profile } from "./lib/profiles";
 import { ConfigPicker } from "./components/ConfigPicker";
 import { sessionPickers, type Picker } from "./lib/config";
 import { contentText } from "./components/prompt/AcpContent";
@@ -258,6 +261,17 @@ function App() {
   }, [offline, snapshot, active, liveKernel.ready, store, resumeError]);
 
   const [starting, setStarting] = useState(false);
+  const [execution, setExecution] = useState(host);
+  const [preparing, setPreparing] = useState("");
+  const transfer = useRef<AbortController | null>(null);
+  useEffect(() => {
+    setExecution(host);
+    setPreparing("");
+    return () => {
+      transfer.current?.abort();
+      transfer.current = null;
+    };
+  }, [viewId, host]);
   const [switchId, setSwitchId] = useState<string>();
   const [composerKey, setComposerKey] = useState(0);
   const [initialDraft, setInitialDraft] = useState<string>();
@@ -482,6 +496,9 @@ function App() {
       if (inPlace) setSwitchId(current => current === opened.id ? undefined : current);
     }
     const reference: SessionReference = {
+      workspaceId: harness.workspaceId,
+      workspaceName: harness.workspaceName,
+      environmentId: harness.environmentId,
       harnessId: harness.harnessId,
       parentKey: attach === "new" ? undefined : harness.parentKey,
       features: {
@@ -669,7 +686,67 @@ function App() {
     setPreview(undefined);
   }
 
+  // A blank session is a draft, not a transferable ACP process. Leave it in
+  // place until a fresh harness has opened the destination's native checkout.
+  async function sendElsewhere(draft: SessionReference, blocks: PromptBlock[]) {
+    const source = host || machines.status.hosting;
+    const destination = execution || machines.status.hosting;
+    if (!source || !destination || !machines.online(execution)) {
+      throw new Error("Both machines must be hosting and online to prepare a new session.");
+    }
+    if (!kernel.connection || !draft.draft || firstPrompt || transfer.current) throw new Error("This session has already started.");
+    const options = captureOptions(kernel.connection);
+    const controller = new AbortController();
+    const { signal } = controller;
+    transfer.current = controller;
+    setError("");
+    setPreparing(`Checking ${machines.label(execution)}…`);
+    try {
+      const choice = await destinationHarness(execution, draft);
+      const environment = await prepareEnvironment({ host: source, path: draft.cwd }, destination, signal, setPreparing);
+      signal.throwIfAborted();
+      const harness = environmentHarness(choice, environment);
+      const promptBlocks = environmentPrompt(blocks, draft.cwd, harness.cwd);
+      const target = hostStore(execution);
+      setPreparing(`Starting ${choice.name}…`);
+      const deadline = Date.now() + 10000;
+      while (!target.ready) {
+        signal.throwIfAborted();
+        if (Date.now() > deadline) throw new Error("Could not subscribe to session events.");
+        await new Promise(resolve => setTimeout(resolve, 50));
+      }
+      signal.throwIfAborted();
+      const opened = target.open(harness, "new", undefined, options);
+      const connection = await opened.connection;
+      try {
+        signal.throwIfAborted();
+        checkMachine();
+        if (viewRef.current !== viewId) throw new Error("The draft changed during preparation.");
+        const session: SessionReference = {
+          ...harness, sessionId: connection.sessionId, savedAt: new Date().toISOString(),
+          features: connection.features, draft: false,
+          title: firstUserLine(promptBlocks) || "Attachment",
+        };
+        // A non-resumable draft never enters the shared catalog. Tag it here
+        // too so it groups with the new environment immediately.
+        saveSession({ ...draft, workspaceId: environment.workspaceId, workspaceName: environment.workspaceName }, host);
+        saveSession(session, execution);
+        void target.prompt(opened.id, promptBlocks).catch(error => target.setError(opened.id, String(error)));
+        machines.choose(execution, { kind: "resume", session: { ...session, host: execution } });
+      } catch (error) {
+        void target.disconnect(opened.id).catch(() => {});
+        throw error;
+      }
+    } finally {
+      if (transfer.current === controller) {
+        transfer.current = null;
+        setPreparing("");
+      }
+    }
+  }
+
   function send(blocks: PromptBlock[]) {
+    if (!preview && active?.draft && !firstPrompt && execution !== host) return sendElsewhere(active, blocks);
     if (!preview) {
       return kernel.prompt(blocks);
     }
@@ -1085,7 +1162,7 @@ function App() {
       action("Archived sessions", () => setArchiveOpen(true)),
       action("New session…", () => setStarting(true), "⌘N"),
       ...[...workspaces.values()].map((template) =>
-        action(`New session in ${workspaceOf(template.cwd)}`, () => newIn(template)),
+        action(`New session in ${workspaceName(template)}`, () => newIn(template)),
       ),
       ...(connected && !showConnect
         ? [
@@ -1115,7 +1192,7 @@ function App() {
         .map((theme) => action(`Theme: ${theme}`, () => updateSettings({ theme }))),
       ...catalog.sessions.map((session) => ({
         id: `session:${session.host}:${sessionKey(session)}`,
-        group: workspaceOf(session.cwd),
+        group: workspaceName(session),
         label: session.title ?? `Session ${session.sessionId.slice(0, 8)}`,
         detail: `${session.host ? machines.label(session.host) + " · " : ""}${harnessName(session)} · ${session.cwd}`,
         hint: isActive(session)
@@ -1269,10 +1346,10 @@ function App() {
                     <h1 data-tauri-drag-region>{title}</h1>
                     {narrow ? (
                       <span className={`status ${activeState}`}>
-                        <i />{statusLabel}{active && ` · ${workspaceOf(active.cwd)}`}
+                        <i />{statusLabel}{active && ` · ${workspaceName(active)}`}
                       </span>
                     ) : <span>
-                      {active && harnessName(active)} · {active?.cwd} ·{" "}
+                      {active && harnessName(active)} · <span title={active?.cwd}>{active && workspaceName(active)}</span>{host && ` · ${machines.label(host)}`} ·{" "}
                       <button
                         className="session-id"
                         title={features?.terminalResume ? "Copy the terminal resume command" : "Copy session ID"}
@@ -1288,6 +1365,7 @@ function App() {
                       </button>
                     </span>}
                   </div>
+                  {active && !active.draft && (active.environmentId || host) && <EnvironmentChanges session={active} />}
                   {narrow ? searchButton : <div className="session-actions">
                     <span className={`status ${activeState}`}>
                       <i />
@@ -1479,6 +1557,9 @@ function App() {
                   {!kernel.pendingModel && kernel.connection && active && active.sessionId === kernel.connection.sessionId && (
                     <Composer
                       key={composerKey}
+                      execution={active.draft && !firstPrompt && !preview && machines.hosts.length > 1 ? {
+                        host: execution, onChange: setExecution, progress: preparing, cancel: () => transfer.current?.abort(),
+                      } : undefined}
                       sessionKey={sessionKey(active)}
                       preview={preview?.content}
                       draftKey={active.draft

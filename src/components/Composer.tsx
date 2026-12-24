@@ -1,7 +1,7 @@
 import { createPortal } from "react-dom";
 import { isModel } from "../lib/profiles";
 import { useEffect, useLayoutEffect, useRef, useState, type FormEvent } from "react";
-import { invoke, remote, scoped } from "../lib/mesh";
+import { invoke, machine, remote, scoped } from "../lib/mesh";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { open } from "@tauri-apps/plugin-dialog";
 import type { Command, Content, Harness, PromptBlock, Usage } from "../lib/acp";
@@ -12,7 +12,9 @@ import type { PendingSteer } from "../hooks/useKernel";
 import { ConfigPicker } from "./ConfigPicker";
 import { SaveProfile } from "./SaveProfile";
 import { ApprovalBolt, Icon } from "./Icon";
+import { useMachines } from "./Machines";
 import "./ForceApproval.css";
+import "./ComposerExecution.css";
 
 type Attachment =
   | {
@@ -281,7 +283,37 @@ function HarnessSwitches({ pickers, disabled, onToggle, stacked }: {
   );
 }
 
+interface Execution {
+  host: string;
+  onChange: (host: string) => void;
+  progress?: string;
+  cancel: () => void;
+}
+
+function ExecutionPicker({ execution, disabled }: { execution: Execution; disabled: boolean }) {
+  const { hosts, online, label } = useMachines();
+  const { host, onChange } = execution;
+  if (hosts.length === 1 && hosts[0] === host && online(host)) return null;
+  const name = label(host);
+  return (
+    <label className="composer-execution" title={`Run on ${name}`}>
+      <Icon name="monitor" size={14} />
+      <span>{name}</span>
+      <Icon name="chevron" size={10} />
+      <select aria-label="Run on" value={host} disabled={disabled} onChange={event => onChange(event.currentTarget.value)}>
+        {!hosts.includes(host) && <option value={host} disabled>{name} · Offline</option>}
+        {hosts.map(id => (
+          <option key={id} value={id} disabled={!online(id)}>
+            {label(id)}{!online(id) && " · Offline"}
+          </option>
+        ))}
+      </select>
+    </label>
+  );
+}
+
 interface ComposerProps {
+  execution?: Execution;
   connection: KernelSession;
   draftKey: string;
   initialDraft?: string;
@@ -334,7 +366,7 @@ export function Composer(props: ComposerProps) {
           harness={switching?.harness ?? props.harness}
           switching={!!switching}
           onSwitchHarness={canSwitch ? props.onSwitchHarness : undefined}
-          disabled={switching ? !model : props.locked || props.status === "working" || (!model && !canSwitch)}
+          disabled={!!props.execution?.progress || (switching ? !model : props.locked || props.status === "working" || (!model && !canSwitch))}
           openSignal={pickerSignal?.category === "model" ? pickerSignal.nonce : undefined}
           canSaveDefault={!switching && !!model && connection.features.saveDefaults}
           onSelect={(value, saveDefault) => {
@@ -351,6 +383,7 @@ export function Composer(props: ComposerProps) {
 }
 
 function SessionComposer({
+  execution,
   connection,
   draftKey: storageKey,
   initialDraft,
@@ -409,7 +442,8 @@ function SessionComposer({
   const pickers = sessionPickers(connection);
   const switches = pickers.filter((picker) => picker.type === "boolean");
   const working = status === "working";
-  const connecting = status === "connecting";
+  const connecting = status === "connecting" || !!execution?.progress;
+  const preparation = useRef<{ cancelled: boolean } | null>(null);
   const pickerDisabled = (picker: Picker) =>
     locked || (working && (picker.category ?? picker.configId) !== "mode");
   const known = completionCommands(commands, localCommands);
@@ -705,6 +739,7 @@ function SessionComposer({
 
   function submit(event?: FormEvent) {
     event?.preventDefault();
+    if (preparation.current || execution?.progress) return;
     if (editing) {
       const text = draft.trim();
       if (!text) return;
@@ -751,6 +786,23 @@ function SessionComposer({
       return;
     }
     const sending = blocks();
+    if (execution && execution.host !== machine) {
+      // Keep the source draft persisted while a destination is being prepared.
+      // The view may unmount as soon as the new machine takes over.
+      const attempt = { cancelled: false };
+      preparation.current = attempt;
+      void (async () => {
+        try {
+          const result = await onSend(sending);
+          if (!attempt.cancelled && result !== "session-lost") clear();
+        } catch (error) {
+          if (!attempt.cancelled) onError(String(error));
+        } finally {
+          preparation.current = null;
+        }
+      })();
+      return;
+    }
     clear();
     void onSend(sending)?.then(result => {
       if (result !== "session-lost" || composerBusy.current) return;
@@ -890,7 +942,7 @@ function SessionComposer({
   );
 
   const hasInput = !!draft.trim() || attachments.length > 0;
-  const canSend = !locked && (editing ? !!draft.trim() : hasInput && (status === "ready" || working));
+  const canSend = !connecting && !locked && (editing ? !!draft.trim() : hasInput && (status === "ready" || working));
   return (
     <form
       className={dragging ? "composer dragging" : "composer"}
@@ -993,6 +1045,15 @@ function SessionComposer({
           }
           rows={1}
         />
+      {execution?.progress && (
+        <div className="composer-preparation">
+          <span role="status">{execution.progress}</span>
+          <button type="button" onClick={() => {
+            if (preparation.current) preparation.current.cancelled = true;
+            execution.cancel();
+          }}>Cancel</button>
+        </div>
+      )}
       <div ref={bar} className={compact ? "composer-bar compact" : "composer-bar"}>
         {remote && (
           <input
@@ -1025,6 +1086,7 @@ function SessionComposer({
           </button>
         )}
         <div className="model-slot" ref={modelSlot} />
+        {execution && <ExecutionPicker execution={execution} disabled={connecting || locked || working} />}
         <div className="contents" inert={connecting}>
           {compact && pickers.length > 0 ? (
             <>

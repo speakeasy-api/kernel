@@ -179,7 +179,11 @@ impl Node {
             .pending
             .insert(id.clone(), (to.clone(), tx));
         let limit = match command.as_str() {
-            "mesh_info" | "mesh_catalog" | "workspace_catalog" => 12,
+            "mesh_info"
+            | "mesh_catalog"
+            | "workspace_progress"
+            | "workspace_cancel"
+            | "workspace_export_info" => 12,
             "acp_request" => 3600,
             _ => 360,
         };

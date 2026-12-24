@@ -224,13 +224,14 @@ impl Server {
         let Body::Call { id, command, args } = body else {
             return;
         };
-        if command == "workspace_catalog" && address(&from).is_ok() {
+        if command.starts_with("workspace_export_") && address(&from).is_ok() {
             let node = self.node.clone();
-            let result = store
-                .as_ref()
-                .map_err(Clone::clone)
-                .and_then(|s| s.advertise());
+            let store = store.clone();
             tokio::spawn(async move {
+                let result = match store {
+                    Ok(store) => store.export(from.clone(), command, args).await,
+                    Err(error) => Err(error),
+                };
                 let _ = node.send(from, Body::Reply { id, result }).await;
             });
             return;
@@ -241,8 +242,19 @@ impl Server {
         }
         let node = self.node.clone();
         if matches!(command.as_str(), "mesh_catalog" | "mesh_info") {
-            let result = self.metadata(&command, &args).await;
+            let mut result = self.metadata(&command, &args).await;
+            let identities = store.clone().ok().filter(|_| command == "mesh_catalog");
             tokio::spawn(async move {
+                if let Some(store) = identities {
+                    result = tokio::task::spawn_blocking(move || {
+                        if let Ok(value) = &mut result {
+                            store.identify(value);
+                        }
+                        result
+                    })
+                    .await
+                    .unwrap_or_else(|error| Err(error.to_string()));
+                }
                 let _ = node.send(from, Body::Reply { id, result }).await;
             });
             return;
@@ -266,7 +278,7 @@ impl Server {
     }
 
     async fn run(mut self, stop: impl std::future::Future<Output = ()>) -> Result<(), String> {
-        let store = workspaces::Store::attach(self.node.clone());
+        let store = workspaces::Store::attach(self.node.clone()).await;
         self.sessions.attach_host(self.node.clone());
         self.node.start();
         let mut sweep = interval(Duration::from_secs(15));
@@ -291,7 +303,7 @@ impl Server {
                         }
                     });
                 }
-                _ = sweep.tick() => self.sweep(),
+                _ = sweep.tick() => { self.sweep(); if let Ok(store) = &store { store.sweep(); } },
                 Some((from, body)) = self.rx.recv() => self.dispatch(from, body, &store).await,
             }
         };
