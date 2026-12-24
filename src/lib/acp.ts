@@ -1,3 +1,4 @@
+import { providerRetry, type ProviderRetry } from "./providerRetry";
 import { scoped, embedded, transport, machine } from "./mesh";
 /** Shared session data, normalized at the process boundary before reduction. */
 export interface Harness {
@@ -163,6 +164,7 @@ export type Item =
   | { kind: "tool"; tool: ToolCall }
   | {
       kind: "notice";
+      retry?: ProviderRetry;
       id: string;
       severity: string;
       title: string;
@@ -489,9 +491,9 @@ function applyCompaction(state: SessionState, update: SessionUpdate, now: number
 }
 
 /** Only child transcripts display messages exchanged between sessions. */
-export function applyChildUpdate(state: SessionState, update: SessionUpdate): SessionState {
+export function applyChildUpdate(state: SessionState, update: SessionUpdate, replaying = false): SessionState {
   if (update.sessionUpdate !== "session_message" && update.sessionUpdate !== "session_message_chunk") {
-    return applyUpdate(state, update);
+    return applyUpdate(state, update, Date.now(), replaying);
   }
 
   const id = `directed:${String(update.messageId ?? "")}`;
@@ -522,6 +524,7 @@ export function applyUpdate(
   state: SessionState,
   update: SessionUpdate,
   now = Date.now(),
+  replaying = false,
 ): SessionState {
   switch (update.sessionUpdate) {
     case "cursor_update": {
@@ -589,6 +592,7 @@ export function applyUpdate(
           ...state.items,
           {
             kind: "notice",
+            retry: providerRetry(update._meta, replaying ? undefined : now),
             id: `notice:${now}:${state.items.length}`,
             severity: String(update.severity ?? "info"),
             title: String(update.title ?? ""),

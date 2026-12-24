@@ -27,6 +27,7 @@ import { ApprovalBolt, Icon } from "./Icon";
 import type { Versions } from "../lib/branches";
 import { ToolDetail } from "./ToolDetail";
 import { groupItems, type Group } from "../lib/timeline";
+import { RetryNotice } from "./RetryNotice";
 import { ActivityGroup } from "./ActivityGroup";
 
 const statusGlyph: Record<string, string> = {
@@ -555,6 +556,10 @@ export function Timeline({
   const liveContext = activityLive && groups[groups.length - 1]?.kind === "context";
   function renderRow(index: number) {
     const group = groups[index];
+    if (group.kind === "retry") {
+      return <RetryNotice key={group.key} group={group} when={formatTime(arrival(group.key))}
+        live={activityLive && index === groups.length - 1} />;
+    }
     if (group.kind !== "context") return renderGroup(group);
     const next = groups[index + 1];
     const live = liveContext && !next;

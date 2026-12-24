@@ -1,0 +1,41 @@
+.event.retry {
+  color: var(--tx2);
+  font-size: 13px;
+  line-height: 1.5;
+  font-variant-numeric: tabular-nums;
+}
+.retry > summary {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  cursor: pointer;
+  overflow-wrap: anywhere;
+}
+.retry > summary::-webkit-details-marker {
+  display: none;
+}
+.retry > summary svg {
+  flex: none;
+  align-self: flex-start;
+  margin-top: 3px;
+}
+.retry[open] > summary svg:last-child {
+  transform: rotate(90deg);
+}
+.retry.stopped > summary svg:first-child {
+  color: var(--syn-num);
+}
+.retry small {
+  display: block;
+  font-size: inherit;
+  color: var(--tx3);
+}
+.retry ol {
+  list-style: none;
+  border-left: 2px solid var(--line2);
+  margin: 8px 0 0 5px;
+  padding-left: 14px;
+}
+.retry li + li {
+  margin-top: 8px;
+}

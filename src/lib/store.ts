@@ -449,7 +449,7 @@ export class SessionStore {
             ...live,
             children: {
               ...live.children,
-              [sessionId]: applyChildUpdate(live.children[sessionId] ?? emptySession(), update),
+              [sessionId]: applyChildUpdate(live.children[sessionId] ?? emptySession(), update, replaying),
             },
             agents:
               update.sessionUpdate === "state_update"
@@ -482,7 +482,7 @@ export class SessionStore {
         }
         const before = this.lives.get(id)?.root;
         this.patch(id, (live) => {
-          const root = applyUpdate(live.root, update);
+          const root = applyUpdate(live.root, update, Date.now(), replaying);
           const delivered =
             update.sessionUpdate === "user_message" || update.sessionUpdate === "user_message_chunk";
           return {
