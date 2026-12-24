@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { highlightFile, isMarkdown, lineRange, linkedPath } from "../src/lib/filePreview";
+import { highlightFile, isHtml, isMarkdown, lineRange, linkedPath } from "../src/lib/filePreview";
 
 test("preview links resolve relative to the document, preserving escaped paths and line references", () => {
   const href = "../src/My%20Module.rs#L234-L249";
@@ -11,6 +11,9 @@ test("preview links resolve relative to the document, preserving escaped paths a
   expect(linkedPath("file:///tmp/a%23b.md#L1")).toBe("/tmp/a#b.md");
   for (const href of ["https://example.org/code.rs", "file://other/home/test", "//other/test", "x%2Fy", "%00", "#section"])
     expect(linkedPath(href, "/work")).toBeUndefined();
+  expect(isHtml("demo.html")).toBe(true);
+  expect(isHtml("/work/index.HTM")).toBe(true);
+  expect(isHtml("demo.html.txt")).toBe(false);
   expect(isMarkdown("SKILL.MD")).toBe(true);
   expect(isMarkdown("README.markdown")).toBe(true);
 });

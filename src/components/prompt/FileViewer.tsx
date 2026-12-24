@@ -1,7 +1,7 @@
 import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { openPath } from "@tauri-apps/plugin-opener";
-import { highlightFile, isMarkdown, lineRange } from "../../lib/filePreview";
+import { highlightFile, isHtml, isMarkdown, lineRange } from "../../lib/filePreview";
 import { invoke, remote } from "../../lib/mesh";
 import { CopyButton } from "../CopyButton";
 import "./FileViewer.css";
@@ -39,7 +39,9 @@ export function FileViewer({ path, href, close, markdown }: {
   const dialog = useRef<HTMLDialogElement>(null);
   const [text, setText] = useState<string>();
   const [error, setError] = useState("");
-  const [rendered, setRendered] = useState(isMarkdown(path) && !lineRange(href));
+  const html = isHtml(path);
+  const canPreview = html || isMarkdown(path);
+  const [rendered, setRendered] = useState(canPreview && !lineRange(href));
   const name = path.slice(path.lastIndexOf("/") + 1);
   useLayoutEffect(() => {
     const element = dialog.current!;
@@ -65,7 +67,7 @@ export function FileViewer({ path, href, close, markdown }: {
         <header>
           <strong title={path}>{name}</strong>
           {text !== undefined && <>
-            {isMarkdown(path) && <button onClick={() => setRendered(!rendered)}>{rendered ? "Source" : "Preview"}</button>}
+            {canPreview && <button onClick={() => setRendered(!rendered)}>{rendered ? "Source" : "Preview"}</button>}
             <CopyButton text={() => text} />
           </>}
           {!remote && <button onClick={() => void openPath(path).catch(() => setError("Could not open file externally."))}>Open externally</button>}
@@ -74,8 +76,10 @@ export function FileViewer({ path, href, close, markdown }: {
         {error && <p role="alert">{error}</p>}
         {text === undefined ? (!error && <p role="status">Loading…</p>) : (
           <div key={String(rendered)} className="file-scroll" tabIndex={0}>
-            {!text ? <p>Empty file</p> : rendered ? markdown(text, path.slice(0, path.lastIndexOf("/")) || "/")
-              : <Source text={text} path={path} href={href} />}
+            {!text ? <p>Empty file</p>
+              : !rendered ? <Source text={text} path={path} href={href} />
+              : html ? <iframe title={name} sandbox="allow-scripts" referrerPolicy="no-referrer" srcDoc={text} />
+              : markdown(text, path.slice(0, path.lastIndexOf("/")) || "/")}
           </div>
         )}
       </div>

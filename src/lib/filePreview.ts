@@ -25,6 +25,10 @@ export function lineRange(href: string) {
   return { start, end: Math.max(start, Number(match[2] ?? start)) };
 }
 
+export function isHtml(path: string) {
+  return /\.html?$/i.test(path);
+}
+
 export function isMarkdown(path: string) {
   return /\.(md|mdx|markdown|mdown|mkd|mkdn)$/i.test(path);
 }
