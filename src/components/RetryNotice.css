@@ -19,6 +19,9 @@
   align-self: flex-start;
   margin-top: 3px;
 }
+.retry > summary svg:last-child {
+  margin-left: auto;
+}
 .retry[open] > summary svg:last-child {
   transform: rotate(90deg);
 }
