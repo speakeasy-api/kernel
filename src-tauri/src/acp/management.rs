@@ -77,12 +77,20 @@ pub(super) struct Server {
     task: JoinHandle<()>,
 }
 
+// A compatible desktop update can replace the on-disk executable while this
+// host lives on. Resolve the launcher before the old binary is moved/unlinked.
+pub(crate) fn launcher() -> io::Result<&'static std::path::Path> {
+    static PATH: std::sync::LazyLock<io::Result<std::path::PathBuf>> =
+        std::sync::LazyLock::new(std::env::current_exe);
+    PATH.as_deref().map_err(io::Error::other)
+}
+
 impl Server {
     pub async fn start(role: Role, emit: Emit) -> io::Result<Self> {
         let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?;
         let token = Uuid::new_v4().to_string();
         let descriptor = json!({
-            "name":"kernel", "command": std::env::current_exe()?, "args":["--management-stdio"],
+            "name":"kernel", "command": launcher()?, "args":["--management-stdio"],
             "env":[{"name":"KRNL_PORT","value":listener.local_addr()?.port().to_string()},
                    {"name":"KRNL_TOKEN","value":token}]
         });

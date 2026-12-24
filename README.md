@@ -7,6 +7,8 @@ Kernel negotiates **ACP v2 or v1** over stdio. It offers v2 first, including sup
 
 On macOS and Linux, quitting Kernel leaves local harnesses running in a detached session host. Reopen Kernel and select the session in the sidebar to pick up the same process, even if the harness has no resume support. The host keeps a bounded replay in memory, so older messages can be missing after reattachment. Disconnect a session to end its process when the last viewer leaves. Restarting the computer ends these processes. Windows still ends local harnesses on quit.
 
+Compatible desktop updates reuse the same session host for your user account. After a host protocol change, older hosts keep active sessions and sessions that cannot resume. Kernel disconnects idle, resumable sessions on those hosts after a one-minute grace period unless you’re viewing them or related work is still running. Reopening a disconnected session resumes it on the current host. Each older host exits when its last session and viewer have disconnected.
+
 ## Run locally
 
 Requires Bun, Rust, the [Tauri prerequisites](https://v2.tauri.app/start/prerequisites/), and at least one configured harness.

@@ -55,39 +55,36 @@ fn socket_dir() -> io::Result<PathBuf> {
 
 const PREFIX: &str = if cfg!(debug_assertions) { "dev-" } else { "" };
 
-// Package versions can span many local builds. The desktop and its detached
-// host independently identify the signed executable, not the install path.
+// Bump when the desktop needs a new host capability or incompatible IPC.
+// Compatible desktop builds must share the same per-user socket and lock.
+const HOST_PROTOCOL: u32 = 4;
+
 fn endpoint() -> io::Result<PathBuf> {
-    let mut binary = fs::File::open(std::env::current_exe()?)?;
-    let mut hash = Sha256::new();
-    io::copy(&mut binary, &mut hash)?;
-    let digest = format!("{:x}", hash.finalize());
-    Ok(socket_dir()?.join(format!("{PREFIX}v3-{}.sock", &digest[..32])))
+    Ok(socket_dir()?.join(format!("{PREFIX}v{HOST_PROTOCOL}.sock")))
 }
 
-fn previous_host(name: &str, current: &Path) -> bool {
-    if current.file_name().is_some_and(|file| file == name) {
-        return false;
+fn socket_protocol(name: &str) -> Option<u32> {
+    let version = name
+        .strip_prefix(PREFIX)?
+        .strip_prefix('v')?
+        .strip_suffix(".sock")?;
+    // v3 used a different socket for every executable, including UI-only builds.
+    if let Some(hash) = version.strip_prefix("3-") {
+        return (hash.len() == 32 && hash.bytes().all(|b| b.is_ascii_hexdigit())).then_some(3);
     }
-    let Some(stem) = name
-        .strip_prefix(PREFIX)
-        .and_then(|n| n.strip_suffix(".sock"))
-    else {
-        return false;
-    };
-    matches!(stem, "v1" | "v2")
-        || stem
-            .strip_prefix("v3-")
-            .is_some_and(|id| id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit()))
+    let n = version.parse::<u32>().ok()?;
+    (n != 0 && n != 3 && n.to_string() == version).then_some(n)
+}
+
+fn previous_host(name: &str) -> bool {
+    socket_protocol(name).is_some_and(|n| n < HOST_PROTOCOL)
 }
 
 fn previous_hosts(current: &Path) -> io::Result<Vec<PathBuf>> {
     let mut paths = Vec::new();
     for entry in fs::read_dir(current.parent().unwrap())? {
         let entry = entry?;
-        if previous_host(&entry.file_name().to_string_lossy(), current)
-            && entry.file_type()?.is_socket()
-        {
+        if previous_host(&entry.file_name().to_string_lossy()) && entry.file_type()?.is_socket() {
             paths.push(entry.path());
         }
     }
@@ -214,7 +211,7 @@ impl Proxy {
                         let mut probe = args.clone();
                         probe["reattachOnly"] = Value::Bool(true);
                         for (index, old) in self.legacy.iter().enumerate() {
-                            if let Ok(wire) = old
+                            if let Ok(mut wire) = old
                                 .call(Call::Dispatch(
                                     client.clone(),
                                     command.clone(),
@@ -222,6 +219,9 @@ impl Proxy {
                                 ))
                                 .await
                             {
+                                if client == LOCAL {
+                                    wire["legacyHost"] = Value::Bool(true);
+                                }
                                 self.legacy_viewers.lock().unwrap().insert(key, index);
                                 return Ok(wire);
                             }
@@ -296,9 +296,9 @@ impl Channel {
                 let mut probe = None;
                 let supports_empty = path
                     .file_name()
-                    .unwrap()
-                    .to_string_lossy()
-                    .starts_with(&format!("{PREFIX}v3-"));
+                    .and_then(|s| s.to_str())
+                    .and_then(socket_protocol)
+                    .is_some_and(|n| n >= 3);
                 let mut remote = false;
                 loop {
                     if let Some((call, reply)) = next.take() {
@@ -423,7 +423,11 @@ async fn attached(stream: UnixStream, sessions: &Arc<Sessions>, relay: &Relay) -
 }
 
 pub(crate) async fn serve() -> io::Result<()> {
-    let path = endpoint()?;
+    crate::acp::management::launcher()?;
+    serve_at(endpoint()?).await
+}
+
+async fn serve_at(path: PathBuf) -> io::Result<()> {
     let lock = fs::File::create(path.with_extension("lock"))?;
     lock.try_lock()?;
     let _ = fs::remove_file(&path);
@@ -453,10 +457,17 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn discovers_only_previous_builds_in_the_same_namespace() {
-        let current = format!("{PREFIX}v3-{}.sock", "a".repeat(32));
-        let previous = |name: &str| previous_host(name, Path::new(&current));
-        assert!(!previous(&current));
+    fn discovers_only_previous_protocols_in_the_same_namespace() {
+        let current = endpoint().unwrap();
+        assert_eq!(
+            current.file_name().unwrap().to_str().unwrap(),
+            format!("{PREFIX}v{HOST_PROTOCOL}.sock")
+        );
+        let previous = previous_host;
+        assert!(!previous(current.file_name().unwrap().to_str().unwrap()));
+        assert!(!previous(&format!("{PREFIX}v{}.sock", HOST_PROTOCOL + 1)));
+        assert!(!previous(&format!("{PREFIX}v3.sock")));
+        assert_eq!(socket_protocol(&format!("{PREFIX}v4.sock")), Some(4));
         assert!(previous(&format!("{PREFIX}v3-{}.sock", "b".repeat(32))));
         assert!(previous(&format!("{PREFIX}v1.sock")));
         assert!(previous(&format!("{PREFIX}v2.sock")));
@@ -483,11 +494,12 @@ mod tests {
                         "acp_connect" if build != "current" => {
                             assert_eq!(args["reattachOnly"], true);
                             if live && args["sessionId"] == build {
-                                Ok(json!(build))
+                                Ok(json!({"owner":build}))
                             } else {
                                 Err("absent".into())
                             }
                         }
+                        "acp_connect" => Ok(json!({"owner":build})),
                         "acp_disconnect" => {
                             live = false;
                             Ok(json!(build))
@@ -519,7 +531,9 @@ mod tests {
             ("branch", "fork", "current"),
         ] {
             let args = json!({"sessionId":session, "connectionId":session, "attach":attach});
-            assert_eq!(request("acp_connect", args).await.unwrap(), owner);
+            let wire = request("acp_connect", args).await.unwrap();
+            assert_eq!(wire["owner"], owner);
+            assert_eq!(wire["legacyHost"] == true, owner != "current");
             for command in ["acp_request", "acp_disconnect"] {
                 assert_eq!(
                     request(command, json!({"connectionId":session}))
@@ -553,6 +567,37 @@ mod tests {
                 return result;
             }
         }
+    }
+
+    #[tokio::test]
+    async fn compatible_desktops_reuse_the_listening_host_and_its_exclusive_lock() {
+        let directory = socket_dir()
+            .unwrap()
+            .join(uuid::Uuid::new_v4().simple().to_string());
+        fs::create_dir(&directory).unwrap();
+        let path = directory.join(endpoint().unwrap().file_name().unwrap());
+        let host = tokio::spawn(serve_at(path.clone()));
+        timeout(Duration::from_secs(3), async {
+            while !path.exists() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            for _ in 0..2 {
+                let mut desktop = connect(&path, false).await.unwrap();
+                assert_eq!(desktop.read_u8().await.unwrap(), 1);
+                assert_eq!(
+                    call(&mut desktop, "acp_running", json!({})).await.unwrap(),
+                    json!([])
+                );
+                assert!(serve_at(path.clone()).await.is_err());
+            }
+        })
+        .await
+        .unwrap();
+        host.abort();
+        let _ = host.await;
+        fs::remove_file(&path).unwrap();
+        fs::remove_file(path.with_extension("lock")).unwrap();
+        fs::remove_dir(directory).unwrap();
     }
 
     #[tokio::test]

@@ -1,7 +1,7 @@
 import { negotiateSession } from "../src/lib/kernel";
 import { expect, test } from "bun:test";
 import { emptySession, type SessionUpdate } from "../src/lib/acp";
-import { activeApproval, SessionStore, hibernationCandidates, isDormant, liveState, type Live } from "../src/lib/store";
+import { activeApproval, sessionKey, SessionStore, hibernationCandidates, isDormant, liveState, type Live } from "../src/lib/store";
 
 function live(id: string, patch: Partial<Live> = {}): Live {
   const harness = { executable: "kit", args: [], cwd: "/w" };
@@ -333,6 +333,33 @@ test("hibernation spares the viewed session, busy ones, and the most recent idle
   expect(hibernationCandidates(lives, "viewed", 3)).toEqual([]);
 });
 
+test("older hosts drain resumable idle sessions without using the current host's idle budget", () => {
+  const old = (id: string, patch: Partial<Live> = {}) => live(id, { legacyHost: true, ...patch });
+  const nonresumable = old("temporary");
+  nonresumable.connection!.features.resume = false;
+  const lives = [
+    live("current"), old("ready"), old("viewed"), old("recent", { touchedAt: 500 }), nonresumable,
+    old("running", { root: { ...emptySession(), activity: "running" } }),
+    old("blocked", { root: { ...emptySession(), activity: "requires_action" } }),
+    old("failed", { error: "unsaved" }),
+    old("pending", { storage: { pending: true, exhausted: false } }),
+    old("queued", { steers: [{ id: "q", text: "later", editable: true, removable: true }] }),
+  ];
+  expect(hibernationCandidates(lives, "viewed", 1, 60_000).map(l => l.id)).toEqual(["ready"]);
+  expect(hibernationCandidates(lives, "viewed", 1, 61_000).map(l => l.id)).toEqual(["ready", "recent"]);
+});
+
+test("a legacy parent stays reachable while a managed child is working", () => {
+  const parent = live("parent", { legacyHost: true });
+  const child = live("child", {
+    harness: { ...parent.harness, parentKey: sessionKey({ ...parent.harness, sessionId: parent.connection!.sessionId }) },
+    root: { ...emptySession(), activity: "running" },
+  });
+  expect(hibernationCandidates([parent, child], null)).toEqual([]);
+  child.root.activity = "idle";
+  expect(hibernationCandidates([parent, child], null)).toEqual([parent]);
+});
+
 test("sessions without resume never hibernate", () => {
   const agent = live("temp");
   agent.connection!.features.resume = false;
@@ -402,7 +429,7 @@ test("desktop recovery subscribes once to a running non-resumable session withou
     expect(args.reattachOnly).toBe(true);
     expect(args.attach).toBe("resume");
     return {
-      connectionId: args.connectionId, sessionId: session.sessionId, capabilities: {},
+      connectionId: args.connectionId, sessionId: session.sessionId, capabilities: {}, legacyHost: true,
       meshReplay: [{ kind: "update", data: {
         sessionId: session.sessionId, update: { sessionUpdate: "state_update", state: "running" },
       } }],
@@ -415,6 +442,7 @@ test("desktop recovery subscribes once to a running non-resumable session withou
     const store = new SessionStore();
     await store.reattach();
     await store.reattach();
+    expect(store.find(session)?.legacyHost).toBe(true);
     expect(store.find(session)?.root.activity).toBe("running");
     expect(store.find(session)?.connection?.features.resume).toBe(false);
     expect(commands).toEqual(["acp_running", "acp_connect", "acp_running"]);

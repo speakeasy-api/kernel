@@ -84,6 +84,7 @@ export interface Live {
   /** A customized draft cannot stand in for a fresh launch with defaults. */
   customized?: boolean;
   historyTruncated?: boolean;
+  legacyHost?: boolean;
   error: string;
   /** Last time it was looked at or did something; the oldest idle ones hibernate. */
   touchedAt: number;
@@ -113,6 +114,7 @@ interface Extras {
 // Idle sessions beyond this many give their process back; opening one resumes it.
 export const maxIdleLive = 12;
 const hibernateEvery = 30_000;
+const legacyIdleGrace = 60_000;
 
 export function sessionKey(session: { executable: string; cwd: string; sessionId: string }) {
   return `${session.executable}\n${session.cwd}\n${session.sessionId}`;
@@ -178,12 +180,25 @@ export function isDormant(live: Live) {
   return !live.error && !activityBlocker(live);
 }
 
-/** The idle sessions to disconnect, least recently touched first out. */
-export function hibernationCandidates(lives: Live[], viewed: string | null, keep = maxIdleLive) {
-  return lives
-    .filter((live) => live.id !== viewed && live.connection?.features.resume && isDormant(live))
-    .sort((a, b) => b.touchedAt - a.touchedAt)
-    .slice(keep);
+/** Keep a warm pool on the current host only. Older hosts retire when drained. */
+export function hibernationCandidates(lives: Live[], viewed: string | null, keep = maxIdleLive, now = Date.now()) {
+  const current: Live[] = [];
+  const draining: Live[] = [];
+  const busyFamilies = new Set<string>();
+  const family = (live: Live) => live.harness.parentKey ?? liveKey(live) ?? live.id;
+  for (const live of lives) {
+    if (activityBlocker(live) || live.root.activity !== "idle") {
+      // An idle parent may still need to receive a child's question or final DM.
+      busyFamilies.add(family(live));
+      continue;
+    }
+    if (live.id === viewed || !live.connection?.features.resume || live.error ||
+        live.storage.pending || live.storage.exhausted) continue;
+    if (!live.legacyHost) current.push(live);
+    else if (now - live.touchedAt >= legacyIdleGrace) draining.push(live);
+  }
+  const overflow = current.sort((a, b) => b.touchedAt - a.touchedAt).slice(keep);
+  return [...overflow, ...draining].filter(live => !busyFamilies.has(family(live)));
 }
 
 function isDelivered(state: SessionState, id: string) {
@@ -650,6 +665,7 @@ export class SessionStore {
         rewindUpdates?: number;
         meshReplay?: AcpEvent[];
         meshReplayTruncated?: boolean;
+        legacyHost?: boolean;
       }>("acp_connect", {
         executable: harness.executable,
         args: harness.args,
@@ -661,7 +677,7 @@ export class SessionStore {
         additionalDirectories: harness.additionalDirectories ?? [],
         connectionId: id,
       });
-      const { rewindUpdates, meshReplay = [], meshReplayTruncated, ...handshake } = wire;
+      const { rewindUpdates, meshReplay = [], meshReplayTruncated, legacyHost, ...handshake } = wire;
       // Only the initiating viewer receives the prefix as streamed updates.
       // Reattached viewers get a separate (possibly truncated) mesh replay.
       if (typeof attach === "object" && rewindUpdates) {
@@ -691,6 +707,7 @@ export class SessionStore {
         launchPickers: undefined,
         management: this.events === "acp-events" ? wire.management ?? undefined : undefined,
         historyTruncated: meshReplayTruncated ?? legacyNotice,
+        legacyHost: this.events === "acp-events" && legacyHost === true,
       }));
       const backlog = this.extras.get(id)?.backlog.splice(0) ?? [];
       for (const event of legacyNotice ? meshReplay.slice(1) : meshReplay) this.apply(id, event, true);
@@ -759,10 +776,10 @@ export class SessionStore {
     }
   }
 
-  /** Gives idle sessions' processes back once there are more than a few. */
   hibernate() {
-    for (const live of hibernationCandidates(this.all(), this.viewed))
-      void this.disconnect(live.id).catch(() => {});
+    for (const live of hibernationCandidates(this.all(), this.viewed)) {
+      if (!this.cleanupBlocker(live)) void this.disconnect(live.id).catch(() => {});
+    }
   }
 
   private connected(id: string) {
