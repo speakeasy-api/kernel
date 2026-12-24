@@ -1,4 +1,5 @@
 import { readArchive, readSessions, saveSession, setArchived, type ConfigOption, type Connection, type Harness, type ManagementCall, type SessionReference } from "./acp";
+import { agentMessage } from "./agentMessage";
 import { answer, question, resourceUri, snapshot, type Member } from "./collaboration";
 import { conversationKey } from "./branches";
 import { configSections, sessionPickers } from "./config";
@@ -346,7 +347,7 @@ export class SessionManagement {
         const message = required(args, "message");
         if (target.live.restoring || target.live.pendingModel) throw new Error("Resolve target settings before messaging.");
         // ACP v1 acknowledges prompts only at turn end. Never hold the sender until then.
-        void this.deliver(target.live, `[Kernel message from agent ${JSON.stringify(sender)}]\n${message}`)
+        void this.deliver(target.live, agentMessage(sender, message))
           .catch(error => this.onError?.(String(error)));
         return { sessionId: target.sessionId, status: "queued" };
       }

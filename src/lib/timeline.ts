@@ -1,4 +1,5 @@
 import { toolParent, type Item, type ToolCall } from "./acp";
+import { agentNotice } from "./agentMessage";
 
 export type Group =
   | { kind: "tools"; key: string; tools: ToolCall[] }
@@ -20,7 +21,7 @@ export function groupItems(items: Item[], collapseActivity = false) {
       else groups.push({ kind: "tools", key: `tools:${item.tool.toolCallId}`, tools: [item.tool] });
       return;
     }
-    groups.push({ kind: "item", key: `${item.kind}:${item.id}:${position}`, item });
+    groups.push({ kind: "item", key: `${item.kind}:${item.id}:${position}`, item: agentNotice(item) ?? item });
   });
   return { groups: collapseActivity ? groupActivity(groups) : groups, nested };
 }

@@ -1,3 +1,4 @@
+import { agentNotice } from "./lib/agentMessage";
 import { SessionManagement } from "./lib/management";
 import { machine } from "./lib/mesh";
 import { useMachines } from "./components/Machines";
@@ -349,7 +350,7 @@ function App() {
     (tool) => toolIsBackgrounded(tool) && toolIsRunning(tool) && !toolParent(tool),
   );
   const firstPrompt = kernel.root.items.find(
-    (item) => item.kind === "message" && item.role === "user",
+    (item) => item.kind === "message" && item.role === "user" && !agentNotice(item),
   );
   const firstPromptText =
     firstPrompt?.kind === "message" ? firstUserLine(firstPrompt.content) : undefined;

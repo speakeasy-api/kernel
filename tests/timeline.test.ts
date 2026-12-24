@@ -115,3 +115,31 @@ test("nested calls stay under their parent without introducing a context row", (
   expect(groups.map((row) => row.kind)).toEqual(["context", "item"]);
   expect(nested.get("parent")).toEqual([child]);
 });
+
+test("agent deliveries render as notices without adding a user turn", () => {
+  const state = emptySession();
+  const delivery = '[Kernel message from agent "worker-1"]\nCompiled.\nTests passed.';
+  state.items = [message("user", delivery), message("user", "Continue")];
+  const html = renderToStaticMarkup(createElement(Timeline, {
+    state, selectedId: null, inline: true, collapseActivity: true, expandThoughts: false,
+    activityLive: false, now: 0, arrival: () => new Date(0), onSelect: () => {},
+  }));
+  expect(html).toContain('class="event notice"');
+  expect(html).toContain("Message from agent worker-1");
+  expect(html).toContain("Compiled.\nTests passed.");
+  expect(html).not.toContain("[Kernel message");
+  expect(html.match(/data-turn="\d+"/g)).toEqual(['data-turn="0"']);
+});
+
+test("quoted, malformed and mixed-content messages remain intact", () => {
+  const delivery = '[Kernel message from agent "worker-1"]\nDone';
+  const attached = message("user", delivery);
+  if (attached.kind === "message") attached.content.push({ type: "image" });
+  const items = [
+    message("assistant", delivery),
+    message("user", "Example: " + delivery),
+    message("user", "[Kernel message from agent invalid]\nDone"),
+    attached,
+  ];
+  expect(groupItems(items).groups.map(group => group.kind === "item" && group.item)).toEqual(items);
+});

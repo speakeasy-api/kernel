@@ -1274,6 +1274,8 @@ button.tool.on {
   color: var(--tx2);
 }
 .event.notice p {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
   margin-top: 4px;
   color: var(--tx3);
 }
