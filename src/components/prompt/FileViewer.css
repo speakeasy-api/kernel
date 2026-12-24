@@ -1,0 +1,93 @@
+.file-viewer[open] {
+  margin: auto;
+  width: min(94vw, 1200px);
+  height: 90dvh;
+  max-width: none;
+  max-height: none;
+  background: var(--bg);
+  color: var(--tx);
+  border: 1px solid var(--line2);
+  padding: 0;
+}
+.file-viewer::backdrop {
+  background: color-mix(in srgb, var(--bg) 84%, transparent);
+}
+.file-panel {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+}
+.file-panel > header {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 12px 16px;
+  background: var(--bg2);
+  border-bottom: 1px solid var(--line2);
+}
+.file-panel > header strong {
+  flex: 1;
+  font: 14px var(--mono);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.file-panel > p, .file-scroll > p {
+  padding: 24px;
+  color: var(--tx2);
+}
+.file-scroll {
+  flex: 1;
+  overflow: auto;
+  overscroll-behavior: contain;
+}
+.file-scroll > .markdown {
+  margin: auto;
+  max-width: 82ch;
+  padding: clamp(18px, 4vw, 48px) 20px;
+  overflow-wrap: anywhere;
+  font-size: 16px;
+}
+.source-sheet {
+  position: relative;
+  display: flex;
+  width: max-content;
+  min-width: 100%;
+  margin: 16px 0;
+  font: 13px/22px var(--mono);
+  tab-size: 4;
+}
+.source-sheet pre {
+  position: relative;
+  margin: 0;
+  padding: 0 18px;
+  white-space: pre;
+  font: inherit;
+}
+.source-sheet code { font: inherit; }
+.source-sheet .source-lines {
+  color: var(--tx3);
+  text-align: right;
+  user-select: none;
+  border-right: 1px solid var(--line2);
+  min-width: 6ch;
+}
+.source-range {
+  position: absolute;
+  inset-inline: 0;
+  background: color-mix(in srgb, var(--grn) 10%, transparent);
+  border-left: 2px solid var(--grn);
+  pointer-events: none;
+}
+@media (max-width: 600px) {
+  .file-viewer[open] {
+    width: 100vw;
+    height: 100dvh;
+    padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left);
+  }
+  .file-panel > header { flex-wrap: wrap; padding: 10px; gap: 6px; }
+  .file-panel > header strong { flex: 1 0 100%; }
+  .file-panel > header button { padding: 8px; }
+  .file-panel > header button:last-child { margin-left: auto; }
+  .source-sheet pre { padding: 0 10px; }
+}

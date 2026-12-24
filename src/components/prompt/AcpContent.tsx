@@ -1,5 +1,6 @@
 import { useContext, useMemo } from "react";
-import { MarkdownMessage } from "./MarkdownMessage";
+import { linkedPath } from "../../lib/filePreview";
+import { FileLink, MarkdownMessage } from "./MarkdownMessage";
 import type { Content } from "../../lib/acp";
 import { contentDiffs, relativePath } from "../../lib/tools";
 import { DiffLines } from "../DiffLines";
@@ -76,13 +77,20 @@ export function AcpContent({
         {content.name ?? content.mimeType ?? "Attached audio"}
       </span>
     );
-  if (content.type === "resource_link")
+  if (content.type === "resource_link") {
+    const path = content.uri && linkedPath(content.uri, cwd);
+    if (path && content.uri) return (
+      <span className="markdown">
+        <FileLink key={path} href={content.uri} path={path}>{content.name ?? path}</FileLink>
+      </span>
+    );
     return (
       <span className="content-link" title={content.uri}>
         <span className="kind">file</span>
         {content.name ?? content.uri}
       </span>
     );
+  }
   if (content.type === "resource" && content.resource?.text)
     return <pre className="raw">{content.resource.text}</pre>;
   return (

@@ -119,6 +119,11 @@ pub async fn dispatch(state: &acp::Backend, command: &str, args: Value) -> Resul
             )
             .await?
         }
+        "acp_read_text" => {
+            return acp::acp_read_text(args.take("path")?)
+                .await
+                .map(Value::String)
+        }
         "acp_read_media" => return acp::acp_read_media(args.take("path")?).await,
         "kit_cli" => {
             return acp::kit_cli(args.take("executable")?, args.take("args")?)

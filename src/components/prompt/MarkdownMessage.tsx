@@ -1,3 +1,5 @@
+import { FileViewer } from "./FileViewer";
+import { linkedPath } from "../../lib/filePreview";
 import { ExpandableImage, ImageViewer } from "./ExpandableImage";
 import {
   createContext,
@@ -64,11 +66,8 @@ function AgentImage({ src, alt }: { src?: string; alt?: string }) {
   const remote = !!src && /^https?:\/\//i.test(src);
   useEffect(() => {
     if (!src || remote) return;
-    const path = src.startsWith("file://")
-      ? decodeURIComponent(src.slice("file://".length))
-      : src.startsWith("/") || !cwd
-        ? src
-        : `${cwd.replace(/\/$/, "")}/${src}`;
+    const path = linkedPath(src, cwd);
+    if (!path) return;
     let cancelled = false;
     void loadPreview(path).then((preview) => {
       if (cancelled) return;
@@ -92,18 +91,6 @@ const highlight = [
   [rehypeHighlight, { detect: false, ignoreMissing: true, languages: { ...common, runlet } }],
 ] as never;
 
-function localPath(href: string) {
-  if (!/^file:\/\/|^\/(?!\/)/i.test(href)) return;
-  try {
-    const url = new URL(href, "file:///");
-    if (url.hostname || /%2f|%5c/i.test(url.pathname)) return;
-    const path = decodeURIComponent(url.pathname);
-    if (path.includes("\\") || path.includes("\0") || path.startsWith("//")) return;
-    return path.replace(/^\/([a-z]:\/)/i, "$1");
-  } catch {
-    return;
-  }
-}
 
 function fileKind(path: string) {
   if (/\.(png|jpe?g|gif|webp|svg)$/i.test(path)) return "image";
@@ -129,8 +116,7 @@ function FileIcon({ kind }: { kind: ReturnType<typeof fileKind> }) {
 
 function MessageLink({ href = "", children }: { href?: string; children?: ReactNode }) {
   const cwd = useContext(CwdContext);
-  const relative = cwd && !/^(?:[\w+.-]+:|[/#?])/.test(href) && /\.\w+$/.test(href.split(/[?#]/)[0]);
-  const path = relative ? localPath(`${cwd.replace(/\/$/, "")}/${href}`) : localPath(href);
+  const path = linkedPath(href, cwd);
   if (path) return <FileLink key={scoped(path)} path={path} href={href}>{children}</FileLink>;
   if (!/^(https?|mailto):/i.test(href)) return <>{children}</>;
   return <OpenLink href={href} open={() => openUrl(href)}>{children}</OpenLink>;
@@ -156,8 +142,9 @@ function OpenLink({ open, children, ...props }: {
   );
 }
 
-function FileLink({ path, href, children }: { path: string; href: string; children: ReactNode }) {
+export function FileLink({ path, href, children }: { path: string; href: string; children: ReactNode }) {
   const kind = fileKind(path);
+  const previewText = kind !== "image" && kind !== "pdf" && !/\.(zip|gz|tar|dmg|mp[34]|wav|mov|webm|avi|docx?|xlsx?|pptx?|woff2?|ttf)$/i.test(path);
   const [thumbnail, setThumbnail] = useState<string>();
   const [expanded, setExpanded] = useState(false);
   useEffect(() => {
@@ -175,17 +162,21 @@ function FileLink({ path, href, children }: { path: string; href: string; childr
     {children}
   </>;
   async function open() {
-    if (thumbnail) setExpanded(true);
+    if (thumbnail || previewText) setExpanded(true);
     else await openPath(path);
   }
   return (
     <>
-      {remote && !thumbnail ? (
+      {remote && !thumbnail && !previewText ? (
         <span className={className} title={path}>{label}</span>
       ) : (
         <OpenLink href={href} title={path} className={className} open={open}>{label}</OpenLink>
       )}
       <CopyButton className="copy-path" label="Copy path" text={() => path} />
+      {expanded && previewText && (
+        <FileViewer path={path} href={href} close={() => setExpanded(false)}
+          markdown={(content, cwd) => <MarkdownMessage role="assistant" content={content} cwd={cwd} />} />
+      )}
       {expanded && thumbnail && (
         <ImageViewer src={thumbnail} alt={nodeText(children) || path} close={() => setExpanded(false)} />
       )}
@@ -225,7 +216,7 @@ const components: Components = {
 
 // Image sources are loaded by AgentImage, which accepts file:// URLs too.
 const urlTransform = (url: string, key: string) =>
-  key === "src" || (key === "href" && localPath(url)) ? url : defaultUrlTransform(url);
+  key === "src" || (key === "href" && linkedPath(url)) ? url : defaultUrlTransform(url);
 
 /** Memoized: the timeline re-renders every second while a turn runs. */
 export const MarkdownMessage = memo(function MarkdownMessage({

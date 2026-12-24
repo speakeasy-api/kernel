@@ -64,7 +64,7 @@ export function ImageViewer({ src, alt, close }: Pick<ImageProps, "src" | "alt">
       className="image-viewer"
       ref={dialog}
       aria-label="Image preview"
-      onCancel={close}
+      onCancel={event => { event.stopPropagation(); close(); }}
       onKeyDown={(event) => event.stopPropagation()}
       onClick={(event) => {
         event.stopPropagation();

@@ -42,7 +42,7 @@ hljs.registerLanguage("json", json);
 hljs.registerLanguage("runlet", runlet);
 
 // Beyond this, colouring costs more than it helps and the text is shown plain.
-const maxHighlighted = 200_000;
+export const maxHighlighted = 200_000;
 
 /** Escaped, coloured HTML for a block of code, or null to render it as plain text. */
 export function highlight(code: string, language: "json" | "runlet") {

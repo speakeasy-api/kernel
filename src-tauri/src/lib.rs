@@ -134,6 +134,7 @@ pub fn run() {
             acp::acp_list_sessions,
             acp::acp_delete_session,
             acp::acp_read_media,
+            acp::acp_read_text,
             acp::kit_cli,
         ]);
     #[cfg(mobile)]

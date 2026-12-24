@@ -1208,8 +1208,39 @@ fn base64(bytes: &[u8]) -> String {
     }
     out
 }
-/// Reads a local image or audio file so it can be sent or previewed. Other
-/// files are sent as resource links and never read by the client.
+/// Read only on an explicit preview request. Limit the actual read as well as
+/// checking metadata: a file can grow between the two operations.
+#[tauri::command]
+pub async fn acp_read_text(path: String) -> Result<String, String> {
+    const LIMIT: u64 = 1024 * 1024;
+    const LARGE: &str = "Preview is limited to files up to 1 MiB.";
+    let metadata = tokio::fs::metadata(&path)
+        .await
+        .map_err(|e| e.to_string())?;
+    if !metadata.is_file() {
+        return Err("Only regular files can be previewed.".into());
+    }
+    if metadata.len() > LIMIT {
+        return Err(LARGE.into());
+    }
+    let file = tokio::fs::File::open(path)
+        .await
+        .map_err(|e| e.to_string())?;
+    let mut bytes = Vec::with_capacity(metadata.len() as usize);
+    file.take(LIMIT + 1)
+        .read_to_end(&mut bytes)
+        .await
+        .map_err(|e| e.to_string())?;
+    if bytes.len() as u64 > LIMIT {
+        return Err(LARGE.into());
+    }
+    if bytes.contains(&0) {
+        return Err("Binary files have no text preview.".into());
+    }
+    String::from_utf8(bytes).map_err(|_| "Preview requires UTF-8 text.".into())
+}
+
+/// Reads a local image or audio file so it can be sent or previewed.
 #[tauri::command]
 pub async fn acp_read_media(path: String) -> Result<Value, String> {
     let path = std::path::PathBuf::from(path);
@@ -1397,6 +1428,25 @@ pub async fn permission(
 #[cfg(test)]
 mod prompt_tests {
     use super::*;
+    #[tokio::test]
+    async fn text_preview_checks_size_type_and_encoding() {
+        let path = std::env::temp_dir().join(format!("kernel-preview-{}", uuid::Uuid::new_v4()));
+        let read = || acp_read_text(path.to_string_lossy().into_owned());
+        assert!(read().await.is_err());
+        std::fs::write(&path, "# Test\nλ").unwrap();
+        assert_eq!(read().await.unwrap(), "# Test\nλ");
+        for bytes in [vec![0, 1], vec![0xff], vec![b'a'; 1024 * 1024 + 1]] {
+            std::fs::write(&path, bytes).unwrap();
+            assert!(read().await.is_err());
+        }
+        std::fs::remove_file(path).unwrap();
+        assert!(
+            acp_read_text(std::env::temp_dir().to_string_lossy().into_owned())
+                .await
+                .is_err()
+        );
+    }
+
     #[test]
     fn base64_matches_rfc_4648_vectors() {
         for (input, expected) in [
