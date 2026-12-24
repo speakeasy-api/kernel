@@ -170,7 +170,12 @@ fn tools(role: Role) -> Vec<Value> {
     let target =
         json!({"sessionId":{"type":"string","description":"Session ID from list_sessions"}});
     let prompt = json!({"type":"string","minLength":1});
-    let spawn = json!({"name":{"type":"string"},"prompt":prompt});
+    let mut spawn = json!({"name":{"type":"string"},"prompt":prompt});
+    spawn["settings"] = json!({
+        "type":"object",
+        "additionalProperties":{"type":["string","boolean"]},
+        "description":r#"Override any session config ID with a select value or boolean before prompting, e.g. {"reasoning_effort":"high"} for Kit. See list_harnesses for current options. Model is applied first; unconfirmed overrides fail before prompting."#
+    });
     let mut tools = vec![];
     let mut add = |name: &str, description: &str, properties: Value, required: &[&str]| {
         tools.push(json!({"name":name,"description":description,"inputSchema":{
@@ -185,7 +190,7 @@ fn tools(role: Role) -> Vec<Value> {
         );
         add(
             "list_harnesses",
-            "List installed local harnesses and saved profiles for spawn_session, including their IDs and settings.",
+            "List installed local harnesses and saved profiles for spawn_session, including profile settings and the current harness’s option IDs, values and choices.",
             json!({}),
             &[],
         );
@@ -197,13 +202,13 @@ fn tools(role: Role) -> Vec<Value> {
             "Wait for its answer. For long tasks set the outer tool timeout_seconds to 3600.";
         add(
             "spawn_session",
-            &format!("Start a fresh child in this workspace. Pass either harness or profile from list_harnesses, or omit both to inherit this session’s harness and settings. {wait}"),
+            &format!("Start a Kernel-managed child visible in the sidebar. Use this for Kernel sessions instead of a shell command. Pass either harness or profile from list_harnesses, or omit both to inherit this session’s harness and settings. {wait}"),
             fresh,
             &["prompt"],
         );
         add(
             "fork_session",
-            &format!("Start a child with this session's saved context if supported. {wait}"),
+            &format!("Fork this session’s saved context and settings if supported, with optional settings overrides. {wait}"),
             spawn,
             &["prompt"],
         );
@@ -424,12 +429,20 @@ mod tests {
             );
             assert!(tools[3]["inputSchema"]["properties"][selector].is_null());
         }
+        for tool in &tools[2..=3] {
+            let settings = &tool["inputSchema"]["properties"]["settings"];
+            assert_eq!(settings["type"], "object");
+            assert_eq!(
+                settings["additionalProperties"]["type"],
+                json!(["string", "boolean"])
+            );
+        }
         for id in [3, 4] {
             send(
                 &mut socket,
                 id,
                 "tools/call",
-                json!({"name":"spawn_session","arguments":{"prompt":"Review"}}),
+                json!({"name":"spawn_session","arguments":{"prompt":"Review","settings":{"reasoning_effort":"high","toggle":false}}}),
             )
             .await;
         }
@@ -438,6 +451,8 @@ mod tests {
         let first = rx.try_recv().unwrap();
         let second = rx.try_recv().unwrap();
         assert_eq!(first["arguments"]["prompt"], "Review");
+        assert_eq!(first["arguments"]["settings"]["reasoning_effort"], "high");
+        assert_eq!(first["arguments"]["settings"]["toggle"], false);
         server
             .reply(
                 second["requestId"].as_str().unwrap(),

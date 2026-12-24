@@ -1142,7 +1142,7 @@ export class SessionStore {
   }
 
   // A model change can replace the entire option list, including effort values.
-  private async restoreOptions(id: string, options: SavedOption[], customized: boolean) {
+  async restoreOptions(id: string, options: SavedOption[], customized: boolean) {
     this.patch(id, live => ({ ...live, restoring: true, pendingModel: undefined }));
     const remaining = options.filter(option => !isModel(option));
     const ordered = [...options.filter(isModel), ...remaining];

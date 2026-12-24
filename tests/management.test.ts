@@ -14,22 +14,29 @@ async function fixture(run: (store: SessionStore, manager: SessionManagement, id
     setItem: (key: string, value: string) => values.set(key, value),
   };
   let sequence = 0;
-  const models = (currentValue: string) => [{
+  const sessions = new Map<string, Record<string, string | boolean>>();
+  const models = ({ model: currentValue = "fast", reasoning_effort = "medium", toggle = true }: Record<string, string | boolean> = {}) => [{
     configId: "model", type: "select", name: "Model", currentValue,
     options: [{ name: "Fast", value: "fast" }, { name: "Opus", value: "opus[1m]" }],
-  }];
+  }, {
+    configId: "reasoning_effort", type: "select", name: "Effort", currentValue: reasoning_effort,
+    options: (currentValue === "fast" ? ["medium"] : ["medium", "high"]).map(value => ({ name: value, value })),
+  }, { configId: "toggle", type: "boolean", name: "Toggle", currentValue: toggle }];
   const invoke = async (command: string, call: { command: string; args: Record<string, unknown> }) => {
     if (command === "discover_harnesses") return { kit: "/bin/kit", claude: "/bin/claude", "claude-agent-acp": "/bin/adapter", codex: "/bin/codex" };
     expect(command).toBe("local_session");
     if (call.command === "acp_connect") return {
       sessionId: call.args.sessionId ?? `s${++sequence}`,
       management: call.args.management,
-      configOptions: models("fast"),
+      configOptions: models(),
       capabilities: { session: { resume: {} } },
     };
     if (call.args.method === "session/set_config_option") {
-      const { value } = call.args.params as { value: string };
-      return { configOptions: models(value) };
+      const { sessionId, configId, value } = call.args.params as { sessionId: string; configId: string; value: string | boolean };
+      const state = { ...sessions.get(sessionId), [configId]: value };
+      if (configId === "model") state.reasoning_effort = "medium";
+      sessions.set(sessionId, state);
+      return { configOptions: models(state) };
     }
     return null;
   };
@@ -132,7 +139,11 @@ test("discover and launch local presets and profiles while viewing another host"
     ]);
     setMachine("phone");
     expect(await manager.execute(id, call("list_harnesses"))).toEqual([
-      { id: "kit", name: "Kit", current: true, profiles: [] },
+      { id: "kit", name: "Kit", current: true, profiles: [], options: [
+        { configId: "model", name: "Model", type: "select", currentValue: "fast", choices: ["fast", "opus[1m]"] },
+        { configId: "reasoning_effort", name: "Effort", type: "select", currentValue: "medium", choices: ["medium"] },
+        { configId: "toggle", name: "Toggle", type: "boolean", currentValue: true },
+      ] },
       { id: "claude", name: "Claude Code", current: false, profiles: [
         { id: "p1", name: "Reviewer", settings: { model: "fast" } },
       ] },
@@ -199,4 +210,50 @@ test("spawn applies the requested model before prompting and never falls back on
     expect(store.get(childId)?.connection?.configOptions?.[0].currentValue).toBe("opus[1m]");
     update(store, childId, { sessionUpdate: "state_update", state: "idle" });
     await task;
+  }));
+
+test("managed children apply model-dependent selectors and toggles before prompting", () =>
+  fixture(async (store, manager, id) => {
+    const prompt = spyOn(store, "managedPrompt");
+    const task = manager.execute(id, call("spawn_session", {
+      prompt: "Check", model: "opus", settings: { reasoning_effort: "high", toggle: false },
+    }));
+    await Bun.sleep(0);
+    const [child] = prompt.mock.calls[0];
+    expect(store.get(child)?.connection?.configOptions?.map(o => o.currentValue)).toEqual(["opus[1m]", "high", false]);
+    expect(store.get(id)?.connection?.configOptions?.map(o => o.currentValue)).toEqual(["fast", "medium", true]);
+    expect(readSessions("")[0].parentKey).toBeTruthy();
+    update(store, child, { sessionUpdate: "state_update", state: "idle" });
+    await task;
+  }));
+
+test("a later setting cannot silently reset requested profile overrides", () =>
+  fixture(async (store, manager, id) => {
+    writeProfiles([{ id: "review", name: "Review", harness: { ...harness, harnessId: "kit" }, options: [
+      { configId: "model", type: "select", name: "Model", value: "opus[1m]", label: "Opus" },
+      { configId: "reasoning_effort", type: "select", name: "Effort", value: "medium", label: "Medium" },
+    ] }]);
+    const prompt = spyOn(store, "managedPrompt");
+    const set = store.setConfigOption.bind(store);
+    spyOn(store, "setConfigOption").mockImplementation(async (child, key, value) => {
+      await set(child, key, value);
+      if (key === "toggle") await set(child, "reasoning_effort", "medium");
+    });
+    await expect(manager.execute(id, call("spawn_session", {
+      profile: "review", prompt: "Check", settings: { reasoning_effort: "high", toggle: false },
+    }))).rejects.toThrow("did not confirm the requested reasoning_effort high");
+    expect(prompt).not.toHaveBeenCalled();
+    expect(store.all()).toHaveLength(1);
+  }));
+
+test("invalid settings disconnect the child without saving or prompting", () =>
+  fixture(async (store, manager, id) => {
+    const prompt = spyOn(store, "managedPrompt");
+    for (const settings of [null, [], { toggle: 1 }, { toggle: "false" }, { missing: true },
+      { reasoning_effort: "high" }, { model: false }]) {
+      await expect(manager.execute(id, call("spawn_session", { prompt: "Check", settings }))).rejects.toThrow();
+      expect(store.all()).toHaveLength(1);
+      expect(readSessions("")).toHaveLength(1);
+    }
+    expect(prompt).not.toHaveBeenCalled();
   }));

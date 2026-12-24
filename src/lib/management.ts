@@ -1,9 +1,9 @@
-import { readArchive, readSessions, saveSession, setArchived, type Harness, type ManagementCall, type SessionReference } from "./acp";
+import { readArchive, readSessions, saveSession, setArchived, type ConfigOption, type Connection, type Harness, type ManagementCall, type SessionReference } from "./acp";
 import { conversationKey } from "./branches";
-import { configSections } from "./config";
+import { configSections, sessionPickers } from "./config";
 import { catalogFeatures } from "./kernel";
 import { transport } from "./mesh";
-import { captureOptions, isModel, readProfiles, type Profile } from "./profiles";
+import { captureOptions, isModel, readProfiles, type Profile, type SavedOption } from "./profiles";
 import { checkHarnesses, harnessBinaries, harnessId, launchPreset } from "./registry";
 import { liveState, sessionKey, type Live, type SessionStore } from "./store";
 
@@ -33,14 +33,37 @@ function describeProfile({ id, name, options }: Profile) {
   return { id, name, settings: Object.fromEntries(options.map(option => [option.configId, option.value])) };
 }
 
-async function listHarnesses(source: Harness) {
+function optionValues(option: ConfigOption) {
+  return configSections(option).flatMap(section => section.options.map(entry => entry.value));
+}
+
+function requestedSettings(value: unknown) {
+  const settings = new Map<string, string | boolean>();
+  if (value === undefined) return settings;
+  if (!value || typeof value !== "object" || Array.isArray(value))
+    throw new Error("Expected settings keyed by config ID.");
+  for (const [key, setting] of Object.entries(value)) {
+    if (!key.trim() || (typeof setting !== "string" && typeof setting !== "boolean"))
+      throw new Error(`Expected a string or boolean for setting ${key}.`);
+    settings.set(key, setting);
+  }
+  return settings;
+}
+
+async function listHarnesses(source: Harness, connection: Connection) {
+  const options = sessionPickers(connection).map(option => ({
+    configId: option.configId, name: option.name, type: option.type, currentValue: option.currentValue,
+    ...(option.type === "select" ? { choices: optionValues(option) } : {}),
+  }));
   const profiles = readProfiles("");
   const current = harnessId(source);
   const choices = (await installedHarnesses()).map(({ id, name }) => ({
-    id, name, current: id === current,
+    id, name, current: id === current, ...(id === current ? { options } : {}),
     profiles: profiles.filter(p => p.harness.harnessId === id).map(describeProfile),
   }));
   const custom = profiles.filter(p => !p.harness.harnessId).map(describeProfile);
+  if (!choices.some(choice => choice.current))
+    return [...choices, { id: null, name: "Current harness", current: true, options, profiles: custom }];
   return custom.length ? [...choices, { id: null, name: "Custom profiles", profiles: custom }] : choices;
 }
 
@@ -103,17 +126,48 @@ export class SessionManagement {
     };
   }
 
-  private async selectModel(id: string, requested: string) {
-    const picker = this.store.get(id)?.connection?.configOptions?.find(isModel);
-    if (!picker || picker.type !== "select") throw new Error("This harness does not expose a model selector.");
-    if (picker.currentValue === requested) return;
-    const values = configSections(picker).flatMap(section => section.options.map(option => option.value));
-    // Some harnesses expose the short model ID only with a context suffix.
-    const value = values.includes(requested) ? requested : `${requested}[1m]`;
-    if (!values.includes(value)) throw new Error(`Unknown model ${requested}. Available models: ${values.join(", ")}.`);
-    await this.store.setConfigOption(id, picker.configId, value);
-    if (this.store.get(id)?.connection?.configOptions?.find(isModel)?.currentValue !== value)
-      throw new Error(`Harness did not confirm the requested model ${value}.`);
+  private async configure(id: string, defaults: SavedOption[], settings: Map<string, string | boolean>, model?: string) {
+    const pickers = () => sessionPickers({ configOptions: this.store.get(id)?.connection?.configOptions });
+    const modelPicker = pickers().find(isModel);
+    const modelId = modelPicker?.configId ?? "model";
+    const requested = settings.get(modelId);
+    if (model && requested !== undefined && model !== requested)
+      throw new Error(`Conflicting model and settings.${modelId}.`);
+    const target = model ?? requested;
+    if (target !== undefined) {
+      if (!modelPicker || modelPicker.type !== "select" || typeof target !== "string")
+        throw new Error("Expected a model ID supported by this harness's model selector.");
+      const values = optionValues(modelPicker);
+      // Some harnesses expose the short model ID only with a context suffix.
+      const value = values.includes(target) || modelPicker.currentValue === target ? target : `${target}[1m]`;
+      if (modelPicker.currentValue !== value) {
+        if (!values.includes(value)) throw new Error(`Unknown model ${target}. Available models: ${values.join(", ")}.`);
+        await this.store.setConfigOption(id, modelId, value);
+      }
+      settings.set(modelId, value);
+    }
+
+    // Model switches can rebuild every other picker. Restore only untouched defaults.
+    const retained = defaults.filter(option => !settings.has(option.configId) && !(target !== undefined && isModel(option)));
+    if (retained.length) await this.store.restoreOptions(id, retained, true);
+    if (this.store.get(id)?.pendingModel) throw new Error("Could not restore the selected model.");
+    for (const [key, value] of settings) {
+      if (key === modelId) continue;
+      const available = pickers();
+      const picker = available.find(option => option.configId === key);
+      if (!picker) throw new Error(`Unknown setting ${key}. Available settings: ${available.map(o => o.configId).join(", ")}.`);
+      if (picker.currentValue === value) continue;
+      if (picker.type === "boolean" && typeof value !== "boolean") throw new Error(`Expected a boolean for ${key}.`);
+      if (picker.type === "select" && (typeof value !== "string" || !optionValues(picker).includes(value)))
+        throw new Error(`Invalid value for ${key}. Available values: ${optionValues(picker).join(", ")}.`);
+      await this.store.setConfigOption(id, key, value);
+    }
+    // A later change can reset an earlier one. Check the final state as a whole.
+    const applied = pickers();
+    for (const [key, value] of settings) {
+      if (applied.find(option => option.configId === key)?.currentValue !== value)
+        throw new Error(`Harness did not confirm the requested ${key} ${value}.`);
+    }
   }
 
   private saved(live: Live) {
@@ -161,12 +215,14 @@ export class SessionManagement {
     if (caller.management !== "manager" || source.parentKey)
       throw new Error("Child sessions can only archive themselves.");
 
-    if (name === "list_harnesses") return listHarnesses(source);
+    if (name === "list_harnesses") return listHarnesses(source, caller.connection);
     if (name === "spawn_session" || name === "fork_session") {
       const prompt = required(args, "prompt");
       const fork = name === "fork_session";
       const selecting = args.harness !== undefined || args.profile !== undefined;
       const model = args.model === undefined ? undefined : required(args, "model").trim();
+      const settings = requestedSettings(args.settings);
+      const configure = model !== undefined || settings.size > 0;
       if (fork && (selecting || model)) throw new Error("Forks inherit the current harness and settings.");
       if (fork && !caller.connection.features.fork) throw new Error("This harness cannot fork sessions.");
       const { executable, args: launchArgs, cwd, additionalDirectories, harnessId } = source;
@@ -176,11 +232,11 @@ export class SessionManagement {
       };
       const child: Harness = { ...launch, additionalDirectories, parentKey: conversationKey(source) };
       const opened = this.store.open(child, fork ? "fork" : "new", fork ? source.sessionId : undefined,
-        model ? options.filter(option => !isModel(option)) : options, false, "child");
+        configure ? [] : options, false, "child");
       const connection = await opened.connection;
       const title = typeof args.name === "string" && args.name.trim() ? args.name.trim() : prompt.trim().split("\n")[0];
       try {
-        if (model) await this.selectModel(opened.id, model);
+        if (configure) await this.configure(opened.id, options, settings, model);
         saveSession({ ...child, sessionId: connection.sessionId, features: connection.features,
           savedAt: new Date().toISOString(), title: title.slice(0, 120) }, "");
       } catch (error) {
