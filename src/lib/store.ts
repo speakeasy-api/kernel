@@ -237,6 +237,7 @@ export class SessionStore {
   onAttention?: (attention: Attention) => void;
   managementEnabled = false;
   onManagement?: (id: string, call: ManagementCall) => void;
+  onChildQuestion?: (id: string, request: ElicitationRequest) => boolean;
   onIdleArchive?: (id: string) => void;
   private lives = new Map<string, Live>();
   private extras = new Map<string, Extras>();
@@ -533,7 +534,7 @@ export class SessionStore {
         return;
       case "elicitation":
         this.patch(id, (live) => ({ ...live, elicitations: [...live.elicitations, event.data] }));
-        if (!replaying) this.attend("question", id, event.data.message);
+        if (!replaying && !this.onChildQuestion?.(id, event.data)) this.questionAttention(id, event.data);
         return;
       case "elicitation-complete":
         return;
@@ -1108,6 +1109,10 @@ export class SessionStore {
       ...live,
       permissions: live.permissions.filter((p) => p.requestId !== requestId),
     }));
+  }
+
+  questionAttention(id: string, request: ElicitationRequest) {
+    if (this.get(id)?.elicitations.includes(request)) this.attend("question", id, request.message);
   }
 
   async answerElicitation(id: string, requestId: string, response: object) {

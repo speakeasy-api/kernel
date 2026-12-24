@@ -7,12 +7,13 @@ import { SessionStore, sessionKey } from "../src/lib/store";
 
 const harness = { executable: "kit", cwd: "/w", args: ["acp"] };
 
-async function fixture(run: (store: SessionStore, manager: SessionManagement, id: string) => Promise<void>) {
+async function fixture(run: (store: SessionStore, manager: SessionManagement, id: string, events: unknown[]) => Promise<void>) {
   const values = new Map<string, string>();
   const localStorage = {
     getItem: (key: string) => values.get(key) ?? null,
     setItem: (key: string, value: string) => values.set(key, value),
   };
+  const events: unknown[] = [];
   let sequence = 0;
   const sessions = new Map<string, Record<string, string | boolean>>();
   const models = ({ model: currentValue = "fast", reasoning_effort = "medium", toggle = true }: Record<string, string | boolean> = {}) => [{
@@ -25,6 +26,7 @@ async function fixture(run: (store: SessionStore, manager: SessionManagement, id
   const invoke = async (command: string, call: { command: string; args: Record<string, unknown> }) => {
     if (command === "discover_harnesses") return { kit: "/bin/kit", claude: "/bin/claude", "claude-agent-acp": "/bin/adapter", codex: "/bin/codex" };
     expect(command).toBe("local_session");
+    if (call.command === "acp_management_notify") events.push(call.args);
     if (call.command === "acp_connect") return {
       sessionId: call.args.sessionId ?? `s${++sequence}`,
       management: call.args.management,
@@ -52,7 +54,7 @@ async function fixture(run: (store: SessionStore, manager: SessionManagement, id
     const opened = store.open(harness);
     const { sessionId } = await opened.connection;
     saveSession({ ...harness, sessionId, savedAt: "2026-02-01" });
-    await run(store, manager, opened.id);
+    await run(store, manager, opened.id, events);
   } finally {
     setMachine("");
     for (const [key, original] of originals) {
@@ -92,6 +94,127 @@ test("spawn blocks through the child turn, preserves parentage, and archives onl
     expect(await task).toEqual({ sessionId: child.sessionId, output: "Done" });
     expect(readArchive("")[0].sessionId).toBe(child.sessionId);
     expect(readArchive()).toHaveLength(0);
+  }));
+
+
+const ask = {
+  requestId: "req", mode: "form" as const, message: "Choose an approach",
+  requestedSchema: {
+    properties: {
+      question_0: { type: "string", title: "Plan", oneOf: [{ const: "fast", title: "Fast" }] },
+      question_1: { type: "array", title: "Checks", items: { anyOf: [{ const: "all", title: "All" }] } },
+      question_1_custom: { type: "string", maxLength: 4000 },
+    },
+    required: ["question_0"],
+    _meta: { "kit/questions": { require_answer: [{ selection: "question_1", custom: "question_1_custom" }] } },
+  },
+};
+
+test("blocking spawn yields on ask_user; only the parent can submit validated answers", () =>
+  fixture(async (store, manager, id) => {
+    const task = manager.execute(id, call("spawn_session", { prompt: "Review" }));
+    await Bun.sleep(0);
+    const child = store.find(readSessions()[0])!;
+    await expect(manager.execute(id, call("prompt_session", { sessionId: child.connection!.sessionId, prompt: "Again" }))).rejects.toThrow("busy");
+    const answer = spyOn(store, "answerElicitation");
+    const attention = spyOn(store, "questionAttention");
+    store["receive"]({ connectionId: child.id, kind: "elicitation", data: ask });
+    const sessionId = child.connection!.sessionId;
+    expect(await task).toMatchObject({ sessionId, status: "question", question: { requestId: "req" } });
+    expect(attention).not.toHaveBeenCalled();
+    const reply = (from: string, option = "fast") => manager.execute(from, call("answer_question", {
+      sessionId, requestId: "req", answers: [
+        { questionId: "question_0", optionIds: [option] },
+        { questionId: "question_1", optionIds: [], custom: "Unit tests" },
+      ],
+    }));
+    const other = store.open(harness);
+    await other.connection;
+    await expect(reply(other.id)).rejects.toThrow("family");
+    await expect(reply(id, "unknown")).rejects.toThrow("Invalid option");
+    expect(answer).not.toHaveBeenCalled();
+    await reply(id);
+    expect(answer).toHaveBeenCalledWith(child.id, "req", {
+      action: "accept", content: { question_0: "fast", question_1_custom: "Unit tests" },
+    });
+    await expect(reply(id)).rejects.toThrow("expired");
+    update(store, child.id, { sessionUpdate: "state_update", state: "idle" });
+  }));
+
+test("nonblocking child resources publish changes and omit thoughts, unrelated sessions and raw tool data", () =>
+  fixture(async (store, manager, id, notifications) => {
+    const spawned = await manager.execute(id, call("spawn_session", { wait: false, prompt: "Review" })) as { resourceUri: string };
+    const child = store.find(readSessions()[0])!;
+    const uri = spawned.resourceUri;
+    expect(await manager.execute(id, call("resources/list"))).toMatchObject({ resources: [{ uri }] });
+    await manager.execute(id, call("resources/subscribe", { uri }));
+    const other = store.open(harness);
+    await other.connection;
+    await expect(manager.execute(other.id, call("resources/read", { uri }))).rejects.toThrow("unavailable");
+    update(store, child.id, { sessionUpdate: "agent_thought_chunk", messageId: "t", content: { type: "text", text: "private" } });
+    update(store, child.id, { sessionUpdate: "tool_call", toolCallId: "c", name: "test", rawInput: { data: "private" } });
+    update(store, child.id, { sessionUpdate: "agent_message", messageId: "a", content: [{ type: "text", text: "Done" }] });
+    update(store, child.id, { sessionUpdate: "state_update", state: "idle" });
+    await Bun.sleep(300);
+    expect(notifications).toContainEqual({ connectionId: id, uri });
+    const snapshot = await manager.execute(id, call("resources/read", { uri })) as { contents: { text: string }[] };
+    expect(snapshot.contents[0].text).not.toContain("private");
+    expect(JSON.parse(snapshot.contents[0].text)).toMatchObject({ state: "ready", messages: [{ id: "a", text: "Done" }] });
+  }));
+
+test("subscription updates skip private changes and include new and removed child resources", () =>
+  fixture(async (store, manager, id, events) => {
+    await manager.execute(id, call("resources/list"));
+    const task = manager.execute(id, call("spawn_session", { prompt: "Review" }));
+    await Bun.sleep(0);
+    const child = store.find(readSessions()[0])!;
+    manager["refreshResources"]();
+    expect(events).toContainEqual({ connectionId: id, uri: null });
+    events.length = 0;
+    update(store, child.id, { sessionUpdate: "agent_thought_chunk", messageId: "t", content: { type: "text", text: "private" } });
+    manager["refreshResources"]();
+    expect(events).toEqual([]);
+    update(store, child.id, { sessionUpdate: "state_update", state: "idle" });
+    await task;
+    await manager.execute(id, call("close_session", { sessionId: child.connection!.sessionId }));
+    manager["refreshResources"]();
+    expect(events).toContainEqual({ connectionId: id, uri: null });
+  }));
+
+test("DM wakes the parent, queues on a busy sibling, and cannot reach outside the family", () =>
+  fixture(async (store, manager, id) => {
+    const spawn = async () => {
+      await manager.execute(id, call("spawn_session", { prompt: "Check", wait: false }));
+      return store.find(readSessions()[0])!;
+    };
+    const first = await spawn();
+    const second = await spawn();
+    const send = (sessionId: string) => manager.execute(first.id, call("send_message", { sessionId, message: "Done" }));
+    const prompt = spyOn(store, "prompt");
+    const steer = spyOn(store, "steer");
+    await expect(send("parent")).resolves.toMatchObject({ status: "queued" });
+    expect(prompt).toHaveBeenCalledWith(id, [{ type: "text", text: expect.stringContaining(first.connection!.sessionId) }]);
+    await send(second.connection!.sessionId);
+    expect(steer).toHaveBeenCalledWith(second.id, [{ type: "text", text: expect.stringContaining("Done") }]);
+    const other = await store.open(harness).connection;
+    await expect(send(other.sessionId)).rejects.toThrow("family");
+    await expect(send(first.connection!.sessionId)).rejects.toThrow("family");
+  }));
+
+test("async ask_user wakes parent; unrelated elicitation forms remain with the human", () =>
+  fixture(async (store, manager, id) => {
+    await manager.execute(id, call("spawn_session", { prompt: "Review", wait: false }));
+    const child = store.find(readSessions()[0])!;
+    const prompt = spyOn(store, "prompt");
+    const attention = spyOn(store, "questionAttention");
+    store["receive"]({ connectionId: child.id, kind: "elicitation", data: ask });
+    expect(prompt).toHaveBeenCalledWith(id, [{ type: "text", text: expect.stringContaining("answer_question") }]);
+    const form = { ...ask, requestId: "other", requestedSchema: { properties: {} } };
+    store["receive"]({ connectionId: child.id, kind: "elicitation", data: form });
+    expect(attention).toHaveBeenCalledWith(child.id, form);
+    await expect(manager.execute(id, call("answer_question", {
+      sessionId: child.connection!.sessionId, requestId: "other", answers: [],
+    }))).rejects.toThrow("Kit question");
   }));
 
 test("legacy hosts can still manage sessions through the updated desktop", () =>

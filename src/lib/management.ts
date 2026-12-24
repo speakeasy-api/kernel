@@ -1,4 +1,5 @@
 import { readArchive, readSessions, saveSession, setArchived, type ConfigOption, type Connection, type Harness, type ManagementCall, type SessionReference } from "./acp";
+import { answer, question, resourceUri, snapshot, type Member } from "./collaboration";
 import { conversationKey } from "./branches";
 import { configSections, sessionPickers } from "./config";
 import { catalogFeatures } from "./kernel";
@@ -116,6 +117,36 @@ export class SessionManagement {
         error => reply({ error: error instanceof Error ? error.message : String(error) }),
       ).catch(error => this.onError?.(String(error)));
     };
+    let refresh: ReturnType<typeof setTimeout> | undefined;
+    store.subscribe(() => {
+      if (!this.observers.size || refresh) return;
+      refresh = setTimeout(() => {
+        refresh = undefined;
+        this.refreshResources();
+      }, 200);
+    });
+    store.onChildQuestion = (id, request) => {
+      const child = store.get(id);
+      if (!store.managementEnabled || child?.management !== "child" || !child.connection) return false;
+      const pending = question(request);
+      if (!pending) return false;
+      const source = this.saved(child);
+      if (!source.parentKey) return false;
+      const catalog = this.catalog();
+      const parent = this.family(source, catalog).find(m => m.live.management === "manager");
+      const sessionId = catalog.find(m => m.live?.id === id)?.sessionId;
+      if (!parent || !sessionId) return false;
+      const result = { sessionId, resourceUri: resourceUri(source), status: "question", question: pending };
+      const interrupt = this.interrupts.get(id);
+      if (interrupt?.parent === parent.live.id) {
+        this.interrupts.delete(id);
+        interrupt.resolve(result);
+      } else {
+        void this.deliver(parent.live, `[Kernel child question; use answer_question] ${JSON.stringify(result)}`)
+          .catch(() => store.questionAttention(id, request));
+      }
+      return true;
+    };
     store.onIdleArchive = id => {
       try {
         const live = store.get(id);
@@ -189,7 +220,7 @@ export class SessionManagement {
     }
     const archived = new Set(readArchive("").map(conversationKey));
     const ids = new Set<string>();
-    const ambiguous = new Set(["self"]);
+    const ambiguous = new Set(["self", "parent"]);
     for (const session of sessions.values()) {
       if (ids.has(session.sessionId)) ambiguous.add(session.sessionId);
       ids.add(session.sessionId);
@@ -199,6 +230,96 @@ export class SessionManagement {
       const sessionId = ambiguous.has(session.sessionId) ? sessionKey(session) : session.sessionId;
       return { session, live, sessionId, archived: archived.has(conversationKey(session)) };
     });
+  }
+
+  // The host owns socket subscriptions. Compare public snapshots here so
+  // private thought chunks never wake an observer.
+  private readonly observers = new Map<string, Map<string, Member>>();
+  private readonly interrupts = new Map<string, { parent: string; resolve: (result: object) => void }>();
+
+  private family(source: SessionReference, catalog = this.catalog()): Member[] {
+    const key = source.parentKey ?? conversationKey(source);
+    return catalog.flatMap(({ live, session, sessionId, archived }) => {
+      if (archived || !live?.management || live.lifecycle !== "connected" || !live.connection ||
+          sessionKey(session) === sessionKey(source)) return [];
+      if (session.parentKey !== key && conversationKey(session) !== key) return [];
+      return [{ live, session, sessionId }];
+    });
+  }
+
+  private resources(id: string, source: SessionReference, method: string, uri: unknown) {
+    const members = this.family(source);
+    const current = new Map(members.map(m => [resourceUri(m.session), m]));
+    if (!this.observers.has(id)) this.observers.set(id, current);
+    if (method === "resources/list") {
+      return { resources: members.map(({ session, sessionId }) => ({
+        uri: resourceUri(session), name: sessionId, title: session.title, mimeType: "application/json",
+      })) };
+    }
+    const target = typeof uri === "string" ? current.get(uri) : undefined;
+    if (!target) throw new Error("Unknown or unavailable session resource.");
+    if (method === "resources/subscribe") return {};
+    return { contents: [{ uri, mimeType: "application/json", text: JSON.stringify(snapshot(source, target)) }] };
+  }
+
+  private refreshResources() {
+    const catalog = this.catalog();
+    for (const [connectionId, previous] of this.observers) {
+      const caller = this.store.get(connectionId);
+      if (!caller?.connection || !caller.management || !this.store.managementEnabled) {
+        this.observers.delete(connectionId);
+        continue;
+      }
+      const notify = (uri: string | null) => {
+        void transport("")("local_session", { command: "acp_management_notify", args: { connectionId, uri } })
+          .catch(error => this.onError?.(String(error)));
+      };
+      const source = catalog.find(row => row.live?.id === connectionId)?.session;
+      if (!source) continue;
+      const current = new Map(this.family(source, catalog).map(m => [resourceUri(m.session), m]));
+      this.observers.set(connectionId, current);
+      let listChanged = previous.size !== current.size;
+      for (const [uri, after] of current) {
+        const before = previous.get(uri);
+        if (!before || before.sessionId !== after.sessionId || before.session.title !== after.session.title) {
+          listChanged = true;
+          notify(uri);
+        } else if (before.live !== after.live &&
+            JSON.stringify(snapshot(source, before)) !== JSON.stringify(snapshot(source, after))) {
+          notify(uri);
+        }
+      }
+      for (const uri of previous.keys()) if (!current.has(uri)) notify(uri);
+      if (listChanged) notify(null);
+    }
+  }
+
+  private async deliver(target: Live, text: string) {
+    const blocks = [{ type: "text" as const, text }];
+    if (target.root.activity !== "idle") {
+      return this.store.steer(target.id, blocks);
+    }
+    const result = await this.store.prompt(target.id, blocks);
+    const current = this.store.get(target.id);
+    if (result === "session-lost" || !current?.connection || current.error)
+      throw new Error(current?.error || "Session disconnected.");
+  }
+
+  private async turn(parent: string, live: Live, sessionId: string, prompt: string, wait = true) {
+    const blocker = live.error || this.store.cleanupBlocker(live);
+    if (blocker) throw new Error(blocker);
+    const task = this.store.managedPrompt(live.id, prompt);
+    if (!wait) {
+      void task.catch(error => this.onError?.(String(error)));
+      return { sessionId, resourceUri: resourceUri(this.saved(live)) };
+    }
+    // Release the MCP call on ask_user without cancelling the child's ACP turn.
+    const interrupted = new Promise<object>(resolve => this.interrupts.set(live.id, { parent, resolve }));
+    try {
+      return await Promise.race([task.then(output => ({ sessionId, output })), interrupted]);
+    } finally {
+      this.interrupts.delete(live.id);
+    }
   }
 
   async execute(id: string, { name: tool, arguments: args }: ManagementCall) {
@@ -212,12 +333,38 @@ export class SessionManagement {
       this.store.deferArchive(id);
       return { status: "scheduled", after: "successful turn completion" };
     }
+    if (name === "resources/list" || name === "resources/read" || name === "resources/subscribe")
+      return this.resources(id, source, name, args.uri);
+    if (name === "send_message" || name === "answer_question") {
+      const targetId = required(args, "sessionId");
+      const catalog = this.catalog();
+      const target = this.family(source, catalog).find(m => targetId === "parent" && source.parentKey
+        ? m.live.management === "manager" : m.sessionId === targetId);
+      if (!target) throw new Error("Target must be another connected session in this family.");
+      if (name === "send_message") {
+        const sender = catalog.find(m => m.live?.id === id)?.sessionId ?? source.sessionId;
+        const message = required(args, "message");
+        if (target.live.restoring || target.live.pendingModel) throw new Error("Resolve target settings before messaging.");
+        // ACP v1 acknowledges prompts only at turn end. Never hold the sender until then.
+        void this.deliver(target.live, `[Kernel message from agent ${JSON.stringify(sender)}]\n${message}`)
+          .catch(error => this.onError?.(String(error)));
+        return { sessionId: target.sessionId, status: "queued" };
+      }
+      if (caller.management !== "manager" || source.parentKey || target.session.parentKey !== conversationKey(source))
+        throw new Error("Only the direct parent can answer child questions.");
+      const requestId = required(args, "requestId");
+      const request = target.live.elicitations.find(e => e.requestId === requestId);
+      if (!request) throw new Error("Question expired or already answered.");
+      await this.store.answerElicitation(target.live.id, requestId, answer(request, args.answers));
+      return { sessionId: target.sessionId, status: "answered", resourceUri: resourceUri(target.session) };
+    }
     if (caller.management !== "manager" || source.parentKey)
-      throw new Error("Child sessions can only archive themselves.");
+      throw new Error("Child sessions can observe and message their family or archive themselves.");
 
     if (name === "list_harnesses") return listHarnesses(source, caller.connection);
     if (name === "spawn_session" || name === "fork_session") {
       const prompt = required(args, "prompt");
+      if (args.wait !== undefined && typeof args.wait !== "boolean") throw new Error("Expected boolean wait.");
       const fork = name === "fork_session";
       const selecting = args.harness !== undefined || args.profile !== undefined;
       const model = args.model === undefined ? undefined : required(args, "model").trim();
@@ -245,8 +392,9 @@ export class SessionManagement {
       }
       this.onChange?.();
       try {
-        const output = await this.store.managedPrompt(opened.id, prompt);
-        return { sessionId: connection.sessionId, output };
+        const member = this.catalog().find(m => m.live?.id === opened.id);
+        if (!member?.live) throw new Error("Session disconnected.");
+        return await this.turn(id, member.live, member.sessionId, prompt, args.wait !== false);
       } catch (error) {
         throw new Error(`Session ${connection.sessionId}: ${error instanceof Error ? error.message : String(error)}`);
       }
@@ -261,6 +409,7 @@ export class SessionManagement {
         blockedReason: live ? this.store.cleanupBlocker(live) : undefined,
         archived, self: live?.id === id,
         resumable: catalogFeatures(session).resume,
+        resourceUri: !archived && session.parentKey === conversationKey(source) && live?.management ? resourceUri(session) : undefined,
         parentSessionId: session.parentKey ? catalog.find(row => conversationKey(row.session) === session.parentKey)?.sessionId : undefined,
       }));
     }
@@ -277,8 +426,7 @@ export class SessionManagement {
     switch (name) {
       case "prompt_session": {
         if (!live?.connection) throw new Error("Activate this session first.");
-        const output = await this.store.managedPrompt(live.id, required(args, "prompt"));
-        return { sessionId, output };
+        return this.turn(id, live, sessionId, required(args, "prompt"));
       }
       case "activate_session": {
         if (!live) {

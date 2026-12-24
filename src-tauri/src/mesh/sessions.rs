@@ -370,7 +370,7 @@ impl Sessions {
 
     pub async fn dispatch(&self, client: String, command: &str, mut args: Value) -> Response {
         if client != LOCAL
-            && (command == "acp_management_reply"
+            && (matches!(command, "acp_management_reply" | "acp_management_notify")
                 || (command == "acp_connect" && !args["management"].is_null()))
         {
             return Err("Kernel session management is local only".into());
@@ -550,7 +550,11 @@ mod tests {
         assert_eq!(deliveries.len(), 1);
         assert_eq!(deliveries[LOCAL][0]["connectionId"], "desktop");
         assert!(sessions.live.lock().unwrap()["id"].replay.is_empty());
-        for command in ["acp_connect", "acp_management_reply"] {
+        for command in [
+            "acp_connect",
+            "acp_management_reply",
+            "acp_management_notify",
+        ] {
             let args = json!({"connectionId":"remote", "management":"manager"});
             let error = sessions
                 .dispatch("phone".into(), command, args)

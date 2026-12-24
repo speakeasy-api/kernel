@@ -52,6 +52,10 @@ pub async fn dispatch(state: &acp::Backend, command: &str, args: Value) -> Resul
             )
             .await
         }
+        "acp_management_notify" => state.management_notify(
+            &args.take::<String>("connectionId")?,
+            args.take::<Option<String>>("uri")?.as_deref(),
+        )?,
         "acp_management_reply" => state.management_reply(
             &args.take::<String>("connectionId")?,
             &args.take::<String>("requestId")?,

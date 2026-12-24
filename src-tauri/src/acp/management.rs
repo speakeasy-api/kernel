@@ -3,7 +3,7 @@
 use super::{Backend, Emit};
 use serde_json::{json, Value};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     io,
     sync::{Arc, Mutex},
     time::Duration,
@@ -44,17 +44,36 @@ pub fn management_stdio() -> io::Result<()> {
     Ok(())
 }
 
-struct Pending {
-    rpc_id: Value,
-    replies: mpsc::UnboundedSender<Value>,
+enum Request {
+    Tool,
+    Resource,
+    Subscribe(String),
 }
 
-type Calls = Arc<Mutex<HashMap<String, Pending>>>;
+struct Pending {
+    rpc_id: Value,
+    client: Uuid,
+    request: Request,
+}
+
+struct Client {
+    initialized: bool,
+    replies: mpsc::UnboundedSender<Value>,
+    subscriptions: HashSet<String>,
+}
+
+#[derive(Default)]
+struct Routing {
+    pending: HashMap<String, Pending>,
+    clients: HashMap<Uuid, Client>,
+}
+
+type Routes = Arc<Mutex<Routing>>;
 
 pub(super) struct Server {
     pub role: Role,
     descriptor: Value,
-    calls: Calls,
+    routes: Routes,
     task: JoinHandle<()>,
 }
 
@@ -67,8 +86,8 @@ impl Server {
             "env":[{"name":"KRNL_PORT","value":listener.local_addr()?.port().to_string()},
                    {"name":"KRNL_TOKEN","value":token}]
         });
-        let calls = Calls::default();
-        let pending = calls.clone();
+        let routes = Routes::default();
+        let routing = routes.clone();
         let task = tokio::spawn(async move {
             let mut clients = JoinSet::new();
             loop {
@@ -76,7 +95,7 @@ impl Server {
                     Some(_) = clients.join_next(), if !clients.is_empty() => (),
                     accepted = listener.accept() => {
                         let Ok((socket, _)) = accepted else { break };
-                        clients.spawn(serve(socket, token.clone(), role, emit.clone(), pending.clone()));
+                        clients.spawn(serve(socket, token.clone(), role, emit.clone(), routing.clone()));
                     }
                 }
             }
@@ -84,7 +103,7 @@ impl Server {
         Ok(Self {
             role,
             descriptor,
-            calls,
+            routes,
             task,
         })
     }
@@ -99,23 +118,51 @@ impl Server {
 
     pub fn stop(&self) {
         self.task.abort();
-        self.calls.lock().unwrap().clear();
+        *self.routes.lock().unwrap() = Routing::default();
     }
 
     fn reply(&self, request: &str, result: Value, error: Option<String>) -> Result<(), String> {
-        let pending = self
-            .calls
-            .lock()
-            .unwrap()
+        let mut routes = self.routes.lock().unwrap();
+        let pending = routes
+            .pending
             .remove(request)
             .ok_or("Unknown management request")?;
-        let failed = error.is_some();
-        let text = error.unwrap_or_else(|| result.to_string());
-        pending
+        let client = routes
+            .clients
+            .get_mut(&pending.client)
+            .ok_or("Management client disconnected")?;
+        let mut response = json!({"jsonrpc":"2.0","id":pending.rpc_id});
+        if matches!(pending.request, Request::Tool) {
+            let failed = error.is_some();
+            let text = error.unwrap_or_else(|| result.to_string());
+            response["result"] = json!({"content":[{"type":"text","text":text}],"isError":failed});
+        } else if let Some(message) = error {
+            response["error"] = json!({"code":-32002,"message":message});
+        } else {
+            // Only a successful desktop authorization can create a subscription.
+            if let Request::Subscribe(uri) = pending.request {
+                client.subscriptions.insert(uri);
+            }
+            response["result"] = result;
+        }
+        client
             .replies
-            .send(json!({"jsonrpc":"2.0","id":pending.rpc_id,
-            "result":{"content":[{"type":"text","text":text}],"isError":failed}}))
+            .send(response)
             .map_err(|_| "Management client disconnected".into())
+    }
+
+    fn notify(&self, uri: Option<&str>) {
+        let notification = match uri {
+            Some(uri) => {
+                json!({"jsonrpc":"2.0","method":"notifications/resources/updated","params":{"uri":uri}})
+            }
+            None => json!({"jsonrpc":"2.0","method":"notifications/resources/list_changed"}),
+        };
+        for client in self.routes.lock().unwrap().clients.values() {
+            if uri.map_or(client.initialized, |key| client.subscriptions.contains(key)) {
+                let _ = client.replies.send(notification.clone());
+            }
+        }
     }
 }
 
@@ -126,6 +173,19 @@ impl Drop for Server {
 }
 
 impl Backend {
+    pub(crate) fn management_notify(
+        &self,
+        connection: &str,
+        uri: Option<&str>,
+    ) -> Result<(), String> {
+        self.get(connection)?
+            .management
+            .get()
+            .ok_or("Session management is disabled")?
+            .notify(uri);
+        Ok(())
+    }
+
     pub(crate) fn management_reply(
         &self,
         connection: &str,
@@ -145,9 +205,10 @@ impl Backend {
         for c in self.connections.lock().unwrap().values() {
             if let Some(server) = c.management.get() {
                 let requests = server
-                    .calls
+                    .routes
                     .lock()
                     .unwrap()
+                    .pending
                     .keys()
                     .cloned()
                     .collect::<Vec<_>>();
@@ -166,11 +227,31 @@ impl Backend {
     }
 }
 
+const SKILL_URI: &str = "skill://kernel/kernel-sessions/SKILL.md";
+
+// Kit surfaces MCP skill metadata even when it doesn't activate remote skills.
+// Keep the role-specific summary actionable without fetching the full resource.
+fn skill_summary(role: Role) -> &'static str {
+    match role {
+        Role::Manager => "Coordinate Kernel sessions via kernel MCP. Use list_harnesses, then spawn_session or fork_session with settings and wait:false, never shell substitutes. Subscribe to resourceUri, read immediately and on updates. Without subscriptions, use send_message to request milestones and completion by DM to 'parent'. Answer known child ask_user choices with answer_question; ask the user for unresolved decisions. Read skill://kernel/kernel-sessions/SKILL.md for details.",
+        Role::Child => "Collaborate in a Kernel child session via kernel MCP. Subscribe to sibling resource URIs and read on updates. For blockers or when subscriptions are unavailable, use send_message with sessionId 'parent' to report progress and completion. Kit ask_user questions go to the parent; permissions stay with the user. Read skill://kernel/kernel-sessions/SKILL.md for details.",
+    }
+}
+
+fn skill(role: Role) -> String {
+    format!(
+        "---\nname: kernel-sessions\ndescription: {}\n---\n\n{}",
+        skill_summary(role),
+        include_str!("kernel-sessions.md")
+    )
+}
+
 fn tools(role: Role) -> Vec<Value> {
     let target =
         json!({"sessionId":{"type":"string","description":"Session ID from list_sessions"}});
     let prompt = json!({"type":"string","minLength":1});
     let mut spawn = json!({"name":{"type":"string"},"prompt":prompt});
+    spawn["wait"] = json!({"type":"boolean","default":true,"description":"Use false to return sessionId and resourceUri immediately. Subscribe to the MCP resource, then read it now and on each update for progress, questions and the final response. Use answer_question for child questions."});
     spawn["settings"] = json!({
         "type":"object",
         "additionalProperties":{"type":["string","boolean"]},
@@ -198,8 +279,7 @@ fn tools(role: Role) -> Vec<Value> {
         fresh["harness"] = json!({"type":"string","minLength":1,"description":"Harness ID from list_harnesses. Uses harness defaults."});
         fresh["model"] = json!({"type":"string","minLength":1,"description":"Optional model ID to override the harness, inherited or profile model before prompting."});
         fresh["profile"] = json!({"type":"string","minLength":1,"description":"Saved profile ID from list_harnesses. Selects both harness and settings."});
-        let wait =
-            "Wait for its answer. For long tasks set the outer tool timeout_seconds to 3600.";
+        let wait = "By default waits for its answer. For long tasks set the outer tool timeout_seconds to 3600 or use wait:false to subscribe to the session resource and answer child questions.";
         add(
             "spawn_session",
             &format!("Start a Kernel-managed child visible in the sidebar. Use this for Kernel sessions instead of a shell command. Pass either harness or profile from list_harnesses, or omit both to inherit this session’s harness and settings. {wait}"),
@@ -216,7 +296,7 @@ fn tools(role: Role) -> Vec<Value> {
         message["prompt"] = prompt;
         add(
             "prompt_session",
-            &format!("Prompt another active session. {wait}"),
+            "Prompt another active session and wait for its answer. For long tasks set the outer tool timeout_seconds to 3600.",
             message,
             &["sessionId", "prompt"],
         );
@@ -238,6 +318,23 @@ fn tools(role: Role) -> Vec<Value> {
             json!({"sessionId":{"type":"string"}}),
             &["sessionId"],
         );
+        add(
+            "answer_question",
+            "Answer a pending ask_user question from your direct child. Read its session resource for requestId, question IDs and options. This does not grant permissions.",
+            json!({
+                "sessionId":{"type":"string","minLength":1},
+                "requestId":{"type":"string","minLength":1},
+                "answers":{"type":"array","minItems":1,"items":{
+                    "type":"object","additionalProperties":false,"required":["questionId","optionIds"],
+                    "properties":{
+                        "questionId":{"type":"string"},
+                        "optionIds":{"type":"array","items":{"type":"string"}},
+                        "custom":{"type":"string"}
+                    }
+                }}
+            }),
+            &["sessionId","requestId","answers"],
+        );
     } else {
         add(
             "archive_session",
@@ -246,6 +343,12 @@ fn tools(role: Role) -> Vec<Value> {
             &["sessionId"],
         );
     }
+    add(
+        "send_message",
+        "Notify another session in this family via session input without waiting for a reply. A child can use 'parent' as sessionId. Find session IDs via Kernel MCP resources.",
+        json!({"sessionId":{"type":"string","minLength":1},"message":{"type":"string","minLength":1}}),
+        &["sessionId","message"],
+    );
     tools
 }
 
@@ -254,7 +357,7 @@ async fn serve(
     token: String,
     role: Role,
     emit: Emit,
-    calls: Calls,
+    routes: Routes,
 ) -> io::Result<()> {
     let mut auth = vec![0; token.len()];
     tokio::time::timeout(Duration::from_secs(5), socket.read_exact(&mut auth)).await??;
@@ -265,6 +368,22 @@ async fn serve(
     let mut reader = BufReader::new(read);
     let (tx, mut rx) = mpsc::unbounded_channel::<Value>();
     let definitions = tools(role);
+    let client = Uuid::new_v4();
+    let forward = |id: &Value, name: &str, args: Value, request: Request| {
+        let request_id = Uuid::new_v4().to_string();
+        routes.lock().unwrap().pending.insert(
+            request_id.clone(),
+            Pending {
+                rpc_id: id.clone(),
+                client,
+                request,
+            },
+        );
+        emit(
+            "management",
+            json!({"requestId":request_id,"name":name,"arguments":args}),
+        );
+    };
     // Keep reading pings, cancellations and independent requests while any
     // number of tool calls wait for the corresponding ACP turns to finish.
     let receive = async {
@@ -283,9 +402,11 @@ async fn serve(
             let method = request["method"].as_str().unwrap_or_default();
             let Some(id) = request.get("id") else {
                 if method == "notifications/cancelled" {
-                    calls.lock().unwrap().retain(|_, p| {
-                        !tx.same_channel(&p.replies) || p.rpc_id != params["requestId"]
-                    });
+                    routes
+                        .lock()
+                        .unwrap()
+                        .pending
+                        .retain(|_, p| p.client != client || p.rpc_id != params["requestId"]);
                 }
                 continue;
             };
@@ -293,34 +414,88 @@ async fn serve(
             match method {
                 "initialize" => {
                     response["result"] = json!({
-                        "protocolVersion":params["protocolVersion"], "capabilities":{"tools":{}},
+                        "protocolVersion":params["protocolVersion"], "capabilities":{
+                            "tools":{},"resources":{"subscribe":true,"listChanged":true},
+                            "extensions":{"io.modelcontextprotocol/skills":{}}
+                        },
+                        "instructions":skill(role),
                         "serverInfo":{"name":"kernel","version":env!("CARGO_PKG_VERSION")}
-                    })
+                    });
+                    // Queue the initialize response before any list-change notifications.
+                    if let Some(socket) = routes.lock().unwrap().clients.get_mut(&client) {
+                        let _ = socket.replies.send(response);
+                        socket.initialized = true;
+                    }
+                    continue;
                 }
                 "ping" => response["result"] = json!({}),
+                "skills/list" => {
+                    response["result"] = json!({
+                        "resultType":"complete", "skills":[{
+                            "uri":SKILL_URI, "resources":"dynamic",
+                            "frontmatter":{"name":"kernel-sessions","description":skill_summary(role)}
+                        }]
+                    })
+                }
+                "resources/read" if params["uri"] == SKILL_URI => {
+                    response["result"] = json!({
+                        "contents":[{"uri":SKILL_URI,"mimeType":"text/markdown","text":skill(role)}]
+                    })
+                }
+                "resources/templates/list" => response["result"] = json!({"resourceTemplates":[]}),
+                "resources/list" => {
+                    forward(
+                        id,
+                        method,
+                        request.get("params").cloned().unwrap_or_else(|| json!({})),
+                        Request::Resource,
+                    );
+                    continue;
+                }
+                "resources/read" | "resources/subscribe" | "resources/unsubscribe" => {
+                    let Some(uri) = params["uri"].as_str().filter(|uri| !uri.is_empty()) else {
+                        response["error"] = json!({"code":-32602,"message":"Missing resource URI"});
+                        let _ = tx.send(response);
+                        continue;
+                    };
+                    if method == "resources/unsubscribe" {
+                        let mut routes = routes.lock().unwrap();
+                        if let Some(socket) = routes.clients.get_mut(&client) {
+                            socket.subscriptions.remove(uri);
+                        }
+                        // An earlier subscribe may still be awaiting authorization.
+                        for call in routes.pending.values_mut() {
+                            if call.client == client
+                                && matches!(&call.request, Request::Subscribe(key) if key == uri)
+                            {
+                                call.request = Request::Resource;
+                            }
+                        }
+                        response["result"] = json!({});
+                    } else {
+                        let kind = if method == "resources/subscribe" {
+                            Request::Subscribe(uri.into())
+                        } else {
+                            Request::Resource
+                        };
+                        forward(id, method, params.clone(), kind);
+                        continue;
+                    }
+                }
                 "tools/list" => response["result"] = json!({"tools":definitions}),
                 "tools/call" => {
-                    let name = &params["name"];
+                    let name = params["name"].as_str().unwrap_or_default();
                     let args = params
                         .get("arguments")
                         .cloned()
                         .unwrap_or_else(|| json!({}));
                     if args.is_object()
-                        && definitions.iter().any(|tool| tool["name"] == *name)
-                        && (role == Role::Manager || args["sessionId"] == "self")
+                        && definitions.iter().any(|tool| tool["name"] == name)
+                        && (role == Role::Manager
+                            || name == "send_message"
+                            || args["sessionId"] == "self")
                     {
-                        let request_id = Uuid::new_v4().to_string();
-                        calls.lock().unwrap().insert(
-                            request_id.clone(),
-                            Pending {
-                                rpc_id: id.clone(),
-                                replies: tx.clone(),
-                            },
-                        );
-                        emit(
-                            "management",
-                            json!({"requestId":request_id,"name":name,"arguments":args}),
-                        );
+                        forward(id, name, args, Request::Tool);
                         continue;
                     }
                     response["error"] = json!({"code":-32602,"message":"Unknown or unauthorized Kernel tool or arguments"});
@@ -338,11 +513,18 @@ async fn serve(
         }
         Ok(())
     };
+    routes.lock().unwrap().clients.insert(
+        client,
+        Client {
+            initialized: false,
+            replies: tx.clone(),
+            subscriptions: HashSet::new(),
+        },
+    );
     let result = tokio::select! { r = receive => r, r = send => r };
-    calls
-        .lock()
-        .unwrap()
-        .retain(|_, p| !tx.same_channel(&p.replies));
+    let mut routes = routes.lock().unwrap();
+    routes.clients.remove(&client);
+    routes.pending.retain(|_, p| p.client != client);
     result
 }
 
@@ -419,7 +601,9 @@ mod tests {
                 "prompt_session",
                 "activate_session",
                 "close_session",
-                "archive_session"
+                "archive_session",
+                "answer_question",
+                "send_message"
             ]
         );
         for selector in ["harness", "profile", "model"] {
@@ -430,6 +614,7 @@ mod tests {
             assert!(tools[3]["inputSchema"]["properties"][selector].is_null());
         }
         for tool in &tools[2..=3] {
+            assert_eq!(tool["inputSchema"]["properties"]["wait"]["default"], true);
             let settings = &tool["inputSchema"]["properties"]["settings"];
             assert_eq!(settings["type"], "object");
             assert_eq!(
@@ -484,7 +669,136 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn child_can_only_archive_itself() {
+    async fn each_role_receives_the_collaboration_skill() {
+        for role in [Role::Manager, Role::Child] {
+            let server = Server::start(role, Arc::new(|_, _| panic!("unexpected UI request")))
+                .await
+                .unwrap();
+            let mut socket = client(&server).await;
+            send(
+                &mut socket,
+                1,
+                "initialize",
+                json!({"protocolVersion":"2025-06-18"}),
+            )
+            .await;
+            let init = response(&mut socket).await;
+            assert!(
+                init["result"]["capabilities"]["extensions"]["io.modelcontextprotocol/skills"]
+                    .is_object()
+            );
+            send(&mut socket, 2, "skills/list", json!({})).await;
+            let list = response(&mut socket).await;
+            let entry = &list["result"]["skills"][0];
+            assert_eq!(entry["frontmatter"]["description"], skill_summary(role));
+            send(
+                &mut socket,
+                3,
+                "resources/read",
+                json!({"uri":entry["uri"]}),
+            )
+            .await;
+            let read = response(&mut socket).await;
+            let body = &read["result"]["contents"][0]["text"];
+            assert_eq!(body, &init["result"]["instructions"]);
+            assert!(body.as_str().unwrap().contains("send_message"));
+        }
+    }
+
+    #[tokio::test]
+    async fn resource_watches_are_authorized_and_socket_scoped() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let server = Server::start(Role::Child, Arc::new(move |_, data| tx.send(data).unwrap()))
+            .await
+            .unwrap();
+        let mut socket = client(&server).await;
+        let mut other = client(&server).await;
+        for c in [&mut socket, &mut other] {
+            send(c, 1, "initialize", json!({"protocolVersion":"2025-06-18"})).await;
+            assert_eq!(
+                response(c).await["result"]["capabilities"]["resources"],
+                json!({"subscribe":true,"listChanged":true})
+            );
+        }
+        let uri = "kernel://session/parent";
+        let resource = json!({"uri":uri});
+        for (method, args, result) in [
+            (
+                "resources/list",
+                json!({}),
+                json!({"resources":[{"uri":uri, "name":"Parent"}]}),
+            ),
+            (
+                "resources/read",
+                resource.clone(),
+                json!({"contents":[{"uri":uri,"text":"hello"}]}),
+            ),
+            ("resources/subscribe", resource.clone(), json!({})),
+        ] {
+            send(&mut socket, 2, method, args.clone()).await;
+            let event = timeout(Duration::from_secs(2), rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(event["name"], method);
+            assert_eq!(event["arguments"], args);
+            server.notify(Some(uri)); // no watch before authorization
+            server
+                .reply(event["requestId"].as_str().unwrap(), result.clone(), None)
+                .unwrap();
+            assert_eq!(response(&mut socket).await["result"], result);
+        }
+        send(&mut other, 3, "resources/subscribe", resource.clone()).await;
+        let event = timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        server
+            .reply(
+                event["requestId"].as_str().unwrap(),
+                Value::Null,
+                Some("Access denied".into()),
+            )
+            .unwrap();
+        assert_eq!(
+            response(&mut other).await["error"]["message"],
+            "Access denied"
+        );
+        server.notify(Some("kernel://session/not-watched"));
+        server.notify(Some(uri));
+        assert_eq!(
+            response(&mut socket).await,
+            json!({"jsonrpc":"2.0","method":"notifications/resources/updated","params":resource})
+        );
+        send(&mut socket, 4, "resources/unsubscribe", resource.clone()).await;
+        assert_eq!(response(&mut socket).await["result"], json!({}));
+        server.notify(Some(uri));
+        server.notify(None);
+        for c in [&mut socket, &mut other] {
+            assert_eq!(
+                response(c).await["method"],
+                "notifications/resources/list_changed"
+            );
+        }
+        // Unsubscribing while authorization is in flight must not restore the watch.
+        send(&mut socket, 5, "resources/subscribe", resource.clone()).await;
+        let event = timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        send(&mut socket, 6, "resources/unsubscribe", resource).await;
+        assert_eq!(response(&mut socket).await["id"], 6);
+        server
+            .reply(event["requestId"].as_str().unwrap(), json!({}), None)
+            .unwrap();
+        assert_eq!(response(&mut socket).await["id"], 5);
+        server.notify(Some(uri));
+        send(&mut socket, 7, "ping", json!({})).await;
+        assert_eq!(response(&mut socket).await["id"], 7);
+    }
+
+    #[tokio::test]
+    async fn child_can_message_family_but_only_archive_itself() {
         let (tx, mut rx) = mpsc::unbounded_channel();
         let server = Server::start(Role::Child, Arc::new(move |_, data| tx.send(data).unwrap()))
             .await
@@ -492,9 +806,15 @@ mod tests {
         let mut socket = client(&server).await;
         send(&mut socket, 1, "tools/list", json!({})).await;
         let list = response(&mut socket).await;
-        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 1);
+        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 2);
+        assert_eq!(list["result"]["tools"][1]["name"], "send_message");
         assert_eq!(list["result"]["tools"][0]["name"], "archive_session");
-        for (name, target) in [("spawn_session", "self"), ("archive_session", "parent")] {
+        for (name, target) in [
+            ("spawn_session", "self"),
+            ("archive_session", "parent"),
+            ("answer_question", "self"),
+            ("resources/read", "self"),
+        ] {
             send(
                 &mut socket,
                 2,
@@ -517,5 +837,18 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(event["name"], "archive_session");
+        send(
+            &mut socket,
+            4,
+            "tools/call",
+            json!({"name":"send_message","arguments":{"sessionId":"parent","message":"Ready"}}),
+        )
+        .await;
+        let event = timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(event["name"], "send_message");
+        assert_eq!(event["arguments"]["sessionId"], "parent");
     }
 }

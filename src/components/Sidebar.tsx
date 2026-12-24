@@ -200,7 +200,7 @@ function SettingsMenu({
                 Session management
               </label>
               <p className="hint" id="management-hint">
-                Allow agents to spawn subagents and prompt, close or archive other local sessions. Applies to new connections.
+                Allow agents to start, prompt, close or archive local sessions. Related sessions can share progress and messages. Parents can answer child questions. Applies to new connections.
               </p>
             </section>
           )}
