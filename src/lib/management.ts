@@ -1,6 +1,6 @@
 import { readArchive, readSessions, saveSession, setArchived, type ConfigOption, type Connection, type Harness, type ManagementCall, type SessionReference } from "./acp";
 import { agentMessage } from "./agentMessage";
-import { answer, question, resourceUri, snapshot, type Member } from "./collaboration";
+import { answer, question, resourceUri, shouldNotify, snapshot, type Member } from "./collaboration";
 import { conversationKey } from "./branches";
 import { configSections, sessionPickers } from "./config";
 import { catalogFeatures } from "./kernel";
@@ -233,8 +233,7 @@ export class SessionManagement {
     });
   }
 
-  // The host owns socket subscriptions. Compare public snapshots here so
-  // private thought chunks never wake an observer.
+  // The host owns socket subscriptions. Keep the previous state for each observer.
   private readonly observers = new Map<string, Map<string, Member>>();
   private readonly interrupts = new Map<string, { parent: string; resolve: (result: object) => void }>();
 
@@ -282,13 +281,9 @@ export class SessionManagement {
       let listChanged = previous.size !== current.size;
       for (const [uri, after] of current) {
         const before = previous.get(uri);
-        if (!before || before.sessionId !== after.sessionId || before.session.title !== after.session.title) {
-          listChanged = true;
-          notify(uri);
-        } else if (before.live !== after.live &&
-            JSON.stringify(snapshot(source, before)) !== JSON.stringify(snapshot(source, after))) {
-          notify(uri);
-        }
+        const replaced = !before || before.sessionId !== after.sessionId;
+        if (replaced || before.session.title !== after.session.title) listChanged = true;
+        if (replaced || shouldNotify(source, before.live, after)) notify(uri);
       }
       for (const uri of previous.keys()) if (!current.has(uri)) notify(uri);
       if (listChanged) notify(null);

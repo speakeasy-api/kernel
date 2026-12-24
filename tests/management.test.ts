@@ -153,13 +153,36 @@ test("nonblocking child resources publish changes and omit thoughts, unrelated s
     await expect(manager.execute(other.id, call("resources/read", { uri }))).rejects.toThrow("unavailable");
     update(store, child.id, { sessionUpdate: "agent_thought_chunk", messageId: "t", content: { type: "text", text: "private" } });
     update(store, child.id, { sessionUpdate: "tool_call", toolCallId: "c", name: "test", rawInput: { data: "private" } });
+    update(store, child.id, { sessionUpdate: "agent_message", messageId: "progress", content: [{ type: "text", text: "Checking" }] });
+    manager["refreshResources"]();
+    expect(notifications).toEqual([]);
+    const progress = await manager.execute(id, call("resources/read", { uri })) as { contents: { text: string }[] };
+    expect(progress.contents[0].text).toContain("Checking");
+    update(store, child.id, { sessionUpdate: "agent_message_chunk", messageId: "a", content: { type: "text", text: "Do" } });
+    manager["refreshResources"]();
     update(store, child.id, { sessionUpdate: "agent_message", messageId: "a", content: [{ type: "text", text: "Done" }] });
+    manager["refreshResources"]();
+    expect(notifications).toEqual([]);
     update(store, child.id, { sessionUpdate: "state_update", state: "idle" });
     await Bun.sleep(300);
-    expect(notifications).toContainEqual({ connectionId: id, uri });
+    expect(notifications).toEqual([{ connectionId: id, uri }]);
     const snapshot = await manager.execute(id, call("resources/read", { uri })) as { contents: { text: string }[] };
     expect(snapshot.contents[0].text).not.toContain("private");
-    expect(JSON.parse(snapshot.contents[0].text)).toMatchObject({ state: "ready", messages: [{ id: "a", text: "Done" }] });
+    expect(JSON.parse(snapshot.contents[0].text)).toMatchObject({ state: "ready", messages: [{ id: "progress", text: "Checking" }, { id: "a", text: "Done" }] });
+  }));
+
+test("a turn entirely between refreshes wakes the subscriber once", () =>
+  fixture(async (store, manager, id, events) => {
+    const { resourceUri: uri } = await manager.execute(id, call("spawn_session", { wait: false, prompt: "Review" })) as { resourceUri: string };
+    const child = store.find(readSessions()[0])!;
+    update(store, child.id, { sessionUpdate: "state_update", state: "idle" });
+    await manager.execute(id, call("resources/subscribe", { uri }));
+    update(store, child.id, { sessionUpdate: "state_update", state: "running" });
+    update(store, child.id, { sessionUpdate: "agent_message", messageId: "a", content: [{ type: "text", text: "Done" }] });
+    update(store, child.id, { sessionUpdate: "state_update", state: "idle" });
+    manager["refreshResources"]();
+    manager["refreshResources"]();
+    expect(events).toEqual([{ connectionId: id, uri }]);
   }));
 
 test("subscription updates skip private changes and include new and removed child resources", () =>

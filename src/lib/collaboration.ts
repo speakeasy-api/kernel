@@ -53,6 +53,27 @@ export function answer(request: ElicitationRequest, answers: unknown) {
   return { action: "accept", content: formContent(fields, values) };
 }
 
+function lastTurn(live: Live) {
+  const items = live.root.items;
+  for (let i = items.length - 1; i >= 0; i--) {
+    const item = items[i];
+    if (item.kind === "turn") return item.id;
+  }
+}
+
+export function shouldNotify(source: SessionReference, before: Live, after: Member) {
+  const { live, session } = after;
+  if (before === live) return false;
+  if (session.parentKey && live.error && live.error !== before.error) return true;
+  if (session.parentKey === conversationKey(source) && live.elicitations.some(request =>
+    !before.elicitations.some(old => old.requestId === request.requestId) && question(request))) return true;
+
+  // A complete assistant message can still be progress. Wait for the turn to
+  // end, including turns that started and finished within one refresh batch.
+  return live.root.activity === "idle" && (before.root.activity !== "idle" ||
+    (before.root.items !== live.root.items && lastTurn(before) !== lastTurn(live)));
+}
+
 export function snapshot(source: SessionReference, { live, session, sessionId }: Member) {
   const isParent = session.parentKey === conversationKey(source);
   const state = liveState(live);
