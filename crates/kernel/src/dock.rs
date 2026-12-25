@@ -1177,7 +1177,7 @@ impl Kernel {
                 let key = key.to_string();
                 rows.push(
                     row()
-                        .child(summary(error).text_color(rgb(RED)))
+                        .child(summary(&notices::explain(error).text).text_color(rgb(RED)))
                         .child(
                             action("Dismiss").on_click(cx.listener(move |app, _, _, cx| {
                                 if let Some(l) = app.dock.live.get_mut(&key) {
@@ -1472,7 +1472,7 @@ impl Kernel {
         let mut label = "Save";
         let editable;
         if let Some(error) = live.and_then(|l| l.problem.as_ref()) {
-            panel = panel.child(div().text_color(rgb(RED)).child(error.clone()));
+            panel = panel.child(notices::Problem::new("dock-problem", error));
         }
         match &v.target {
             Target::Child(id) => {

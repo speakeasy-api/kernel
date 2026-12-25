@@ -209,7 +209,13 @@ impl Kernel {
         let text = match r {
             Ok(Value::String(s)) => s,
             Ok(v) => serde_json::to_string_pretty(&v).unwrap_or_default(),
-            Err(e) => e,
+            Err(e) => {
+                let explained = notices::explain(&e);
+                match explained.details {
+                    Some(raw) => format!("{}\n\nDetails:\n{raw}", explained.text),
+                    None => explained.text,
+                }
+            }
         };
         self.show(Panel::Report(title.into(), text), w, cx);
     }

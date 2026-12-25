@@ -2439,8 +2439,7 @@ impl Workspace {
                     div()
                         .px(px(14.))
                         .pb(px(10.))
-                        .text_color(rgb(RED))
-                        .child(self.error.clone()),
+                        .child(notices::Problem::new("workspace-problem", &self.error)),
                 )
             })
             .child(
@@ -2705,8 +2704,7 @@ impl Workspace {
             rows = rows.child(
                 div()
                     .p(px(14.))
-                    .text_color(rgb(RED))
-                    .child(self.error.clone()),
+                    .child(notices::Problem::new("workspace-problem", &self.error)),
             );
         } else if shown.is_empty() {
             rows = rows.child(
@@ -3036,8 +3034,7 @@ impl Render for Workspace {
                     .overflow_y_scroll()
                     .px(px(16.))
                     .py(px(6.))
-                    .text_color(rgb(RED))
-                    .child(self.error.clone()),
+                    .child(notices::Problem::new("workspace-problem", &self.error)),
             );
         }
         col()
