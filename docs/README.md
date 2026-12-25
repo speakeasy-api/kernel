@@ -1,6 +1,6 @@
 # Documentation
 
-See the [project README](../README.md) for running, using and testing the Rust GPUI client.
+See the [project README](../README.md) for an overview, build steps and tests, and the [guide](guide.md) for how Kernel behaves in detail. `images/` holds the README screenshots.
 
 The HTML files in `design/` are visual studies, not part of the app build.
 
