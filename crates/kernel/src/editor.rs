@@ -635,6 +635,16 @@ pub(super) fn composer_edge(w: &Window) -> Pixels {
     })
 }
 
+pub(super) fn format_currency(number: &str, currency: &str) -> String {
+    match currency {
+        "USD" => format!("${number}"),
+        "EUR" => format!("€{number}"),
+        "GBP" => format!("£{number}"),
+        "" => number.to_owned(),
+        _ => format!("{number} {currency}"),
+    }
+}
+
 fn format_tokens(count: u64) -> String {
     match count {
         0..1000 => count.to_string(),
@@ -691,9 +701,9 @@ impl Usage {
                 .as_u64()
                 .zip(usage["size"].as_u64().filter(|n| *n > 0)),
             total: usage["totalTokens"].as_u64(),
-            cost: usage["cost"]["amount"]
-                .as_f64()
-                .map(|amount| format!("{amount:.3} {}", string(&usage["cost"]["currency"]))),
+            cost: usage["cost"]["amount"].as_f64().map(|amount| {
+                format_currency(&format!("{amount:.3}"), string(&usage["cost"]["currency"]))
+            }),
         }
     }
 
@@ -3209,6 +3219,21 @@ mod tests {
         assert!(execution.should_prepare(false, false));
         execution.hosts.clear();
         assert!(!execution.should_prepare(false, false));
+    }
+
+    #[test]
+    fn usage_formats_currency_symbols_and_keeps_unknown_codes() {
+        for (currency, expected) in [
+            ("USD", "$2.413"),
+            ("EUR", "€2.413"),
+            ("GBP", "£2.413"),
+            ("CHF", "2.413 CHF"),
+            ("", "2.413"),
+        ] {
+            let usage =
+                super::Usage::new(&json!({"cost": {"amount": 2.413, "currency": currency}}));
+            assert_eq!(usage.cost.as_deref(), Some(expected));
+        }
     }
 
     #[test]

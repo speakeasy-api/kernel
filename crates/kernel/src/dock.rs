@@ -108,12 +108,7 @@ impl Agent {
                 number.pop();
             }
             line.push_str(" · ");
-            line.push_str(&match currency {
-                "USD" => format!("${number}"),
-                "EUR" => format!("€{number}"),
-                "GBP" => format!("£{number}"),
-                _ => format!("{number} {currency}"),
-            });
+            line.push_str(&editor::format_currency(&number, currency));
         }
         line
     }
