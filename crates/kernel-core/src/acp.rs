@@ -6,6 +6,7 @@ mod approvals;
 pub(crate) mod management;
 #[path = "acp/v1.rs"]
 mod v1;
+use crate::lifecycle::record;
 use serde_json::{json, Value};
 use std::{
     collections::{HashMap, HashSet},
@@ -105,6 +106,7 @@ impl Backend {
         }
     }
     pub async fn shutdown(&self) {
+        record(json!({"event":"backend_shutdown"}));
         self.closing.store(true, Ordering::SeqCst);
         let all: Vec<_> = self
             .connections
@@ -132,6 +134,23 @@ impl Backend {
     }
     pub fn is_legacy(&self, id: &str) -> bool {
         self.get(id).is_ok_and(|c| c.legacy().is_some())
+    }
+    // Internal read-only probe. Do not expose private methods through the
+    // viewer request allowlist. A timed out or malformed reply is not idle.
+    pub async fn settled(&self, id: &str, session: &str) -> Option<bool> {
+        let c = self.get(id).ok()?;
+        let status = c
+            .request(
+                "kit/session/status",
+                json!({"sessionId":session}),
+                Some(Duration::from_secs(5)),
+            )
+            .await
+            .ok()?;
+        if status["sessionId"] != session {
+            return None;
+        }
+        status["settled"].as_bool()
     }
     pub fn resolve_action(&self, id: String, request: Option<Value>) {
         self.outbox
@@ -542,8 +561,8 @@ fn spawn(
         .map_err(|e| {
             format!("Cannot launch {executable}: {e}. Check the executable path and arguments.")
         })?;
-    #[cfg(unix)]
     let pid = child.id();
+    record(json!({"event":"agent_started", "connection":id, "pid":pid}));
     let stdout = child.stdout.take().unwrap();
     let mut stderr = child.stderr.take().unwrap();
     let (shutdown_tx, shutdown_rx) = oneshot::channel();
@@ -615,6 +634,7 @@ fn spawn(
                 Err(e) => Some(format!("Reading ACP stdout failed: {e}")),
             };
             if let Some(message) = error {
+                record(json!({"event":"protocol_closed", "connection":reader_c.id}));
                 (reader_c.emit)("error", json!({"message":message}));
                 reader_c.stop();
                 break;
@@ -623,16 +643,18 @@ fn spawn(
     });
     let process_c = c.clone();
     tokio::spawn(async move {
-        let status = tokio::select! {
-            status = child.wait() => status.map(|s| s.to_string()).unwrap_or_else(|e| e.to_string()),
+        let (exit, reason) = tokio::select! {
+            status = child.wait() => (status, "exited"),
             _ = shutdown_rx => {
                 // EOF lets agents flush transcripts and release durable-session locks.
                 let _ = process_c.stdin.lock().await.shutdown().await;
-                if tokio::time::timeout(Duration::from_secs(3), child.wait()).await.is_err() {
-                    let _ = child.kill().await;
-                    let _ = child.wait().await;
+                match tokio::time::timeout(Duration::from_secs(3), child.wait()).await {
+                    Ok(status) => (status, "disconnected"),
+                    Err(_) => {
+                        let _ = child.start_kill();
+                        (child.wait().await, "forced_shutdown")
+                    }
                 }
-                "disconnected".into()
             }
         };
         #[cfg(unix)]
@@ -642,6 +664,18 @@ fn spawn(
                 libc::kill(-(pid as i32), libc::SIGKILL);
             }
         }
+        let status = exit
+            .map(|s| s.to_string())
+            .unwrap_or_else(|e| e.to_string());
+        record(
+            json!({"event":"agent_exited", "connection":process_c.id, "pid":pid,
+            "reason":reason, "status":status}),
+        );
+        let status = if reason == "exited" {
+            status.as_str()
+        } else {
+            "disconnected"
+        };
         process_c.terminated.store(true, Ordering::SeqCst);
         reader_task.abort();
         stderr_task.abort();

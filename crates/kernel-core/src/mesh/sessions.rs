@@ -1,7 +1,7 @@
 //! A harness may lock its session on disk. A second device resuming that
 //! session subscribes to the existing process instead of starting a second one.
 use super::*;
-use crate::{acp::Backend, host};
+use crate::{acp::Backend, host, lifecycle::record};
 use serde_json::json;
 use std::{collections::VecDeque, time::Instant};
 
@@ -9,7 +9,11 @@ use std::{collections::VecDeque, time::Instant};
 pub(super) const LOCAL: &str = "local";
 const REPLAY_BYTES: usize = 16 * 1024 * 1024;
 
+const VIEWER_GRACE: Duration = Duration::from_secs(120);
+const IDLE_GRACE: Duration = Duration::from_secs(120);
+
 struct Viewer {
+    reachable: bool,
     alias: String,
     last_seen: Instant,
 }
@@ -30,11 +34,13 @@ impl Activity {
                 if data["sessionId"] == *root
                     && data["update"]["sessionUpdate"] == "state_update" =>
             {
-                self.working = matches!(
-                    data["update"]["state"].as_str(),
-                    Some("running" | "requires_action")
-                );
+                match data["update"]["state"].as_str() {
+                    Some("running" | "requires_action") => self.working = true,
+                    Some("idle") => self.working = false,
+                    _ => (),
+                }
             }
+            Some("turn-state") if data["error"].is_string() => self.working = false,
             Some("turn-state") if data["active"] == true => self.working = true,
             Some("permission" | "elicitation") => {
                 if let Some(request) = data["requestId"].as_str() {
@@ -62,6 +68,9 @@ impl Activity {
 }
 
 struct Live {
+    unattended_since: Option<Instant>,
+    checking: bool,
+    background: bool,
     activity: Activity,
     launch: Value,
     wire: Option<Value>,
@@ -72,6 +81,28 @@ struct Live {
 }
 
 impl Live {
+    fn state(&self) -> Option<&'static str> {
+        self.activity
+            .state()
+            .or(self.background.then_some("working"))
+    }
+
+    fn log(&self, id: &str, event: &str, client: Option<&str>) {
+        record(json!({"event":event, "connection":id, "viewer":client,
+            "session":self.wire.as_ref().and_then(|w| w["sessionId"].as_str()),
+            "activity":self.state().unwrap_or("idle")}));
+    }
+
+    // A viewer lease only controls event delivery. Start a separate clock once
+    // the last viewer is gone AND the harness is no longer doing work.
+    fn idle_expired(&mut self, now: Instant) -> bool {
+        if !self.viewers.is_empty() || self.wire.is_none() || self.activity.state().is_some() {
+            self.unattended_since = None;
+            return false;
+        }
+        now.duration_since(*self.unattended_since.get_or_insert(now)) >= IDLE_GRACE
+    }
+
     fn subscribe(&mut self, client: String, alias: String) -> Response {
         let mut wire = self.wire.clone().ok_or("Session is still starting")?;
         wire["connectionId"] = json!(alias);
@@ -103,11 +134,14 @@ impl Live {
             event["connectionId"] = json!(alias);
         }
         wire["meshReplay"] = Value::Array(replay);
+        self.unattended_since = None;
+        self.background = false;
         self.viewers.insert(
             client,
             Viewer {
                 alias,
                 last_seen: Instant::now(),
+                reachable: true,
             },
         );
         Ok(wire)
@@ -116,6 +150,10 @@ impl Live {
     fn remember(&mut self, event: &Value) {
         if let Some(wire) = &self.wire {
             self.activity.update(&wire["sessionId"], event);
+            // A whole turn can start and finish between consecutive sweeps.
+            if self.activity.state().is_some() {
+                self.unattended_since = None;
+            }
         }
         let size = serde_json::to_vec(event).map_or(0, |bytes| bytes.len());
         self.size += size;
@@ -137,6 +175,7 @@ pub(super) struct Sessions {
     relay: Option<keeper::Relay>,
     backend: Backend,
     host: Mutex<Option<Arc<Node>>>,
+    last_sweep: Mutex<Option<Instant>>,
     live: Mutex<HashMap<String, Live>>,
 }
 
@@ -161,7 +200,7 @@ impl Sessions {
             .unwrap()
             .values()
             .filter_map(|live| {
-                let state = live.activity.state()?;
+                let state = live.state()?;
                 let session_id = live.wire.as_ref()?["sessionId"].as_str()?;
                 Some((session_id.into(), state))
             })
@@ -206,6 +245,21 @@ impl Sessions {
 
     fn listen(self, emit: impl Fn(Vec<Value>) + Send + 'static) -> Arc<Self> {
         let sessions = Arc::new(self);
+        // The process owner must collect idle sessions even if the desktop
+        // quits, the listener goes away, or a new desktop opens offline.
+        // Normal route snapshots arrive every 15 seconds and take priority.
+        let owner = Arc::downgrade(&sessions);
+        tokio::spawn(async move {
+            let period = Duration::from_secs(30);
+            loop {
+                tokio::time::sleep(period).await;
+                let Some(owner) = owner.upgrade() else { break };
+                let last = owner.last_sweep.lock().unwrap();
+                if last.is_none_or(|at| at.elapsed() >= period) {
+                    owner.prune(Some(&Routes::new()));
+                }
+            }
+        });
         let mut events = host::events(&sessions.backend);
         let weak = Arc::downgrade(&sessions);
         tokio::spawn(async move {
@@ -303,21 +357,26 @@ impl Sessions {
             }
             let mut live = self.live.lock().unwrap();
             if args["attach"] == "resume" && args["sessionId"].is_string() {
-                if let Some(existing) = live.values_mut().find(|s| {
+                if let Some((existing_id, existing)) = live.iter_mut().find(|(_, s)| {
                     s.launch == launch
                         && s.wire
                             .as_ref()
                             .is_some_and(|w| w["sessionId"] == args["sessionId"])
                 }) {
+                    existing.log(existing_id, "viewer_reattached", Some(&client));
                     return existing.subscribe(client, alias);
                 }
             }
             if args["reattachOnly"] == true {
                 return Err("Session is no longer running".into());
             }
+            record(json!({"event":"viewer_attached", "connection":id, "viewer":client}));
             live.insert(
                 id.clone(),
                 Live {
+                    unattended_since: None,
+                    checking: false,
+                    background: false,
                     activity: Activity::default(),
                     launch,
                     wire: None,
@@ -326,6 +385,7 @@ impl Sessions {
                         Viewer {
                             alias: alias.clone(),
                             last_seen: Instant::now(),
+                            reachable: true,
                         },
                     )]),
                     replay: VecDeque::new(),
@@ -345,6 +405,7 @@ impl Sessions {
                     session.activity.update(&wire["sessionId"], event);
                 }
                 session.wire = Some(wire.clone());
+                session.log(&id, "session_started", None);
                 wire["connectionId"] = json!(alias);
                 Ok(wire)
             }
@@ -452,7 +513,11 @@ impl Sessions {
                         "data":{"sessionId":params["sessionId"], "update":update}}));
                 }
             }
+            if command == "acp_cancel" {
+                session.log(&id, "cancel_requested", Some(&client));
+            }
             if command == "acp_disconnect" {
+                session.log(&id, "viewer_disconnected", Some(&client));
                 session.viewers.remove(&client);
                 if !session.viewers.is_empty() {
                     return Ok(Value::Null);
@@ -497,25 +562,13 @@ impl Sessions {
         *self.host.lock().unwrap() = Some(node);
     }
 
-    // A listener can disappear while the computer switches networks. Keep
-    // its processes available for the same grace period as a lost client.
-    pub fn detach_host(self: &Arc<Self>, node: &Arc<Node>) {
+    pub fn detach_host(&self, node: &Arc<Node>) {
         let mut host = self.host.lock().unwrap();
         if host
             .as_ref()
             .is_some_and(|current| Arc::ptr_eq(current, node))
         {
             *host = None;
-            let registry = Arc::downgrade(self);
-            tokio::spawn(async move {
-                tokio::time::sleep(Duration::from_secs(120)).await;
-                if let Some(registry) = registry.upgrade() {
-                    let host = registry.host.lock().unwrap();
-                    if host.is_none() {
-                        registry.prune(None);
-                    }
-                }
-            });
         }
     }
 
@@ -525,6 +578,8 @@ impl Sessions {
     }
 
     pub fn sweep(self: &Arc<Self>, routes: &Routes) {
+        let mut last = self.last_sweep.lock().unwrap();
+        *last = Some(Instant::now());
         self.prune(Some(routes));
     }
 
@@ -534,6 +589,7 @@ impl Sessions {
             proxy.prune(routes.cloned());
             return;
         }
+        let now = Instant::now();
         self.live.lock().unwrap().retain(|id, session| {
             session.viewers.retain(|client, v| {
                 if client == LOCAL {
@@ -542,14 +598,66 @@ impl Sessions {
                 let Some(routes) = routes else {
                     return false;
                 };
-                if routes.contains_key(client) {
-                    v.last_seen = Instant::now();
+                let reachable = routes.contains_key(client);
+                if reachable != v.reachable {
+                    v.reachable = reachable;
+                    let event = if reachable {
+                        "route_restored"
+                    } else {
+                        "route_lost"
+                    };
+                    record(json!({"event":event, "connection":id, "viewer":client}));
                 }
-                v.last_seen.elapsed().as_secs() < 120
+                if reachable {
+                    v.last_seen = now;
+                }
+                if now.duration_since(v.last_seen) < VIEWER_GRACE {
+                    return true;
+                }
+                record(
+                    json!({"event":"viewer_expired", "connection":id, "viewer":client,
+                    "activity":session.activity.state().unwrap_or("idle")}),
+                );
+                false
             });
+            // None is an explicit mesh leave. Never carry remote ownership
+            // across memberships, or terminate a locally owned session.
             if !session.viewers.is_empty() {
                 return true;
             }
+            if routes.is_some() {
+                let Some(wire) = &session.wire else {
+                    return true;
+                };
+                if session.activity.state().is_some() {
+                    return true;
+                }
+                // Kit may be between foreground turns while detached tools or
+                // subagents run. Confirm settlement throughout the idle window.
+                if wire["info"]["name"] == "kit"
+                    && wire["capabilities"]["_meta"]["kit/session/status"].is_object()
+                {
+                    if !session.checking {
+                        session.checking = true;
+                        let sessions = self.clone();
+                        let id = id.clone();
+                        let root = wire["sessionId"].as_str().unwrap_or_default().to_owned();
+                        tokio::spawn(async move {
+                            sessions.check_idle(id, root).await;
+                        });
+                    }
+                    return true;
+                }
+                if !session.idle_expired(now) {
+                    return true;
+                }
+            }
+            let reason = if routes.is_some() {
+                "idle_expired"
+            } else {
+                "mesh_left"
+            };
+            session.log(id, reason, None);
             let sessions = self.clone();
             let id = id.clone();
             tokio::spawn(async move {
@@ -557,6 +665,34 @@ impl Sessions {
             });
             false
         });
+    }
+
+    async fn check_idle(&self, id: String, root: String) {
+        let settled = self.backend.settled(&id, &root).await;
+        {
+            // A viewer may have attached or a turn started during the request.
+            let mut live = self.live.lock().unwrap();
+            let Some(session) = live.get_mut(&id) else {
+                return;
+            };
+            session.checking = false;
+            if !session.viewers.is_empty() || session.activity.state().is_some() {
+                return;
+            }
+            if let Some(settled) = settled {
+                session.background = !settled;
+            }
+            if settled != Some(true) {
+                session.unattended_since = None;
+                return;
+            }
+            if !session.idle_expired(Instant::now()) {
+                return;
+            }
+            session.log(&id, "idle_expired", None);
+            live.remove(&id);
+        }
+        let _ = crate::acp::disconnect(&self.backend, id).await;
     }
 
     pub async fn shutdown(&self) {
@@ -568,10 +704,163 @@ impl Sessions {
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn remote_turn_outlives_its_viewer_and_reattaches_without_relaunch() {
+        let sessions = Sessions::keeper(keeper::Relay::default());
+        let mut args = super::super::tests::test_launch();
+        let first = Uuid::new_v4().to_string();
+        let replacement = Uuid::new_v4().to_string();
+        sessions
+            .dispatch(first.clone(), "acp_connect", args.clone())
+            .await
+            .unwrap();
+        timeout(Duration::from_secs(3), async {
+            while sessions.states().get("same") != Some(&"working") {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let id = {
+            let mut live = sessions.live.lock().unwrap();
+            let (id, session) = live.iter_mut().next().unwrap();
+            session.viewers.get_mut(&first).unwrap().last_seen -= VIEWER_GRACE;
+            id.clone()
+        };
+        sessions.desktop_disconnected();
+        let routes = Routes::from([(replacement.clone(), vec![replacement.clone()])]);
+        sessions.sweep(&routes);
+        sessions.sweep(&Routes::new());
+        assert!(sessions.live.lock().unwrap()[&id].viewers.is_empty());
+        assert_eq!(sessions.states()["same"], "working");
+        args["attach"] = json!("resume");
+        args["sessionId"] = json!("same");
+        args["connectionId"] = json!("B");
+        args["reattachOnly"] = json!(true);
+        let wire = sessions
+            .dispatch(replacement.clone(), "acp_connect", args)
+            .await
+            .unwrap();
+        assert_eq!(wire["meshReplay"][0]["data"]["update"]["state"], "running");
+        assert_eq!(
+            sessions.live.lock().unwrap()[&id].viewers[&replacement].alias,
+            "B"
+        );
+        sessions
+            .dispatch(replacement, "acp_disconnect", json!({"connectionId":"B"}))
+            .await
+            .unwrap();
+        assert!(sessions.empty());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn kit_background_work_and_uncertain_status_prevent_collection() {
+        let sessions = Sessions::keeper(keeper::Relay::default());
+        let mut args = super::super::tests::test_launch();
+        args["args"][1] = json!(
+            r#"read line
+echo '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":2,"info":{"name":"kit"},"capabilities":{"_meta":{"kit/session/status":{}}}}}'
+read line
+echo '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"same"}}'
+for id in 3 4 5 6; do
+  read line
+  case "$line" in *kit/session/status*) ;; *) exit 1;; esac
+  case "$id" in
+    3) result='{"sessionId":"same","settled":false,"backgroundActive":true}';;
+    4) result='{"sessionId":"wrong","settled":true}';;
+    *) result='{"sessionId":"same","settled":true}';;
+  esac
+  printf '{"jsonrpc":"2.0","id":%s,"result":%s}\n' "$id" "$result"
+done
+while read line; do echo '{"jsonrpc":"2.0","id":7,"result":{}}'; done"#
+        );
+        sessions
+            .dispatch("first".into(), "acp_connect", args)
+            .await
+            .unwrap();
+        let id = {
+            let mut live = sessions.live.lock().unwrap();
+            let (id, session) = live.iter_mut().next().unwrap();
+            session.viewers.clear();
+            session.unattended_since = Some(Instant::now() - IDLE_GRACE);
+            id.clone()
+        };
+        for attempt in 0..4 {
+            sessions.sweep(&Routes::new());
+            timeout(Duration::from_secs(2), async {
+                while sessions
+                    .live
+                    .lock()
+                    .unwrap()
+                    .get(&id)
+                    .is_some_and(|s| s.checking)
+                {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .unwrap();
+            match attempt {
+                0 | 1 => {
+                    assert_eq!(sessions.states()["same"], "working");
+                    assert!(sessions.live.lock().unwrap()[&id]
+                        .unattended_since
+                        .is_none());
+                }
+                2 => {
+                    let mut live = sessions.live.lock().unwrap();
+                    let session = live.get_mut(&id).unwrap();
+                    assert!(session.unattended_since.is_some());
+                    session.unattended_since = Some(Instant::now() - IDLE_GRACE);
+                }
+                _ => assert!(sessions.empty()),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn pending_action_and_new_turn_each_reset_unattended_idle_grace() {
+        let sessions = Arc::new(Sessions::default());
+        let mut live = Live {
+            unattended_since: None,
+            checking: false,
+            background: false,
+            activity: Activity::default(),
+            launch: Value::Null,
+            wire: Some(json!({"sessionId":"root"})),
+            viewers: HashMap::new(),
+            replay: VecDeque::new(),
+            size: 0,
+            truncated: false,
+        };
+        let now = Instant::now();
+        assert!(!live.idle_expired(now));
+        live.remember(&json!({"kind":"permission","data":{"requestId":"p"}}));
+        assert!(!live.idle_expired(now + IDLE_GRACE));
+        live.remember(&json!({"kind":"action-resolved","data":{"requestId":"p"}}));
+        assert!(!live.idle_expired(now + IDLE_GRACE));
+        // Even a background turn occurring entirely between sweeps resets the clock.
+        for state in ["running", "idle"] {
+            live.remember(&json!({"kind":"update","data":{"sessionId":"root",
+                "update":{"sessionUpdate":"state_update","state":state}}}));
+        }
+        assert!(!live.idle_expired(now + 2 * IDLE_GRACE));
+        assert!(live.idle_expired(now + 3 * IDLE_GRACE));
+        live.unattended_since = Some(now - IDLE_GRACE);
+        sessions.live.lock().unwrap().insert("id".into(), live);
+        sessions.sweep(&Routes::new());
+        assert!(sessions.live.lock().unwrap().is_empty());
+    }
+
     #[tokio::test]
     async fn management_is_local_and_never_replayed() {
         let sessions = Sessions::default();
         let mut live = Live {
+            unattended_since: None,
+            checking: false,
+            background: false,
             activity: Activity::default(),
             launch: Value::Null,
             wire: Some(json!({"sessionId":"root"})),
@@ -606,6 +895,9 @@ mod tests {
     #[test]
     fn truncated_replay_keeps_live_turn_and_outstanding_actions_only() {
         let mut live = Live {
+            unattended_since: None,
+            checking: false,
+            background: false,
             activity: Activity::default(),
             launch: Value::Null,
             wire: Some(json!({"sessionId":"root"})),

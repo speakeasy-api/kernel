@@ -8,6 +8,8 @@ pub mod auth;
 mod discovery;
 #[cfg(desktop)]
 mod host;
+#[cfg(desktop)]
+mod lifecycle;
 mod mesh;
 
 #[cfg(desktop)]

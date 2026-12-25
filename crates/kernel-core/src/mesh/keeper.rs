@@ -59,9 +59,9 @@ const PREFIX: &str = if cfg!(debug_assertions) { "dev-" } else { "" };
 
 // Bump when the desktop needs a new host capability or incompatible IPC.
 // Compatible desktop builds must share the same per-user socket and lock.
-// Older keepers cancel remote-only sessions when the desktop restarts.
-// Reattach existing sessions there, but launch new ones on the fixed host.
-const HOST_PROTOCOL: u32 = 7;
+// Through v7 a missing viewer could terminate an active turn. Drain those
+// keepers through the relay; only v8+ can safely own new remote sessions.
+const HOST_PROTOCOL: u32 = 8;
 
 fn endpoint() -> io::Result<PathBuf> {
     Ok(socket_dir()?.join(format!("{PREFIX}v{HOST_PROTOCOL}.sock")))
@@ -308,16 +308,28 @@ impl Channel {
                 let mut retire = interval(Duration::from_secs(30));
                 retire.tick().await;
                 let mut probe = None;
-                let supports_empty = path
+                let protocol = path
                     .file_name()
                     .and_then(|s| s.to_str())
-                    .and_then(socket_protocol)
-                    .is_some_and(|n| n >= 3);
+                    .and_then(socket_protocol);
+                let supports_empty = protocol.is_some_and(|n| n >= 3);
+                let guard_sweeps = legacy && protocol.is_some_and(|n| n < 8);
+                let mut sweep = None;
                 let mut remote = false;
                 loop {
-                    if let Some((call, reply)) = next.take() {
+                    if let Some((mut call, reply)) = next.take() {
                         if let Call::Dispatch(client, command, _) = &call {
                             remote |= client != LOCAL && command == "acp_connect";
+                        }
+                        // Old keepers prune *all* missing viewers at once. Defer
+                        // that destructive call until the host reports no work
+                        // or pending actions. Explicit mesh leave still applies.
+                        if guard_sweeps && matches!(call, Call::Prune(Some(_))) {
+                            if !pending.is_empty() {
+                                continue;
+                            }
+                            sweep = Some((id + 1, call));
+                            call = Call::States;
                         }
                         id += 1;
                         pending.insert(id, reply);
@@ -346,8 +358,15 @@ impl Channel {
                                     return;
                                 }
                             }
-                            Ok(Message::Reply(id, result)) => {
-                                if let Some(reply) = pending.remove(&id) { let _ = reply.send(result); }
+                            Ok(Message::Reply(request, result)) => {
+                                if let Some((_, call)) = sweep.take_if(|(probe, _)| *probe == request) {
+                                    // A new request may have started a turn since the probe.
+                                    if id == request && matches!(&result, Ok(Value::Object(states)) if states.is_empty()) {
+                                        if write(&mut writer, (request, call)).await.is_err() { break; }
+                                        continue;
+                                    }
+                                }
+                                if let Some(reply) = pending.remove(&request) { let _ = reply.send(result); }
                             }
                             Ok(Message::Events(client, events)) => {
                                 if client == LOCAL { emit(events); }
@@ -459,7 +478,7 @@ async fn serve_at(path: PathBuf) -> io::Result<()> {
                 sessions.desktop_disconnected();
             }
             Err(_) if sessions.empty() => break,
-            Err(_) => sessions.sweep(&Routes::new()),
+            Err(_) => continue,
         }
     }
     fs::remove_file(&path)?;
@@ -491,6 +510,7 @@ mod tests {
         assert!(!previous(&format!("{PREFIX}v3.sock")));
         assert!(previous(&format!("{PREFIX}v4.sock")));
         assert!(previous(&format!("{PREFIX}v5.sock")));
+        assert!(previous(&format!("{PREFIX}v7.sock")));
         assert!(previous(&format!("{PREFIX}v3-{}.sock", "b".repeat(32))));
         assert!(previous(&format!("{PREFIX}v1.sock")));
         assert!(previous(&format!("{PREFIX}v2.sock")));
@@ -507,6 +527,45 @@ mod tests {
             assert_eq!(previous(&format!("{prefix}v2.sock")), prefix == PREFIX);
         }
         assert!(!previous(&format!("{PREFIX}v3-bad.sock")));
+    }
+
+    #[tokio::test]
+    async fn legacy_sweeps_wait_for_idle_and_preserve_explicit_leave() {
+        let dir = tempfile::tempdir_in(socket_dir().unwrap()).unwrap();
+        let path = dir.path().join(format!("{PREFIX}v7.sock"));
+        let listener = UnixListener::bind(&path).unwrap();
+        let old = Channel::start(Weak::new(), Arc::new(|_| {}), Ok(path), true);
+        let server = async {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (reader, mut writer) = stream.into_split();
+            let mut lines = BufReader::new(reader).lines();
+            writer.write_u8(1).await.unwrap();
+            for states in [json!({"a":"working"}), json!({"b":"attention"}), json!({})] {
+                let (id, call): (u64, Call) = decode(lines.next_line().await.unwrap()).unwrap();
+                assert!(matches!(call, Call::States));
+                write(&mut writer, Message::Reply(id, Ok(states)))
+                    .await
+                    .unwrap();
+            }
+            for leave in [false, true] {
+                let (id, call): (u64, Call) = decode(lines.next_line().await.unwrap()).unwrap();
+                assert!(matches!(call, Call::Prune(routes) if routes.is_none() == leave));
+                write(&mut writer, Message::Reply(id, Ok(Value::Null)))
+                    .await
+                    .unwrap();
+            }
+        };
+        let client = async {
+            for _ in 0..3 {
+                old.call(Call::Prune(Some(Routes::new()))).await.unwrap();
+            }
+            old.call(Call::Prune(None)).await.unwrap();
+        };
+        timeout(Duration::from_secs(5), async {
+            tokio::join!(server, client)
+        })
+        .await
+        .unwrap();
     }
 
     #[tokio::test]

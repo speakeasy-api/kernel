@@ -73,6 +73,32 @@ pub(super) struct MeshSync {
     archived: RefCell<HashMap<String, HashSet<String>>>,
     catalog: RefCell<HashMap<String, Uuid>>,
     info: HashMap<String, Uuid>,
+    recovery: HashMap<String, RemoteRecovery>,
+}
+
+// One pass per new route, not a subscription to every future turn on the peer.
+// Info and catalog arrive independently. Start with saved references and check
+// for newly learned sessions when the fresh catalog arrives.
+#[derive(Default)]
+struct RemoteRecovery {
+    catalog_ready: bool,
+    attempted: HashSet<String>,
+}
+
+impl RemoteRecovery {
+    fn candidate(&self, entry: &Entry, peer: &str, network: &str, states: &Value) -> bool {
+        entry.host == peer
+            && entry.network == network
+            && !entry.archived
+            && !entry.workspace_draft
+            && !self.attempted.contains(&entry.key)
+            && entry.session_id.as_deref().is_some_and(|id| {
+                matches!(
+                    states[id].as_str(),
+                    Some("working" | "attention" | "waiting")
+                )
+            })
+    }
 }
 
 impl MeshSync {
@@ -365,6 +391,7 @@ impl Kernel {
             .current()
             .is_some_and(|e| !e.host.is_empty() && invalid(&e.host) && reachable(&status, &e.host));
         self.mesh_sync.info.retain(|id, _| !invalid(id));
+        self.mesh_sync.recovery.retain(|id, _| !invalid(id));
         self.mesh_sync
             .catalog
             .get_mut()
@@ -378,6 +405,8 @@ impl Kernel {
             s.alias.clear();
             s.connecting = false;
             s.attaching.clear();
+            // Replaying a remote transcript must not submit an old queue.
+            self.unsent.hold(key, std::mem::take(&mut s.queued));
             if self.catalog.active.as_ref() == Some(key)
                 && self.catalog.get(key).is_some_and(|e| e.host.is_empty())
             {
@@ -390,6 +419,13 @@ impl Kernel {
             .flat_map(|m| m.keys())
             .cloned()
             .collect();
+        for id in &ids {
+            if invalid(id) && reachable(&status, id) {
+                self.mesh_sync
+                    .recovery
+                    .insert(id.clone(), RemoteRecovery::default());
+            }
+        }
         if cfg!(mobile) && self.host.is_empty() {
             self.host = ids
                 .first()
@@ -434,14 +470,52 @@ impl Kernel {
             .filter(|e| !e.host.is_empty() && reachable(&self.mesh, &e.host))
         {
             let key = entry.key.clone();
-            let resumable = entry.session_id.is_some()
-                && entry.features.as_ref().is_none_or(|f| f["resume"] != false);
+            // Even harnesses without persisted resume may still be running.
+            let known = entry.session_id.is_some();
+            let peer = entry.host.clone();
             self.mount(&key, w, cx);
             let session = &self.sessions[&key];
-            if restored && resumable && !session.connected() && !session.connecting {
+            if restored && known && !session.connected() && !session.connecting {
+                if let Some(pass) = self.mesh_sync.recovery.get_mut(&peer) {
+                    pass.attempted.insert(key.clone());
+                }
                 self.notices.machine_restored();
-                self.connect(&key, json!("resume"), false);
+                self.connect(&key, json!("resume"), true);
             }
+        }
+    }
+
+    // A replay can be several megabytes. Request at most one at a time per
+    // peer; route invalidation drops both its recovery pass and old aliases.
+    pub(super) fn recover_remote(&mut self, peer: &str) {
+        let Some(pass) = self.mesh_sync.recovery.get_mut(peer) else {
+            return;
+        };
+        let Some(states) = self.hosts.get(peer).and_then(|host| host.get("states")) else {
+            return;
+        };
+        if self
+            .sessions
+            .values()
+            .any(|s| s.route == peer && s.connecting)
+        {
+            return;
+        }
+        let network = self.mesh["network"].as_str().unwrap_or_default();
+        let next = self.catalog.sessions.iter().find(|entry| {
+            pass.candidate(entry, peer, network, states)
+                && !self.deleting.contains(&entry.key)
+                && !self
+                    .sessions
+                    .get(&entry.key)
+                    .is_some_and(Session::connected)
+        });
+        if let Some(entry) = next {
+            let key = entry.key.clone();
+            pass.attempted.insert(key.clone());
+            self.connect(&key, json!("resume"), true);
+        } else if pass.catalog_ready {
+            self.mesh_sync.recovery.remove(peer);
         }
     }
 
@@ -472,7 +546,8 @@ impl Kernel {
                 let local_viewer = cfg!(desktop)
                     && app.mesh["hosting"].is_null()
                     && local_host(&app.mesh) == Some(peer.as_str());
-                app.hosts.insert(peer, info);
+                app.hosts.insert(peer.clone(), info);
+                app.recover_remote(&peer);
                 if local_viewer && !app.mesh_sync.tried_viewer {
                     app.mesh_sync.tried_viewer = true;
                     app.recover_viewer(w, cx);
@@ -547,7 +622,7 @@ impl Kernel {
             {
                 app.mesh_sync.persist();
             }
-            app.mesh_sync.seeded.insert(peer);
+            app.mesh_sync.seeded.insert(peer.clone());
             if let Some(markers) = data["archives"].as_object()
                 && let Some(keys) = remote_keys(&data)
             {
@@ -576,6 +651,10 @@ impl Kernel {
                 });
             }
             app.catalog.merge_remote(&host, &data);
+            if let Some(pass) = app.mesh_sync.recovery.get_mut(&peer) {
+                pass.catalog_ready = true;
+                app.recover_remote(&peer);
+            }
             app.dirty = true;
         });
     }
@@ -638,10 +717,62 @@ impl Kernel {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        Cache, Changes, Duration, Entry, json, reachable, reference, remote_keys, route_reset,
-        scope,
-    };
+    use super::*;
+    use ::core::prelude::v1::test;
+    use gpui_kit::{TestAppContext, component::Root};
+
+    #[gpui_kit::test]
+    fn reconnect_recovers_background_work_without_selection(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        cx.add_window(|w, cx| {
+            let app = cx.new(|cx| Kernel::build(true, w, cx));
+            app.update(cx, |app, cx| {
+                let online = json!({"network":"net", "hosts":{"peer":["peer"]}});
+                app.apply_status(online.clone(), w, cx);
+                // The live snapshot arrives before the catalog.
+                let info = json!({"states":{"working":"working", "waiting":"attention"}});
+                app.hosts.insert("peer".into(), info.clone());
+                app.recover_remote("peer");
+                assert!(app.mesh_sync.recovery.contains_key("peer"));
+                let rows = json!([
+                    {"sessionId":"idle", "cwd":"/a", "executable":"agent", "args":[]},
+                    {"sessionId":"working", "cwd":"/a", "executable":"agent", "args":[]},
+                    {"sessionId":"waiting", "cwd":"/a", "executable":"agent", "args":[]}
+                ]);
+                app.catalog.merge_remote("peer", &rows);
+                app.mesh_sync
+                    .recovery
+                    .get_mut("peer")
+                    .unwrap()
+                    .catalog_ready = true;
+                app.recover_remote("peer");
+                let first = app.catalog.sessions[1].key.clone();
+                let second = app.catalog.sessions[2].key.clone();
+                assert_eq!(app.sessions.len(), 1);
+                let s = app.sessions.get_mut(&first).unwrap();
+                assert!(s.connecting);
+                let stale = s.alias.clone();
+                s.queued.push_back(("later".into(), vec![]));
+                // A withdrawal invalidates both RPC callbacks and buffered sends.
+                app.apply_status(json!({"network":"net", "hosts":{}}), w, cx);
+                assert!(!app.aliases.contains_key(&stale));
+                assert_eq!(app.unsent.count(&first), 1);
+                app.apply_status(online, w, cx);
+                app.hosts.insert("peer".into(), info);
+                app.recover_remote("peer");
+                let s = app.sessions.get_mut(&first).unwrap();
+                assert_ne!(s.alias, stale);
+                assert!(s.queued.is_empty());
+                s.connecting = false;
+                s.wire = json!({"sessionId":"working"});
+                app.recover_remote("peer");
+                assert!(app.sessions[&second].connecting);
+                assert_eq!(app.sessions.len(), 2);
+                assert!(app.active().is_none());
+            });
+            Root::new(app, w, cx)
+        });
+    }
 
     #[test]
     fn pending_changes_survive_restart_and_reject_stale_polls() {

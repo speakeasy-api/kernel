@@ -1293,7 +1293,7 @@ impl Machines {
                     body = body
                         .child(note(
                             "Copy this build to the other computer. \
-                            Updating Kernel restarts its login service.",
+                            The login service uses the update the next time it starts.",
                         ))
                         .child(run("Install or update Kernel", Operation::Install, cx));
                 } else {

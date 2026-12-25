@@ -236,20 +236,23 @@ async fn install(cmd: Command) -> Result<String, String> {
         (_, "x86_64") => "x86_64",
         _ => return Err("Unsupported CPU architecture.".into()),
     };
-    // Don't launch a fresh daemon before it has a membership. Existing
-    // services are restarted on update; first enrollment enables auto-start.
-    let script = format!(
+    remote(cmd, &install_script(platform, arch, script), &bytes).await
+}
+
+fn install_script(platform: &str, arch: &str, script: &str) -> String {
+    // A managed daemon owns its ACP children directly. Leave its process tree
+    // alone, even if it looks idle: a turn could start between a check and a
+    // restart. Only explicit enrollment installs and starts the service.
+    format!(
         r#"
 [ "$(uname -sm)" = "{platform} {arch}" ] || fail 'Install Kernel on a computer with the same OS and CPU architecture.'
 {script}
 if [ -f "$unit" ]; then
-{SERVICE}
-echo 'Updated and restarted the login service.'
+  echo 'Updated Kernel. The login service will use this version the next time it starts.'
 else
   echo 'Installed. Connect to enable hosting at login.'
 fi"#
-    );
-    remote(cmd, &script, &bytes).await
+    )
 }
 
 pub async fn mesh_provision(
@@ -316,10 +319,17 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn valid_remote_scripts() {
-        for operation in [CHECK, INSTALL_MAC, INSTALL_LINUX, ENROLL] {
+        let mac = install_script("Darwin", "arm64", INSTALL_MAC);
+        let linux = install_script("Linux", "x86_64", INSTALL_LINUX);
+        for script in [&mac, &linux] {
+            assert!(!script.contains("launchctl"));
+            assert!(!script.contains("systemctl"));
+        }
+        let enrollment = format!("{ENROLL}\n{SERVICE}");
+        for operation in [CHECK, &mac, &linux, &enrollment] {
             assert!(std::process::Command::new("/bin/sh")
                 .arg("-nc")
-                .arg(format!("{PRELUDE}\n{operation}\n{SERVICE}"))
+                .arg(format!("{PRELUDE}\n{operation}"))
                 .status()
                 .unwrap()
                 .success());

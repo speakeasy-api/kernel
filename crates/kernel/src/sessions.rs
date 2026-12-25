@@ -376,6 +376,7 @@ impl Kernel {
             return false;
         };
         let viewer = entry.host.is_empty() && !host.is_empty();
+        let remote_recovery = only && !entry.host.is_empty();
         if (cfg!(mobile) && host.is_empty())
             || (!host.is_empty()
                 && ((!viewer
@@ -431,9 +432,13 @@ impl Kernel {
                     Ok(wire)
                 });
                 app.connected(&key, result, only, w, cx);
-                app.finish_preparation(&key, w, cx);
+                if remote_recovery {
+                    app.recover_remote(&host);
+                } else {
+                    app.finish_preparation(&key, w, cx);
+                }
             }
-            if only {
+            if only && !remote_recovery {
                 app.recover_next();
             }
         });
@@ -451,12 +456,18 @@ impl Kernel {
             return;
         };
         session.connecting = false;
+        let remote_recovery = only && self.catalog.get(key).is_some_and(|e| !e.host.is_empty());
         let early = std::mem::take(&mut session.attaching);
         let mut wire = match result {
             Ok(data) if data["sessionId"].is_string() => data,
             result => {
                 self.aliases.remove(&session.alias);
                 session.alias.clear();
+                if remote_recovery {
+                    // The process may have finished between discovery and
+                    // subscription. Leave selection and saved history alone.
+                    return;
+                }
                 let error = result
                     .err()
                     .unwrap_or_else(|| "The harness did not return a session ID.".into());
@@ -514,10 +525,10 @@ impl Kernel {
         }
         wire.as_object_mut().unwrap().remove("meshReplay");
         self.sessions.get_mut(key).unwrap().wire = wire;
-        if only {
-            self.dequeue(key, cx);
-        } else {
+        if !only {
             self.preferences_connected(key, w, cx);
+        } else if !remote_recovery {
+            self.dequeue(key, cx);
         }
         self.notices.clear(key);
         self.dirty = true;
@@ -527,7 +538,7 @@ impl Kernel {
         }
         if self.active() == Some(key) {
             self.mount(key, w, cx);
-            if self.panel == Panel::None && cfg!(desktop) {
+            if !remote_recovery && self.panel == Panel::None && cfg!(desktop) {
                 self.focus(w, cx);
             }
         }
