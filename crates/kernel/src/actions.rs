@@ -15,6 +15,22 @@ impl Kernel {
             return;
         }
         match event {
+            EditorEvent::Execution(host) => {
+                if self.preparation.is_none()
+                    && self.online().contains(host)
+                    && let Some(entry) = self.catalog.get(key).filter(|e| e.workspace_draft)
+                    && let Some(session) = self.sessions.get_mut(key)
+                {
+                    session.destination = (host != &entry.host).then(|| host.clone());
+                }
+            }
+            EditorEvent::Prepare { text, blocks } => self.prepare_prompt(key, text, blocks, cx),
+            EditorEvent::CancelPreparation => {
+                self.cancel_preparation(cx);
+                self.sync(w, cx);
+                self.focus(w, cx);
+                return;
+            }
             EditorEvent::Draft(text) => {
                 if let Some(e) = self.catalog.get_mut(key) {
                     e.draft = text.clone();

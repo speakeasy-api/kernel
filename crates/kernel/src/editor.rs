@@ -3,6 +3,7 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use gpui_kit::component::{
     Sizable,
     input::{Input, InputEvent, InputState, Textarea, TextareaState},
+    tooltip::Tooltip,
 };
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, io::Read, path::PathBuf};
@@ -22,6 +23,12 @@ pub(super) enum EditorEvent {
         steer: bool,
     },
     Draft(String),
+    Execution(String),
+    CancelPreparation,
+    Prepare {
+        text: String,
+        blocks: Vec<Value>,
+    },
     Cancel,
     Config {
         id: String,
@@ -120,7 +127,7 @@ pub(super) fn accepts(wire: &Value, kind: &str) -> bool {
         })
 }
 
-fn file_uri(path: &str) -> String {
+pub(super) fn file_uri(path: &str) -> String {
     use std::fmt::Write;
     let mut uri = String::from("file://");
     for b in path.bytes() {
@@ -133,6 +140,7 @@ fn file_uri(path: &str) -> String {
     uri
 }
 
+#[derive(Clone)]
 struct Attachment {
     key: String,
     name: String,
@@ -308,6 +316,7 @@ enum Menu {
     Files(String),
     Config(String),
     Model,
+    Execution,
     Profiles,
     Force,
 }
@@ -550,7 +559,30 @@ fn merge_history(newest: Vec<String>, older: Vec<String>) -> Vec<String> {
     merged
 }
 
+#[derive(Default, PartialEq)]
+struct Execution {
+    current: String,
+    hosts: Vec<(String, String)>,
+    selected: String,
+    progress: Option<String>,
+}
+
+impl Execution {
+    fn should_prepare(&self, local_command: bool, running: bool) -> bool {
+        !local_command && !running && !self.hosts.is_empty() && self.selected != self.current
+    }
+
+    fn label(&self) -> &str {
+        self.hosts
+            .iter()
+            .find(|(id, _)| id == &self.selected)
+            .map(|(_, label)| label.as_str())
+            .unwrap_or("Offline")
+    }
+}
+
 pub(super) struct Editor {
+    execution: Execution,
     input: Entity<TextareaState>,
     toolbar_width: Pixels,
     prompt_rows: usize,
@@ -640,6 +672,7 @@ impl Editor {
         })
         .detach();
         Self {
+            execution: Execution::default(),
             input,
             toolbar_width: px(if MOBILE { 360. } else { 762. }),
             prompt_rows,
@@ -672,7 +705,46 @@ impl Editor {
         }
     }
 
+    pub(super) fn set_execution(
+        &mut self,
+        current: String,
+        hosts: Vec<(String, String)>,
+        selected: String,
+        progress: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let execution = Execution {
+            current,
+            hosts,
+            selected,
+            progress,
+        };
+        if execution == self.execution {
+            return;
+        }
+        self.execution = execution;
+        if self.menu == Some(Menu::Execution) {
+            if self.execution.hosts.is_empty() || self.execution.progress.is_some() {
+                self.menu = None;
+            } else {
+                self.select_initial(cx);
+            }
+        }
+        cx.notify();
+    }
+
+    pub(super) fn finish_preparation(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        let text = self.input.read(cx).value();
+        self.remember(&text);
+        self.execution.progress = None;
+        self.set_draft(String::new(), w, cx);
+        cx.emit(EditorEvent::Draft(String::new()));
+    }
+
     pub(super) fn focus(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if self.execution.progress.is_some() {
+            return;
+        }
         self.input.update(cx, |s, cx| s.focus(w, cx));
     }
 
@@ -743,7 +815,7 @@ impl Editor {
     }
 
     pub(super) fn choose_model(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        if !self.locked && !self.running {
+        if self.execution.progress.is_none() && !self.locked && !self.running {
             self.menu = None;
             self.show(Menu::Model, w, cx);
         }
@@ -790,7 +862,10 @@ impl Editor {
             return;
         }
         if self.wire != *wire {
-            if self.wire["sessionId"].is_string() && self.wire["sessionId"] != wire["sessionId"] {
+            if self.execution.progress.is_none()
+                && self.wire["sessionId"].is_string()
+                && self.wire["sessionId"] != wire["sessionId"]
+            {
                 self.reset();
             }
             let history_key = json!([
@@ -855,8 +930,9 @@ impl Editor {
     }
 
     fn select_initial(&mut self, cx: &App) {
-        let selected = if matches!(self.menu, Some(Menu::Config(_) | Menu::Model))
-            && self.filter.read(cx).value().trim().is_empty()
+        let selected = if self.menu == Some(Menu::Execution)
+            || (matches!(self.menu, Some(Menu::Config(_) | Menu::Model))
+                && self.filter.read(cx).value().trim().is_empty())
         {
             self.options(cx).iter().position(|o| o.current).unwrap_or(0)
         } else {
@@ -906,10 +982,10 @@ impl Editor {
                     s.set_value("", w, cx);
                     s.focus(w, cx);
                 });
-                self.select_initial(cx);
             } else {
                 self.focus(w, cx);
             }
+            self.select_initial(cx);
         }
         cx.notify();
     }
@@ -971,6 +1047,18 @@ impl Editor {
                     detail: String::new(),
                     value: path.as_str().into(),
                     current: false,
+                }));
+            }
+            Some(Menu::Execution) => {
+                out.extend(self.execution.hosts.iter().map(|(id, label)| OptionRow {
+                    title: label.clone(),
+                    detail: if id == &self.execution.current {
+                        "Workspace host".into()
+                    } else {
+                        String::new()
+                    },
+                    value: id.as_str().into(),
+                    current: *id == self.execution.selected,
                 }));
             }
             Some(Menu::Model) => return self.model_options(cx),
@@ -1055,6 +1143,12 @@ impl Editor {
                     s.set_selected_range(range, cx);
                     s.replace(format!("{} ", item.title), w, cx);
                 });
+            }
+            Some(Menu::Execution) => {
+                let id = string(&item.value);
+                if self.execution.hosts.iter().any(|(host, _)| host == id) {
+                    cx.emit(EditorEvent::Execution(id.to_owned()));
+                }
             }
             Some(Menu::Model) => self.choose_model_option(item, cx),
             Some(Menu::Config(id)) => {
@@ -1266,7 +1360,7 @@ impl Editor {
     }
 
     fn submit(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        if self.locked || self.pending > 0 {
+        if self.locked || self.pending > 0 || self.execution.progress.is_some() {
             return;
         }
         let text = self.input.read(cx).value().to_string();
@@ -1339,7 +1433,12 @@ impl Editor {
             }
             return;
         }
-        self.remember(&text);
+        // Keep the editor intact until the destination is ready. A cancelled or
+        // failed preparation needs no reconstruction of mentions or attachments.
+        let preparing = self.execution.should_prepare(local, self.running);
+        if !preparing {
+            self.remember(&text);
+        }
         let event = if local {
             let line = text.trim().replacen(char::is_whitespace, " ", 1);
             EditorEvent::Local(line)
@@ -1348,14 +1447,29 @@ impl Editor {
                 &text,
                 string(&self.wire["harness"]["cwd"]),
                 &self.mentions,
-                std::mem::take(&mut self.attachments),
+                if preparing {
+                    self.attachments.clone()
+                } else {
+                    std::mem::take(&mut self.attachments)
+                },
             );
-            EditorEvent::Send {
-                text,
-                blocks,
-                steer: self.running,
+            if preparing {
+                EditorEvent::Prepare { text, blocks }
+            } else {
+                EditorEvent::Send {
+                    text,
+                    blocks,
+                    steer: self.running,
+                }
             }
         };
+        if preparing {
+            self.execution.progress = Some("Checking machines…".into());
+            w.blur(cx);
+            cx.emit(event);
+            cx.notify();
+            return;
+        }
         self.set_draft(String::new(), w, cx);
         cx.emit(EditorEvent::Draft(String::new()));
         cx.emit(event);
@@ -1556,6 +1670,7 @@ impl Editor {
             Menu::Files(_) => "Files",
             Menu::Commands(_) => "Commands",
             Menu::Model => unreachable!(),
+            Menu::Execution => "Run on",
             Menu::Force => "Force approve all",
             Menu::Profiles => "Apply a profile",
             Menu::Config(id) => self
@@ -1731,6 +1846,39 @@ impl Editor {
                     )
                 },
             )
+            .when(!self.execution.hosts.is_empty(), |bar| {
+                let show_label = width > px(410.);
+                let label = self.execution.label().to_owned();
+                let remote = self.execution.selected != self.execution.current;
+                let tooltip = format!("Run on {label}");
+                bar.child(
+                    row()
+                        .id("execution-machine")
+                        .flex_none()
+                        .h(size)
+                        .min_w(size)
+                        .px(px(if narrow { 4. } else { 8. }))
+                        .justify_center()
+                        .gap(px(5.))
+                        .border_1()
+                        .border_color(transparent_black())
+                        .cursor_pointer()
+                        .hover(|s| s.border_color(rgb(EDGE)))
+                        .tooltip(move |w, cx| Tooltip::new(tooltip.clone()).build(w, cx))
+                        .child(icon("monitor", 15., if remote { GREEN } else { MUTED }))
+                        .when(show_label, |s| {
+                            s.child(
+                                mono()
+                                    .max_w(px(if compact { 90. } else { 130. }))
+                                    .truncate()
+                                    .text_color(rgb(TX))
+                                    .child(label),
+                            )
+                        })
+                        .child(caret())
+                        .on_click(cx.listener(|this, _, w, cx| this.show(Menu::Execution, w, cx))),
+                )
+            })
             .when(!model_name.is_empty(), |bar| {
                 let trigger = row()
                     .id("harness-model")
@@ -1972,6 +2120,46 @@ fn composer_placeholder(wire: &Value, running: bool, touch: bool) -> String {
 
 impl Render for Editor {
     fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if let Some(progress) = &self.execution.progress {
+            return col()
+                .w_full()
+                .flex_none()
+                .items_center()
+                .px(composer_edge(w))
+                .pb(px(if narrow_composer(w) { 8. } else { 16. }))
+                .child(
+                    row()
+                        .w_full()
+                        .max_w(px(780.))
+                        .p(px(10.))
+                        .gap(px(10.))
+                        .bg(rgb(PANEL))
+                        .border_1()
+                        .border_color(rgb(EDGE))
+                        .child(icon("monitor", 16., MUTED))
+                        .child(
+                            col()
+                                .flex_1()
+                                .min_w_0()
+                                .gap(px(4.))
+                                .child(
+                                    mono()
+                                        .truncate()
+                                        .text_color(rgb(TX))
+                                        .child(self.execution.label().to_owned()),
+                                )
+                                .child(
+                                    mono()
+                                        .truncate()
+                                        .text_color(rgb(MUTED))
+                                        .child(progress.clone()),
+                                ),
+                        )
+                        .child(view::button("cancel-preparation", "Cancel").on_click(
+                            cx.listener(|_, _, _, cx| cx.emit(EditorEvent::CancelPreparation)),
+                        )),
+                );
+        }
         let rows = prompt_rows(touch_targets(w), visible_height(w));
         if self.prompt_rows != rows {
             self.prompt_rows = rows;
@@ -2092,6 +2280,29 @@ mod tests {
         profile_value, trigger, unpack_prompt, web_history_key,
     };
     use serde_json::json;
+
+    #[test]
+    fn only_first_prompts_on_a_different_machine_prepare_an_environment() {
+        let mut execution = super::Execution {
+            current: String::new(),
+            selected: "mini".into(),
+            hosts: vec![
+                (String::new(), "This computer".into()),
+                ("mini".into(), "Mac mini".into()),
+            ],
+            progress: None,
+        };
+        assert_eq!(execution.label(), "Mac mini");
+        assert!(execution.should_prepare(false, false));
+        assert!(!execution.should_prepare(true, false));
+        assert!(!execution.should_prepare(false, true));
+        execution.selected.clear();
+        assert!(!execution.should_prepare(false, false));
+        execution.current = "mini".into();
+        assert!(execution.should_prepare(false, false));
+        execution.hosts.clear();
+        assert!(!execution.should_prepare(false, false));
+    }
 
     #[test]
     fn usage_shows_context_budget_and_caps_the_ring() {

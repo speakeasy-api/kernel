@@ -421,6 +421,7 @@ impl Kernel {
                     Ok(wire)
                 });
                 app.connected(&key, result, only, w, cx);
+                app.finish_preparation(&key, w, cx);
             }
             if only {
                 app.recover_next();

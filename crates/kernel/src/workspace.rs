@@ -6,6 +6,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
 
 pub(super) enum WorkspaceEvent {
+    Prepared(Uuid, Response),
     Call {
         token: u64,
         host: String,
@@ -327,7 +328,8 @@ pub(super) struct Workspace {
     listed: Value,
     page: Page,
     error: String,
-    progress: String,
+    inline: Option<Uuid>,
+    pub(super) progress: String,
     serial: u64,
     pending: HashMap<u64, Request>,
 }
@@ -414,6 +416,7 @@ impl Workspace {
             listed: Value::Null,
             page: Page::Form,
             error: String::new(),
+            inline: None,
             progress: String::new(),
             serial: 0,
             pending: HashMap::new(),
@@ -736,6 +739,21 @@ impl Workspace {
         cx.notify();
     }
 
+    pub(super) fn prepare_prompt(
+        &mut self,
+        id: Uuid,
+        source: String,
+        harness: Value,
+        destination: String,
+        cx: &mut Context<Self>,
+    ) {
+        self.cancel(cx);
+        self.inline = Some(id);
+        self.host = source;
+        self.listed = harness;
+        self.transfer(destination, cx);
+    }
+
     fn transfer(&mut self, destination: String, cx: &mut Context<Self>) {
         let Some(preset) = registered(&self.listed) else {
             return;
@@ -796,6 +814,7 @@ impl Workspace {
     }
 
     pub(super) fn cancel(&mut self, cx: &mut Context<Self>) {
+        self.inline = None;
         self.serial += 1;
         for (_, request) in self.pending.drain() {
             if let Request::Prepare(job, _) = request {
@@ -839,6 +858,11 @@ impl Workspace {
         );
         if let Err(error) = result.and_then(|value| self.receive(request, value, cx)) {
             if preparing {
+                if let Some(id) = self.inline.take() {
+                    self.pending.clear();
+                    cx.emit(WorkspaceEvent::Prepared(id, Err(error)));
+                    return;
+                }
                 self.page = Page::Transfer;
                 self.pending.retain(|_, r| !matches!(r, Request::Progress));
             }
@@ -900,7 +924,12 @@ impl Workspace {
             }
             Request::Prepare(job, executable) => {
                 let harness = environment(&PRESETS[job.preset], &executable, &value)?;
-                self.finish(job.session_host, harness, None, "New session".into(), cx);
+                if let Some(id) = self.inline.take() {
+                    self.pending.clear();
+                    cx.emit(WorkspaceEvent::Prepared(id, Ok(harness)));
+                } else {
+                    self.finish(job.session_host, harness, None, "New session".into(), cx);
+                }
             }
             Request::Progress => (),
         }

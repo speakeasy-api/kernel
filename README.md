@@ -91,7 +91,9 @@ Each host persists its name and shared session catalog in its application data d
 
 ## Workspace environments
 
-To work on another computer, choose **New environment** and select the destination. Kernel copies the workspace and starts a new session there. The original session stays on its machine. Both hosts must be online during the transfer, and the selected harness must be installed and signed in on the destination. Reopening a session from another device attaches to it on its host.
+Select **+** beside a project, then choose a machine in the blank session’s composer. If you choose a different computer, Kernel prepares a separate checkout there when you send the first prompt. Cancel during preparation to keep your draft and attachments. After the first prompt, the session stays on its machine.
+
+You can also choose **New environment** from search to start a separate session from an existing conversation. Both hosts must be online during the transfer, and the selected harness must be installed and signed in on the destination. Reopening a session from another device attaches to it on its host.
 
 - **Git checkouts:** Kernel transfers the current commit and its history, the staged index, unstaged edits and non-ignored untracked files. No push, stash or user commit is needed. A private repository cache on the destination reduces repeat transfers. Use a checkout with an initial commit and complete history. Other branches, remotes, submodule contents, LFS storage, ignored dependencies and machine-local settings aren't provisioned. Install dependencies on the destination as needed.
 - **Other folders:** Kernel snapshots the whole directory, including hidden files. Repeat transfers reuse matching blocks from the previous snapshot. Links that escape the folder and special files are unsupported. Choose a project directory that contains only material intended for the destination.

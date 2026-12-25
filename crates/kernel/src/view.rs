@@ -114,6 +114,7 @@ impl Kernel {
                 self.refresh_mesh();
             }
             Panel::Workspace => {
+                self.cancel_preparation(cx);
                 if self.online().is_empty() {
                     self.show(Panel::Machines, w, cx);
                     return;

@@ -20,6 +20,7 @@ mod audio;
 mod branches;
 mod dock;
 mod environment;
+mod execution;
 mod preferences;
 
 mod bench;
@@ -145,6 +146,7 @@ struct Session {
     attaching: Vec<Value>,
     state: Transcript,
     unread: bool,
+    destination: Option<String>,
     queued: VecDeque<(String, Vec<Value>)>,
     views: Option<Views>,
 }
@@ -195,6 +197,7 @@ struct Kernel {
     audio: Option<audio::Track>,
     dock: dock::Dock,
     files: files::Files,
+    preparation: Option<execution::Preparation>,
     environment: environment::Environment,
     preferences: preferences::Preferences,
     branches: branches::Branches,
@@ -276,6 +279,7 @@ impl Kernel {
             audio: None,
             dock: Default::default(),
             files: Default::default(),
+            preparation: None,
             environment: Default::default(),
             preferences: Default::default(),
             branches: Default::default(),
@@ -453,6 +457,7 @@ impl Kernel {
         }
     }
     fn sync(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.check_preparation(cx);
         self.poll_management(w, cx);
         let preview = self.sync_preview(w, cx);
         if let Some((key, _)) = &self.preferences.resume_picker
@@ -483,6 +488,7 @@ impl Kernel {
                 }
             });
             views.editor.update(cx, |ed, cx| {
+                self.sync_execution(ed, &key, preview, cx);
                 ed.sync(
                     &session.wire,
                     state,

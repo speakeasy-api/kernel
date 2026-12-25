@@ -923,12 +923,16 @@ impl Kernel {
         let Some(entry) = self.current() else { return };
         let host = entry.host.clone();
         let draft = entry.workspace_draft.then(|| entry.draft.clone());
+        let destination = self.session().and_then(|s| s.destination.clone());
         self.open_session(host, harness, None, "New session".into(), w, cx);
         if let Some(text) = draft
             && let Some(key) = self.catalog.active.clone()
             && let Some(next) = self.catalog.get_mut(&key)
         {
             next.draft = text.clone();
+            if let Some(session) = self.sessions.get_mut(&key) {
+                session.destination = destination;
+            }
             if let Some(v) = self.session().and_then(|s| s.views.as_ref()) {
                 v.editor.update(cx, |e, cx| e.set_draft(text, w, cx));
             }

@@ -211,6 +211,10 @@ impl Kernel {
         cx: &mut Context<Self>,
     ) {
         match evt {
+            WorkspaceEvent::Prepared(id, result) => {
+                self.prepared(*id, result.clone(), cx);
+                self.sync(w, cx);
+            }
             WorkspaceEvent::Open {
                 host,
                 harness,
@@ -298,6 +302,7 @@ impl Kernel {
         let stale = reset || interrupted || route_reset(&self.mesh, &status, elapsed);
         let network = status["network"].as_str().unwrap_or_default();
         if reset {
+            self.cancel_preparation(cx);
             self.network_epoch += 1;
             self.dirty = true;
             self.hosts.clear();

@@ -333,7 +333,7 @@ impl Kernel {
             .into_any_element()
     }
 
-    fn machine_label(&self, host: &str) -> String {
+    pub(super) fn machine_label(&self, host: &str) -> String {
         if host.is_empty() {
             return if cfg!(target_os = "macos") {
                 "This Mac"
