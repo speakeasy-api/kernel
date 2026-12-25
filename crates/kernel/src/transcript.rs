@@ -375,7 +375,7 @@ impl Transcript {
                 let id = string(&d["toolCallId"]);
                 self.automatic.insert((session.clone(), id.clone()));
                 if let Some(&(t, i)) = self.rows.get(&(session, "tool_call".into(), id)) {
-                    self.touch(t).tools[i].auto_approved = true;
+                    self.tool_turn(t, child).tools[i].auto_approved = true;
                 }
             }
             "turn-state" => {
@@ -485,6 +485,16 @@ impl Transcript {
         let turn = &mut self.turns[index];
         turn.revision = self.revision;
         turn
+    }
+
+    // Child rows are retained for lookup but rendered in their own transcript.
+    // Only root activity should advance the parent timeline's turn revision.
+    fn tool_turn(&mut self, index: usize, child: bool) -> &mut Turn {
+        if child {
+            &mut self.turns[index]
+        } else {
+            self.touch(index)
+        }
     }
 
     fn current(&mut self) -> usize {
@@ -794,7 +804,7 @@ impl Transcript {
         });
         let live = !child && self.replay_at.is_none();
         let finished_turn = self.turns[index].marker.is_some();
-        let row = &mut self.touch(index).tools[i];
+        let row = &mut self.tool_turn(index, child).tools[i];
         let was_running = existing && row.running();
         patch(&mut row.metadata, u);
         if let Some(title) = u["title"]
@@ -906,7 +916,7 @@ impl Transcript {
                 session_id: session.to_owned(),
                 ..Tool::default()
             };
-            self.touch(last).tools.push(landed);
+            self.tool_turn(last, child).tools.push(landed);
         }
     }
 }

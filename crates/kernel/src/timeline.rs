@@ -2504,6 +2504,36 @@ mod tests {
     }
 
     #[::core::prelude::v1::test]
+    fn child_activity_does_not_mark_the_parent_timeline_unread() {
+        let mut transcript = Transcript::default();
+        transcript.connected(&json!({"sessionId":"root"}));
+        transcript.submit("first".into(), false);
+        transcript.submit("last".into(), false);
+        let mut view = Timeline::new();
+        view.reconcile(&transcript);
+        view.list.scroll_to(ListOffset::default());
+
+        let call = |session| {
+            json!({"kind":"update","data":{"sessionId":session,"update":{
+                "sessionUpdate":"tool_call","toolCallId":"call","title":"Read"
+            }}})
+        };
+        transcript.event(&call("child"));
+        view.reconcile(&transcript);
+        assert!(!view.unread);
+        transcript.event(&json!({"kind":"permission-auto","data":{
+            "sessionId":"child","toolCallId":"call"
+        }}));
+        view.reconcile(&transcript);
+        assert!(!view.unread);
+
+        transcript.event(&call("root"));
+        view.reconcile(&transcript);
+        assert!(view.unread);
+        assert_eq!(view.turns[1].tools.len(), 1);
+    }
+
+    #[::core::prelude::v1::test]
     fn titled_new_session_stays_in_the_welcome_state() {
         let mut transcript = Transcript::default();
         transcript.connected(&json!({"sessionId":"new"}));
