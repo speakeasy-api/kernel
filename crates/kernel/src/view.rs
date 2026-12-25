@@ -536,23 +536,27 @@ impl Kernel {
                     .on_click(cx.listener(|a, _, w, cx| a.execute(Command::Diffs, w, cx))),
             )
             .child(
-                mono()
-                    .id("disconnect")
-                    .flex_none()
-                    .text_color(rgb(DIM))
-                    .child("Disconnect")
-                    .when(session.connected(), |b| {
-                        b.cursor_pointer()
-                            .hover(|s| s.text_color(rgb(TX)))
-                            .on_click(cx.listener(|a, _, w, cx| {
-                                a.execute(
-                                    Command::Session(palette::SessionAction::Connection, None),
-                                    w,
-                                    cx,
-                                )
-                            }))
-                    })
-                    .when(!session.connected(), |b| b.opacity(0.5)),
+                ui::control(
+                    "disconnect",
+                    Role::Button,
+                    format!("Disconnect {}, {status}", self.session_title(entry)),
+                )
+                .flex_none()
+                .h(px(26.))
+                .px(px(6.))
+                .font_family(MONO)
+                .text_size(px(11.))
+                .text_color(rgb(DIM))
+                .hover(|s| s.text_color(rgb(TX)))
+                .child("Disconnect")
+                .disabled(!session.connected())
+                .on_click(cx.listener(|a, _, w, cx| {
+                    a.execute(
+                        Command::Session(palette::SessionAction::Connection, None),
+                        w,
+                        cx,
+                    )
+                })),
             )
     }
     pub(super) fn has_inspector(&self, w: &Window) -> bool {

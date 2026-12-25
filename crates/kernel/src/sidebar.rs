@@ -147,10 +147,20 @@ impl RenderOnce for CatalogList {
             expanded: window.use_state(cx, |_, _| HashSet::new()),
             list: state.clone(),
         });
-        let rows = list(state.clone(), move |i, _, cx| {
+        let rows = list(state.clone(), move |i, w, cx| {
+            let focus = match &self.rows[i] {
+                SidebarRow::Session { key, .. } => {
+                    let id = SharedString::from(format!("row-focus:{key}"));
+                    let handle = w.use_keyed_state(id, cx, |_, cx| cx.focus_handle());
+                    Some(handle.read(cx).clone())
+                }
+                _ => None,
+            };
+            // Tools appear for the pointer, and while the row or a tool has focus.
+            let focused = focus.as_ref().is_some_and(|f| f.contains_focused(w, cx));
             self.kernel.update(cx, |app, cx| {
                 let session = matches!(self.rows[i], SidebarRow::Session { .. });
-                let tools = over == Some(i);
+                let tools = over == Some(i) || focused;
                 let item = app.catalog_row(
                     &self.rows[i],
                     i,
@@ -164,6 +174,7 @@ impl RenderOnce for CatalogList {
                 let hovered = hovered.clone();
                 div()
                     .id(("section-row", i))
+                    .when_some(focus, |s, focus| s.track_focus(&focus))
                     .w_full()
                     .child(item)
                     .on_hover(cx.listener(move |_, over: &bool, _, cx| {
@@ -436,29 +447,8 @@ impl Kernel {
         for (action, tip, name) in self.session_actions(entry) {
             let target = entry.key.clone();
             buttons = buttons.child(
-                row()
-                    .id(name)
-                    .group(name)
-                    .justify_center()
-                    .size(px(if cfg!(mobile) { 44. } else { 26. }))
-                    .flex_none()
-                    .cursor_pointer()
-                    .role(Role::Button)
-                    .aria_label(tip)
-                    .hover(|s| s.bg(rgb(EDGE)))
-                    .when(cfg!(desktop), |s| s.tooltip(hint(tip)))
-                    .child(
-                        icon(
-                            name,
-                            14.,
-                            if entry.pinned && name == "pin" {
-                                TX
-                            } else {
-                                MUTED
-                            },
-                        )
-                        .group_hover(name, |s| s.text_color(rgb(TX))),
-                    )
+                ui::icon_button(name, name, tip)
+                    .size(px(if cfg!(mobile) { ui::TOUCH } else { 26. }))
                     .on_click(cx.listener(move |app, _, w, cx| {
                         cx.stop_propagation();
                         app.execute(Command::Session(action, Some(target.clone())), w, cx);
@@ -508,26 +498,27 @@ impl Kernel {
             let state = touch.expanded.clone();
             let list = touch.list.clone();
             line = line.child(
-                row()
-                    .id(("more-actions", i))
-                    .flex_none()
-                    .size(px(44.))
-                    .justify_center()
-                    .role(Role::Button)
-                    .aria_label("Session actions")
-                    .aria_expanded(expanded)
-                    .text_size(px(20.))
-                    .text_color(rgb(MUTED))
-                    .child("⋯")
-                    .on_click(cx.listener(move |_, _, _, cx| {
-                        state.update(cx, |keys, _| {
-                            if !keys.remove(&key) {
-                                keys.insert(key.clone());
-                            }
-                        });
-                        list.remeasure_items(i..i + 1);
-                        cx.notify();
-                    })),
+                ui::control(
+                    ("more-actions", i),
+                    Role::Button,
+                    format!("Actions for {}", self.session_title(entry)),
+                )
+                .aria_expanded(expanded)
+                .flex_none()
+                .size(px(ui::TOUCH))
+                .justify_center()
+                .text_size(px(20.))
+                .text_color(rgb(MUTED))
+                .child("⋯")
+                .on_click(cx.listener(move |_, _, _, cx| {
+                    state.update(cx, |keys, _| {
+                        if !keys.remove(&key) {
+                            keys.insert(key.clone());
+                        }
+                    });
+                    list.remeasure_items(i..i + 1);
+                    cx.notify();
+                })),
             );
         }
         col()
@@ -594,14 +585,19 @@ impl Kernel {
         if activity >= Activity::Ready && !status.is_empty() {
             spoken.push(format!("last active {status}"));
         }
-        if !label.is_empty() {
+        if remote {
+            spoken.push(format!("on {}", self.machine_label(&e.host)));
+        } else if !label.is_empty() {
             spoken.push(label.clone());
         }
-        row()
-            .id(("session", i))
-            .role(Role::Button)
-            .aria_label(spoken.join(", "))
+        ui::control(("session", i), Role::Button, spoken.join(", "))
             .aria_selected(active)
+            .blocked(offline.then(|| {
+                format!(
+                    "{} is offline. Reconnect it to open this session.",
+                    self.machine_label(&e.host)
+                )
+            }))
             .relative()
             .h(row_height())
             .w_full()
@@ -626,7 +622,6 @@ impl Kernel {
                     },
                 )
             })
-            .when(offline, |s| s.opacity(0.55))
             .child(self.sidebar_mark(e, 16.))
             .child(
                 div()
@@ -703,17 +698,14 @@ impl Kernel {
                 tools && !search && !self.session_actions(e).is_empty(),
                 |s| s.child(self.session_tools(e, cx)),
             )
-            .when(!offline, |s| {
-                s.cursor_pointer()
-                    .hover(|s| s.bg(rgb(HOVER)).text_color(rgb(TX)))
-                    .on_click(cx.listener(move |a, event: &ClickEvent, w, cx| {
-                        if active && rename && event.click_count() == 2 {
-                            a.show(Panel::Rename(key.clone()), w, cx);
-                        } else {
-                            a.select(&key, w, cx);
-                        }
-                    }))
-            })
+            .hover(|s| s.bg(rgb(HOVER)).text_color(rgb(TX)))
+            .on_click(cx.listener(move |a, event: &ClickEvent, w, cx| {
+                if active && rename && event.click_count() == 2 {
+                    a.show(Panel::Rename(key.clone()), w, cx);
+                } else {
+                    a.select(&key, w, cx);
+                }
+            }))
             .into_any_element()
     }
 
@@ -899,52 +891,59 @@ impl Kernel {
                     session
                 }
             }
-            SidebarRow::HiddenWorkspaces(count) => row()
-                .id("hidden-workspaces")
-                .h(row_height())
-                .px(px(14.))
-                .gap(px(8.))
-                .cursor_pointer()
-                .text_color(rgb(DIM))
-                .hover(|s| s.bg(rgb(HOVER)))
-                .child(icon(
-                    if self.show_hidden_workspaces {
-                        "chevron-down"
-                    } else {
-                        "chevron-right"
-                    },
-                    10.,
-                    MUTED,
-                ))
-                .child(format!("Hidden workspaces ({count})"))
-                .on_click(cx.listener(|app, _, _, cx| {
-                    app.show_hidden_workspaces = !app.show_hidden_workspaces;
-                    cx.notify();
-                }))
-                .into_any_element(),
+            SidebarRow::HiddenWorkspaces(count) => ui::control(
+                "hidden-workspaces",
+                Role::Button,
+                format!("Hidden workspaces, {count}"),
+            )
+            .aria_expanded(self.show_hidden_workspaces)
+            .h(row_height())
+            .px(px(14.))
+            .gap(px(8.))
+            .cursor_pointer()
+            .text_color(rgb(DIM))
+            .hover(|s| s.bg(rgb(HOVER)))
+            .child(icon(
+                if self.show_hidden_workspaces {
+                    "chevron-down"
+                } else {
+                    "chevron-right"
+                },
+                10.,
+                MUTED,
+            ))
+            .child(format!("Hidden workspaces ({count})"))
+            .on_click(cx.listener(|app, _, _, cx| {
+                app.show_hidden_workspaces = !app.show_hidden_workspaces;
+                cx.notify();
+            }))
+            .into_any_element(),
             SidebarRow::RestoreWorkspace { id, template } => {
                 let Some(entry) = self.catalog.get(template) else {
                     return div().into_any_element();
                 };
                 let id = id.clone();
-                row()
-                    .id(("restore-workspace", i))
-                    .h(row_height())
-                    .px(px(18.))
-                    .gap(px(8.))
-                    .cursor_pointer()
-                    .hover(|s| s.bg(rgb(HOVER)))
-                    .when(cfg!(desktop), |s| {
-                        s.tooltip(hint(checkout(entry).1.to_owned()))
-                    })
-                    .child(div().flex_1().min_w_0().truncate().child(workspace(entry)))
-                    .child(div().text_color(rgb(DIM)).child("Restore"))
-                    .on_click(cx.listener(move |app, _, _, cx| {
-                        app.catalog.settings.hidden_workspaces.remove(&id);
-                        app.dirty = true;
-                        cx.notify();
-                    }))
-                    .into_any_element()
+                ui::control(
+                    ("restore-workspace", i),
+                    Role::Button,
+                    format!("Restore {} to the sidebar", workspace(entry)),
+                )
+                .h(row_height())
+                .px(px(18.))
+                .gap(px(8.))
+                .cursor_pointer()
+                .hover(|s| s.bg(rgb(HOVER)))
+                .when(cfg!(desktop), |s| {
+                    s.tooltip(hint(checkout(entry).1.to_owned()))
+                })
+                .child(div().flex_1().min_w_0().truncate().child(workspace(entry)))
+                .child(div().text_color(rgb(DIM)).child("Restore"))
+                .on_click(cx.listener(move |app, _, _, cx| {
+                    app.catalog.settings.hidden_workspaces.remove(&id);
+                    app.dirty = true;
+                    cx.notify();
+                }))
+                .into_any_element()
             }
             SidebarRow::More {
                 id,
@@ -961,13 +960,10 @@ impl Kernel {
                 if *working > 0 {
                     label.push_str(&format!(" · {working} working"));
                 }
-                row()
-                    .id(("more", i))
+                ui::control(("more", i), Role::Button, label.clone())
                     .h(row_height())
                     .px(px(42.))
                     .cursor_pointer()
-                    .role(Role::Button)
-                    .aria_label(label.clone())
                     .text_color(rgb(MUTED))
                     .hover(|s| s.text_color(rgb(TX)))
                     .child(label)
@@ -1003,8 +999,6 @@ impl Kernel {
                         .size(px(if cfg!(mobile) { ui::TOUCH } else { 26. }))
                         .flex_none()
                         .justify_center()
-                        .role(Role::Button)
-                        .aria_label(label.clone())
                         .when(cfg!(desktop), |s| {
                             s.tooltip(hint(label)).when(!hovered, |s| {
                                 s.opacity(0.)
@@ -1013,90 +1007,90 @@ impl Kernel {
                         })
                         .hover(|s| s.bg(rgb(HOVER)))
                 };
-                row()
-                    .id(("group", i))
-                    .role(Role::Button)
-                    .aria_label(match live {
+                ui::control(
+                    ("group", i),
+                    Role::Button,
+                    match live {
                         Some((_, status)) => format!("{name}, folded, {status}"),
                         None => name.clone(),
-                    })
-                    .aria_expanded(!closed)
-                    .group("workspace-header")
-                    .w_full()
-                    .h(px(if cfg!(mobile) { 44. } else { 36. }))
-                    .when(cfg!(desktop), |s| s.pt(px(8.)).pb(px(2.)))
-                    .pl(px(6.))
-                    .pr(px(10.))
-                    .gap(px(4.))
-                    .cursor_pointer()
-                    .child(
-                        row()
-                            .id("fold")
-                            .min_w_0()
-                            .pl(px(8.))
-                            .pr(px(10.))
-                            .gap(px(8.))
-                            .h_full()
-                            .when(cfg!(desktop), |s| s.tooltip(hint(cwd)))
-                            .flex_1()
-                            .child(icon(
-                                if closed {
-                                    "chevron-right"
-                                } else {
-                                    "chevron-down"
-                                },
-                                10.,
-                                MUTED,
-                            ))
-                            .child(
-                                heading(&name.to_uppercase())
-                                    .text_color(rgb(MUTED))
-                                    .min_w_0(),
-                            )
-                            .when_some(live.clone(), |s, (key, status)| {
-                                s.when_some(key.and_then(|key| self.catalog.get(&key)), |s, e| {
-                                    s.child(self.sidebar_mark(e, 12.))
-                                })
-                                .child(mono().flex_none().text_color(rgb(DIM)).child(status))
-                            }),
-                    )
-                    .child(
-                        action("remove-workspace", format!("Remove {name} from sidebar"))
-                            .child(
-                                icon("x", 14., DIM)
-                                    .group_hover("remove-workspace", |s| s.text_color(rgb(TX))),
-                            )
-                            .on_click(cx.listener(move |app, _, w, cx| {
-                                cx.stop_propagation();
-                                app.show(remove.clone(), w, cx);
-                            })),
-                    )
-                    .child(
-                        action("new-in-workspace", format!("New session in {name}"))
-                            .child(
-                                icon("plus", 14., DIM)
-                                    .group_hover("new-in-workspace", |s| s.text_color(rgb(TX))),
-                            )
-                            .on_click(cx.listener(move |a, _, w, cx| {
-                                cx.stop_propagation();
-                                if !host.is_empty() && a.mesh["hosts"].get(&host).is_none() {
-                                    a.error =
-                                        Some(format!("{} is offline.", a.machine_label(&host)));
-                                    cx.notify();
-                                    return;
-                                }
-                                a.open_session(host.clone(), h.clone(), None, String::new(), w, cx);
-                            })),
-                    )
-                    .on_click(cx.listener(move |a, _, _, cx| {
-                        let folded = &mut a.catalog.settings.folded_workspaces;
-                        if !folded.remove(&id) {
-                            folded.insert(id.clone());
-                        }
-                        a.dirty = true;
-                        cx.notify();
-                    }))
-                    .into_any_element()
+                    },
+                )
+                .aria_expanded(!closed)
+                .group("workspace-header")
+                .w_full()
+                .h(px(if cfg!(mobile) { 44. } else { 36. }))
+                .when(cfg!(desktop), |s| s.pt(px(8.)).pb(px(2.)))
+                .pl(px(6.))
+                .pr(px(10.))
+                .gap(px(4.))
+                .cursor_pointer()
+                .child(
+                    row()
+                        .id("fold")
+                        .min_w_0()
+                        .pl(px(8.))
+                        .pr(px(10.))
+                        .gap(px(8.))
+                        .h_full()
+                        .when(cfg!(desktop), |s| s.tooltip(hint(cwd)))
+                        .flex_1()
+                        .child(icon(
+                            if closed {
+                                "chevron-right"
+                            } else {
+                                "chevron-down"
+                            },
+                            10.,
+                            MUTED,
+                        ))
+                        .child(
+                            heading(&name.to_uppercase())
+                                .text_color(rgb(MUTED))
+                                .min_w_0(),
+                        )
+                        .when_some(live.clone(), |s, (key, status)| {
+                            s.when_some(key.and_then(|key| self.catalog.get(&key)), |s, e| {
+                                s.child(self.sidebar_mark(e, 12.))
+                            })
+                            .child(mono().flex_none().text_color(rgb(DIM)).child(status))
+                        }),
+                )
+                .child(
+                    action("remove-workspace", format!("Remove {name} from sidebar"))
+                        .child(
+                            icon("x", 14., DIM)
+                                .group_hover("remove-workspace", |s| s.text_color(rgb(TX))),
+                        )
+                        .on_click(cx.listener(move |app, _, w, cx| {
+                            cx.stop_propagation();
+                            app.show(remove.clone(), w, cx);
+                        })),
+                )
+                .child(
+                    action("new-in-workspace", format!("New session in {name}"))
+                        .child(
+                            icon("plus", 14., DIM)
+                                .group_hover("new-in-workspace", |s| s.text_color(rgb(TX))),
+                        )
+                        .on_click(cx.listener(move |a, _, w, cx| {
+                            cx.stop_propagation();
+                            if !host.is_empty() && a.mesh["hosts"].get(&host).is_none() {
+                                a.error = Some(format!("{} is offline.", a.machine_label(&host)));
+                                cx.notify();
+                                return;
+                            }
+                            a.open_session(host.clone(), h.clone(), None, String::new(), w, cx);
+                        })),
+                )
+                .on_click(cx.listener(move |a, _, _, cx| {
+                    let folded = &mut a.catalog.settings.folded_workspaces;
+                    if !folded.remove(&id) {
+                        folded.insert(id.clone());
+                    }
+                    a.dirty = true;
+                    cx.notify();
+                }))
+                .into_any_element()
             }
         }
     }
@@ -1220,31 +1214,31 @@ impl Kernel {
                             ),
                     )
                     .child(
-                        row()
-                            .id("machines")
-                            .cursor_pointer()
-                            .px(px(14.))
-                            .h(px(44.))
-                            .gap(px(10.))
-                            .text_size(px(13.))
-                            .flex_none()
-                            .border_1()
-                            .border_color(rgb(EDGE))
-                            .text_color(rgb(MUTED))
-                            .hover(|s| s.bg(rgb(HOVER)).border_color(rgb(DIM)).text_color(rgb(TX)))
-                            .child(div().flex_1().truncate().child(machine))
-                            .child(
-                                row()
-                                    .flex_none()
-                                    .gap(px(7.))
-                                    .when(connected_dot, |s| {
-                                        s.child(div().size(px(6.)).bg(rgb(GREEN)))
-                                    })
-                                    .child(
-                                        mono().text_color(rgb(MUTED)).child(format!("{summary} ⌄")),
-                                    ),
-                            )
-                            .on_click(cx.listener(|a, _, w, cx| a.show(Panel::Machines, w, cx))),
+                        ui::control(
+                            "machines",
+                            Role::Button,
+                            format!("Showing {machine}. Machines, {summary}"),
+                        )
+                        .px(px(14.))
+                        .h(px(44.))
+                        .gap(px(10.))
+                        .text_size(px(13.))
+                        .flex_none()
+                        .border_1()
+                        .border_color(rgb(EDGE))
+                        .text_color(rgb(MUTED))
+                        .hover(|s| s.bg(rgb(HOVER)).border_color(rgb(DIM)).text_color(rgb(TX)))
+                        .child(div().flex_1().truncate().child(machine))
+                        .child(
+                            row()
+                                .flex_none()
+                                .gap(px(7.))
+                                .when(connected_dot, |s| {
+                                    s.child(div().size(px(6.)).bg(rgb(GREEN)))
+                                })
+                                .child(mono().text_color(rgb(MUTED)).child(format!("{summary} ⌄"))),
+                        )
+                        .on_click(cx.listener(|a, _, w, cx| a.show(Panel::Machines, w, cx))),
                     )
                     .child(
                         row()
@@ -1252,10 +1246,8 @@ impl Kernel {
                             .px(px(6.))
                             .py(px(2.))
                             .child(
-                                row()
-                                    .id("new")
-                                    .role(Role::Button)
-                                    .aria_label("New session")
+                                ui::control("new", Role::Button, "New session")
+                                    .shortcut(shortcuts::keys(&Command::Panel(Panel::Workspace)))
                                     .when(cfg!(desktop), |s| {
                                         s.tooltip(hint(shortcuts::tip(
                                             "New session",
@@ -1277,38 +1269,18 @@ impl Kernel {
                                     ),
                             )
                             .child(
-                                row()
-                                    .id("search")
-                                    .role(Role::Button)
-                                    .aria_label("Search sessions and commands")
-                                    .when(cfg!(desktop), |s| {
-                                        s.tooltip(hint(shortcuts::tip(
-                                            "Search",
-                                            &Command::Panel(Panel::Search),
-                                        )))
-                                    })
-                                    .cursor_pointer()
-                                    .justify_center()
-                                    .hover(|s| s.bg(rgb(HOVER)))
+                                ui::icon_button("search", "search", "Search sessions and commands")
+                                    .shortcut(shortcuts::keys(&Command::Panel(Panel::Search)))
                                     .w(px(44.))
-                                    .h(px(if cfg!(mobile) { 44. } else { 40. }))
-                                    .child(icon("search", 14., MUTED))
+                                    .h(px(if cfg!(mobile) { ui::TOUCH } else { 40. }))
                                     .on_click(
                                         cx.listener(|a, _, w, cx| a.show(Panel::Search, w, cx)),
                                     ),
                             )
                             .child(
-                                row()
-                                    .id("archive")
-                                    .role(Role::Button)
-                                    .aria_label("Archived sessions")
-                                    .when(cfg!(desktop), |s| s.tooltip(hint("Archived sessions")))
-                                    .cursor_pointer()
-                                    .justify_center()
-                                    .hover(|s| s.bg(rgb(HOVER)))
+                                ui::icon_button("archive", "archive", "Archived sessions")
                                     .w(px(44.))
-                                    .h(px(if cfg!(mobile) { 44. } else { 40. }))
-                                    .child(icon("archive", 14., MUTED))
+                                    .h(px(if cfg!(mobile) { ui::TOUCH } else { 40. }))
                                     .on_click(
                                         cx.listener(|a, _, w, cx| a.show(Panel::Archive, w, cx)),
                                     ),
@@ -1328,18 +1300,19 @@ impl Kernel {
                                 if count == 1 { "session" } else { "sessions" }
                             )))
                             .child(
-                                mono()
-                                    .id("settings")
-                                    .role(Role::Button)
-                                    .aria_label("Settings")
+                                ui::control("settings", Role::Button, "Settings")
+                                    .shortcut(shortcuts::keys(&Command::Panel(Panel::Settings)))
                                     .when(cfg!(desktop), |s| {
                                         s.tooltip(hint(shortcuts::tip(
                                             "Settings",
                                             &Command::Panel(Panel::Settings),
                                         )))
                                     })
-                                    .when(cfg!(mobile), |el| el.flex().items_center().h(px(44.)))
-                                    .cursor_pointer()
+                                    .h(px(if cfg!(mobile) { ui::TOUCH } else { 26. }))
+                                    .px(px(6.))
+                                    .mr(px(-6.))
+                                    .font_family(MONO)
+                                    .text_size(px(11.))
                                     .text_color(rgb(DIM))
                                     .hover(|s| s.text_color(rgb(TX)))
                                     .child("Settings")
