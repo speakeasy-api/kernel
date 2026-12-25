@@ -1007,3 +1007,214 @@ fn a_phone_names_the_machine_only_when_it_helps(cx: &mut TestAppContext) {
         assert!(helps(&shared, true) && helps(&away, true));
     });
 }
+
+// Changes
+
+fn reviewed() -> Value {
+    json!({"git":true, "worktrees":["/work/a"], "root":"/work/a", "prefix":"", "session":true,
+    "since":"since", "against":"1234567890123456789012345678901234567890", "patch":
+    "diff --git a/one.rs b/one.rs\n--- a/one.rs\n+++ b/one.rs\n@@ -1 +1 @@\n-old\n+new\n",
+    "changes":[
+        {"path":"one.rs", "status":"M", "added":1, "removed":1, "stamp":"1"},
+        {"path":"two.rs", "status":"A", "untracked":true, "added":1, "removed":0, "stamp":"2", "content":"two\n"}
+    ]})
+}
+
+/// Open the changes of a session and answer the host's part.
+fn review(
+    app: &Entity<Kernel>,
+    jobs: &mut Jobs,
+    value: Value,
+    cx: &mut gpui_kit::VisualTestContext,
+) {
+    let mut asked = take(jobs, "workspace_review");
+    let (_, done) = asked.pop().expect("a review was asked for");
+    app.update_in(cx, |app, w, cx| done(app, Ok(value), w, cx));
+    cx.run_until_parked();
+}
+
+fn draft(app: &Entity<Kernel>, key: &str, cx: &mut gpui_kit::VisualTestContext) -> String {
+    app.read_with(cx, |app, _| app.catalog.get(key).unwrap().draft.clone())
+}
+
+#[gpui_kit::test]
+fn picked_lines_go_into_the_draft_and_nothing_is_sent(cx: &mut TestAppContext) {
+    let (app, cx) = open(cx);
+    // Wide enough for both, and then too narrow.
+    for width in [1280., 800.] {
+        cx.simulate_resize(size(px(width), px(800.)));
+        let (key, mut jobs) = app.update_in(cx, |app, w, cx| {
+            let jobs = serve(app);
+            let key = open_session(app, "a", w, cx);
+            app.open_environment(w, cx);
+            (key, jobs)
+        });
+        review(&app, &mut jobs, reviewed(), cx);
+        app.update_in(cx, |app, w, _| {
+            assert!(app.reviewing());
+            assert_eq!(app.docks_review(w), width > 1100.);
+        });
+        cx.simulate_keystrokes("n enter");
+        cx.run_until_parked();
+        cx.simulate_input("Why?");
+        cx.run_until_parked();
+        let text = draft(&app, &key, cx);
+        assert_eq!(text, "one.rs, line 1:\n```diff\n-old\n+new\n```\nWhy?");
+        assert!(take(&mut jobs, "session/prompt").is_empty());
+        // The conversation comes back where the review took its place.
+        app.update_in(cx, |app, w, cx| {
+            assert_eq!(app.reviewing(), width > 1100.);
+            if app.reviewing() {
+                app.close_environment(w, cx);
+            }
+        });
+    }
+}
+
+#[gpui_kit::test]
+fn a_viewed_file_is_new_again_when_the_agent_changes_it(cx: &mut TestAppContext) {
+    let (app, cx) = open(cx);
+    let (key, mut jobs) = app.update_in(cx, |app, w, cx| {
+        let jobs = serve(app);
+        let key = open_session(app, "a", w, cx);
+        app.open_environment(w, cx);
+        (key, jobs)
+    });
+    review(&app, &mut jobs, reviewed(), cx);
+    cx.simulate_keystrokes("] v");
+    let marks = |app: &Entity<Kernel>, cx: &mut gpui_kit::VisualTestContext| {
+        app.read_with(cx, |app, _| app.catalog.get(&key).unwrap().viewed.clone())
+    };
+    assert_eq!(marks(&app, cx)["/work/a/one.rs"], "1");
+    // The end of a turn asks again, and stops a check that is still running.
+    let mut value = reviewed();
+    value["changes"][0]["stamp"] = json!("1b");
+    app.update_in(cx, |app, w, cx| {
+        work_on(app, &key);
+        idle(app, "a", "end_turn", w, cx);
+        app.refresh_review(&key, cx);
+    });
+    let mut asked = calls(&mut jobs);
+    let names: Vec<_> = asked.iter().map(|(name, ..)| name.as_str()).collect();
+    assert!(names.ends_with(&[
+        "workspace_review",
+        "workspace_review_cancel",
+        "workspace_review"
+    ]));
+    let (_, _, done) = asked.pop().unwrap();
+    app.update_in(cx, |app, w, cx| done(app, Ok(value), w, cx));
+    cx.run_until_parked();
+    assert!(marks(&app, cx).is_empty());
+}
+
+#[gpui_kit::test]
+fn a_covered_request_can_be_reached_and_escape_steps_back(cx: &mut TestAppContext) {
+    let (app, cx) = open(cx);
+    cx.simulate_resize(size(px(800.), px(800.)));
+    let mut jobs = app.update_in(cx, |app, w, cx| {
+        let jobs = serve(app);
+        open_session(app, "a", w, cx);
+        app.open_environment(w, cx);
+        jobs
+    });
+    review(&app, &mut jobs, reviewed(), cx);
+    // The first Escape clears the picked lines, the second closes the review.
+    cx.simulate_keystrokes("n escape");
+    app.read_with(cx, |app, _| assert!(app.reviewing()));
+    cx.simulate_keystrokes("escape");
+    app.update_in(cx, |app, w, cx| {
+        assert!(!app.reviewing());
+        app.open_environment(w, cx);
+        let data = json!({"requestId":"r", "sessionId":"a", "title":"Run", "subject":{"type":"command", "command":"ls"},
+            "options":[{"optionId":"once", "name":"Allow once", "kind":"allow_once"}]});
+        event(app, "a", "permission", data, w, cx);
+        assert!(app.question.is_some());
+        app.go_to_request(w, cx);
+        assert!(!app.reviewing());
+    });
+    cx.run_until_parked();
+    app.update_in(cx, |app, w, cx| {
+        assert!(app.questions.read(cx).focused(w, cx));
+    });
+}
+
+#[gpui_kit::test]
+fn the_start_is_recorded_before_the_agent_and_kept_with_its_session(cx: &mut TestAppContext) {
+    let (app, cx) = open(cx);
+    app.update_in(cx, |app, w, cx| {
+        let mut jobs = serve(app);
+        let key = add(app, "a", true, w, cx);
+        app.sessions.insert(key.clone(), Session::default());
+        app.catalog.get_mut(&key).unwrap().session_id = None;
+        app.connect(&key, json!("new"), false);
+        let mut asked = calls(&mut jobs);
+        let names: Vec<_> = asked.iter().map(|(name, ..)| name.clone()).collect();
+        assert_eq!(names, ["workspace_start", "acp_connect"]);
+        let (_, _, connect) = asked.pop().unwrap();
+        let (_, args, start) = asked.pop().unwrap();
+        assert_eq!(args, json!({"path":"/work/a"}));
+        start(app, Ok(json!({"commit":"unborn"})), w, cx);
+        assert!(take(&mut jobs, "workspace_start").is_empty(), "no ID yet");
+        connect(app, Ok(json!({"sessionId":"s1"})), w, cx);
+        let kept = take(&mut jobs, "workspace_start");
+        assert_eq!(
+            kept[0].0,
+            json!({"path":"/work/a", "home":"/work/a", "session":"s1", "start":{"commit":"unborn"}})
+        );
+        // A resumed session keeps the start that it has.
+        let key = add(app, "b", true, w, cx);
+        app.sessions.insert(key.clone(), Session::default());
+        app.connect(&key, json!("resume"), false);
+        assert!(take(&mut jobs, "workspace_start").is_empty());
+    });
+}
+
+#[gpui_kit::test]
+fn the_changes_are_a_part_of_the_window_for_the_keyboard(cx: &mut TestAppContext) {
+    let (app, cx) = open(cx);
+    cx.simulate_resize(size(px(1280.), px(800.)));
+    let mut jobs = app.update_in(cx, |app, w, cx| {
+        let jobs = serve(app);
+        open_session(app, "a", w, cx);
+        app.sidebar = true;
+        app.open_environment(w, cx);
+        jobs
+    });
+    review(&app, &mut jobs, reviewed(), cx);
+    let at = |cx: &mut gpui_kit::VisualTestContext| {
+        cx.run_until_parked();
+        app.update_in(cx, |app, w, cx| {
+            if app.review_focused(w, cx) {
+                "changes"
+            } else if app.regions.sidebar.contains_focused(w, cx) {
+                "sidebar"
+            } else if app.regions.conversation.contains_focused(w, cx) {
+                "conversation"
+            } else {
+                "composer"
+            }
+        })
+    };
+    assert_eq!(at(cx), "changes");
+    for (key, place) in [
+        ("shift-f6", "composer"),
+        ("f6", "changes"),
+        ("f6", "sidebar"),
+        ("f6", "conversation"),
+    ] {
+        cx.simulate_keystrokes(key);
+        assert_eq!(at(cx), place);
+    }
+    // Alone on the page, it takes turns with the sidebar only.
+    cx.simulate_resize(size(px(1000.), px(800.)));
+    cx.run_until_parked();
+    app.update_in(cx, |app, w, cx| {
+        app.sidebar = true;
+        app.focus(w, cx);
+    });
+    assert_eq!(at(cx), "changes");
+    cx.simulate_keystrokes("f6");
+    assert_eq!(at(cx), "sidebar");
+    cx.simulate_keystrokes("f6");
+    assert_eq!(at(cx), "changes");
+}

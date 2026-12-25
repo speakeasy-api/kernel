@@ -16,7 +16,7 @@ use std::{collections::HashMap, ops::Range, sync::Arc};
 
 pub(super) mod syntax;
 
-type Highlights = Vec<(Range<usize>, HighlightStyle)>;
+pub(super) type Highlights = Vec<(Range<usize>, HighlightStyle)>;
 type Code = (SharedString, SharedString);
 
 #[derive(Default)]

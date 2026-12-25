@@ -75,7 +75,7 @@ pub(super) fn all() -> Vec<Shortcut> {
     );
     add(
         Command::Region(true),
-        "Go to the next part: sidebar, conversation, request, composer",
+        "Go to the next part: sidebar, conversation, request, composer, changes",
         GENERAL,
         &["f6"],
     );
@@ -321,6 +321,24 @@ fn reference() -> Vec<(&'static str, String, String)> {
         "Choose an answer".into(),
         "1 – 9".into(),
     ));
+    // These work only while the changes have the keyboard.
+    const REVIEW: &str = "Review changes";
+    for (label, keys) in [
+        ("Fold or show the file", ["left", "right"]),
+        ("Next or previous file", ["]", "["]),
+        ("Next or previous change", ["n", "p"]),
+        ("Pick a line, and more with Shift", ["down", "up"]),
+    ] {
+        let keys = keys.map(format).join("  ");
+        rows.push((REVIEW, label.into(), keys));
+    }
+    for (label, keys) in [
+        ("Add the picked lines to your message", "enter"),
+        ("Mark the file as viewed, and go on", "v"),
+        ("Clear the picked lines, or close", "escape"),
+    ] {
+        rows.push((REVIEW, label.into(), format(keys)));
+    }
     rows.push((
         "New session",
         "Start from any field".into(),

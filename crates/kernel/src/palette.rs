@@ -916,7 +916,6 @@ impl Kernel {
                 self.panel == *panel
             }
             Command::Roster => self.panel == Panel::Dock,
-            Command::Changes => self.panel == Panel::Environment,
             _ => false,
         };
         if close {
@@ -1032,7 +1031,7 @@ impl Kernel {
                     v.editor.update(cx, |e, cx| e.choose_model(w, cx));
                 }
             }
-            Command::Changes => self.open_environment(w, cx),
+            Command::Changes => self.reach_environment(w, cx),
             Command::Transfer => {
                 self.show(Panel::Workspace, w, cx);
                 if self.panel == Panel::Workspace {

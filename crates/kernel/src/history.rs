@@ -43,6 +43,9 @@ pub struct Entry {
     /// Kept until the user opens the session, even across a restart.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub unseen: Option<Outcome>,
+    /// Reviewed files by full path, and what they held at the time.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub viewed: BTreeMap<String, String>,
     #[serde(skip)]
     pub running: bool,
     // session/list only enriches known references; never sync these fields back.

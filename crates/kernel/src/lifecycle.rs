@@ -601,6 +601,7 @@ impl Kernel {
     pub(super) fn leave_view(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         cx.notify();
         match self.panel {
+            Panel::None if self.reviewing() => self.close_environment(w, cx),
             Panel::None => {
                 if self.cancel_preview(w, cx) || self.close_roster() || self.active().is_none() {
                     return;

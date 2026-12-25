@@ -3,8 +3,9 @@
 //! from an agent's edit. Long lines wrap, and line numbers appear only when the
 //! source says where a change is.
 use super::*;
+use content::{Highlights, syntax::Highlighter};
 use gpui_kit::base::SelectableText;
-use std::rc::Rc;
+use std::{ops::Range, rc::Rc};
 
 /// Longest line shown in full, in characters. Generated files can hold a
 /// megabyte on one line.
@@ -40,14 +41,19 @@ pub(super) struct Diff {
     digits: usize,
 }
 
+/// Tabs stay in the text, so that quoting a line repeats it exactly.
+fn expand(text: &str) -> String {
+    text.replace('\t', "    ")
+}
+
 /// Show characters that can hide or reorder text as escapes, as the approval
-/// card does, and expand tabs.
-fn visible(text: &str) -> String {
+/// card does. Tabs are left for [`expand`].
+pub(super) fn visible(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut chars = text.chars();
     for c in chars.by_ref().take(LINE_LIMIT) {
         match c {
-            '\t' => out.push_str("    "),
+            '\t' => out.push('\t'),
             '\u{ad}'
             | '\u{61c}'
             | '\u{180e}'
@@ -375,7 +381,95 @@ impl Diff {
         self.rows.len()
     }
 
+    /// All lines of a file that has nothing to compare it with.
+    pub(super) fn added(text: &str) -> Self {
+        let mut diff = Self::default();
+        for (i, line) in text.lines().enumerate() {
+            diff.line('+', Some(i + 1), line);
+        }
+        diff.digits = diff.rows.len().to_string().len();
+        diff
+    }
+
+    /// Take a patch apart into its files, without their headings.
+    pub(super) fn files(self) -> Vec<Part> {
+        let mut parts: Vec<Part> = Vec::new();
+        for row in self.rows {
+            if let Row::File {
+                path, notes, stats, ..
+            } = row
+            {
+                parts.push(Part {
+                    path,
+                    notes,
+                    stats,
+                    diff: Self {
+                        rows: vec![],
+                        digits: self.digits,
+                    },
+                });
+            } else if let Some(part) = parts.last_mut() {
+                part.diff.rows.push(row);
+            }
+        }
+        parts
+    }
+
+    /// The sign, number and text of a row, if it is a line of the file.
+    pub(super) fn line_at(&self, i: usize) -> Option<(char, Option<usize>, &str)> {
+        match self.rows.get(i)? {
+            Row::Line { sign, number, text } => Some((*sign, *number, text)),
+            _ => None,
+        }
+    }
+
+    /// What a row between lines says about their place.
+    pub(super) fn section_at(&self, i: usize) -> Option<&str> {
+        match self.rows.get(i)? {
+            Row::Section(text) => Some(text),
+            _ => None,
+        }
+    }
+
+    /// Syntax colors by row, or nothing for an unknown language. Each piece of
+    /// the file starts afresh, so a comment that began above it is not seen.
+    pub(super) fn colors(&self, language: &str, light: bool) -> Vec<Highlights> {
+        let lexer = || Highlighter::new(language, light);
+        let (Some(mut old), Some(mut new)) = (lexer(), lexer()) else {
+            return vec![];
+        };
+        let mut colors = Vec::with_capacity(self.rows.len());
+        for row in &self.rows {
+            let mut spans = vec![];
+            match row {
+                Row::Line { sign, text, .. } => {
+                    let text = expand(text);
+                    let line = format!("{text}\n");
+                    if *sign != '+' {
+                        spans = old.line(&line);
+                    }
+                    if *sign != '-' {
+                        spans = new.line(&line);
+                    }
+                    spans.retain_mut(|(range, _)| {
+                        range.end = range.end.min(text.len());
+                        range.start < range.end
+                    });
+                }
+                Row::Section(_) => {
+                    if let (Some(a), Some(b)) = (lexer(), lexer()) {
+                        (old, new) = (a, b);
+                    }
+                }
+                _ => {}
+            }
+            colors.push(spans);
+        }
+        colors
+    }
+
     /// Files, added lines and removed lines.
+    #[cfg(test)]
     pub(super) fn totals(&self) -> (usize, usize, usize) {
         self.rows.iter().fold((0, 0, 0), |sum, row| match row {
             Row::File { stats, .. } => (sum.0 + 1, sum.1 + stats.0, sum.2 + stats.1),
@@ -383,13 +477,33 @@ impl Diff {
         })
     }
 
-    /// One row, for a list that owns its own scrolling.
-    pub(super) fn row(&self, i: usize) -> AnyElement {
-        let gutter = if self.digits == 0 {
+    /// Width of the line numbers, in design pixels.
+    fn gutter(&self) -> f32 {
+        if self.digits == 0 {
             0.
         } else {
             self.digits as f32 * COLUMN + 14.
-        };
+        }
+    }
+
+    /// The place of the number and the sign, which stands for the whole line.
+    pub(super) fn margin(&self) -> Rems {
+        scaled(self.gutter() + 16.)
+    }
+
+    /// One row, for a list that owns its own scrolling.
+    pub(super) fn row(&self, i: usize) -> AnyElement {
+        self.styled(i, &[], false).into_any_element()
+    }
+
+    /// One row with syntax colors, marked when the user picked it.
+    pub(super) fn styled(
+        &self,
+        i: usize,
+        colors: &[(Range<usize>, HighlightStyle)],
+        picked: bool,
+    ) -> Stateful<Div> {
+        let gutter = self.gutter();
         let line = row()
             .id(("diff-row", i))
             .items_start()
@@ -450,10 +564,16 @@ impl Diff {
                     _ => ("Unchanged", "", None),
                 };
                 let place = number.map(|n| format!(" {n}")).unwrap_or_default();
+                let text = expand(text);
                 line.role(Role::Paragraph)
                     .aria_label(format!("{word} line{place}: {text}"))
                     .pr(px(8.))
                     .when_some(color, |s, color| s.bg(rgb(color).opacity(0.1)))
+                    // An edge as well as a fill, so it does not rely on colour.
+                    .when(picked, |s| {
+                        s.bg(rgb(color.unwrap_or(TX)).opacity(0.2))
+                            .shadow(vec![BoxShadow::new(px(3.), px(0.), rgb(TX).into()).inset()])
+                    })
                     .when(gutter > 0., |s| {
                         s.child(
                             div()
@@ -478,12 +598,23 @@ impl Diff {
                             .flex_1()
                             .min_w_0()
                             .text_color(rgb(if color.is_some() { TX } else { MUTED }))
-                            .child(SelectableText::new("line", text.clone()).in_paint_order()),
+                            .child(
+                                SelectableText::new("line", text)
+                                    .in_paint_order()
+                                    .highlights(colors.iter().cloned()),
+                            ),
                     )
             }
         }
-        .into_any_element()
     }
+}
+
+/// One file of a patch.
+pub(super) struct Part {
+    pub path: String,
+    pub notes: Vec<String>,
+    pub stats: (usize, usize),
+    pub diff: Diff,
 }
 
 struct Shown {
@@ -557,6 +688,7 @@ mod tests {
                 Row::Section(text) => format!("@ {text}"),
                 Row::Note(text) => format!("# {text}"),
                 Row::Line { sign, number, text } => {
+                    let text = super::expand(text);
                     format!(
                         "{}{sign}{text}",
                         number.map_or("?".into(), |n| n.to_string())
@@ -639,6 +771,33 @@ mod tests {
             "/w/src/a.rs [] +1 -1"
         );
         assert_eq!(read("@@ -3 +3 @@\n-a\n+b\n")[1..], ["3-a", "3+b"]);
+    }
+
+    #[test]
+    fn parts_keep_their_rows_and_colors_fit_the_text() {
+        let patch = "diff --git a/a.rs b/a.rs\n--- a/a.rs\n+++ b/a.rs\n@@ -1,2 +1,2 @@\n fn a() {\n-\tlet x = \"é\";\n+\tlet y = 2; // two\ndiff --git a/b.png b/b.png\nBinary files a/b.png and b/b.png differ\n";
+        let parts = Diff::parse(patch).files();
+        assert_eq!(parts.len(), 2);
+        assert_eq!((parts[0].path.as_str(), parts[0].stats), ("a.rs", (1, 1)));
+        assert_eq!(parts[1].notes, ["Binary file, not shown"]);
+        assert_eq!(parts[1].diff.len(), 0);
+        let diff = &parts[0].diff;
+        assert_eq!(diff.section_at(0), Some("Lines 1–2"));
+        // Quoting needs the real tab.
+        assert_eq!(diff.line_at(2), Some(('-', Some(2), "\tlet x = \"é\";")));
+        for light in [false, true] {
+            let colors = diff.colors("rs", light);
+            assert_eq!(colors.len(), diff.len());
+            assert!(colors[0].is_empty() && colors[3].len() > 2);
+            for (i, spans) in colors.iter().enumerate().skip(1) {
+                let text = super::expand(diff.line_at(i).unwrap().2);
+                assert!(spans.iter().all(|(r, _)| text.get(r.clone()).is_some()));
+            }
+        }
+        assert!(diff.colors("nothing", false).is_empty());
+        let new = Diff::added("a\n\nb");
+        assert_eq!(new.line_at(2), Some(('+', Some(3), "b")));
+        assert_eq!(Diff::added("").len(), 0);
     }
 
     #[test]

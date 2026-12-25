@@ -139,6 +139,15 @@ const SCENES: &[(&str, &str)] = &[
         "changes",
         "Workspace changes with new, renamed and binary files",
     ),
+    (
+        "changes-comment",
+        "Lines picked in the changes, to write to the agent about",
+    ),
+    ("changes-quote", "Lines from the changes in a message"),
+    (
+        "changes-waiting",
+        "Changes while the agent waits for an answer",
+    ),
     ("changes-none", "Workspace without changes"),
     ("changes-folder", "Workspace that is not a Git repository"),
     ("changes-large", "Changes too large to show in full"),
@@ -1215,20 +1224,49 @@ fn script(id: &str) -> Vec<Value> {
 }
 
 /// What a review of an invented workspace finds.
-fn changes(scene: &str, path: &Value) -> Value {
+fn changes(scene: &str, args: &Value) -> Value {
     if scene == "changes-folder" {
         return json!({"git":false});
     }
+    let path = args["path"].as_str().unwrap_or_default();
+    let port = |file: usize| {
+        let mut patch = format!(
+            "diff --git a/tests/port_{file}.json b/tests/port_{file}.json\nnew file mode 100644\n--- /dev/null\n+++ b/tests/port_{file}.json\n@@ -0,0 +1,120 @@\n"
+        );
+        for line in 1..=120 {
+            patch.push_str(&format!(
+                "+{{\"sailing\":{line}, \"minutes\":{}}},\n",
+                line * file
+            ));
+        }
+        patch
+    };
+    if let Some(file) = args["file"].as_str() {
+        let number = file.trim_matches(|c: char| !c.is_ascii_digit());
+        return json!({"stamp":file, "patch":port(number.parse().unwrap_or(1)), "partial":false});
+    }
+    let against = "3f9c2ab7d10e4c5b8a6f7e8d9c0b1a2f3e4d5c6b";
     let mut review = json!({"git":true, "worktrees":[path], "base":null, "unborn":false, "status":"",
-        "untracked":[], "patch":"", "files":null, "truncated":false, "untrackedTruncated":false});
+        "untracked":[], "patch":"", "files":null, "truncated":false, "untrackedTruncated":false,
+        "changes":[], "changesTruncated":false, "against":against, "since":"since", "session":true,
+        "commits":0, "root":path, "prefix":""});
     if scene == "changes-none" {
         return review;
     }
-    review["worktrees"] = json!([
-        path,
-        format!("{}-hotfix", path.as_str().unwrap_or_default())
-    ]);
-    review["untracked"] = json!(["src/fares/leg_test.rs", "docs/refunds/partial returns.md"]);
+    review["worktrees"] = json!([path, format!("{path}-hotfix")]);
+    review["commits"] = json!(1);
+    // Edited before the session, and not touched since.
+    review["dirty"] = json!({"docs/refunds/partial returns.md":"partial"});
+    let mut list = vec![
+        json!({"path":"src/fares/policy.rs", "status":"M", "added":7, "removed":5, "stamp":"policy"}),
+        json!({"path":"src/fares/leg.rs", "status":"M", "added":1, "removed":1, "stamp":"leg", "committed":true}),
+        json!({"path":"docs/refund guide.md", "from":"docs/refunds.md", "status":"R", "added":1, "removed":1, "stamp":"guide"}),
+        json!({"path":"docs/ticket.png", "status":"M", "binary":true, "stamp":"ticket"}),
+        json!({"path":"src/fares/leg_test.rs", "status":"A", "untracked":true, "added":9, "removed":0, "stamp":"test",
+            "content":"use super::*;\n\n#[test]\nfn a_departed_leg_is_not_refunded() {\n    // The port is an hour ahead of the server.\n    let leg = Leg::sample(\"Rotterdam\");\n    let now = leg.departure + Duration::minutes(1);\n    assert!(!leg.departs_after(now));\n}\n"}),
+        json!({"path":"docs/refunds/partial returns.md", "status":"A", "untracked":true, "added":3, "removed":0, "stamp":"partial",
+            "content":"# Partial returns\n\nAsk support before you refund one leg.\n"}),
+    ];
     let mut patch = String::from(
         r#"diff --git a/src/fares/policy.rs b/src/fares/policy.rs
 index 5e1c309..9b7ad10 100644
@@ -1253,6 +1291,15 @@ index 5e1c309..9b7ad10 100644
 -    fn used_leg_refunds_nothing() {
 +    fn used_leg_refunds_the_return() {
          let ticket = sample();
+diff --git a/src/fares/leg.rs b/src/fares/leg.rs
+index 77d0e1a..b21c9f4 100644
+--- a/src/fares/leg.rs
++++ b/src/fares/leg.rs
+@@ -23,3 +23,3 @@ impl Leg
+     pub fn departs_after(&self, now: Timestamp) -> bool {
+-        self.departure > now
++        self.departure.in_zone(self.port.zone) > now
+     }
 diff --git a/docs/refunds.md b/docs/refund guide.md
 similarity index 91%
 rename from docs/refunds.md
@@ -1269,20 +1316,18 @@ Binary files a/docs/ticket.png and b/docs/ticket.png differ
 "#,
     );
     if scene == "changes-large" {
-        for file in 1..=60 {
-            patch.push_str(&format!(
-                "diff --git a/tests/port_{file}.json b/tests/port_{file}.json\nnew file mode 100644\n--- /dev/null\n+++ b/tests/port_{file}.json\n@@ -0,0 +1,120 @@\n"
-            ));
-            for line in 1..=120 {
-                patch.push_str(&format!(
-                    "+{{\"sailing\":{line}, \"minutes\":{}}},\n",
-                    line * file
-                ));
+        for file in 1..=400 {
+            let name = format!("tests/port_{file}.json");
+            // The rest is sent on request.
+            if file <= 60 {
+                patch.push_str(&port(file));
             }
+            list.push(json!({"path":name, "status":"A", "added":120, "removed":0, "stamp":name}));
         }
-        review["files"] = json!(412);
+        review["files"] = json!(404);
         review["truncated"] = json!(true);
     }
+    review["changes"] = json!(list);
     review["patch"] = json!(patch);
     review
 }
@@ -1511,7 +1556,8 @@ impl Demo {
             "workspace_prepare" => json!({"cwd":"/home/maya/Kernel Environments/ferry-api", "workspaceId":"ferry-api",
                 "workspaceName":"ferry-api", "environmentId":"demo-environment"}),
             "workspace_progress" => json!("Copying files…"),
-            "workspace_review" => changes(options().map_or("", |o| o.scene), &args["path"]),
+            "workspace_review" => changes(options().map_or("", |o| o.scene), args),
+            "workspace_start" | "workspace_review_cancel" => Value::Null,
             "session_search" => conversations(args),
             "acp_request" => match args["method"].as_str().unwrap_or_default() {
                 "session/prompt" | "session/inject" => {
@@ -1831,6 +1877,8 @@ fn keys(options: &Options) -> Vec<Step> {
         "search-messages" => "c l o c k",
         "blocked" => workspace::START,
         "permission-armed" => "a",
+        "changes-comment" => "n shift-down",
+        "changes-quote" => "n enter",
         // "Copy resume command" at the default size.
         "copied" => "click:712,26",
         "find" | "find-notice" => "cmd-f r e f u n d",
@@ -2233,8 +2281,13 @@ fn stage(app: &mut Kernel, scene: &str, w: &mut Window, cx: &mut Context<Kernel>
             w,
             cx,
         ),
-        "changes" | "changes-none" | "changes-folder" | "changes-large" => {
-            app.open_environment(w, cx)
+        "changes" | "changes-none" | "changes-folder" | "changes-large" | "changes-comment"
+        | "changes-quote" => app.open_environment(w, cx),
+        "changes-waiting" => {
+            let data = json!({"requestId":"permission-6", "title":"Run a command",
+                "subject":{"type":"command", "command":"cargo test --workspace", "cwd":FERRY}});
+            request(app, "refunds", data, w, cx);
+            app.open_environment(w, cx);
         }
         "settings" => app.show(Panel::Settings, w, cx),
         "machines" => app.show(Panel::Machines, w, cx),
@@ -2427,7 +2480,7 @@ mod tests {
                 );
             }
             assert!(demo.reply("", "kit_cli", &json!({})).unwrap().is_err());
-            let review = changes(scene, &json!(FERRY));
+            let review = changes(scene, &json!({"path":FERRY}));
             let new = diff::Diff::parse(review["patch"].as_str().unwrap_or_default()).totals();
             assert_eq!(
                 review["patch"] == "" || review["git"] == false,

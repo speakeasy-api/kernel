@@ -17,8 +17,6 @@ pub(super) struct Files {
     rendered: bool,
     image: Option<Arc<Image>>,
     zoomed: bool,
-    /// Closing it returns to the workspace changes that it was opened from.
-    pub(super) back: bool,
     scroll: ScrollHandle,
     lines: UniformListScrollHandle,
     error: Option<String>,
@@ -48,7 +46,7 @@ fn line_range(href: &str) -> Option<Range<usize>> {
     Some(start.checked_sub(1)?..end.max(start))
 }
 
-fn language(path: &str) -> &str {
+pub(super) fn language(path: &str) -> &str {
     let name = path.rsplit('/').next().unwrap_or(path);
     match name {
         "cmakelists.txt" => return "cmake",
@@ -253,12 +251,7 @@ impl Kernel {
     }
 
     pub(super) fn leave_file(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        let panel = if self.files.back {
-            Panel::Environment
-        } else {
-            Panel::None
-        };
-        self.show(panel, w, cx);
+        self.show(Panel::None, w, cx);
     }
 
     pub(super) fn open_file(

@@ -103,6 +103,8 @@ pub struct Tool {
     pub(super) category: &'static str,
     pub(super) media: Vec<Media>,
     pub(super) diff: String,
+    /// Files in the changes that the agent sent.
+    pub(super) edits: Vec<String>,
     pub(super) fallback: bool,
     /// The turn ended without a final report from this tool.
     pub(super) settled: bool,
@@ -274,6 +276,20 @@ fn append_content(
     }
 }
 
+/// Every file that content blocks say they change.
+fn edited(content: &Value, paths: &mut Vec<String>) {
+    match content {
+        Value::Array(blocks) => blocks.iter().for_each(|block| edited(block, paths)),
+        _ if content["type"] == "content" => edited(&content["content"], paths),
+        _ if matches!(content["type"].as_str(), Some("diff" | "patch")) => {
+            let changes = content["changes"].as_array().into_iter().flatten();
+            let named = changes.chain([content]).filter_map(|c| c["path"].as_str());
+            paths.extend(named.map(str::to_owned));
+        }
+        _ => (),
+    }
+}
+
 fn diff_path(block: &Value) -> Option<&str> {
     block["changes"][0]["path"]
         .as_str()
@@ -433,6 +449,30 @@ impl Transcript {
         let key = (session.to_owned(), "tool_call".to_owned(), id.to_owned());
         let (turn, tool) = *self.rows.get(&key)?;
         self.turns.get(turn)?.tools.get(tool)
+    }
+
+    /// Files that this session's agents, subagents included, report to have
+    /// edited. Commands can change files without saying so.
+    pub(super) fn edits(&self) -> HashSet<String> {
+        let mut paths = HashSet::new();
+        for tool in self.turns.iter().flat_map(|turn| &turn.tools) {
+            let done = matches!(tool.status.as_str(), "completed" | "done")
+                // Some agents never report a state.
+                || (tool.status.is_empty() && (tool.settled || !self.running));
+            if tool.category != "tool_call" || !done {
+                continue;
+            }
+            paths.extend(tool.edits.iter().cloned());
+            if matches!(
+                tool.metadata["kind"].as_str(),
+                Some("edit" | "delete" | "move")
+            ) {
+                let places = tool.metadata["locations"].as_array().into_iter().flatten();
+                let named = places.filter_map(|place| place["path"].as_str());
+                paths.extend(named.map(str::to_owned));
+            }
+        }
+        paths
     }
 
     pub fn connected(&mut self, wire: &Value) {
@@ -1315,6 +1355,7 @@ impl Transcript {
                         row.body.clear();
                         row.fallback = false;
                     }
+                    edited(&u["content"], &mut row.edits);
                     append_content(
                         &u["content"],
                         &mut row.body,
@@ -1325,6 +1366,8 @@ impl Transcript {
                     row.body.clear();
                     row.media.clear();
                     row.diff.clear();
+                    row.edits.clear();
+                    edited(blocks, &mut row.edits);
                     let located = locate(blocks, &row.metadata["locations"]);
                     let blocks = located.as_ref().unwrap_or(blocks);
                     append_content(blocks, &mut row.body, &mut row.media, Some(&mut row.diff));
@@ -1402,6 +1445,31 @@ mod tests {
         let mut t = Transcript::default();
         t.connected(&json!({"connectionId":"c","sessionId":"root"}));
         t
+    }
+
+    #[test]
+    fn edits_count_once_they_are_done() {
+        let mut t = session();
+        t.submit("Go".into(), false);
+        let mut tool = |id: &str, kind: &str, status: &str, session: &str| {
+            t.event(&update(
+                session,
+                json!({"sessionUpdate":"tool_call", "toolCallId":id, "title":id,
+                "kind":kind, "status":status, "locations":[{"path":format!("/w/{id}.rs")}],
+                "content":if kind == "other" {
+                    json!([{"type":"diff", "path":"/w/shown.rs", "oldText":"a", "newText":"b"}])
+                } else { json!([]) }}),
+            ));
+        };
+        tool("edited", "edit", "completed", "root");
+        tool("gone", "delete", "completed", "root");
+        tool("read", "read", "completed", "root");
+        tool("failed", "edit", "failed", "root");
+        tool("waiting", "edit", "pending", "root");
+        tool("other", "other", "completed", "root");
+        let mut edits: Vec<_> = t.edits().into_iter().collect();
+        edits.sort();
+        assert_eq!(edits, ["/w/edited.rs", "/w/gone.rs", "/w/shown.rs"]);
     }
 
     fn update(id: &str, u: Value) -> Value {

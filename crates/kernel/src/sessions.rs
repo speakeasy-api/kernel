@@ -306,6 +306,10 @@ impl Kernel {
         }
         self.restore_key = None;
         self.host = entry.host.clone();
+        // Choosing a session means its conversation.
+        if self.active() != Some(key) || self.review_page(w) {
+            self.close_environment(w, cx);
+        }
         self.cancel_preview(w, cx);
         self.catalog.active = Some(key.into());
         self.dirty = true;
@@ -439,6 +443,9 @@ impl Kernel {
         session.connecting = true;
         session.since = Some(Instant::now());
         self.aliases.insert(alias.clone(), key.into());
+        if attach == "new" || attach == "fork" {
+            self.record_start(key);
+        }
         self.call(&host.clone(), "acp_connect", args, move |app, r, w, cx| {
             if let Some(key) = app.aliases.get(&alias).cloned() {
                 // Idle sessions are absent from mesh_info.states. Probe the
@@ -562,6 +569,8 @@ impl Kernel {
         }
         wire.as_object_mut().unwrap().remove("meshReplay");
         self.sessions.get_mut(key).unwrap().wire = wire;
+        self.keep_start(key);
+        self.refresh_review(key, cx);
         if !only {
             self.preferences_connected(key, w, cx);
         } else if !remote_recovery {
@@ -698,6 +707,7 @@ impl Kernel {
             self.hold_all(key, cx);
         }
         self.record(key, outcome, w, cx);
+        self.refresh_review(key, cx);
     }
 
     /// Remember an outcome until the user opens the session, and announce it.

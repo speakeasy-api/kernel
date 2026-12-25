@@ -1215,6 +1215,22 @@ impl Editor {
         cx.notify();
     }
 
+    /// Put a quote below the draft, where the user goes on typing about it.
+    /// Nothing is sent, and undo takes the quote out again.
+    pub(super) fn quote(&mut self, text: &str, w: &mut Window, cx: &mut Context<Self>) {
+        self.input.update(cx, |s, cx| {
+            let draft = s.value();
+            let gap = match draft.trim_end_matches('\n').len() {
+                0 => "",
+                end => ["\n\n", "\n", ""][(draft.len() - end).min(2)],
+            };
+            let end = draft.len();
+            s.set_selected_range(end..end, cx);
+            s.replace(format!("{gap}{text}"), w, cx);
+        });
+        self.focus(w, cx);
+    }
+
     pub(super) fn restore_prompt(
         &mut self,
         text: String,
@@ -4100,6 +4116,18 @@ mod tests {
             (text(&editor, cx).as_str(), focused(cx)),
             ("/sessions ", true)
         );
+    }
+
+    #[gpui_kit::test]
+    fn a_quote_goes_below_the_draft_and_is_never_sent(cx: &mut TestAppContext) {
+        let (editor, cx) = composer(cx);
+        editor.update_in(cx, |ed, w, cx| ed.quote("a.rs, line 1:\n", w, cx));
+        assert_eq!(text(&editor, cx), "a.rs, line 1:\n");
+        cx.simulate_input("Why?");
+        editor.update_in(cx, |ed, w, cx| ed.quote("b.rs, line 2:\n", w, cx));
+        let both = "a.rs, line 1:\nWhy?\n\nb.rs, line 2:\n";
+        assert_eq!(text(&editor, cx), both);
+        editor.read_with(cx, |ed, _| assert!(ed.history.is_empty()));
     }
 
     #[gpui_kit::test]

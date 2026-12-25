@@ -45,6 +45,7 @@ mod network;
 mod notices;
 mod overview;
 mod questions;
+mod review;
 mod runtime;
 mod sessions;
 mod sidebar;
@@ -197,6 +198,8 @@ struct Session {
     closing: bool,
     destination: Option<String>,
     queued: unsent::Queue,
+    /// The state of the folder when this session began, until it is stored.
+    start: Option<Value>,
     views: Option<Views>,
 }
 struct Views {
@@ -235,7 +238,6 @@ enum Panel {
     },
     Dock,
     File,
-    Environment,
     Preferences,
     Configuration,
     Workspace,
@@ -454,6 +456,8 @@ impl Kernel {
                 w.focus(&app.dialog.handle, cx);
             } else if cfg!(desktop) && app.compact && app.sidebar {
                 w.focus(&app.drawer.handle, cx);
+            } else if app.review_page(w) {
+                app.focus_review(w, cx);
             }
         })
         .detach();
@@ -580,7 +584,11 @@ impl Kernel {
             service.call(host.into(), command.into(), args, Box::new(done));
         }
     }
-    fn focus(&self, w: &mut Window, cx: &mut Context<Self>) {
+    fn focus(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        // The composer is behind it.
+        if self.review_page(w) {
+            return self.focus_review(w, cx);
+        }
         if let Some(views) = self.session().and_then(|s| s.views.as_ref()) {
             views.editor.update(cx, |ed, cx| ed.focus(w, cx));
         } else {
@@ -744,6 +752,9 @@ impl Kernel {
         if self.question.is_none() {
             return;
         }
+        if self.review_page(w) {
+            self.close_environment(w, cx);
+        }
         if self.questions.read(cx).focused(w, cx) {
             self.browse_requests(1, w, cx);
         } else {
@@ -767,6 +778,9 @@ impl Kernel {
             return;
         }
         if self.question.as_ref().is_some_and(|(k, _)| *k == key) {
+            if self.review_page(w) {
+                self.close_environment(w, cx);
+            }
             self.questions.update(cx, |q, cx| q.take_focus(w, cx));
         } else if session.connecting {
             self.reaching = Some(key);

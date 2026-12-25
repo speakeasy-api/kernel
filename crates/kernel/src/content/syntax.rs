@@ -64,6 +64,13 @@ impl Highlighter {
         })
     }
 
+    /// Colors of one line that follows the lines before it. A diff shows pieces
+    /// of a file, so there is no complete source to batch.
+    pub(crate) fn line(&mut self, line: &str) -> Highlights {
+        self.offset = 0;
+        self.batch(line, 1).0
+    }
+
     // Keep parser state across batches (e.g. Rust block comments). Offsets are
     // bytes in the complete displayed source, not line-local character counts.
     pub(crate) fn batch(&mut self, source: &str, lines: usize) -> (Highlights, bool) {

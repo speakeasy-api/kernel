@@ -88,6 +88,7 @@ enum Region {
     Conversation,
     Request,
     Composer,
+    Changes,
 }
 /// What holds the keyboard for the parts without a control of their own.
 pub(super) struct Regions {
@@ -122,7 +123,6 @@ impl Kernel {
             Panel::Delete(_) => "Delete archived session?",
             Panel::HideWorkspace { .. } => "Hide workspace?",
             Panel::Dock => "Agents and tasks",
-            Panel::Environment => "Workspace changes",
             Panel::Preferences => "Session settings",
             Panel::Settings => "Settings",
             Panel::Shortcuts => "Keyboard shortcuts",
@@ -140,9 +140,6 @@ impl Kernel {
     pub(super) fn show(&mut self, panel: Panel, w: &mut Window, cx: &mut Context<Self>) {
         if self.panel == Panel::File && panel != Panel::File {
             self.close_file(cx);
-        }
-        if self.panel == Panel::Environment && panel != Panel::Environment {
-            self.cancel_environment();
         }
         if self.panel == Panel::Machines && panel != Panel::Machines {
             self.machines.update(cx, |m, cx| m.dismiss(cx));
@@ -435,6 +432,11 @@ impl Kernel {
             cx.stop_propagation();
             return;
         }
+        if self.panel == Panel::None && self.review_key(&e.keystroke, w, cx) {
+            cx.notify();
+            cx.stop_propagation();
+            return;
+        }
         // Command shortcuts are actions. See shortcuts.rs.
         let key = &e.keystroke;
         // A request that has the keyboard scrolls itself.
@@ -489,8 +491,6 @@ impl Kernel {
                 return;
             }
             "escape" if self.panel != Panel::None => self.show(Panel::None, w, cx),
-            "up" | "down" | "pageup" | "pagedown" | "home" | "end"
-                if self.panel == Panel::Environment && self.scroll_changes(&key.key) => {}
             "escape" if self.cancel_preview(w, cx) => {}
             "enter" if matches!(self.panel, Panel::Rename(_)) => {
                 self.rename(cx);
@@ -718,8 +718,10 @@ impl Kernel {
             header = header.child(
                 button("changes", "Changes")
                     .shortcut(shortcuts::keys(&Command::Changes))
+                    .aria_expanded(self.reviewing())
                     .text_color(rgb(MUTED))
-                    .on_click(cx.listener(|a, _, w, cx| a.open_environment(w, cx))),
+                    .when(self.reviewing(), |b| b.bg(rgb(HOVER)).text_color(rgb(TX)))
+                    .on_click(cx.listener(|a, _, w, cx| a.toggle_environment(w, cx))),
             );
         }
         if narrow {
@@ -780,7 +782,9 @@ impl Kernel {
     }
     /// Whether tool details open beside the conversation instead of inside it.
     fn docks_inspector(&self, w: &Window) -> bool {
+        // A review has that place while it is open.
         cfg!(desktop)
+            && !self.reviewing()
             && w.viewport_size().width >= px(1024.)
             && !self.catalog.settings.inline
             && self.session().is_some_and(Session::connected)
@@ -805,10 +809,15 @@ impl Kernel {
     }
 
     /// The parts of the window that the keyboard can go to, as they read.
-    fn regions(&self) -> Vec<Region> {
+    fn regions(&self, w: &Window) -> Vec<Region> {
         let mut regions = Vec::new();
         if self.sidebar && !self.compact {
             regions.push(Region::Sidebar);
+        }
+        // A review can take the place of the conversation and all that goes with it.
+        if self.review_page(w) {
+            regions.push(Region::Changes);
+            return regions;
         }
         let agent = self.dock_child_active();
         if agent || self.panel == Panel::None && self.session().is_some() {
@@ -818,6 +827,9 @@ impl Kernel {
             }
         }
         regions.push(Region::Composer);
+        if self.docks_review(w) {
+            regions.push(Region::Changes);
+        }
         regions
     }
 
@@ -826,13 +838,15 @@ impl Kernel {
         if self.dialog_open() || self.compact && self.sidebar {
             return;
         }
-        let regions = self.regions();
+        let regions = self.regions(w);
         let here = if self.regions.sidebar.contains_focused(w, cx) {
             Region::Sidebar
         } else if self.regions.conversation.contains_focused(w, cx) {
             Region::Conversation
         } else if self.questions.read(cx).focused(w, cx) {
             Region::Request
+        } else if self.review_focused(w, cx) || self.review_page(w) {
+            Region::Changes
         } else {
             Region::Composer
         };
@@ -843,6 +857,7 @@ impl Kernel {
             Region::Sidebar => w.focus(&self.regions.sidebar, cx),
             Region::Conversation => w.focus(&self.regions.conversation, cx),
             Region::Request => self.questions.update(cx, |q, cx| q.take_focus(w, cx)),
+            Region::Changes => self.focus_review(w, cx),
             Region::Composer => {
                 if !self.focus_agent(w, cx) {
                     self.focus(w, cx)
@@ -882,6 +897,9 @@ impl Kernel {
         }
         if self.dock_child_active() {
             return self.agent_page(w, cx);
+        }
+        if self.review_page(w) {
+            return body.child(self.environment_view(false, w, cx));
         }
         let dock = self.dock_view(w, cx);
         let branches = self.branch_bar(cx);
@@ -1021,6 +1039,11 @@ impl Render for Kernel {
                 );
         }
         self.fit_sidebar(available);
+        let review = self.docks_review(w);
+        if review {
+            // Room for the changes and the conversation.
+            self.width = self.width.min((available - 860.).max(SIDEBAR.start));
+        }
         if let Some((start, _)) = self.slide {
             if start.elapsed() < Duration::from_millis(190) {
                 w.request_animation_frame()
@@ -1029,7 +1052,7 @@ impl Render for Kernel {
             }
         }
         let inspector = self.panel != Panel::Workspace && self.has_inspector(w, cx);
-        let width = if inspector {
+        let width = if inspector && !review {
             self.side_width().min(available - 720.)
         } else {
             self.side_width()
@@ -1042,7 +1065,9 @@ impl Render for Kernel {
             progress(self.transition, 0.18, w)
         };
         let launching = self.panel == Panel::Workspace || self.session().is_none();
-        let inspector_width = if !inspector {
+        let inspector_width = if review {
+            ((available - side) * 0.55).clamp(440., 900.)
+        } else if !inspector {
             0.
         } else if self.sidebar {
             (available * 0.32).clamp(340., 520.)
@@ -1106,6 +1131,20 @@ impl Render for Kernel {
             layout = layout.child(self.sidebar(width, cx));
         }
         layout = layout.child(body);
+        if review {
+            layout = layout.child(
+                col()
+                    .tab_group()
+                    .tab_index(0)
+                    .tab_stop(false)
+                    .flex_none()
+                    .w(px(inspector_width))
+                    .h_full()
+                    .border_l_1()
+                    .border_color(rgb(LINE))
+                    .child(self.environment_view(true, w, cx)),
+            );
+        }
         if inspector && let Some(views) = self.session().and_then(|s| s.views.as_ref()) {
             layout = layout.child(
                 div()
@@ -1163,7 +1202,6 @@ impl Render for Kernel {
                 Panel::Model(..) => CONFIRM,
                 Panel::Search => 560.,
                 Panel::File => available,
-                Panel::Environment => 820.,
                 _ => 590.,
             };
             let height = f32::from(size.height - insets.top - insets.bottom);
@@ -1276,10 +1314,7 @@ impl Kernel {
             .max_h(px(height))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
         let heading = self.dialog_title();
-        if !matches!(
-            self.panel,
-            Panel::Machines | Panel::Workspace | Panel::Environment
-        ) {
+        if !matches!(self.panel, Panel::Machines | Panel::Workspace) {
             pane = pane.child(
                 row()
                     .flex_none()
@@ -1309,13 +1344,6 @@ impl Kernel {
             .gap(px(4.));
         match &self.panel {
             Panel::Dock => pane = pane.h(px(limit)).child(self.dock_panel(w, cx)),
-            Panel::Environment => {
-                pane = pane
-                    .w(px(width.min(820.)))
-                    .max_h(px((height - 32.).max(80.)))
-                    .when(self.changes_tall(), |s| s.h(px((height - 32.).max(80.))))
-                    .child(self.environment_panel(w, cx))
-            }
             Panel::Preferences => {
                 pane = pane
                     .w(px(width.min(480.)))
@@ -1552,8 +1580,7 @@ impl Kernel {
             .flex()
             .items_center()
             .when(
-                matches!(self.panel, Panel::Machines | Panel::Environment) && width <= 600.
-                    || self.panel == Panel::Preferences,
+                self.panel == Panel::Machines && width <= 600. || self.panel == Panel::Preferences,
                 |el| el.items_end(),
             )
             .justify_center()
