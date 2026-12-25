@@ -621,11 +621,8 @@ impl Kernel {
                     .justify_between()
                     .child("Rewound · Send to create a branch")
                     .child(
-                        div()
-                            .id("cancel-rewind")
-                            .cursor_pointer()
-                            .text_color(rgb(TX))
-                            .child("Cancel · Esc")
+                        ui::button("cancel-rewind", "Cancel", ui::Kind::Quiet)
+                            .shortcut("Esc")
                             .on_click(cx.listener(|app, _, w, cx| {
                                 app.cancel_preview(w, cx);
                             })),
@@ -654,27 +651,30 @@ impl Kernel {
                         point.versions.len()
                     ));
                 }
-                let mut button = row()
-                    .id((name, turn))
-                    .size(px(28.))
+                let target = index
+                    .and_then(|i| point.versions.get(i))
+                    .map(|key| key.to_string());
+                let available = target.is_some();
+                let hint = if name == "previous-version" {
+                    "Previous version of this message"
+                } else {
+                    "Next version of this message"
+                };
+                let button = ui::control((name, turn), Role::Button, hint)
+                    .size(px(if cfg!(mobile) { ui::TOUCH } else { 28. }))
                     .justify_center()
                     .text_size(scaled(19.))
-                    .child(label);
-                if let Some(target) = index.and_then(|i| point.versions.get(i)) {
-                    let key = target.to_string();
-                    button = button
-                        .text_color(rgb(TX))
-                        .cursor_pointer()
-                        .hover(|s| s.bg(rgb(EDGE)))
-                        .on_click(cx.listener(move |app, _, w, cx| {
-                            if app.catalog.get(&key).is_some() {
-                                app.branches.jump = Some((key.clone(), turn));
-                                app.select(&key, w, cx);
-                            }
-                        }));
-                } else {
-                    button = button.text_color(rgb(DIM));
-                }
+                    .text_color(rgb(TX))
+                    .hover(|s| s.bg(rgb(EDGE)))
+                    .disabled(!available)
+                    .child(label)
+                    .on_click(cx.listener(move |app, _, w, cx| {
+                        if let Some(key) = target.as_ref().filter(|k| app.catalog.get(k).is_some())
+                        {
+                            app.branches.jump = Some((key.clone(), turn));
+                            app.select(key, w, cx);
+                        }
+                    }));
                 controls = controls.child(button);
             }
             bar = bar.child(controls);

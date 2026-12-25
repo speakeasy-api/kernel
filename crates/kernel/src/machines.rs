@@ -1,4 +1,5 @@
 use super::*;
+use gpui_kit::component::live_region::LiveRegion;
 use qrcode::{Color, QrCode};
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -730,18 +731,21 @@ impl Machines {
             .border_color(rgb(LINE))
             .when(selected, |el| el.bg(rgb(HOVER)))
             .child(
-                row()
-                    .id("select")
+                ui::control("select", Role::Button, format!("Show sessions on {name}"))
+                    .aria_description(detail.clone())
+                    .aria_selected(selected)
                     .min_h(px(55.))
                     .min_w_0()
                     .flex_1()
                     .gap(px(12.))
                     .px(px(8.))
-                    .when(online, |el| {
-                        el.cursor_pointer().hover(|s| s.bg(rgb(HOVER))).on_click(
-                            cx.listener(move |this, _, _, cx| this.select(id.clone(), cx)),
+                    .blocked((!online).then(|| {
+                        format!(
+                            "{name} is offline. Check that it is awake and connected to Tailscale."
                         )
-                    })
+                    }))
+                    .hover(|s| s.bg(rgb(HOVER)))
+                    .on_click(cx.listener(move |this, _, _, cx| this.select(id.clone(), cx)))
                     .child(icon("monitor", 16., MUTED))
                     .child(
                         col()
@@ -760,7 +764,7 @@ impl Machines {
             )
             .when(!s.mobile && !local && s.local.is_some(), |el| {
                 let peer = Peer {
-                    name,
+                    name: name.clone(),
                     ip: host.into(),
                     os: String::new(),
                     online,
@@ -769,14 +773,15 @@ impl Machines {
                     button("SSH", MUTED, cx, move |this, w, cx| {
                         this.connect(peer.clone(), true, w, cx)
                     })
+                    .label(format!("Check or update {name} over SSH"))
                     .border_0()
                     .px(px(8.))
-                    .min_h(px(42.)),
+                    .min_h(px(44.)),
                 )
             })
             .when_some(target.filter(|_| online), |el, id| {
                 el.child(
-                    control("pencil")
+                    ui::icon_button("rename", "pencil", format!("Rename {name}"))
                         .w(px(if cfg!(mobile) { 44. } else { 32. }))
                         .h(px(44.))
                         .on_click(cx.listener(move |this, _, w, cx| {
@@ -817,11 +822,12 @@ impl Machines {
                 .justify_between()
                 .child(settings::caption("Discovered on Tailscale").text_color(rgb(MUTED)))
                 .child(
-                    control("refresh")
-                        .size(px(20.))
-                        .label("Check Tailscale again")
+                    ui::icon_button("refresh", "refresh", "Look for machines again")
                         .disabled(self.discovering)
-                        .on_click(cx.listener(|this, _, _, cx| this.discover(cx))),
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.discover(cx);
+                            cx.notify();
+                        })),
                 ),
         );
         if self.discovering {
@@ -850,33 +856,36 @@ impl Machines {
         }
         if !offline.is_empty() {
             peers = peers.child(
-                row()
-                    .id("offline")
-                    .flex_none()
-                    .h(px(38.))
-                    .px(px(8.))
-                    .gap(px(14.))
-                    .when(!online.is_empty(), |el| {
-                        el.border_t_1().border_color(rgb(LINE))
-                    })
-                    .text_size(scaled(12.))
-                    .text_color(rgb(MUTED))
-                    .cursor_pointer()
-                    .hover(|el| el.text_color(rgb(TX)))
-                    .child(icon(
-                        if self.offline {
-                            "chevron-down"
-                        } else {
-                            "chevron"
-                        },
-                        14.,
-                        MUTED,
-                    ))
-                    .child(format!("Offline ({})", offline.len()))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.offline = !this.offline;
-                        cx.notify();
-                    })),
+                ui::control(
+                    "offline",
+                    Role::Button,
+                    format!("Offline machines, {}", offline.len()),
+                )
+                .aria_expanded(self.offline)
+                .flex_none()
+                .min_h(px(if cfg!(mobile) { ui::TOUCH } else { 38. }))
+                .px(px(8.))
+                .gap(px(14.))
+                .when(!online.is_empty(), |el| {
+                    el.border_t_1().border_color(rgb(LINE))
+                })
+                .text_size(scaled(12.))
+                .text_color(rgb(MUTED))
+                .hover(|el| el.text_color(rgb(TX)))
+                .child(icon(
+                    if self.offline {
+                        "chevron-down"
+                    } else {
+                        "chevron"
+                    },
+                    14.,
+                    MUTED,
+                ))
+                .child(format!("Offline ({})", offline.len()))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.offline = !this.offline;
+                    cx.notify();
+                })),
             );
             if self.offline {
                 for peer in offline {
@@ -887,55 +896,64 @@ impl Machines {
         view.child(peers)
     }
 
-    fn peer_row(&self, peer: &Peer, s: &Status, cx: &Context<Self>) -> Stateful<Div> {
+    fn peer_row(&self, peer: &Peer, s: &Status, cx: &Context<Self>) -> ui::Control {
         let os = peer.os.to_lowercase();
         let phone = os.contains("ios") || os.contains("android");
         let hosting = s.hosting.is_some();
-        row()
-            .id(SharedString::from(format!("peer:{}", peer.ip)))
-            .flex_none()
-            .min_h(px(56.))
-            .px(px(8.))
-            .gap(px(12.))
-            .when(!peer.online, |el| el.text_color(rgb(MUTED)))
-            .child(icon(if phone { "phone" } else { "monitor" }, 16., MUTED))
-            .child(
-                col()
-                    .flex_1()
-                    .min_w_0()
-                    .gap(px(2.))
-                    .child(div().truncate().child(peer.name.clone()))
-                    .child(
-                        mono()
-                            .truncate()
-                            .line_height(scaled(17.))
-                            .text_color(rgb(MUTED))
-                            .child(format!("{} · {}", peer.os, peer.ip)),
-                    ),
+        ui::control(
+            SharedString::from(format!("peer:{}", peer.ip)),
+            Role::Button,
+            format!("Connect {}", peer.name),
+        )
+        .aria_description(format!("{} {}", peer.os, peer.ip))
+        .blocked((!peer.online).then(|| {
+            format!(
+                "{} is offline. Wake it and connect it to Tailscale.",
+                peer.name
             )
-            .when(peer.online, |el| {
-                let peer = peer.clone();
-                el.child(
-                    row()
-                        .gap(px(4.))
-                        .text_size(scaled(12.))
+        }))
+        .flex_none()
+        .min_h(px(56.))
+        .px(px(8.))
+        .gap(px(12.))
+        .when(!peer.online, |el| el.text_color(rgb(MUTED)))
+        .child(icon(if phone { "phone" } else { "monitor" }, 16., MUTED))
+        .child(
+            col()
+                .flex_1()
+                .min_w_0()
+                .gap(px(2.))
+                .child(div().truncate().child(peer.name.clone()))
+                .child(
+                    mono()
+                        .truncate()
+                        .line_height(scaled(17.))
                         .text_color(rgb(MUTED))
-                        .child("Connect")
-                        .child(icon("chevron", 13., MUTED)),
-                )
-                .cursor_pointer()
-                .hover(|s| s.bg(rgb(HOVER)))
-                .on_click(cx.listener(move |this, _, w, cx| {
-                    if !phone {
-                        this.connect(peer.clone(), false, w, cx);
-                    } else if hosting {
-                        this.start(Operation::Show, cx);
-                    } else {
-                        this.navigate(Page::Host);
-                    }
-                    cx.notify();
-                }))
-            })
+                        .child(format!("{} · {}", peer.os, peer.ip)),
+                ),
+        )
+        .when(peer.online, |el| {
+            let peer = peer.clone();
+            el.child(
+                row()
+                    .gap(px(4.))
+                    .text_size(scaled(12.))
+                    .text_color(rgb(MUTED))
+                    .child("Connect")
+                    .child(icon("chevron", 13., MUTED)),
+            )
+            .hover(|s| s.bg(rgb(HOVER)))
+            .on_click(cx.listener(move |this, _, w, cx| {
+                if !phone {
+                    this.connect(peer.clone(), false, w, cx);
+                } else if hosting {
+                    this.start(Operation::Show, cx);
+                } else {
+                    this.navigate(Page::Host);
+                }
+                cx.notify();
+            }))
+        })
     }
 
     fn list(&self, w: &Window, s: &Status, cx: &Context<Self>) -> Div {
@@ -944,22 +962,25 @@ impl Machines {
         let mut view = col();
         if !s.mobile || !hosts.is_empty() {
             let mut rows = col().border_y_1().border_color(rgb(EDGE)).child(
-                row()
-                    .id("all-machines")
-                    .h(px(42.))
-                    .px(px(8.))
-                    .gap(px(12.))
-                    .cursor_pointer()
-                    .hover(|el| el.bg(rgb(HOVER)))
-                    .when(self.filter.is_none(), |el| el.bg(rgb(HOVER)))
-                    .child(icon("grid", 16., MUTED))
-                    .child(div().flex_1().child("All machines"))
-                    .when(self.filter.is_none(), |el| el.child(icon("check", 16., TX)))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.filter = None;
-                        this.dismiss(cx);
-                        cx.emit(MachineEvent::All);
-                    })),
+                ui::control(
+                    "all-machines",
+                    Role::Button,
+                    "Show sessions on all machines",
+                )
+                .aria_selected(self.filter.is_none())
+                .min_h(px(44.))
+                .px(px(8.))
+                .gap(px(12.))
+                .hover(|el| el.bg(rgb(HOVER)))
+                .when(self.filter.is_none(), |el| el.bg(rgb(HOVER)))
+                .child(icon("grid", 16., MUTED))
+                .child(div().flex_1().child("All machines"))
+                .when(self.filter.is_none(), |el| el.child(icon("check", 16., TX)))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.filter = None;
+                    this.dismiss(cx);
+                    cx.emit(MachineEvent::All);
+                })),
             );
             if !s.mobile {
                 rows = rows.child(self.host_row("", s, cx));
@@ -1066,12 +1087,12 @@ impl Machines {
                         }));
                 }
                 actions = actions.child(
-                    row()
-                        .id("paste-invitation")
-                        .h(px(42.))
+                    ui::control("paste-invitation", Role::Button, "Paste invitation")
+                        .aria_expanded(self.paste_open)
+                        .min_h(px(44.))
                         .justify_center()
                         .gap(px(6.))
-                        .cursor_pointer()
+                        .hover(|el| el.bg(rgb(HOVER)))
                         .child(icon(
                             if self.paste_open {
                                 "chevron-down"
@@ -1115,13 +1136,9 @@ impl Machines {
                     .justify_between()
                     .gap(px(8.))
                     .child(
-                        row()
-                            .id("leave-mesh")
-                            .h(px(36.))
+                        ui::button("leave-mesh", "Leave mesh", ui::Kind::Quiet)
                             .text_color(rgb(MUTED))
-                            .cursor_pointer()
                             .hover(|el| el.text_color(rgb(RED)))
-                            .child("Leave mesh")
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.navigate(Page::Leave);
                                 cx.notify();
@@ -1129,14 +1146,12 @@ impl Machines {
                     )
                     .when(s.local.is_some() && s.hosting.is_some(), |el| {
                         el.child(
-                            row()
-                                .id("pair-qr")
-                                .h(px(36.))
+                            ui::control("pair-qr", Role::Button, "Pair with QR code")
+                                .min_h(px(if cfg!(mobile) { ui::TOUCH } else { 36. }))
                                 .border_1()
                                 .border_color(rgb(EDGE))
                                 .px(px(12.))
                                 .gap(px(8.))
-                                .cursor_pointer()
                                 .hover(|el| el.bg(rgb(HOVER)))
                                 .child(icon("qr", 16., TX))
                                 .child("Pair with QR code")
@@ -1335,10 +1350,7 @@ impl Machines {
         let heading = format!("Allow {} to connect?", r.name);
         let mut view = notices::card("pair-request")
             .role(Role::Alert)
-            .aria_label(format!(
-                "Pairing request. {heading} Answer within {} seconds.",
-                APPROVAL.as_secs()
-            ))
+            .aria_label("Pairing request")
             .border_color(rgb(AMBER))
             .flex()
             .flex_col()
@@ -1349,11 +1361,11 @@ impl Machines {
                     .gap(px(10.))
                     .child(icon("warning", 15., AMBER))
                     .child(
-                        div()
+                        LiveRegion::new("pair-heading", heading)
+                            .assertive()
                             .flex_1()
                             .min_w_0()
-                            .font_weight(FontWeight::MEDIUM)
-                            .child(heading),
+                            .font_weight(FontWeight::MEDIUM),
                     )
                     .child(
                         mono()
@@ -1467,7 +1479,9 @@ impl Render for Machines {
                 .child(title),
         );
         if let Some(pending) = self.pending {
-            body = body.child(note(pending.progress()));
+            body = body.child(
+                LiveRegion::new("machines-progress", pending.progress()).text_color(rgb(MUTED)),
+            );
         } else {
             if !matches!(self.page, Page::List | Page::Host) {
                 let label = if matches!(self.page, Page::Invite { .. }) {
@@ -1479,17 +1493,12 @@ impl Render for Machines {
             }
             if !setup {
                 header = header.child(
-                    row()
-                        .id("close-machines")
-                        .size(px(if cfg!(mobile) { 44. } else { 20. }))
-                        .justify_center()
-                        .child(icon("x", 19., MUTED))
-                        .cursor_pointer()
-                        .hover(|el| el.bg(rgb(HOVER)))
-                        .on_click(cx.listener(|this, _, _, cx| {
+                    ui::icon_button("close-machines", "x", "Close Machines").on_click(cx.listener(
+                        |this, _, _, cx| {
                             this.dismiss(cx);
                             cx.emit(MachineEvent::Close);
-                        })),
+                        },
+                    )),
                 );
             }
             if let Some(s) = &self.status {
@@ -1517,7 +1526,22 @@ impl Render for Machines {
                 body = body.child(notices::Problem::new("machines-error", error));
             }
             if let Some(message) = &self.message {
-                body = body.child(div().text_color(rgb(GREEN)).child(message.clone()));
+                body = body.child(
+                    row()
+                        .items_start()
+                        .gap(px(8.))
+                        .child(
+                            div()
+                                .flex_none()
+                                .pt(px(2.))
+                                .child(icon("check", 14., GREEN)),
+                        )
+                        .child(
+                            LiveRegion::new("machines-message", message.clone())
+                                .flex_1()
+                                .min_w_0(),
+                        ),
+                );
             }
             if let Some(status) = &self.status {
                 body = body.child(self.page(w, status, cx));

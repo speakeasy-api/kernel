@@ -1,6 +1,7 @@
 //! What the user sees while a session has no live agent: why it is
 //! disconnected, whether its history is safe, and what to do.
 use super::*;
+use gpui_kit::component::live_region::LiveRegion;
 
 /// When to explain a connection that is taking its time.
 const SLOW: Duration = Duration::from_secs(8);
@@ -112,13 +113,12 @@ impl Kernel {
             return Some(
                 bar.child(
                     content
-                        .aria_label(text.clone())
                         .child(self.activity_mark(entry))
                         .child(
                             col()
                                 .flex_1()
                                 .min_w(px(180.))
-                                .child(text)
+                                .child(LiveRegion::new("connecting", text))
                                 .child(div().text_color(rgb(MUTED)).child(if elapsed < SLOW {
                                     "What you see here stays while it connects."
                                 } else {
@@ -175,7 +175,7 @@ impl Kernel {
                                 row()
                                     .gap(px(8.))
                                     .child(icon("warning", 14., AMBER))
-                                    .child(outage.title),
+                                    .child(LiveRegion::new("outage", outage.title)),
                             )
                             .when_some(outage.error, |el, error| {
                                 el.child(notices::Problem::new("outage-reason", &error))

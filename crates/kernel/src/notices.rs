@@ -1,7 +1,7 @@
 //! App-level feedback. A notice belongs to the session it describes, or to the
 //! whole window. Raw backend errors are explained first and kept as details.
 use super::*;
-use gpui_kit::base::SelectableText;
+use gpui_kit::{base::SelectableText, component::live_region::LiveRegion};
 
 const SHOWN: usize = 3;
 const KEPT: usize = 12;
@@ -408,8 +408,6 @@ impl RenderOnce for Problem {
         let Explained { text, details, .. } = self.explained;
         div()
             .id(self.id.clone())
-            .role(Role::Alert)
-            .aria_label(text.clone())
             .flex()
             .items_start()
             .w_full()
@@ -421,9 +419,9 @@ impl RenderOnce for Problem {
                     .flex_1()
                     .min_w_0()
                     .child(
-                        div()
-                            .text_color(rgb(RED))
-                            .child(SelectableText::new("message", text).in_paint_order()),
+                        LiveRegion::new("message", text)
+                            .assertive()
+                            .text_color(rgb(RED)),
                     )
                     .when_some(details, |el, raw| el.child(Details::new("details", raw))),
             )
@@ -538,7 +536,14 @@ impl Kernel {
                                 .min_w_0()
                                 .py(px(if cfg!(mobile) { 12. } else { 10. }))
                                 .gap(px(4.))
-                                .child(div().child(text.clone()))
+                                .child({
+                                    let region = LiveRegion::new("message", text.clone());
+                                    if notice.severity == Severity::Error {
+                                        region.assertive()
+                                    } else {
+                                        region
+                                    }
+                                })
                                 .when(
                                     notice.explained.machines && self.panel != Panel::Machines,
                                     |el| {
