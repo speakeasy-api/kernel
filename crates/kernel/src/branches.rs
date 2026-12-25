@@ -283,7 +283,7 @@ impl Kernel {
         let editor = cx.new(|cx| Editor::new(w, cx));
         editor.update(cx, |ed, cx| {
             ed.seed_history(&self.catalog.history);
-            ed.sync(&session.wire, state, true, false, cx);
+            ed.sync(&session.wire, state, true, Default::default(), cx);
             ed.restore_prompt(prompt, blocks, w, cx);
         });
         let source = key.to_owned();

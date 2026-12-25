@@ -143,19 +143,11 @@ impl Kernel {
         }
         menu.child(list).when(can_save, |el| {
             el.child(
-                trigger("setting-default")
+                ui::checkbox("setting-default", "Save as default", sheet.save_default)
+                    .min_h(px(if cfg!(mobile) { ui::TOUCH } else { 38. }))
+                    .px(px(8.))
                     .border_t_1()
                     .border_color(rgb(LINE))
-                    .cursor_pointer()
-                    .child(
-                        div()
-                            .size(px(14.))
-                            .border_1()
-                            .border_color(rgb(MUTED))
-                            .when(sheet.save_default, |el| el.child(icon("check", 12., TX))),
-                    )
-                    .child(div().flex_1().child("Save as default"))
-                    .child(mono().text_color(rgb(MUTED)).child("tab"))
                     .on_click(cx.listener(|app, _, _, cx| {
                         app.preferences.sheet.save_default ^= true;
                         cx.notify();
@@ -367,14 +359,6 @@ impl Kernel {
             if key.key == "escape" {
                 self.preferences.sheet = Sheet::default();
                 w.blur(cx);
-                cx.notify();
-                return true;
-            }
-            if key.key == "tab"
-                && !key.modifiers.shift
-                && self.session().is_some_and(|s| kit_defaults(&s.wire))
-            {
-                self.preferences.sheet.save_default ^= true;
                 cx.notify();
                 return true;
             }

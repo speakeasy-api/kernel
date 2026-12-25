@@ -4496,6 +4496,7 @@ dependencies = [
  "gpui-kit",
  "gpui_platform",
  "gpui_platform_ios",
+ "image",
  "kernel-core",
  "libc",
  "pulldown-cmark",

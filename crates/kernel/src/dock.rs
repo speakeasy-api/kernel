@@ -400,7 +400,7 @@ fn background(t: &transcript::Tool) -> bool {
             t.body.contains(MARKER)
         }
 }
-fn legacy_steer(caps: &Value) -> bool {
+pub(super) fn legacy_steer(caps: &Value) -> bool {
     let inject = &caps["inject"];
     inject["modes"]
         .as_array()
@@ -409,7 +409,7 @@ fn legacy_steer(caps: &Value) -> bool {
             .as_array()
             .is_some_and(|xs| xs.iter().any(|x| x == "finish"))
 }
-fn foreground(s: &Session) -> bool {
+pub(super) fn foreground(s: &Session) -> bool {
     s.state.turns.last().is_some_and(|turn| {
         turn.tools.iter().any(|t| {
             t.session_id == s.wire["sessionId"]

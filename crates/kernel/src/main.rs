@@ -519,9 +519,7 @@ impl Kernel {
                     &session.wire,
                     state,
                     false,
-                    !session.connected()
-                        || !state.pending.is_empty()
-                        || self.preferences_blocked(&key),
+                    editor::Gate::new(session, self.preferences_blocked(&key)),
                     cx,
                 )
             });
@@ -582,7 +580,6 @@ fn main() {
                 ])
                 .unwrap();
             gpui_kit::init(cx);
-            editor::init(cx);
             Theme::change(ThemeMode::Dark, None, cx);
             let theme = Theme::global_mut(cx);
             theme.font_family = SANS.into();

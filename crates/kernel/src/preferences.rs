@@ -912,21 +912,33 @@ impl Kernel {
         }
         let Some(entry) = self.current() else { return };
         let host = entry.host.clone();
-        let draft = entry.workspace_draft.then(|| entry.draft.clone());
+        let source = entry.workspace_draft.then(|| entry.key.clone());
         let destination = self.session().and_then(|s| s.destination.clone());
+        let editor = self
+            .session()
+            .and_then(|s| s.views.as_ref())
+            .map(|v| v.editor.clone());
         self.open_session(host, harness, None, "New session".into(), w, cx);
-        if let Some(text) = draft
-            && let Some(key) = self.catalog.active.clone()
-            && let Some(next) = self.catalog.get_mut(&key)
-            && next.draft.is_empty()
+        // A blank chat's draft follows the user, unless the other harness already has one.
+        let (Some(source), Some(key)) = (source, self.catalog.active.clone()) else {
+            return;
+        };
+        if source == key || !self.catalog.get(&key).is_some_and(|e| e.draft.is_empty()) {
+            return;
+        }
+        let Some(session) = self.sessions.get_mut(&key) else {
+            return;
+        };
+        session.destination = destination;
+        let next = session.views.as_ref().map(|v| v.editor.clone());
+        if let (Some(from), Some(next)) = (editor, next)
+            && let Some(text) = from.update(cx, |ed, cx| ed.hand_over(&next, w, cx))
         {
-            next.draft = text.clone();
-            if let Some(session) = self.sessions.get_mut(&key) {
-                session.destination = destination;
+            self.catalog.get_mut(&key).unwrap().draft = text;
+            if let Some(entry) = self.catalog.get_mut(&source) {
+                entry.draft.clear();
             }
-            if let Some(v) = self.session().and_then(|s| s.views.as_ref()) {
-                v.editor.update(cx, |e, cx| e.set_draft(text, w, cx));
-            }
+            self.dirty = true;
         }
     }
     fn harness_choices(&self, wire: &Value, query: &str, cx: &Context<Self>) -> Div {

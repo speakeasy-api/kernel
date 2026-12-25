@@ -235,6 +235,8 @@ fn reference() -> Vec<(&'static str, String, String)> {
     for (label, keys) in [
         ("Send, or steer a running turn", "enter"),
         ("New line", "shift-enter"),
+        ("Recall an earlier prompt", "up"),
+        ("Clear the draft", "ctrl-c"),
         ("Stop the turn, or close what is open", "escape"),
         ("Edit the next queued message", "f2"),
         ("Scroll up a page", "pageup"),

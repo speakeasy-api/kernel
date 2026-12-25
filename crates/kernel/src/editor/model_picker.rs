@@ -1,5 +1,4 @@
 use super::*;
-use gpui_kit::component::tooltip::Tooltip;
 
 type Harnesses = Result<Vec<(String, Value)>, String>;
 
@@ -84,7 +83,7 @@ impl Editor {
     pub(super) fn can_save_model(&self) -> bool {
         self.model().is_some()
             && !self.running
-            && !self.locked
+            && self.gate.lock.is_none()
             && preferences::kit_defaults(&self.wire)
     }
 
@@ -130,8 +129,8 @@ impl Editor {
     ) -> Stateful<Div> {
         let current = &self.wire["harness"];
         let mut tabs = vec![(workspace::harness_name(current), current, true)];
-        let can_switch =
-            !self.locked && !self.running && self.pending == 0 && self.attachments.is_empty();
+        // The toolbar opens this menu only when the session can change.
+        let can_switch = self.gate.lock.is_none() && !self.running && self.pending == 0;
         let status = match &self.model_picker.harnesses {
             None => Some("Checking harnesses…"),
             Some(Err(_)) => Some("Discovery failed · Retry"),
@@ -140,8 +139,12 @@ impl Editor {
                 tabs.sort_by_key(|(_, h, _)| workspace::registered(h));
                 if others.is_empty() {
                     Some("No other enabled harnesses installed.")
-                } else if !can_switch {
-                    Some("Finish editing or remove attachments to switch.")
+                } else if self.pending > 0 {
+                    Some("You can switch when your attachments are added.")
+                } else if !self.fresh {
+                    Some("Another harness opens a new chat. This one stays here.")
+                } else if self.has_input(cx) {
+                    Some("Your draft and attachments move with you.")
                 } else {
                     None
                 }
@@ -154,11 +157,20 @@ impl Editor {
         };
         for (i, (name, harness, active)) in tabs.into_iter().enumerate() {
             let target = harness.clone();
-            let title = format!("Open a separate {name} chat in this workspace");
+            let title = if self.fresh {
+                format!("Switch to {name}")
+            } else {
+                format!("Open a separate {name} chat in this workspace")
+            };
             let color = if active { TX } else { MUTED };
+            let label = if active {
+                format!("{name}, current harness")
+            } else {
+                title.clone()
+            };
             bar = bar.child(
-                row()
-                    .id(("harness-tab", i))
+                ui::control(("harness-tab", i), Role::Tab, label)
+                    .aria_selected(active)
                     .flex_none()
                     .gap(px(if rail { 8. } else { 5. }))
                     .px(px(if rail { 8. } else { 6. }))
@@ -177,12 +189,10 @@ impl Editor {
                     .when(!active && !name.to_lowercase().contains(query), |s| {
                         s.opacity(0.5)
                     })
+                    .disabled(!active && !can_switch)
                     .when(!active && can_switch, |s| {
-                        s.cursor_pointer()
-                            .hover(|s| s.bg(rgb(HOVER)).text_color(rgb(TX)))
-                            .when(!MOBILE, |s| {
-                                s.tooltip(move |w, cx| Tooltip::new(title.clone()).build(w, cx))
-                            })
+                        s.hover(|s| s.bg(rgb(HOVER)).text_color(rgb(TX)))
+                            .tooltip(tip(title))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.menu = None;
                                 let query = this.filter.read(cx).value().to_string();
@@ -291,6 +301,14 @@ impl Editor {
                         .text_color(rgb(TX))
                         .child(if item.current { "✓" } else { "" }),
                 )
+                .role(Role::ListBoxOption)
+                .aria_label(if item.detail.is_empty() {
+                    item.title.clone()
+                } else {
+                    format!("{}, {}", item.title, item.detail)
+                })
+                .aria_selected(item.current)
+                .when(active, |s| s.aria_active_descendant())
                 .on_click(cx.listener(move |this, _, w, cx| this.choose(item.clone(), w, cx)));
             // Keep one scroll child per option so keyboard indices stay in sync.
             list = list.child(
@@ -332,7 +350,7 @@ impl Editor {
         let tabs = self.harness_tabs(&query, rail, w, cx);
         let search = row()
             .flex_none()
-            .h(px(36.))
+            .h(px(if touch_targets(w) { 44. } else { 36. }))
             .border_b_1()
             .border_color(rgb(LINE))
             .child(
@@ -351,28 +369,14 @@ impl Editor {
             .child(self.model_list(&query, w, cx))
             .when(self.can_save_model(), |s| {
                 s.child(
-                    row()
-                        .id("save-default")
+                    ui::checkbox("save-default", "Save as default", self.model_picker.save)
                         .flex_none()
-                        .h(px(30.))
+                        .h(px(if touch_targets(w) { 44. } else { 32. }))
                         .px(px(14.))
-                        .gap(px(8.))
                         .border_t_1()
                         .border_color(rgb(LINE))
-                        .cursor_pointer()
-                        .child(
-                            row()
-                                .size(px(12.))
-                                .justify_center()
-                                .border_1()
-                                .border_color(rgb(MUTED))
-                                .rounded(px(3.))
-                                .when(self.model_picker.save, |s| {
-                                    s.bg(rgb(TX)).child(icon("check", 10., BG))
-                                }),
-                        )
-                        .child(mono().text_color(rgb(DIM)).child("Save as default"))
-                        .child(mono().text_color(rgb(DIM)).child("tab"))
+                        .font_family(MONO)
+                        .text_size(px(11.5))
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.model_picker.save = !this.model_picker.save;
                             cx.notify();
@@ -380,15 +384,6 @@ impl Editor {
                 )
             });
         let panel = col()
-            .when(self.can_save_model(), |s| {
-                s.key_context("ModelDefaults").on_action(cx.listener(
-                    |this, _: &ToggleDefault, _, cx| {
-                        this.model_picker.save = !this.model_picker.save;
-                        cx.stop_propagation();
-                        cx.notify();
-                    },
-                ))
-            })
             .when_else(
                 narrow_composer(w),
                 |s| above_card(s, 4.),
@@ -405,10 +400,7 @@ impl Editor {
             .border_1()
             .border_color(rgb(EDGE))
             .shadow_lg()
-            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
-                this.menu = None;
-                cx.notify();
-            }));
+            .on_mouse_down_out(cx.listener(|this, _, _, cx| this.dismiss(cx)));
         if rail {
             panel
                 .child(search)
