@@ -676,20 +676,30 @@ impl Kernel {
     }
 
     /// Notices and session alerts share the top of the conversation. Alerts sit
-    /// beside the notices where both fit, and below them otherwise.
-    pub(super) fn alerts(&self, width: f32, top: f32, cx: &mut Context<Self>) -> Vec<Div> {
+    /// beside the notices where both fit, and below them otherwise. The
+    /// new-session form fills the top, so alerts go to its empty corner.
+    pub(super) fn alerts(
+        &self,
+        width: f32,
+        top: f32,
+        form: bool,
+        cx: &mut Context<Self>,
+    ) -> Vec<Div> {
         let notices = self.notices_view(0., 0., cx).map(|el| el.top(px(top)));
-        let Some(toasts) = self.toasts(cx) else {
+        let gutter = attention::TOASTS + 16.;
+        let below = notices.is_some() && !beside(width, gutter);
+        let Some(toasts) = self.toasts(below || form, cx) else {
             return notices.into_iter().collect();
         };
-        let gutter = attention::TOASTS + 16.;
+        if form {
+            let toasts = toasts.absolute().bottom(px(16.)).right(px(16.));
+            return notices.into_iter().chain([toasts]).collect();
+        }
         let place = |toasts: Div| toasts.absolute().top(px(top)).right(px(16.));
         match notices {
             None => vec![place(toasts)],
-            Some(notices) if beside(width, gutter) => {
-                vec![notices.right(px(gutter)), place(toasts)]
-            }
-            Some(notices) => vec![notices.child(toasts)],
+            Some(notices) if below => vec![notices.child(toasts)],
+            Some(notices) => vec![notices.right(px(gutter)), place(toasts)],
         }
     }
 }

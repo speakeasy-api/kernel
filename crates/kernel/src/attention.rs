@@ -87,6 +87,14 @@ fn admit(toasts: &mut VecDeque<Toast>, toast: Toast) {
     }
 }
 
+/// How many requests to show, and which outcomes. The rest are counted or wait.
+fn shown<T>(requests: usize, mut outcomes: Vec<T>, compact: bool) -> (usize, Vec<T>) {
+    if compact {
+        outcomes.truncate(usize::from(requests == 0));
+    }
+    (requests.min(if compact { 1 } else { REQUESTS }), outcomes)
+}
+
 #[derive(Default)]
 pub(super) struct Attention {
     toasts: VecDeque<Toast>,
@@ -359,21 +367,26 @@ impl Kernel {
         }
     }
 
-    /// `alerts` places these beside or below the notices.
-    pub(super) fn toasts(&self, cx: &mut Context<Self>) -> Option<Div> {
+    /// `alerts` places these beside or below the notices. `compact` is for
+    /// places where they would cover controls.
+    pub(super) fn toasts(&self, compact: bool, cx: &mut Context<Self>) -> Option<Div> {
+        // Where room is short a lasting alert would cover controls, and an open
+        // sidebar already lists the request beside it.
+        let listed = cfg!(desktop) && compact && self.sidebar;
         let toasts: Vec<_> = self
             .attention
             .toasts
             .iter()
-            .filter(|t| t.request.is_none() || self.active() != Some(&t.target.key))
+            .filter(|t| t.request.is_none() || !listed && self.active() != Some(&t.target.key))
             .collect();
         if toasts.is_empty() {
             return None;
         }
         let (mut toasts, outcomes): (Vec<_>, Vec<_>) =
             toasts.into_iter().partition(|t| t.request.is_some());
-        let hidden = toasts.len().saturating_sub(REQUESTS);
-        toasts.truncate(REQUESTS);
+        let (requests, outcomes) = shown(toasts.len(), outcomes, compact);
+        let hidden = toasts.len() - requests;
+        toasts.truncate(requests);
         toasts.extend(outcomes);
         let mut stack = col().w(px(TOASTS)).max_w(relative(0.92)).gap(px(8.));
         for t in toasts {
@@ -490,7 +503,7 @@ impl Kernel {
 
 #[cfg(test)]
 mod tests {
-    use super::{Entry, Session, Target, Toast, admit, notice, preview, request_notice};
+    use super::{Entry, Session, Target, Toast, admit, notice, preview, request_notice, shown};
     use serde_json::{Value, json};
     use std::collections::VecDeque;
 
@@ -580,5 +593,12 @@ mod tests {
         e.network = "mesh".into();
         e.host = "other".into();
         assert!(!t.matches(&e));
+    }
+
+    #[test]
+    fn alerts_below_notices_shrink_to_one_and_a_count() {
+        assert_eq!(shown(5, vec!["a", "b"], false), (2, vec!["a", "b"]));
+        assert_eq!(shown(5, vec!["a", "b"], true), (1, vec![]));
+        assert_eq!(shown(0, vec!["a", "b"], true), (0, vec!["a"]));
     }
 }

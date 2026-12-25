@@ -707,7 +707,13 @@ impl Kernel {
             if self.question.is_some() {
                 body = body.child(self.questions.clone());
             }
-            let held = self.held_view(w, cx);
+            // A short window has no room for a request, this list and the composer.
+            // The request comes first.
+            let held = if self.question.is_some() && w.viewport_size().height < px(820.) {
+                None
+            } else {
+                self.held_view(w, cx)
+            };
             return body
                 .children(held)
                 .children(dock)
@@ -819,14 +825,25 @@ impl Render for Kernel {
             (available * 0.38).clamp(340., 600.)
         };
         // Anchored under the header and approval strip, so neither is covered.
+        let form = launching && cfg!(desktop);
         let alerts = (!self.dialog_open()).then(|| {
             let side = if cfg!(mobile) { 0. } else { width };
-            let top = if launching && cfg!(desktop) { 60. } else { 12. };
-            let alerts = self.alerts(available - side - inspector_width, top, cx);
-            let anchor = div().relative().flex_none().w_full().children(alerts);
-            deferred(anchor)
+            // The form has no header. Its sidebar button sits above 60.
+            let top = match form {
+                true if side == 0. => 60.,
+                true => 10.,
+                false => 12.,
+            };
+            let alerts = self.alerts(available - side - inspector_width, top, form, cx);
+            let anchor = if form {
+                div().absolute().inset_0()
+            } else {
+                div().relative().flex_none().w_full()
+            };
+            deferred(anchor.children(alerts))
         });
         let body = col()
+            .relative()
             .flex_1()
             .min_w_0()
             .h_full()
@@ -931,7 +948,7 @@ impl Render for Kernel {
             let notices = self.notices_view(left, 0., cx);
             // Alerts wait behind the dialog. A notice would cover them.
             if notices.is_none() {
-                layout = layout.children(self.toasts(cx).map(|toasts| {
+                layout = layout.children(self.toasts(false, cx).map(|toasts| {
                     toasts
                         .absolute()
                         .top(px(60.))
