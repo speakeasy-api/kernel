@@ -1262,6 +1262,95 @@ fn a_request_that_the_agent_takes_back_stops_asking(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn a_first_approval_counts_only_for_the_request_it_was_given_to(cx: &mut TestAppContext) {
+    let (app, cx) = open(cx);
+    let (mut jobs, key) = app.update_in(cx, |app, w, cx| {
+        let jobs = serve(app);
+        (jobs, open_session(app, "a", w, cx))
+    });
+    let request = |id: &str| {
+        json!({"requestId":id, "sessionId":"a", "subject":{"command":"ls\n".repeat(300)},
+            "toolCall":{"toolCallId":"t"},
+            "options":[{"kind":"allow_once","optionId":"o"},{"kind":"allow_always","optionId":"always"},
+                {"kind":"reject_once","optionId":"r"}]})
+    };
+    let gone = |id: &str| json!({"requestId":id, "withdrawn":"agent"});
+    let tell = |cx: &mut VisualTestContext, events: Vec<(&str, Value)>| {
+        app.update_in(cx, |app, w, cx| {
+            for (kind, data) in events {
+                event(app, "a", kind, data, w, cx);
+            }
+            if app.question.is_some() {
+                app.execute(palette::Command::Answer, w, cx);
+            }
+        });
+        cx.run_until_parked();
+    };
+    // Which requests were approved by one press of a key.
+    let mut press = |cx: &mut VisualTestContext, key: &str| {
+        app.update(cx, |app, cx| app.questions.update(cx, |q, _| q.settled()));
+        cx.simulate_keystrokes(key);
+        cx.run_until_parked();
+        let sent = take(&mut jobs, "acp_permission").into_iter();
+        sent.map(|(args, _)| (args["requestId"].clone(), args["optionId"].clone()))
+            .collect::<Vec<_>>()
+    };
+    let approved = |id: &str| vec![(json!(id), json!("o"))];
+
+    // Withdrawn, and another one with the same text comes later.
+    tell(cx, vec![("permission", request("1"))]);
+    assert_eq!(press(cx, "y"), [], "shows the end");
+    tell(cx, vec![("action-resolved", gone("1"))]);
+    assert_eq!(press(cx, "y"), [], "nothing is asked");
+    tell(cx, vec![("permission", request("2"))]);
+    assert_eq!(press(cx, "y"), [], "the second request starts over");
+    // Replaced at once by one that waited behind it.
+    tell(
+        cx,
+        vec![("permission", request("3")), ("action-resolved", gone("2"))],
+    );
+    assert_eq!(press(cx, "y"), []);
+    assert_eq!(press(cx, "y"), approved("3"));
+    app.update_in(cx, |app, w, cx| {
+        app.answer_settled(&key, "3", Ok(()), w, cx);
+        app.sync(w, cx);
+        assert!(app.question.is_none());
+    });
+
+    // The step that confirms a lasting approval does not carry over either.
+    tell(cx, vec![("permission", request("4"))]);
+    assert_eq!(press(cx, "a"), [], "shows the end");
+    assert_eq!(press(cx, "a"), [], "asks to confirm");
+    tell(
+        cx,
+        vec![("permission", request("5")), ("action-resolved", gone("4"))],
+    );
+    assert_eq!(press(cx, "enter"), []);
+    assert_eq!(press(cx, "y"), []);
+    // The same request is about something else now.
+    let changed = json!({"sessionId":"a","update":{"sessionUpdate":"tool_call","toolCallId":"t",
+        "title":"Edit","kind":"edit","content":[{"type":"diff","path":"a.rs","oldText":"",
+        "newText":"x\n".repeat(300)}]}});
+    tell(cx, vec![("update", changed)]);
+    assert_eq!(press(cx, "y"), [], "the change was not in view");
+    assert_eq!(press(cx, "y"), approved("5"));
+
+    // An answer that was lost can be given again, but only to that request.
+    app.update_in(cx, |app, w, cx| {
+        app.answer_settled(&key, "5", Err("lost".into()), w, cx);
+        app.sync(w, cx);
+        app.execute(palette::Command::Answer, w, cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(press(cx, "y"), approved("5"));
+    tell(
+        cx,
+        vec![("action-resolved", gone("5")), ("permission", request("6"))],
+    );
+    assert_eq!(press(cx, "y"), []);
+}
+
+#[gpui_kit::test]
 fn a_message_after_a_refusal_does_not_keep_the_session_asking(cx: &mut TestAppContext) {
     let (app, cx) = open(cx);
     let key = app.update_in(cx, |app, w, cx| {
