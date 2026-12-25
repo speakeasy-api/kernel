@@ -627,8 +627,11 @@ impl Kernel {
         self.refresh_review(key, cx);
         if !only {
             self.preferences_connected(key, w, cx);
-        } else if !remote_recovery {
-            self.dequeue(key, cx);
+        } else {
+            self.preferences_reattached(key, cx);
+            if !remote_recovery {
+                self.dequeue(key, cx);
+            }
         }
         if let Some(outcome) = ended {
             self.record(key, outcome, w, cx);

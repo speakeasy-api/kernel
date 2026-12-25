@@ -558,7 +558,7 @@ pub(super) struct Preferences {
     pub(super) resume_picker: Option<(String, String)>,
     restore: HashMap<String, Restore>,
     name: OnceCell<Entity<InputState>>,
-    changing: HashMap<String, (String, Value)>,
+    pub(super) changing: HashMap<String, (String, Value)>,
     customized: HashSet<String>,
 }
 #[derive(Default)]
@@ -614,6 +614,17 @@ impl Restore {
 impl Kernel {
     pub(super) fn preferences_blocked(&self, key: &str) -> bool {
         self.preferences.restore.contains_key(key) || self.preferences.changing.contains_key(key)
+    }
+    /// The connection came back to the same process. A change that was under way
+    /// gets no answer any more, so let the user choose again, and restore the rest.
+    pub(super) fn preferences_reattached(&mut self, key: &str, cx: &mut Context<Self>) {
+        self.preferences.changing.remove(key);
+        if let Some(restore) = self.preferences.restore.get_mut(key) {
+            if let Some(unanswered) = restore.waiting.take() {
+                restore.remaining.push_front(unanswered);
+            }
+            self.advance_preferences(key, cx);
+        }
     }
     pub(super) fn preferences_connected(
         &mut self,

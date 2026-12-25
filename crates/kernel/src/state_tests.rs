@@ -1881,3 +1881,51 @@ fn a_task_waits_when_its_mode_is_not_available(cx: &mut TestAppContext) {
         assert_eq!(app.sessions[&key].queued.len(), 1);
     });
 }
+
+// Lost connections
+
+/// A session on another machine, which can go offline.
+fn remote(app: &mut Kernel, w: &mut Window, cx: &mut Context<Kernel>) -> String {
+    route(app, true, w, cx);
+    let key = open_session(app, "a", w, cx);
+    let e = app.catalog.get_mut(&key).unwrap();
+    e.host = "peer".into();
+    e.network = "net".into();
+    app.sessions.get_mut(&key).unwrap().route = "peer".into();
+    key
+}
+fn route(app: &mut Kernel, online: bool, w: &mut Window, cx: &mut Context<Kernel>) {
+    let hosts = if online {
+        json!({"peer":["peer"]})
+    } else {
+        json!({})
+    };
+    app.apply_status(json!({"network":"net","hosts":hosts}), w, cx);
+}
+
+#[gpui_kit::test]
+fn a_route_lost_during_a_settings_change_does_not_lock_the_composer(cx: &mut TestAppContext) {
+    let (app, cx) = open(cx);
+    app.update_in(cx, |app, w, cx| {
+        let mut jobs = serve(app);
+        let key = remote(app, w, cx);
+        // The model picker does exactly this, then the machine goes away.
+        let change = ("model".into(), json!("x"));
+        app.preferences.changing.insert(key.clone(), change);
+        app.configure(&key, "model", &json!("x"), None);
+        let (_, reply) = take(&mut jobs, "session/set_config_option").remove(0);
+        route(app, false, w, cx);
+        reply(app, Err("offline".into()), w, cx);
+        assert!(!app.sessions[&key].connected());
+        route(app, true, w, cx);
+        app.hosts
+            .insert("peer".into(), json!({"states":{"a":"working"}}));
+        app.recover_remote("peer");
+        let (_, done) = take(&mut jobs, "acp_connect").remove(0);
+        let mut wire = app.sessions[&key].wire.clone();
+        wire["sessionId"] = json!("a");
+        done(app, Ok(wire), w, cx);
+        assert!(app.sessions[&key].connected());
+        assert!(!app.preferences_blocked(&key));
+    });
+}

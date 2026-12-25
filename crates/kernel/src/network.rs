@@ -348,7 +348,7 @@ impl Kernel {
         });
     }
 
-    fn apply_status(&mut self, status: Value, w: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn apply_status(&mut self, status: Value, w: &mut Window, cx: &mut Context<Self>) {
         let first = self.mesh.is_null();
         let reset = first
             || self.mesh["network"] != status["network"]
