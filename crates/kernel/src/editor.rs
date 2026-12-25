@@ -28,6 +28,8 @@ pub(super) enum EditorEvent {
         blocks: Vec<Value>,
     },
     Cancel,
+    /// Refuse the request on screen, then send the draft.
+    Redirect,
     Config {
         id: String,
         value: Value,
@@ -468,10 +470,21 @@ impl Lock {
     }
 }
 
+// The request on screen, as far as a message sent instead of an answer goes.
+#[derive(Clone, Copy, PartialEq, Debug)]
+struct Asked {
+    question: bool,
+    // Others wait too, and the message waits for them.
+    others: bool,
+    // A subagent asks, but messages go to the main agent.
+    child: bool,
+}
+
 // What the session allows the composer to do right now.
 #[derive(Clone, Copy, Default, PartialEq, Debug)]
 pub(super) struct Gate {
     lock: Option<Lock>,
+    asked: Option<Asked>,
     tool_running: bool,
     stopping: Option<Instant>,
 }
@@ -489,9 +502,24 @@ impl Gate {
         };
         Self {
             lock,
+            asked: None,
             tool_running: session.state.running && dock::foreground(session),
             stopping: session.stopping,
         }
+    }
+
+    pub(super) fn asking(mut self, event: Option<&Value>, session: &Session) -> Self {
+        let open = self.lock == Some(Lock::Request)
+            && self.stopping.is_none()
+            && session.redirect.is_none();
+        self.asked = event.filter(|_| open).map(|event| Asked {
+            question: event["kind"] != "permission",
+            others: session.state.pending.len() > 1,
+            child: event["data"]["sessionId"]
+                .as_str()
+                .is_some_and(|id| session.wire["sessionId"] != id),
+        });
+        self
     }
 }
 
@@ -981,7 +1009,7 @@ impl Editor {
                 InputEvent::PressEnter {
                     shift: false,
                     secondary,
-                } if !MOBILE || *secondary => {
+                } if (!MOBILE || *secondary) && !(*secondary && this.gate.asked.is_some()) => {
                     // This action runs before `key`, so it needs the same check.
                     if !this.enter && this.resumed.is_none_or(|guard| guard.open(Instant::now())) {
                         this.submit(w, cx)
@@ -1020,6 +1048,7 @@ impl Editor {
             usage: Value::Null,
             running: false,
             gate: Gate {
+                asked: None,
                 lock: Some(Lock::Connecting),
                 tool_running: false,
                 stopping: None,
@@ -1325,6 +1354,75 @@ impl Editor {
             "Press {} to answer",
             shortcuts::keys(&palette::Command::Answer)
         )
+    }
+
+    /// The draft, for a refusal. It stays here until the refusal is on its way.
+    pub(super) fn message(&mut self, cx: &mut Context<Self>) -> Option<unsent::Message> {
+        if !self.has_input(cx) {
+            return None;
+        }
+        let gate = std::mem::replace(&mut self.gate.lock, None);
+        let blocked = self.blocked();
+        self.gate.lock = gate;
+        let text = self.input.read(cx).value().to_string();
+        let token = text.split_whitespace().next().unwrap_or_default();
+        let command = token.strip_prefix('/').is_some_and(|token| {
+            self.local_commands().iter().any(|(name, _)| *name == token)
+                || self.commands.iter().any(|c| c["name"] == token)
+        });
+        let blocked = blocked.or_else(|| {
+            command.then(|| format!("{token} is a command. Answer the request first to use it."))
+        });
+        if let Some(reason) = blocked {
+            self.notice = Some(Notice::Info(reason));
+            cx.notify();
+            return None;
+        }
+        let blocks = blocks(
+            &text,
+            string(&self.wire["harness"]["cwd"]),
+            &self.mentions,
+            self.attachments.clone(),
+        );
+        Some((text, blocks))
+    }
+
+    pub(super) fn not_refused(&mut self, cx: &mut Context<Self>) {
+        self.notice = Some(Notice::Info(
+            "The request just changed. Read it, then try again.".into(),
+        ));
+        cx.notify();
+    }
+
+    /// The draft went out with a refusal.
+    pub(super) fn sent(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        let text = self.input.read(cx).value().to_string();
+        self.remember(&text);
+        self.menu = None;
+        self.set_draft(String::new(), w, cx);
+        cx.emit(EditorEvent::Draft(String::new()));
+        self.focus(w, cx);
+    }
+
+    /// What refusing and sending does, and when the agent gets the message.
+    fn refusal(&self, asked: Asked) -> String {
+        let when = if asked.others {
+            "sends after your other answers"
+        } else if asked.child {
+            "tells the main agent"
+        } else if self.running {
+            let text_only = self.attachments.is_empty() && self.mentions.is_empty();
+            // The tool that asked does not run, so there is none to wait for.
+            Delivery::new(&self.wire, false, text_only).promise()
+        } else {
+            "sends"
+        };
+        let verb = if asked.question {
+            "Declines"
+        } else {
+            "Rejects"
+        };
+        format!("{verb}, then {when}")
     }
 
     // Esc leaves the turn alone while a request is open.
@@ -2307,6 +2405,14 @@ impl Editor {
             });
         } else if key == "enter" && (mods.alt || mods.shift) {
             self.input.update(cx, |s, cx| s.replace("\n", w, cx));
+        } else if key == "enter"
+            && (mods.platform || mods.control)
+            && self.gate.asked.is_some()
+            && self.has_input(cx)
+        {
+            if !e.is_held {
+                cx.emit(EditorEvent::Redirect);
+            }
         } else if key == "enter" && (!MOBILE || mods.platform || mods.control) {
             if !e.is_held {
                 self.submit(w, cx);
@@ -2519,11 +2625,15 @@ impl Editor {
                 }
             });
         let alert = self.refused && blocked.is_some();
+        // Text and a request: the one can go out with a refusal of the other.
+        let refuse = self.gate.asked.filter(|_| self.has_input(cx));
         let undo = matches!(self.notice, Some(Notice::Cleared { .. }));
         let text = if undo {
             "Draft cleared.".to_owned()
         } else if let Some(Notice::Info(text)) = &self.notice {
             text.clone()
+        } else if let Some(asked) = refuse.filter(|_| !alert) {
+            self.refusal(asked)
         } else if let Some(reason) = blocked {
             reason
         } else if let Some(at) = self.gate.stopping.filter(|_| !self.has_input(cx)) {
@@ -2574,6 +2684,30 @@ impl Editor {
                             .on_click(cx.listener(|this, _, w, cx| {
                                 this.undo_clear(w, cx);
                             })),
+                    )
+                })
+                .when_some(refuse.filter(|_| !undo), |s, asked| {
+                    let (label, what) = if asked.question {
+                        ("Decline and send", "Declines the question")
+                    } else {
+                        ("Reject and send", "Rejects the request")
+                    };
+                    let chord = shortcuts::format(if cfg!(target_vendor = "apple") {
+                        "cmd-enter"
+                    } else {
+                        "ctrl-enter"
+                    });
+                    s.child(
+                        ui::button("refuse-and-send", label, ui::Kind::Secondary)
+                            .shortcut(chord.clone())
+                            .flex_none()
+                            .min_h(px(if touch_targets(w) { 44. } else { 24. }))
+                            .px(px(8.))
+                            .tooltip(tip(format!(
+                                "{what} first, then sends this message. If that ends the turn, the message starts the next one."
+                            )))
+                            .when(!MOBILE, |b| b.child(mono().child(chord)))
+                            .on_click(cx.listener(|_, _, _, cx| cx.emit(EditorEvent::Redirect))),
                     )
                 })
                 .when_some(clock, |s, clock| {
@@ -3277,7 +3411,10 @@ impl Render for Editor {
         let delivery = self
             .delivery()
             .filter(|_| self.gate.lock != Some(Lock::Request));
-        let placeholder = composer_placeholder(&self.wire, delivery, MOBILE);
+        let placeholder = match self.gate.asked {
+            Some(_) => "Or say what to do instead".to_owned(),
+            None => composer_placeholder(&self.wire, delivery, MOBILE),
+        };
         if self.placeholder != placeholder {
             self.placeholder = placeholder.clone();
             self.input

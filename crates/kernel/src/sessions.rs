@@ -115,6 +115,24 @@ fn prompt(wire: &Value, blocks: &[Value], steer: bool) -> Option<Value> {
     }
 }
 
+/// A message that follows a refusal, in place of a reason that no agent reads.
+pub(super) struct Redirect {
+    request: String,
+    message: unsent::Message,
+    /// The host has passed the refusal on.
+    refused: bool,
+    /// What went out with the message in it, until the agent has taken it.
+    pub(super) sent: Option<String>,
+    /// The refusal ended the turn before the agent took the message.
+    pub(super) after_turn: bool,
+}
+impl Redirect {
+    /// Whether the queue has to stay as it is for now.
+    pub(super) fn waits(&self, running: bool) -> bool {
+        !self.refused || self.after_turn && running
+    }
+}
+
 impl Kernel {
     // A second desktop must use its own viewer identity, never start a second
     // harness for a process that the other desktop is already running.
@@ -523,6 +541,7 @@ impl Kernel {
         let revision = session.state.revision;
         let busy = session.state.running;
         session.stopping = None;
+        session.redirect = None;
         session.closing = false;
         session.state = Transcript::default();
         session.state.revision = revision;
@@ -612,7 +631,12 @@ impl Kernel {
             let busy = s.state.running;
             s.state.event(event);
             let exited = event["kind"] == "exit";
+            // Somebody stopped the turn. What follows is no result of a refusal.
+            if event["kind"] == "action-resolved" && event["data"]["requestId"].is_null() {
+                s.redirect = None;
+            }
             if exited {
+                s.redirect = None;
                 self.aliases.remove(alias);
                 s.alias.clear();
                 s.connecting = false;
@@ -661,11 +685,16 @@ impl Kernel {
         };
         let ours = s.stopping.take().is_some();
         let outcome = s.state.outcome();
+        // Some agents stop when a request is refused. The user has already said
+        // what comes next, so that goes on.
+        let waiting = |r: &Redirect| r.sent.is_some() || s.queued.contains(&r.message);
+        let refused = outcome.is_none() && !ours && s.redirect.as_ref().is_some_and(waiting);
         // Another device can stop a turn too. Its queue waits just the same.
-        if outcome.is_none() && !ours {
+        if outcome.is_none() && !ours && !refused {
             s.halted = true;
         }
-        if outcome != Some(Outcome::Finished) && !(ours && outcome.is_none()) {
+        if outcome != Some(Outcome::Finished) && !(ours && outcome.is_none()) && !refused {
+            s.redirect = None;
             self.hold_all(key, cx);
         }
         self.record(key, outcome, w, cx);
@@ -750,8 +779,10 @@ impl Kernel {
         }
         if let Some(s) = self.sessions.get_mut(key) {
             s.halted = false;
-            // Written after Stop, so it is meant for the next turn.
-            if s.stopping.is_some() {
+            // Written after Stop, so it is meant for the next turn. Or a refusal
+            // is on its way, and the message that belongs to it goes first.
+            let running = s.state.running;
+            if s.stopping.is_some() || s.redirect.as_ref().is_some_and(|r| r.waits(running)) {
                 s.queued.push_back((text, blocks));
                 self.save_unsent(cx);
                 cx.notify();
@@ -840,6 +871,7 @@ impl Kernel {
             return;
         };
         self.notices.clear(key);
+        s.redirect = None;
         s.state.submit_blocks(text.clone(), &blocks, steer);
         if let Some(view) = &s.views {
             view.timeline.update(cx, |t, cx| {
@@ -902,6 +934,7 @@ impl Kernel {
             session.stopping = Some(Instant::now());
         }
         session.halted = true;
+        session.redirect = None;
         // Withdraw first. An agent could otherwise start on a waiting message
         // as soon as its turn is cancelled.
         self.hold_all_then(
@@ -936,25 +969,124 @@ impl Kernel {
         if answer.args["requestId"] != request {
             return;
         }
+        let key = key.clone();
+        let id = request.as_str().unwrap_or_default().to_owned();
+        let args = &answer.args;
+        let mut decision = json!({"by":"you","action":args["response"]["action"]});
+        for field in ["optionId", "forceScope", "forceMinutes"] {
+            decision[field] = args[field].clone();
+        }
+        if let Some(s) = self.sessions.get_mut(&key) {
+            s.state.answer(&id, decision);
+        }
         self.rpc(
-            key,
+            &key,
             &answer.command,
             answer.args.clone(),
-            move |app, key, r, _, cx| match r {
-                Ok(_) => app
-                    .sessions
-                    .get_mut(&key)
-                    .unwrap()
-                    .state
-                    .pending
-                    .retain(|p| p["data"]["requestId"] != request),
-                Err(e) => {
-                    app.questions
-                        .update(cx, |q, cx| q.undelivered(&request, cx));
-                    app.fail(Some(&key), "Your answer was not delivered.", &e);
-                }
-            },
+            move |app, key, r, w, cx| app.answer_settled(&key, &id, r.map(|_| ()), w, cx),
         );
+    }
+
+    /// The host passed an answer on to the agent, or could not.
+    pub(super) fn answer_settled(
+        &mut self,
+        key: &str,
+        request: &str,
+        result: Result<(), String>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let s = self.sessions.get_mut(key).unwrap();
+        s.state.answered(request, result.is_ok());
+        let redirect = s.redirect.as_mut().filter(|r| r.request == request);
+        let ours = redirect.is_some();
+        if let Err(e) = result {
+            self.questions
+                .update(cx, |q, cx| q.undelivered(&json!(request), cx));
+            let what = if ours {
+                self.take_back(key, w, cx);
+                "Your refusal was not delivered, so your message was not sent."
+            } else {
+                "Your answer was not delivered."
+            };
+            self.fail(Some(key), what, &e);
+        } else {
+            if let Some(redirect) = redirect {
+                redirect.refused = true;
+            }
+            self.dequeue(key, cx);
+        }
+        cx.notify();
+    }
+
+    /// Refuse the request on screen and send the draft as the next message. No
+    /// supported agent reads a reason with a refusal. The message waits in the
+    /// queue, which is saved, until the host confirms the refusal.
+    pub(super) fn redirect(&mut self, key: &str, w: &mut Window, cx: &mut Context<Self>) {
+        let request = match &self.question {
+            Some((k, event)) if k == key => event["data"]["requestId"].as_str(),
+            _ => None,
+        };
+        let Some(request) = request.map(str::to_owned) else {
+            return;
+        };
+        let session = self.sessions.get(key).filter(|s| s.connected());
+        let Some(editor) = session
+            .filter(|s| s.redirect.is_none())
+            .and_then(|s| s.views.as_ref())
+            .map(|v| v.editor.clone())
+        else {
+            return;
+        };
+        let Some(message) = editor.update(cx, |ed, cx| ed.message(cx)) else {
+            return;
+        };
+        if !self.questions.update(cx, |q, cx| q.refuse(&request, cx)) {
+            // It just changed, or has an answer already. The draft stays.
+            editor.update(cx, |ed, cx| ed.not_refused(cx));
+            return;
+        }
+        let s = self.sessions.get_mut(key).unwrap();
+        s.halted = false;
+        s.redirect = Some(Redirect {
+            request,
+            message: message.clone(),
+            refused: false,
+            sent: None,
+            after_turn: false,
+        });
+        s.queued.push_back(message);
+        editor.update(cx, |ed, cx| ed.sent(w, cx));
+        self.save_unsent(cx);
+        self.flush();
+    }
+
+    /// The refusal did not go through. Its message goes back to where it came from.
+    fn take_back(&mut self, key: &str, w: &mut Window, cx: &mut Context<Self>) {
+        let Some(s) = self.sessions.get_mut(key) else {
+            return;
+        };
+        let Some(message) = s.redirect.take().map(|r| r.message) else {
+            return;
+        };
+        // It is gone if the user removed or edited it meanwhile.
+        let Some(index) = s.queued.iter().rposition(|m| *m == message) else {
+            return;
+        };
+        s.queued.remove(index);
+        let editor = s.views.as_ref().map(|v| v.editor.clone());
+        let (text, blocks) = message.clone();
+        if editor.is_some_and(|ed| {
+            ed.update(cx, |ed, cx| ed.restore_prompt(text.clone(), blocks, w, cx))
+        }) {
+            if let Some(entry) = self.catalog.get_mut(key) {
+                entry.draft = text;
+                self.dirty = true;
+            }
+        } else {
+            self.unsent.hold(key, [message]);
+        }
+        self.save_unsent(cx);
     }
 }
 

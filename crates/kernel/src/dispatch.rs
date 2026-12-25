@@ -351,14 +351,13 @@ impl Kernel {
                     .unwrap()
                     .resource_uri();
                 let alias = self.sessions[&key].alias.clone();
-                let args = json!({"connectionId":alias,"requestId":request_id,"response":response});
+                let decision = json!({"by":"agent","action":response["action"]});
+                let state = &mut self.sessions.get_mut(&key).unwrap().state;
+                state.answer(&request_id, decision);
+                let args = json!({"connectionId":alias,"requestId":request_id,"response":response,"by":"agent"});
                 self.call("", "acp_elicitation", args, move |app, r, _, _| {
-                    if r.is_ok()
-                        && let Some(s) = app.sessions.get_mut(&key).filter(|s| s.alias == alias)
-                    {
-                        s.state
-                            .pending
-                            .retain(|p| p["data"]["requestId"] != request_id);
+                    if let Some(s) = app.sessions.get_mut(&key).filter(|s| s.alias == alias) {
+                        s.state.answered(&request_id, r.is_ok());
                     }
                     let result =
                         json!({"sessionId":session_id,"status":"answered","resourceUri":uri});

@@ -34,6 +34,9 @@ pub struct Transcript {
     replies: HashMap<String, (usize, usize)>,
     rows: HashMap<(String, String, String), (usize, usize)>,
     automatic: HashSet<(String, String)>,
+    /// Answers from here on their way, and whether the request is known to be
+    /// over. Older hosts do not say who answered, so only the reply can tell.
+    answering: HashMap<String, (Value, bool)>,
     sent: Option<Sent>,
     /// The latest prompt failed and its message was given back to the user.
     pub(super) returned: bool,
@@ -480,11 +483,26 @@ impl Transcript {
                     .retain(|p| p["data"]["requestId"] != d["requestId"]);
                 self.pending.push(event.clone());
             }
-            "action-resolved" => self
-                .pending
-                .retain(|p| !d["requestId"].is_null() && p["data"]["requestId"] != d["requestId"]),
+            "action-resolved" => match d["requestId"].as_str() {
+                Some(id) => {
+                    let known = !d["by"].is_null() || !d["withdrawn"].is_null();
+                    if let Some((_, over)) = self.answering.get_mut(id).filter(|_| !known) {
+                        *over = true;
+                    } else {
+                        self.decide(id, d);
+                    }
+                }
+                None => self.unanswered("stopped"),
+            },
             "approval-state" => self.approvals = d.clone(),
-            "permission-auto" if d["toolCallId"].is_string() => {
+            "permission-auto" => {
+                // A subagent has a transcript of its own, which gets this too.
+                if !child {
+                    self.forced(d);
+                }
+                if !d["toolCallId"].is_string() {
+                    return;
+                }
                 let id = string(&d["toolCallId"]);
                 self.automatic.insert((session.clone(), id.clone()));
                 if let Some(&(t, i)) = self.rows.get(&(session, "tool_call".into(), id)) {
@@ -524,7 +542,8 @@ impl Transcript {
             "exit" | "error" => {
                 let message = Some(string(&d["message"]));
                 if event["kind"] == "exit" {
-                    self.pending.clear();
+                    self.unanswered("exit");
+                    self.answering.clear();
                     self.compacting = false;
                     self.settle(true);
                     if !self.running {
@@ -537,6 +556,101 @@ impl Transcript {
             }
             _ => (),
         }
+    }
+
+    /// An answer leaves this window. `decision` has the fields that a host reports.
+    pub(super) fn answer(&mut self, request: &str, decision: Value) {
+        self.answering.insert(request.into(), (decision, false));
+    }
+
+    /// The reply to that answer. An error means that it decided nothing.
+    pub(super) fn answered(&mut self, request: &str, accepted: bool) {
+        let Some((decision, over)) = self.answering.remove(request) else {
+            return;
+        };
+        if accepted {
+            self.decide(request, &decision);
+        } else if over {
+            self.decide(request, &Value::Null);
+        }
+    }
+
+    /// Take a request away and leave a line about it. Both the reply and the event
+    /// lead here, and only the first of them still finds the request.
+    fn decide(&mut self, request: &str, decision: &Value) {
+        let asked = |p: &Value| p["data"]["requestId"] == request;
+        let Some(index) = self.pending.iter().position(asked) else {
+            return;
+        };
+        let event = self.pending.remove(index);
+        let data = &event["data"];
+        let root = self.root.clone().unwrap_or_default();
+        let session = data["sessionId"].as_str().unwrap_or(&root);
+        let call = data["subject"].get("toolCall").unwrap_or(&data["toolCall"]);
+        let call = self.tool(session, call["toolCallId"].as_str().unwrap_or_default());
+        let agent = (session != root).then(|| {
+            let name = self.agents.get(session).and_then(|a| a["name"].as_str());
+            name.filter(|n| !n.trim().is_empty()).unwrap_or(session)
+        });
+        let title = super::questions::record(
+            &event,
+            decision,
+            call.map_or(&Value::Null, |t| &t.metadata),
+            agent,
+            self.replay_at.is_some(),
+        );
+        self.note(request.to_owned(), title, Value::Null);
+    }
+
+    fn unanswered(&mut self, why: &str) {
+        for event in self.pending.clone() {
+            let id = string(&event["data"]["requestId"]);
+            self.decide(&id, &serde_json::json!({"withdrawn":why}));
+        }
+    }
+
+    /// One line per turn for each rule, or it would bury the conversation.
+    fn forced(&mut self, d: &Value) {
+        let scope = d["scope"].as_str().unwrap_or_default();
+        let id = format!("force:{scope}");
+        let turn = self.current();
+        let line = self.turns[turn].tools.iter().position(|t| t.id == id);
+        let count = line.map_or(1, |i| {
+            let count = &self.turns[turn].tools[i].metadata["count"];
+            count.as_u64().unwrap_or_default() + 1
+        });
+        let what = if count == 1 {
+            super::questions::subject(d["title"].as_str().unwrap_or("a request"))
+        } else {
+            format!("{count} requests in this turn")
+        };
+        let rule = match super::questions::force_scope(scope) {
+            Some(scope) => format!(" ({scope})"),
+            None => String::new(),
+        };
+        let title = format!("Approved by Force approve{rule}: {what}");
+        let count = serde_json::json!({"count":count});
+        if let Some(i) = line {
+            let row = &mut self.touch(turn).tools[i];
+            row.title = title;
+            row.metadata = count;
+        } else {
+            self.note(id, title, count);
+        }
+    }
+
+    fn note(&mut self, id: String, title: String, metadata: Value) {
+        let turn = self.current();
+        let session_id = self.root.clone().unwrap_or_default();
+        self.touch(turn).tools.push(Tool {
+            category: "decision",
+            status: "completed".into(),
+            id,
+            title,
+            session_id,
+            metadata,
+            ..Tool::default()
+        });
     }
 
     /// Include attachments before an echo (some harnesses acknowledge only).
@@ -1450,6 +1564,130 @@ mod tests {
         assert_eq!(t.pending, [request]);
         t.event(&json!({"kind":"action-resolved","data":{"requestId":null}}));
         assert!(t.pending.is_empty());
+    }
+
+    fn asked(id: &str) -> Value {
+        json!({"kind":"permission","data":{"requestId":id,"sessionId":"root","subject":{"command":"npm test"},"options":[
+            {"optionId":"once","kind":"allow_once","name":"Allow"},
+            {"optionId":"always","kind":"allow_always","name":"Always allow npm"},
+            {"optionId":"no","kind":"reject_once","name":"Deny"}]}})
+    }
+    fn resolved(id: &str, mut data: Value) -> Value {
+        data["requestId"] = json!(id);
+        json!({"kind":"action-resolved","data":data})
+    }
+    fn decisions(t: &Transcript) -> Vec<&str> {
+        let tools = t.turns.iter().flat_map(|t| &t.tools);
+        tools
+            .filter(|t| t.category == "decision")
+            .map(|t| t.title.as_str())
+            .collect()
+    }
+
+    #[test]
+    fn every_request_leaves_one_line_about_its_end() {
+        let mut t = session();
+        t.submit("go".into(), false);
+        let cases = [
+            (
+                json!({"by":"you","optionId":"once"}),
+                "You approved: npm test",
+            ),
+            (
+                json!({"by":"you","optionId":"always"}),
+                "You approved with “Always allow npm”: npm test",
+            ),
+            (
+                json!({"by":"device","optionId":"no"}),
+                "Another device rejected: npm test",
+            ),
+            (
+                json!({"by":"you","optionId":"once","forceScope":"session","forceMinutes":60}),
+                "You approved and turned on Force approve (this session, 1 hour): npm test",
+            ),
+            (
+                json!({"by":"device"}),
+                "Another device cancelled the request: npm test",
+            ),
+            (json!({}), "Answered elsewhere: npm test"),
+            (
+                json!({"withdrawn":"agent"}),
+                "The agent withdrew its request: npm test",
+            ),
+        ];
+        for (i, (data, _)) in cases.iter().enumerate() {
+            let id = i.to_string();
+            t.event(&asked(&id));
+            t.event(&resolved(&id, data.clone()));
+            // The reply to the same answer adds nothing.
+            t.event(&resolved(&id, data.clone()));
+        }
+        assert_eq!(decisions(&t), cases.map(|(_, line)| line));
+        t.event(&json!({"kind":"elicitation","data":{"requestId":"q","sessionId":"child","message":"Which port?"}}));
+        t.event(&resolved("q", json!({"by":"agent","action":"accept"})));
+        assert_eq!(
+            *decisions(&t).last().unwrap(),
+            "The parent agent answered: Which port? (for child)"
+        );
+        t.event(&asked("x"));
+        t.event(&json!({"kind":"action-resolved","data":{"requestId":null}}));
+        t.event(&asked("y"));
+        t.event(&json!({"kind":"exit","data":{"message":"gone"}}));
+        assert_eq!(
+            decisions(&t)[8..],
+            [
+                "Not answered before the agent was stopped: npm test",
+                "Not answered before the agent process ended: npm test"
+            ]
+        );
+    }
+
+    #[test]
+    fn an_older_host_never_makes_kernel_guess_who_answered() {
+        let mut t = session();
+        let mine = json!({"by":"you","optionId":"once"});
+        // The event comes first, and only the reply says whose answer it was.
+        for (id, accepted) in [("a", true), ("b", false)] {
+            t.event(&asked(id));
+            t.answer(id, mine.clone());
+            t.event(&resolved(id, json!({})));
+            assert_eq!(t.pending.len(), 1);
+            t.answered(id, accepted);
+            assert!(t.pending.is_empty());
+        }
+        // An answer that was not delivered leaves the request open.
+        t.event(&asked("c"));
+        t.answer("c", mine);
+        t.answered("c", false);
+        assert_eq!(t.pending.len(), 1);
+        assert_eq!(
+            decisions(&t),
+            ["You approved: npm test", "Answered elsewhere: npm test"]
+        );
+        let mut t = session();
+        t.replay(&[asked("a"), resolved("a", json!({}))]);
+        assert_eq!(decisions(&t), ["Answered earlier: npm test"]);
+    }
+
+    #[test]
+    fn force_approval_adds_one_line_per_turn_and_rule() {
+        let mut t = session();
+        let auto = |scope: &str| json!({"kind":"permission-auto","data":{"sessionId":"root","title":"ls\nrm x","toolCallId":null,"scope":scope}});
+        t.submit("go".into(), false);
+        t.event(&auto("session"));
+        assert_eq!(
+            decisions(&t),
+            ["Approved by Force approve (this session): ls…"]
+        );
+        t.event(&auto("session"));
+        t.event(&auto("harness"));
+        t.submit("more".into(), false);
+        t.event(&auto("session"));
+        assert_eq!(decisions(&t).len(), 3);
+        assert_eq!(
+            decisions(&t)[0],
+            "Approved by Force approve (this session): 2 requests in this turn"
+        );
     }
 
     #[test]

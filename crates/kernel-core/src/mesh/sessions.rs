@@ -120,10 +120,13 @@ impl Live {
             })
             .collect();
         // Truncating the transcript must not hide a running turn or lose an
-        // unanswered permission. Rebuild those from the live snapshot.
+        // unanswered permission. Rebuild those from the live snapshot. An answered
+        // one is followed by its answer, and viewers keep a record of both.
         if self.truncated {
             replay.retain(|event| {
+                let request = event["data"]["requestId"].as_str();
                 !matches!(event["kind"].as_str(), Some("permission" | "elicitation"))
+                    || request.is_none_or(|id| !self.activity.pending.contains_key(id))
             });
             replay.extend(self.activity.pending.values().cloned());
             if self.activity.working {
@@ -132,6 +135,7 @@ impl Live {
         }
         for event in &mut replay {
             event["connectionId"] = json!(alias);
+            name_decider(event, &client);
         }
         wire["meshReplay"] = Value::Array(replay);
         self.unattended_since = None;
@@ -164,6 +168,37 @@ impl Live {
             }
             self.truncated = true;
         }
+    }
+}
+
+/// What was decided, for the record that each viewer keeps. The parent agent
+/// answers its children through the desktop, so only that may name it.
+fn decision(client: &str, command: &str, args: &Value) -> Value {
+    let agent = client == LOCAL && args["by"] == "agent";
+    let mut decision = json!({"by":if agent { "agent" } else { client }, "device":!agent});
+    match command {
+        "acp_permission" => {
+            for key in ["optionId", "forceScope", "forceMinutes"] {
+                decision[key] = args[key].clone();
+            }
+        }
+        "acp_elicitation" => decision["action"] = args["response"]["action"].clone(),
+        _ => {}
+    }
+    decision
+}
+
+/// Viewers learn whether they decided or another device did, but not which one.
+fn name_decider(event: &mut Value, client: &str) {
+    if event["kind"] != "action-resolved" {
+        return;
+    }
+    let Some(data) = event["data"].as_object_mut() else {
+        return;
+    };
+    if data.remove("device") == Some(json!(true)) {
+        let you = data["by"] == client;
+        data["by"] = json!(if you { "you" } else { "device" });
     }
 }
 
@@ -332,6 +367,7 @@ impl Sessions {
             for (client, viewer) in &session.viewers {
                 let mut copy = event.clone();
                 copy["connectionId"] = json!(viewer.alias);
+                name_decider(&mut copy, client);
                 deliveries.entry(client.clone()).or_default().push(copy);
             }
             if event["kind"] == "exit" {
@@ -535,6 +571,7 @@ impl Sessions {
         };
         args["connectionId"] = json!(id);
         let request = args.get("requestId").cloned();
+        let decision = decision(&client, command, &args);
         let configure = command == "acp_request" && args["method"] == "session/set_config_option";
         let result = host::dispatch(&self.backend, command, args).await;
         if configure {
@@ -566,7 +603,7 @@ impl Sessions {
             && !child_cancel
             && matches!(command, "acp_permission" | "acp_elicitation" | "acp_cancel")
         {
-            self.backend.resolve_action(id, request);
+            self.backend.resolve_action(id, request, decision);
         }
         result
     }
@@ -926,10 +963,43 @@ while read line; do echo '{"jsonrpc":"2.0","id":7,"result":{}}'; done"#
         live.remember(&json!({"kind":"action-resolved","data":{"requestId":"done"}}));
         let wire = live.subscribe(LOCAL.into(), "new".into()).unwrap();
         let replay = wire["meshReplay"].as_array().unwrap();
-        assert_eq!(replay.len(), 3);
-        assert_eq!(replay[1]["data"]["requestId"], "waiting");
-        assert_eq!(replay[2]["data"]["active"], true);
+        let ids: Vec<_> = replay.iter().map(|e| &e["data"]["requestId"]).collect();
+        assert_eq!(
+            ids,
+            [
+                &json!("done"),
+                &json!("done"),
+                &json!("waiting"),
+                &Value::Null
+            ]
+        );
+        assert_eq!(replay[3]["data"]["active"], true);
         assert!(replay.iter().all(|event| event["connectionId"] == "new"));
+    }
+
+    #[test]
+    fn each_viewer_learns_who_decided_but_not_which_device() {
+        let args = json!({"optionId":"once","forceScope":"session","by":"agent"});
+        let mut mine =
+            json!({"kind":"action-resolved","data":decision("phone", "acp_permission", &args)});
+        let mut theirs = mine.clone();
+        name_decider(&mut mine, "phone");
+        name_decider(&mut theirs, LOCAL);
+        // Only the desktop can speak for the parent agent.
+        assert_eq!(mine["data"]["by"], "you");
+        assert_eq!(
+            theirs["data"],
+            json!({"by":"device","optionId":"once","forceScope":"session","forceMinutes":null})
+        );
+        let args = json!({"response":{"action":"accept","content":{"q":"secret"}},"by":"agent"});
+        let mut agent =
+            json!({"kind":"action-resolved","data":decision(LOCAL, "acp_elicitation", &args)});
+        name_decider(&mut agent, LOCAL);
+        assert_eq!(agent["data"], json!({"by":"agent","action":"accept"}));
+        // A subagent that was stopped says nothing about a device.
+        let mut stopped = json!({"kind":"action-resolved","data":{"withdrawn":"stopped"}});
+        name_decider(&mut stopped, LOCAL);
+        assert_eq!(stopped["data"], json!({"withdrawn":"stopped"}));
     }
 
     #[test]

@@ -175,6 +175,8 @@ fn storage_root() -> Result<PathBuf, String> {
 
 #[derive(Default)]
 struct Session {
+    // A message that goes with a refusal, until the agent has it.
+    redirect: Option<sessions::Redirect>,
     // A local catalog entry can be viewed through the other desktop’s mesh listener.
     route: String,
     alias: String,
@@ -344,6 +346,15 @@ impl Kernel {
         .detach();
         cx.subscribe_in(&questions, w, |app, _, answer: &Answer, _, cx| {
             app.answer(answer, cx)
+        })
+        .detach();
+        cx.subscribe(&questions, |app, _, partial: &questions::Partial, _| {
+            if let Some((key, event)) = &app.question
+                && event["data"]["requestId"] == partial.request.as_str()
+            {
+                app.unsent
+                    .keep_partial(key, &partial.request, partial.value.clone());
+            }
         })
         .detach();
         cx.subscribe_in(&questions, w, |app, _, step: &Browse, w, cx| {
@@ -642,13 +653,18 @@ impl Kernel {
                     t.sync(state, cx)
                 }
             });
+            let shown = self.question.as_ref().filter(|(k, _)| *k == key);
+            let place = shown.map_or(0, |_| self.question_place);
+            let place = questions::pick(&state.pending, shown.map(|(_, e)| e), place);
+            let asked = state.pending.get(place).filter(|_| !preview);
             views.editor.update(cx, |ed, cx| {
                 self.sync_execution(ed, &key, preview, cx);
                 ed.sync(
                     &session.wire,
                     state,
                     false,
-                    editor::Gate::new(session, self.preferences_blocked(&key)),
+                    editor::Gate::new(session, self.preferences_blocked(&key))
+                        .asking(asked, session),
                     cx,
                 )
             });
@@ -660,18 +676,28 @@ impl Kernel {
                     .editor
                     .update(cx, |ed, cx| ed.resume_model_picker(query, w, cx));
             }
-            let shown = self.question.as_ref().filter(|(k, _)| *k == key);
-            let place = shown.map_or(0, |_| self.question_place);
-            let place = questions::pick(&state.pending, shown.map(|(_, e)| e), place);
             if session.connected()
                 && let Some(event) = state.pending.get(place)
             {
-                question = Some((key, event.clone()));
+                let shown = Some((key.clone(), event.clone()));
                 self.question_place = place;
-                let fresh = self.question != question;
+                let fresh = self.question != shown;
+                question = shown;
                 let machine = self.machine_name(&session.route);
+                let request = event["data"]["requestId"].as_str().unwrap_or_default();
+                let partial = self.unsent.partial(&key, request);
                 self.questions.update(cx, |q, cx| {
-                    q.show(event, &session.wire, state, place, &machine, fresh, w, cx)
+                    q.show(
+                        event,
+                        &session.wire,
+                        state,
+                        place,
+                        &machine,
+                        partial,
+                        fresh,
+                        w,
+                        cx,
+                    )
                 });
             }
         }

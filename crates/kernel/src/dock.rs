@@ -514,6 +514,21 @@ pub(super) fn cancelled(result: &Response) -> bool {
         .is_some_and(|e| e["code"] == -32800)
 }
 
+/// Whether this message followed a refusal, in which case it waits for the end of
+/// the turn. It goes out again then as an ordinary prompt, so only once.
+fn follows(sessions: &mut HashMap<String, Session>, key: &str, p: &Pending) -> bool {
+    let Some(s) = sessions.get_mut(key) else {
+        return false;
+    };
+    let sent = |r: &&mut sessions::Redirect| r.sent.as_ref() == Some(&p.text);
+    let Some(redirect) = s.redirect.as_mut().filter(sent) else {
+        return false;
+    };
+    redirect.after_turn = true;
+    s.queued.push_front((p.text.clone(), p.blocks.clone()));
+    true
+}
+
 impl Kernel {
     pub(super) fn dock_connected(&mut self, key: &str, wire: &Value) {
         let Some(s) = self.sessions.get(key) else {
@@ -649,6 +664,9 @@ impl Kernel {
             editable: replaceable,
             withdrawal: None,
         });
+        if let Some(redirect) = s.redirect.as_mut().filter(|r| r.sent.is_none()) {
+            redirect.sent = Some(text.into());
+        }
         let (method, params) = if legacy {
             (
                 "session/inject",
@@ -688,6 +706,14 @@ impl Kernel {
                     return;
                 }
                 let mut p = live.pending.remove(i);
+                if result.is_ok()
+                    && let Some(s) = app.sessions.get_mut(&key)
+                    && s.redirect
+                        .as_ref()
+                        .is_some_and(|r| r.sent.as_ref() == Some(&p.text))
+                {
+                    s.redirect = None;
+                }
                 // A successful withdraw RPC only dispatched cancellation. Wait for
                 // the original request to confirm it before sending a replacement.
                 match (p.withdrawal.take(), result) {
@@ -697,6 +723,11 @@ impl Kernel {
                     }
                     (Some(Withdrawal::Hold(place)), r) if cancelled(&r) => {
                         app.unsent.insert(&key, place, p.message());
+                    }
+                    // The refusal ended the turn first. The agent never took the
+                    // message, so it starts the next turn.
+                    (None, r) if cancelled(&r) && follows(&mut app.sessions, &key, &p) => {
+                        app.dequeue(&key, cx);
                     }
                     (_, Err(error)) => {
                         // The transport may have lost a reply after delivery,
@@ -728,6 +759,10 @@ impl Kernel {
         }
         // These were written after Stop. They wait for the turn to end.
         if s.stopping.is_some() {
+            return true;
+        }
+        let waits = |r: &sessions::Redirect| r.waits(s.state.running);
+        if s.redirect.as_ref().is_some_and(waits) {
             return true;
         }
         if self.panel == Panel::Dock
@@ -1519,6 +1554,10 @@ impl Kernel {
             let text_only = blocks.iter().all(|b| b["type"] == "text");
             let label = if s.stopping.is_some() {
                 editor::Delivery::AfterStop.promise()
+            } else if !s.state.pending.is_empty() {
+                "sends after your answers"
+            } else if s.redirect.as_ref().is_some_and(|r| r.after_turn) {
+                editor::Delivery::AfterTurn.promise()
             } else if s.state.running {
                 editor::Delivery::new(&s.wire, foreground(s), text_only).promise()
             } else {

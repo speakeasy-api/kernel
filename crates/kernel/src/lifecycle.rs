@@ -1728,6 +1728,187 @@ pub(super) mod tests {
         });
     }
 
+    fn asked(app: &Kernel, key: &str) -> usize {
+        app.sessions[key].state.pending.len()
+    }
+    fn draft(app: &Kernel, key: &str, cx: &App) -> bool {
+        let views = app.sessions[key].views.as_ref().unwrap();
+        views.editor.read(cx).has_input(cx)
+    }
+    fn settle_down() {
+        // Longer than a new request takes to accept an answer.
+        std::thread::sleep(Duration::from_millis(650));
+    }
+    /// A session on screen with a two-step question: a choice, then text.
+    fn questioned(cx: &mut VisualTestContext, app: &Entity<Kernel>) -> (String, String) {
+        let keys = app.update_in(cx, |app, w, cx| {
+            let a = add(app, "a", true, w, cx);
+            let b = add(app, "b", true, w, cx);
+            app.select(&a, w, cx);
+            let question = json!({"requestId":"q","sessionId":"a","message":"Ready?","requestedSchema":{"properties":{
+                "db":{"type":"string","title":"Database","enum":["dev","prod"]},
+                "notes":{"type":"string","title":"Notes"},
+            },"required":["db"]}});
+            event(app, "a", "elicitation", question, w, cx);
+            app.execute(palette::Command::Answer, w, cx);
+            (a, b)
+        });
+        cx.run_until_parked();
+        settle_down();
+        keys
+    }
+
+    #[gpui_kit::test]
+    fn a_text_step_takes_typing_and_never_submits_unread(cx: &mut TestAppContext) {
+        let (app, cx) = open(cx);
+        questioned(cx, &app);
+        let answer = |cx: &mut VisualTestContext| {
+            app.read_with(cx, |app, cx| app.questions.read(cx).filled())
+        };
+        // The second Enter comes from a double press. It must not send blank notes.
+        cx.simulate_keystrokes("1 enter enter");
+        assert_eq!(answer(cx), (1, json!({"db":"dev"}), false));
+        cx.simulate_keystrokes("m a y 1");
+        assert_eq!(answer(cx), (1, json!({"db":"dev","notes":"may1"}), false));
+        // From the card, or after going back, it is ready too.
+        cx.simulate_keystrokes("escape");
+        assert!(!answer(cx).2, "Esc leaves the text before it dismisses");
+        cx.simulate_keystrokes("x");
+        assert_eq!(answer(cx).1["notes"], "may1x");
+        cx.simulate_keystrokes("shift-enter y");
+        assert_eq!(answer(cx).1["notes"], "may1x\ny");
+        settle_down();
+        cx.simulate_keystrokes("enter");
+        assert!(answer(cx).2);
+    }
+
+    #[gpui_kit::test]
+    fn partial_answers_survive_leaving_until_the_question_is_gone(cx: &mut TestAppContext) {
+        let (app, cx) = open(cx);
+        let (a, b) = questioned(cx, &app);
+        cx.simulate_keystrokes("2 enter");
+        cx.run_until_parked();
+        cx.simulate_keystrokes("h i");
+        cx.run_until_parked();
+        app.update_in(cx, |app, w, cx| {
+            app.select(&b, w, cx);
+            // The question of the other session replaces it on screen.
+            let other = json!({"requestId":"r","sessionId":"b","message":"?","requestedSchema":{"properties":{"x":{"type":"string"}}}});
+            event(app, "b", "elicitation", other, w, cx);
+            app.select(&a, w, cx);
+            assert_eq!(
+                app.questions.read(cx).filled(),
+                (1, json!({"db":"prod","notes":"hi"}), false)
+            );
+            // Looking at another request of the same session is no different.
+            event(app, "a", "permission", ask("p"), w, cx);
+            app.browse_requests(1, w, cx);
+            app.browse_requests(1, w, cx);
+            assert_eq!(app.questions.read(cx).filled().1["notes"], "hi");
+            assert!(app.unsent.partial(&a, "q").is_some());
+        });
+    }
+
+    #[gpui_kit::test]
+    fn a_refusal_and_its_message_go_out_in_order_and_once(cx: &mut TestAppContext) {
+        let (app, cx) = open(cx);
+        let a = app.update_in(cx, |app, w, cx| {
+            let a = add(app, "a", true, w, cx);
+            app.select(&a, w, cx);
+            work_on(app, &a);
+            event(app, "a", "permission", ask("1"), w, cx);
+            app.focus(w, cx);
+            a
+        });
+        cx.run_until_parked();
+        let chord = if cfg!(target_vendor = "apple") {
+            "cmd-enter"
+        } else {
+            "ctrl-enter"
+        };
+        let state = |cx: &mut VisualTestContext| {
+            app.read_with(cx, |app, cx| {
+                let s = &app.sessions[&a];
+                let text: Vec<_> = s.queued.iter().map(|m| m.0.clone()).collect();
+                (asked(app, &a), text, draft(app, &a, cx))
+            })
+        };
+        let sent = |cx: &mut VisualTestContext| {
+            app.read_with(cx, |app, _| {
+                let turns = app.sessions[&a].state.turns.iter();
+                turns.filter(|t| t.prompt == "no").count()
+            })
+        };
+        // An empty composer refuses nothing, and neither does a new request.
+        cx.simulate_keystrokes(chord);
+        cx.simulate_keystrokes("n o enter");
+        cx.simulate_keystrokes(chord);
+        cx.run_until_parked();
+        assert_eq!(state(cx), (1, vec![], true));
+        settle_down();
+        cx.simulate_keystrokes(chord);
+        cx.run_until_parked();
+        assert_eq!(state(cx), (1, vec!["no".to_owned()], false));
+        assert_eq!(
+            app.read_with(cx, |app, cx| app.questions.read(cx).sent_option()),
+            Some(json!("r"))
+        );
+        app.update_in(cx, |app, w, cx| {
+            // Even if the request is gone, the message waits for the reply.
+            app.dequeue(&a, cx);
+            assert_eq!(app.sessions[&a].queued.len(), 1);
+            app.answer_settled(&a, "1", Err("expired".into()), w, cx);
+            app.sync(w, cx);
+        });
+        // Nothing was refused, so the words are back in the composer.
+        assert_eq!(state(cx), (1, vec![], true));
+        settle_down();
+        cx.simulate_keystrokes(chord);
+        cx.run_until_parked();
+        app.update_in(cx, |app, w, cx| {
+            app.answer_settled(&a, "1", Ok(()), w, cx);
+            assert_eq!(asked(app, &a), 0);
+        });
+        assert_eq!(
+            (state(cx).1.len(), sent(cx)),
+            (1, 0),
+            "this agent has no steering"
+        );
+        app.update_in(cx, |app, w, cx| {
+            // Refusing made the agent stop. That is not the user stopping it.
+            let idle = json!({"sessionId":"a","update":{"sessionUpdate":"state_update","state":"idle","stopReason":"cancelled"}});
+            event(app, "a", "update", idle, w, cx);
+            assert!(!app.sessions[&a].halted && held(app, &a).is_empty());
+            app.dequeue(&a, cx);
+        });
+        assert_eq!((state(cx).1.len(), sent(cx)), (0, 1));
+    }
+
+    #[gpui_kit::test]
+    fn stopping_takes_a_message_out_of_the_way_of_a_refusal(cx: &mut TestAppContext) {
+        let (app, cx) = open(cx);
+        app.update_in(cx, |app, w, cx| {
+            let a = add(app, "a", true, w, cx);
+            app.select(&a, w, cx);
+            work_on(app, &a);
+            event(app, "a", "permission", ask("1"), w, cx);
+            let views = app.sessions[&a].views.as_ref().unwrap();
+            let editor = views.editor.clone();
+            editor.update(cx, |ed, cx| ed.set_draft("no".into(), w, cx));
+            app.questions.update(cx, |q, _| q.settled());
+            app.redirect(&a, w, cx);
+            assert_eq!(app.sessions[&a].queued.len(), 1);
+            // Stop means that nothing goes out by itself any more.
+            app.cancel(&a, cx);
+            app.answer_settled(&a, "1", Ok(()), w, cx);
+            finish(app, &a);
+            app.dequeue(&a, cx);
+            assert_eq!(held(app, &a), ["no"]);
+            let turns = &app.sessions[&a].state.turns;
+            assert!(turns.iter().all(|t| t.prompt != "no"));
+        });
+    }
+
     #[gpui_kit::test]
     fn a_request_never_takes_the_keyboard_from_the_composer(cx: &mut TestAppContext) {
         let (app, cx) = open(cx);

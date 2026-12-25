@@ -269,6 +269,14 @@ fn reference() -> Vec<(&'static str, String, String)> {
     for (label, keys) in [
         ("Send, or steer a running turn", "enter"),
         ("New line", "shift-enter"),
+        (
+            "Refuse the request and send your message instead",
+            if cfg!(target_vendor = "apple") {
+                "cmd-enter"
+            } else {
+                "ctrl-enter"
+            },
+        ),
         ("Recall an earlier prompt", "up"),
         ("Clear the draft", "ctrl-c"),
         ("Close what is open, or stop the turn", "escape"),

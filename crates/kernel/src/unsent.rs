@@ -8,6 +8,7 @@ use super::*;
 use editor::DraftFiles;
 use rusqlite::Connection;
 use std::{
+    collections::BTreeMap,
     fs::File,
     ops::{Deref, DerefMut},
     path::Path,
@@ -76,6 +77,8 @@ enum Kind {
     Draft,
     /// What is typed in the new-session form. It belongs to no session yet.
     Task,
+    /// Questions that are partly filled in.
+    Answers,
 }
 impl Kind {
     fn name(self) -> &'static str {
@@ -83,6 +86,7 @@ impl Kind {
             Kind::Messages => "messages",
             Kind::Draft => "draft",
             Kind::Task => "task",
+            Kind::Answers => "answers",
         }
     }
 }
@@ -119,6 +123,7 @@ struct Loaded {
     messages: Vec<(String, Vec<Message>)>,
     drafts: Vec<(String, DraftFiles)>,
     task: String,
+    answers: Vec<(String, Partials)>,
 }
 
 struct Store {
@@ -174,6 +179,11 @@ impl Store {
                     }
                 } else if kind == Kind::Task.name() {
                     loaded.task = serde_json::from_str(&data).unwrap_or_default();
+                } else if kind == Kind::Answers.name() {
+                    let text: String = serde_json::from_str(&data).unwrap_or_default();
+                    if let Ok(answers) = serde_json::from_str(&text) {
+                        loaded.answers.push((session, answers));
+                    }
                 } else if let Ok(files) = serde_json::from_str(&data) {
                     loaded.drafts.push((session, files));
                 }
@@ -204,6 +214,9 @@ impl Store {
     }
 }
 
+/// By request, what is filled in so far.
+type Partials = BTreeMap<String, Value>;
+
 type Stamp = (u64, u64);
 // The stored row differs from memory, whatever memory holds.
 const STALE: Stamp = (u64::MAX, u64::MAX);
@@ -216,6 +229,8 @@ pub(super) struct Unsent {
     held: HashMap<String, Queue>,
     /// Attachments for composers that are not mounted.
     drafts: HashMap<String, DraftFiles>,
+    /// Kept until the question is answered or withdrawn. The flag marks a change.
+    answers: HashMap<String, (Partials, bool)>,
     saved: HashMap<(String, Kind), Stamp>,
     /// The stored task. `None` when that is not known.
     task: Option<String>,
@@ -257,6 +272,23 @@ impl Unsent {
         self.held.remove(key).unwrap_or_default()
     }
 
+    pub(super) fn partial(&self, key: &str, request: &str) -> Option<&Value> {
+        self.answers.get(key)?.0.get(request)
+    }
+    pub(super) fn keep_partial(&mut self, key: &str, request: &str, value: Value) {
+        let (answers, changed) = self.answers.entry(key.into()).or_default();
+        *changed |= answers.get(request) != Some(&value);
+        answers.insert(request.into(), value);
+    }
+    /// Forget the questions that this connected session no longer asks.
+    fn drop_partials(&mut self, key: &str, pending: &[Value]) {
+        if let Some((answers, changed)) = self.answers.get_mut(key) {
+            let before = answers.len();
+            answers.retain(|id, _| pending.iter().any(|p| p["data"]["requestId"] == *id));
+            *changed |= answers.len() != before;
+        }
+    }
+
     pub(super) fn retry_now(&mut self) {
         self.retry = None;
     }
@@ -296,6 +328,10 @@ impl Unsent {
             };
             self.saved.insert((key.clone(), Kind::Messages), stamp);
             self.held.insert(key, queue);
+        }
+        for (key, answers) in loaded.answers {
+            self.saved.insert((key.clone(), Kind::Answers), (1, 0));
+            self.answers.entry(key).or_insert((answers, false));
         }
         for (key, files) in loaded.drafts {
             self.saved
@@ -340,6 +376,7 @@ impl Unsent {
         self.held
             .retain(|key, queue| known(key) && !queue.is_empty());
         self.drafts.retain(|key, _| known(key));
+        self.answers.retain(|key, _| known(key));
         self.failed.retain(|key| known(key));
         self.saved.retain(|(session, kind), _| {
             let keep = known(session);
@@ -379,6 +416,25 @@ impl Unsent {
             changes.push(Change {
                 session,
                 kind: Kind::Messages,
+                data,
+            });
+        }
+        let mut answered = Vec::new();
+        self.answers.retain(|session, (answers, changed)| {
+            let stored = self.saved.get(&(session.clone(), Kind::Answers));
+            if std::mem::take(changed) || stored == Some(&STALE) {
+                // Text inside text. Versions that do not know this kind would
+                // otherwise read an object as an empty draft.
+                let data = (!answers.is_empty()).then(|| json!(json!(answers).to_string()));
+                answered.push((session.clone(), data));
+            }
+            !answers.is_empty()
+        });
+        for (session, data) in answered {
+            self.mark(&session, Kind::Answers, (u64::from(data.is_some()), 0));
+            changes.push(Change {
+                session,
+                kind: Kind::Answers,
                 data,
             });
         }
@@ -425,6 +481,9 @@ impl Kernel {
             .retain(|(key, _)| self.catalog.get(key).is_some());
         loaded
             .drafts
+            .retain(|(key, _)| self.catalog.get(key).is_some());
+        loaded
+            .answers
             .retain(|(key, _)| self.catalog.get(key).is_some());
         let restored: Vec<_> = loaded
             .messages
@@ -505,6 +564,11 @@ impl Kernel {
                 composers.push((key.clone(), files));
             }
         }
+        for (key, session) in &self.sessions {
+            if session.connected() {
+                self.unsent.drop_partials(key, &session.state.pending);
+            }
+        }
         let catalog = &self.catalog;
         let task = self.workspace.read(cx).task(cx);
         let changes = self.unsent.changes(
@@ -541,6 +605,10 @@ impl Kernel {
                             continue;
                         }
                         app.unsent.saved.insert((key.clone(), kind), STALE);
+                        if kind == Kind::Answers {
+                            // Nothing marks a removal that did not reach the file.
+                            app.unsent.answers.entry(key.clone()).or_default().1 = true;
+                        }
                         if app.unsent.failed.insert(key.clone()) {
                             app.fail(Some(&key), "Could not save your unsent messages.", &e);
                         }
@@ -698,6 +766,33 @@ mod tests {
         run.save();
         drop(run);
         assert!(Run::start(root.path()).task.is_empty());
+    }
+
+    #[test]
+    fn a_partly_answered_question_comes_back_until_it_is_gone() {
+        let root = temp();
+        let mut run = Run::start(root.path());
+        let filled = json!({"step":1,"values":{"notes":"use staging"}});
+        run.unsent.keep_partial("a", "q", filled.clone());
+        assert_eq!(run.save(), 1);
+        run.unsent.keep_partial("a", "q", filled.clone());
+        assert_eq!(run.save(), 0, "the same answers are not rewritten");
+        drop(run);
+        let mut run = Run::start(root.path());
+        assert_eq!(run.unsent.partial("a", "q"), Some(&filled));
+        assert!(run.held("a").is_empty() && run.unsent.drafts.is_empty());
+        assert_eq!(run.save(), 0);
+        // Still asked, then answered here or elsewhere.
+        run.unsent
+            .drop_partials("a", &[json!({"data":{"requestId":"q"}})]);
+        assert_eq!(run.save(), 0);
+        run.unsent.drop_partials("a", &[]);
+        assert_eq!(run.save(), 1);
+        drop(run);
+        assert!(Run::start(root.path()).unsent.partial("a", "q").is_none());
+        // Older versions take what they do not know for a draft.
+        let stored = json!(json!({"q":filled}).to_string()).to_string();
+        assert!(serde_json::from_str::<DraftFiles>(&stored).is_err());
     }
 
     #[test]

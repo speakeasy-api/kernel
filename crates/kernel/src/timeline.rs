@@ -981,6 +981,20 @@ impl Timeline {
                 )
                 .child(SelectableText::new("description", tool.body.clone()).in_paint_order());
         }
+        if tool.category == "decision" {
+            let line = tool.preview_title();
+            return panel.child(
+                row()
+                    .id("decision")
+                    .role(Role::Label)
+                    .aria_label(line.clone())
+                    .text_color(rgb(MUTED))
+                    .child(div().min_w_0().child(match &marks {
+                        Some(marks) => marks.title(line),
+                        None => StyledText::new(line),
+                    })),
+            );
+        }
         let title = preview_slot().child(match &marks {
             Some(marks) => marks.title(tool.preview_title()),
             None => StyledText::new(tool.preview_title()),

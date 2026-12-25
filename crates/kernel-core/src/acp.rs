@@ -152,9 +152,12 @@ impl Backend {
         }
         status["settled"].as_bool()
     }
-    pub fn resolve_action(&self, id: String, request: Option<Value>) {
+    /// Tell every viewer that a request is over. `decision` says how and by whom.
+    /// Without a request, all of them are.
+    pub fn resolve_action(&self, id: String, request: Option<Value>, mut decision: Value) {
+        decision["requestId"] = json!(request);
         self.outbox
-            .push(json!({"connectionId":id,"kind":"action-resolved","data":{"requestId":request}}));
+            .push(json!({"connectionId":id,"kind":"action-resolved","data":decision}));
     }
     pub fn events(&self) -> broadcast::Receiver<Value> {
         self.outbox
@@ -365,6 +368,7 @@ impl Connection {
                     (self.emit)("update", event);
                 }
                 "kit/turn/state" => (self.emit)("turn-state", params.clone()),
+                "$/cancel_request" => self.withdraw(&params["requestId"]).await?,
                 "elicitation/complete" => (self.emit)("elicitation-complete", params.clone()),
                 _ => {}
             }
@@ -398,7 +402,7 @@ impl Connection {
                     return self.send(json!({"jsonrpc":"2.0","id":id,"result":{"outcome":{"outcome":"cancelled"}}})).await;
                 }
                 let allow_once = approvals::allow_once(&params["options"]);
-                if self.approvals.get().is_some_and(|policy| policy.should_approve(self)) {
+                if let Some(scope) = self.approvals.get().and_then(|policy| policy.approving(self)) {
                     if let Some(option) = allow_once {
                         self.permission_reply(id, Some(option)).await?;
                         let title = params["title"].as_str()
@@ -408,7 +412,7 @@ impl Connection {
                         let call_id = params["subject"]["toolCall"]["toolCallId"].as_str()
                             .or_else(|| params["toolCall"]["toolCallId"].as_str());
                         (self.emit)("permission-auto", json!({
-                            "sessionId": params["sessionId"], "title": title, "toolCallId": call_id,
+                            "sessionId": params["sessionId"], "title": title, "toolCallId": call_id, "scope": scope,
                         }));
                         return Ok(());
                     }
@@ -545,8 +549,43 @@ impl Connection {
             self.permission(id, None, None).await?;
         }
         for id in questions.iter().chain(&permissions) {
-            (self.emit)("action-resolved", json!({"requestId":id}));
+            (self.emit)(
+                "action-resolved",
+                json!({"requestId":id, "withdrawn":"stopped"}),
+            );
         }
+        Ok(())
+    }
+    /// The agent no longer waits for an answer. Take the request off every screen,
+    /// or the user could still seem to decide it.
+    async fn withdraw(&self, rpc_id: &Value) -> Result<(), String> {
+        let permission = self
+            .permissions
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(_, permission)| permission.rpc_id == *rpc_id)
+            .map(|(id, _)| id.clone());
+        let question = self
+            .elicitations
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(_, (_, rpc))| rpc == rpc_id)
+            .map(|(id, _)| id.clone());
+        let id = if let Some(id) = permission {
+            self.permission(&id, None, None).await?;
+            id
+        } else if let Some(id) = question {
+            self.elicitation(&id, json!({"action":"cancel"})).await?;
+            id
+        } else {
+            return Ok(());
+        };
+        (self.emit)(
+            "action-resolved",
+            json!({"requestId":id, "withdrawn":"agent"}),
+        );
         Ok(())
     }
     async fn cancel_permissions(&self) -> Result<(), String> {
@@ -2033,7 +2072,7 @@ done"#).await;
         c.message(ask(2)).await.unwrap();
         assert_eq!(
             events_of(&events, "permission-auto"),
-            vec![json!({"sessionId":"s","title":"Write","toolCallId":"a"})]
+            vec![json!({"sessionId":"s","title":"Write","toolCallId":"a","scope":"session"})]
         );
         assert_eq!(events_of(&events, "permission").len(), 1);
         assert!(c.permissions.lock().unwrap().is_empty());
@@ -2081,6 +2120,33 @@ done"#).await;
         c.stop();
     }
     #[tokio::test]
+    async fn a_request_the_agent_cancels_goes_and_cannot_be_answered() {
+        let (c, events) = fake("while read line; do :; done").await;
+        *c.session.lock().unwrap() = Some("s".into());
+        let permission = |id| json!({"jsonrpc":"2.0","id":id,"method":"session/request_permission","params":{"sessionId":"s","options":[{"optionId":"yes","kind":"allow_once"}]}});
+        let cancel =
+            |id| json!({"jsonrpc":"2.0","method":"$/cancel_request","params":{"requestId":id}});
+        c.message(permission(1)).await.unwrap();
+        c.message(permission(2)).await.unwrap();
+        c.message(json!({"jsonrpc":"2.0","id":"q","method":"elicitation/create","params":{"sessionId":"s","mode":"form"}}))
+            .await
+            .unwrap();
+        let asked = events_of(&events, "permission");
+        let question = events_of(&events, "elicitation")[0]["requestId"].clone();
+        for id in [json!(1), json!("q"), json!("other")] {
+            c.message(cancel(id)).await.unwrap();
+        }
+        let gone = |id: &Value| json!({"requestId":id,"withdrawn":"agent"});
+        assert_eq!(
+            events_of(&events, "action-resolved"),
+            [gone(&asked[0]["requestId"]), gone(&question)]
+        );
+        let id = asked[0]["requestId"].as_str().unwrap();
+        assert!(c.permission(id, Some("yes".into()), None).await.is_err());
+        assert_eq!(c.permissions.lock().unwrap().len(), 1);
+        c.stop();
+    }
+    #[tokio::test]
     async fn one_subagent_stops_without_touching_the_rest_of_the_turn() {
         let (c, events) = fake(
             r#"while read line; do
@@ -2125,7 +2191,7 @@ done"#,
         let asked = events_of(&events, "permission");
         assert_eq!(
             events_of(&events, "action-resolved"),
-            [json!({"requestId":asked[1]["requestId"]})]
+            [json!({"requestId":asked[1]["requestId"],"withdrawn":"stopped"})]
         );
         let sent = || {
             events_of(&events, "update")

@@ -187,7 +187,7 @@ impl Approvals {
         approvals
     }
 
-    // `should_approve` enforces the deadline. This only tells viewers when a
+    // `approving` enforces the deadline. This only tells viewers when a
     // temporary grant ends. Short sleeps follow the wall clock across suspend.
     fn watch(&self, policy: &mut Policy) {
         if policy.watching || policy.rules.deadlines().next().is_none() {
@@ -219,14 +219,24 @@ impl Approvals {
         let _ = connection.approvals.set(self.clone());
     }
 
+    #[cfg(test)]
     pub(super) fn should_approve(&self, c: &Connection) -> bool {
+        self.approving(c).is_some()
+    }
+
+    /// The widest rule that approves this connection's requests, if any does.
+    pub(super) fn approving(&self, c: &Connection) -> Option<&'static str> {
         let policy = self.0.lock().unwrap();
         if !c.seen_permission.swap(true, Ordering::Relaxed) {
             policy.emit(c);
         }
-        policy.rules.global_enabled()
-            || policy.rules.harness_enabled(&c.harness_key)
-            || policy.rules.session_enabled(c)
+        if policy.rules.global_enabled() {
+            Some("global")
+        } else if policy.rules.harness_enabled(&c.harness_key) {
+            Some("harness")
+        } else {
+            policy.rules.session_enabled(c).then_some("session")
+        }
     }
 
     pub(super) fn set(

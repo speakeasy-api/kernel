@@ -1,5 +1,7 @@
 use super::*;
-use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
+use gpui_kit::component::input::{
+    IndentInline, Input, InputEvent, InputState, OutdentInline, Textarea, TextareaState,
+};
 
 pub(super) struct Answer {
     pub command: String,
@@ -7,6 +9,14 @@ pub(super) struct Answer {
 }
 
 impl EventEmitter<Answer> for Questions {}
+
+/// What is filled in so far, to show again if the question goes out of view.
+pub(super) struct Partial {
+    pub request: String,
+    pub value: Value,
+}
+
+impl EventEmitter<Partial> for Questions {}
 
 /// Look at the next waiting request, or the one before it.
 pub(super) struct Browse(pub isize);
@@ -174,15 +184,24 @@ impl Field {
             self.value = Value::Array(selected);
         } else {
             self.value = value.clone();
-            if let Some(other) = &mut self.other {
-                other.value = Value::Null;
-            }
         }
+    }
+    /// Typed text that is not part of the answer, because an option is.
+    fn unused(&self) -> bool {
+        self.kind != Kind::Multi
+            && !self.blank()
+            && self.other.as_ref().is_some_and(|other| !other.blank())
+    }
+    fn empty(&self) -> bool {
+        self.blank() && self.other.as_ref().is_none_or(|other| other.blank())
+    }
+    fn title(&self) -> &str {
+        self.schema["title"].as_str().unwrap_or(&self.name)
     }
     fn edit(&mut self, text: String) {
         if let Some(other) = &mut self.other {
             other.value = Value::String(text);
-            if self.kind == Kind::Single && !other.blank() {
+            if self.kind != Kind::Multi && !other.blank() {
                 self.value = Value::Null;
             }
         } else {
@@ -257,7 +276,7 @@ impl Field {
                 _ => self.value.clone(),
             };
         }
-        if let Some(other) = &self.other {
+        if let Some(other) = self.other.as_ref().filter(|_| !self.unused()) {
             other.content(into)?;
         }
         Ok(())
@@ -275,6 +294,16 @@ fn force_option(options: &[Value]) -> Option<usize> {
         && !id.trim().is_empty()
         && options.iter().filter(|o| o["optionId"] == id).count() == 1)
         .then_some(index)
+}
+
+/// The option that only refuses this request. `None` when it is not certain.
+fn refusal(options: &[Value]) -> Option<usize> {
+    options.iter().position(|option| {
+        let id = option["optionId"].as_str().unwrap_or_default();
+        option["kind"] == "reject_once"
+            && !id.trim().is_empty()
+            && options.iter().filter(|o| o["optionId"] == id).count() == 1
+    })
 }
 
 fn shortcut(options: &[Value], index: usize) -> Option<&'static str> {
@@ -380,6 +409,117 @@ const FOLDERS: [&str; 5] = [
 
 pub(super) fn target(data: &Value) -> String {
     details(data, &Value::Null, "", "").target
+}
+
+/// One line on how a request ended, for the conversation. `earlier` is what is
+/// known of its tool call, and `replayed` means it happened before this window
+/// was attached. Never claims more than the host reported.
+pub(super) fn record(
+    event: &Value,
+    decision: &Value,
+    earlier: &Value,
+    agent: Option<&str>,
+    replayed: bool,
+) -> String {
+    let data = &event["data"];
+    let permission = event["kind"] == "permission";
+    let subject = if permission {
+        details(data, earlier, "", "").target
+    } else {
+        data["message"].as_str().unwrap_or("a question").to_owned()
+    };
+    let subject = self::subject(&subject);
+    let subject = match agent {
+        Some(agent) => format!("{subject} (for {})", first_line(&visible(agent))),
+        None => subject,
+    };
+    let who = match decision["by"].as_str() {
+        Some("you") => "You",
+        Some("agent") => "The parent agent",
+        Some(_) => "Another device",
+        None => "",
+    };
+    let options = items(&data["options"]);
+    let chosen = options
+        .iter()
+        .find(|o| o["optionId"].is_string() && o["optionId"] == decision["optionId"]);
+    let what = match decision["withdrawn"].as_str() {
+        Some("agent") => "The agent withdrew its request".into(),
+        Some("exit") => "Not answered before the agent process ended".into(),
+        Some(_) => "Not answered before the agent was stopped".into(),
+        None if who.is_empty() && replayed => "Answered earlier".into(),
+        None if who.is_empty() => "Answered elsewhere".into(),
+        None if !permission => match decision["action"].as_str() {
+            Some("accept") => format!("{who} answered"),
+            Some("decline") => format!("{who} declined to answer"),
+            _ => format!("{who} dismissed without an answer"),
+        },
+        None => match (chosen, decision["forceScope"].as_str()) {
+            (Some(_), Some(scope)) => format!(
+                "{who} approved and turned on Force approve ({}, {})",
+                force_scope(scope).unwrap_or(scope),
+                match decision["forceMinutes"].as_u64() {
+                    Some(60) => "1 hour".into(),
+                    Some(n) => format!("{n} minutes"),
+                    None => "until turned off".to_owned(),
+                }
+            ),
+            (Some(option), None) => {
+                let name = option["name"].as_str().unwrap_or_default();
+                let name = first_line(&visible(name));
+                // A longer name can hold the scope, such as “for this turn”.
+                let named = persistent(option) || name.split_whitespace().count() > 2;
+                let name = Some(name).filter(|n| named && !n.is_empty());
+                let verb = match option["kind"].as_str() {
+                    Some("allow_once" | "allow_always") => "approved",
+                    Some("reject_once" | "reject_always") => "rejected",
+                    _ => "answered",
+                };
+                let scope = option["description"]
+                    .as_str()
+                    .filter(|_| persistent(option));
+                match (name, scope) {
+                    (Some(name), Some(scope)) => {
+                        format!(
+                            "{who} {verb} with “{name}” ({})",
+                            first_line(&visible(scope))
+                        )
+                    }
+                    (Some(name), None) => format!("{who} {verb} with “{name}”"),
+                    (None, _) if persistent(option) => format!("{who} {verb} from now on"),
+                    (None, _) => format!("{who} {verb}"),
+                }
+            }
+            (None, _) if decision["optionId"].is_string() => format!("{who} answered"),
+            (None, _) => format!("{who} cancelled the request"),
+        },
+    };
+    format!("{what}: {subject}")
+}
+
+/// What Kernel's own rule covers.
+pub(super) fn force_scope(scope: &str) -> Option<&'static str> {
+    Some(match scope {
+        "session" => "this session",
+        "harness" => "all sessions of this harness",
+        "global" => "all sessions on this machine",
+        _ => return None,
+    })
+}
+
+/// Agent text for a line of its own.
+pub(super) fn subject(text: &str) -> String {
+    first_line(&visible(text.trim()))
+}
+
+fn first_line(text: &str) -> String {
+    let line = text.trim_start().lines().next().unwrap_or_default();
+    let short: String = line.chars().take(200).collect();
+    if short.len() < text.trim().len() {
+        format!("{}…", short.trim_end())
+    } else {
+        short
+    }
 }
 
 /// Show characters that can hide or reorder text, such as bidirectional
@@ -517,6 +657,13 @@ fn details(data: &Value, earlier: &Value, edits: &str, cwd: &str) -> Details {
     }) {
         facts.push(("Description", title.to_owned()));
     }
+    // The agent's own account of the request, in whole.
+    if let Some(text) = data["description"].as_str().filter(|s| {
+        let s = s.trim();
+        !s.is_empty() && s != target && data["title"] != s
+    }) {
+        facts.push(("Agent’s note", text.to_owned()));
+    }
 
     let mut rest = input.clone();
     if let Some(fields) = rest.as_object_mut() {
@@ -627,9 +774,13 @@ fn always_note(options: &[Value], harness: &str) -> Option<String> {
         }
     }
     if !unknown.is_empty() {
-        let verb = if unknown.len() == 1 { "is" } else { "are" };
+        let (verb, rule) = if unknown.len() == 1 {
+            ("is", "this")
+        } else {
+            ("are", "these")
+        };
         parts.push(format!(
-            "{} {verb} remembered by {harness}, which decides what else it covers.",
+            "{} {verb} all {harness} says about what {rule} will allow or refuse later. Kernel does not know more, and cannot undo it.",
             unknown.join(" and ")
         ));
     }
@@ -656,6 +807,8 @@ pub(super) struct Questions {
     guard: Guard,
     // Enter is down. Whatever takes the keyboard next must not act on its repeats.
     pub(super) enter: bool,
+    // The latest key was down already.
+    repeats: bool,
     armed: Option<usize>,
     // Answers on their way, by connection and request. Looking at another request
     // and coming back must not allow a second one.
@@ -668,6 +821,11 @@ pub(super) struct Questions {
     fields: Vec<Field>,
     step: usize,
     attempted: bool,
+    // The furthest step seen, and whether this one was changed since it opened.
+    // A double press must not go past a step that nobody has read.
+    visited: usize,
+    touched: bool,
+    entered: Guard,
     text: Option<Entity<TextareaState>>,
     input: Option<Entity<InputState>>,
 }
@@ -698,6 +856,7 @@ impl Questions {
             earlier: Default::default(),
             guard: Guard::new(Instant::now()),
             enter: false,
+            repeats: false,
             armed: None,
             sent: HashSet::new(),
             below: false,
@@ -708,6 +867,9 @@ impl Questions {
             fields: vec![],
             step: 0,
             attempted: false,
+            visited: 0,
+            touched: false,
+            entered: Guard::new(Instant::now()),
             text: None,
             input: None,
         }
@@ -735,8 +897,71 @@ impl Questions {
     /// Bring the keyboard here. Keys already on their way were meant for wherever
     /// it was before, so they have to settle first.
     pub(super) fn take_focus(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        self.focus.focus(w, cx);
+        self.focus_step(w, cx);
         self.settle(cx);
+    }
+    /// A step that takes text is ready for typing. Choices keep the number keys.
+    fn focus_step(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        let writes = self.fields.get(self.step);
+        let writes = writes.is_some_and(|f| f.choices.is_empty());
+        if !writes || !self.focus_text(w, cx) {
+            self.focus.focus(w, cx);
+        }
+    }
+    fn focus_text(&self, w: &mut Window, cx: &mut Context<Self>) -> bool {
+        if let Some(text) = &self.text {
+            text.update(cx, |s, cx| s.focus(w, cx));
+        } else if let Some(input) = &self.input {
+            input.update(cx, |s, cx| s.focus(w, cx));
+        } else {
+            return false;
+        }
+        true
+    }
+    /// Keep what is filled in. The question can leave the screen at any time.
+    fn keep(&mut self, cx: &mut Context<Self>) {
+        let Some(request) = self.data["requestId"].as_str() else {
+            return;
+        };
+        let mut values = serde_json::Map::new();
+        for f in &self.fields {
+            for f in std::iter::once(f).chain(f.other.as_deref()) {
+                values.insert(f.name.clone(), f.value.clone());
+            }
+        }
+        cx.emit(Partial {
+            request: request.to_owned(),
+            value: json!({"step":self.step, "seen":self.visited, "values":values}),
+        });
+    }
+    fn restore(&mut self, partial: &Value) -> usize {
+        let last = self.fields.len().saturating_sub(1);
+        let step = |key: &str| partial[key].as_u64().map_or(0, |n| (n as usize).min(last));
+        for f in &mut self.fields {
+            if let Some(value) = partial["values"].get(&f.name) {
+                f.value = value.clone();
+            }
+            if let Some(other) = &mut f.other
+                && let Some(value) = partial["values"].get(&other.name)
+            {
+                other.value = value.clone();
+            }
+        }
+        self.visited = step("seen");
+        step("step")
+    }
+    /// Refuse the request on screen, for a message that says what to do instead.
+    /// Whatever is unclear cancels, so this never approves.
+    pub(super) fn refuse(&mut self, request: &str, cx: &mut Context<Self>) -> bool {
+        if self.data["requestId"] != request || self.sent() || !self.guard.open(Instant::now()) {
+            return false;
+        }
+        if self.permission {
+            self.permission(refusal(items(&self.data["options"])), None, cx);
+        } else {
+            self.answer(json!({"action":"decline"}), cx);
+        }
+        self.sent()
     }
     fn refresh_when_open(&self, cx: &mut Context<Self>) {
         cx.notify();
@@ -755,6 +980,7 @@ impl Questions {
         state: &Transcript,
         place: usize,
         machine: &str,
+        partial: Option<&Value>,
         fresh: bool,
         w: &mut Window,
         cx: &mut Context<Self>,
@@ -835,26 +1061,60 @@ impl Questions {
         // With nothing else to judge by, the input is the request.
         self.show_input = self.details.action == "use a tool" && self.details.diff.is_empty();
         self.fields = fields(&data["requestedSchema"]);
+        self.visited = 0;
+        let step = partial.map_or(0, |partial| self.restore(partial));
         let focus = w.focused(cx).is_none() || self.focus.contains_focused(w, cx);
-        self.move_to(0, focus, w, cx);
+        self.open(step, w, cx);
+        if focus && cfg!(mobile) {
+            // The phone's keyboard would cover a question nobody has read yet.
+            self.focus.focus(w, cx);
+        } else if focus {
+            self.focus_step(w, cx);
+        }
     }
-    fn move_to(&mut self, step: usize, focus: bool, w: &mut Window, cx: &mut Context<Self>) {
+    fn move_to(&mut self, step: usize, w: &mut Window, cx: &mut Context<Self>) {
+        self.open(step, w, cx);
+        self.focus_step(w, cx);
+        self.keep(cx);
+    }
+    fn open(&mut self, step: usize, w: &mut Window, cx: &mut Context<Self>) {
         self.step = step;
+        self.touched = step < self.visited && self.fields.get(step).is_some_and(|f| !f.empty());
+        self.visited = self.visited.max(step);
+        self.entered = Guard::new(Instant::now());
         self.scroll = ScrollHandle::new();
         self.attempted = false;
         self.text = None;
         self.input = None;
-        if focus {
-            self.focus.focus(w, cx);
-        }
         if let Some(f) = self.fields.get(step) {
             if f.kind == Kind::Text {
                 let value = f.value.as_str().unwrap_or_default().to_owned();
-                let text = cx.new(|cx| TextareaState::new(w, cx).rows(3).default_value(value));
-                cx.subscribe(&text, |this, e, event: &InputEvent, cx| {
-                    if this.text.as_ref() == Some(&e) && matches!(event, InputEvent::Change) {
-                        this.fields[this.step].edit(e.read(cx).value().to_string());
-                        cx.notify();
+                let text = cx.new(|cx| {
+                    let end = value.len();
+                    let mut text = TextareaState::new(w, cx)
+                        .rows(3)
+                        .submit_on_enter(!cfg!(mobile))
+                        .placeholder(if f.required {
+                            "Type your answer…"
+                        } else {
+                            "Type your answer, or leave it empty…"
+                        })
+                        .default_value(value);
+                    text.set_selected_range(end..end, cx);
+                    text
+                });
+                cx.subscribe_in(&text, w, |this, e, event: &InputEvent, w, cx| {
+                    if this.text.as_ref() != Some(e) {
+                        return;
+                    }
+                    match event {
+                        InputEvent::Change => this.typed(e.read(cx).value().to_string(), cx),
+                        // `key` handles Enter alone, which would add a line.
+                        InputEvent::PressEnter {
+                            shift: false,
+                            secondary: true,
+                        } => this.press_enter(w, cx),
+                        _ => {}
                     }
                 })
                 .detach();
@@ -881,11 +1141,8 @@ impl Questions {
                         return;
                     }
                     match event {
-                        InputEvent::Change => {
-                            this.fields[this.step].edit(e.read(cx).value().to_string());
-                            cx.notify();
-                        }
-                        InputEvent::PressEnter { shift: false, .. } => this.advance(w, cx),
+                        InputEvent::Change => this.typed(e.read(cx).value().to_string(), cx),
+                        InputEvent::PressEnter { shift: false, .. } => this.press_enter(w, cx),
                         _ => {}
                     }
                 })
@@ -895,26 +1152,44 @@ impl Questions {
         }
         cx.notify();
     }
+    fn typed(&mut self, text: String, cx: &mut Context<Self>) {
+        self.fields[self.step].edit(text);
+        self.touched = true;
+        self.keep(cx);
+        cx.notify();
+    }
+    /// Enter in a text field. `key` has seen the press and knows if it is held.
+    fn press_enter(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if cfg!(mobile) || !self.repeats {
+            self.advance(w, cx);
+        }
+    }
+    /// Answer with the text that is already in the field below the options.
+    fn use_typed(&mut self, cx: &mut Context<Self>) {
+        let f = &mut self.fields[self.step];
+        if f.unused() {
+            f.value = Value::Null;
+            self.touched = true;
+            self.keep(cx);
+            cx.notify();
+        }
+    }
     fn select(&mut self, index: usize, w: &mut Window, cx: &mut Context<Self>) {
         let f = &mut self.fields[self.step];
         if index >= f.choices.len() {
-            if index == f.choices.len()
-                && f.other.is_some()
-                && let Some(input) = &self.input
-            {
-                input.update(cx, |s, cx| s.focus(w, cx));
+            if index == f.choices.len() && f.other.is_some() {
+                self.use_typed(cx);
+                self.focus_text(w, cx);
             }
             return;
         }
         f.select(index);
-        let single = f.kind == Kind::Single;
+        self.touched = true;
         // Keep focus on a choice reached with the keyboard.
         if self.typing(w, cx) || !self.focus.contains_focused(w, cx) {
             self.focus.focus(w, cx);
         }
-        if single && let Some(input) = &self.input {
-            input.update(cx, |s, cx| s.set_value("", w, cx));
-        }
+        self.keep(cx);
         cx.notify();
     }
     /// `force` also approves later requests: in this scope, for this many minutes.
@@ -991,6 +1266,25 @@ impl Questions {
         self.focus.focus(w, cx);
         self.settle(cx);
     }
+    /// The step, what submitting now would send, and whether something was sent.
+    #[cfg(test)]
+    pub(super) fn filled(&self) -> (usize, Value, bool) {
+        let mut content = json!({});
+        for f in &self.fields {
+            let _ = f.content(&mut content);
+        }
+        (self.step, content, self.sent())
+    }
+    #[cfg(test)]
+    pub(super) fn sent_option(&self) -> Option<Value> {
+        let options = items(&self.data["options"]);
+        self.sent()
+            .then(|| refusal(options).map(|i| options[i]["optionId"].clone()))?
+    }
+    #[cfg(test)]
+    pub(super) fn settled(&mut self) {
+        self.guard = Guard(Instant::now());
+    }
     #[cfg(test)]
     pub(super) fn scrolled(&self) -> bool {
         self.scroll.offset().y < px(0.)
@@ -1049,11 +1343,15 @@ impl Questions {
         }
     }
     fn advance(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        // The rest of a double press or click, on a step that just appeared.
+        if !self.touched && !self.entered.open(Instant::now()) {
+            return;
+        }
         let mut content = json!({});
         for (index, f) in self.fields.iter().take(self.step + 1).enumerate() {
             if f.content(&mut content).is_err() {
                 if index != self.step {
-                    self.move_to(index, true, w, cx);
+                    self.move_to(index, w, cx);
                 }
                 self.attempted = true;
                 cx.notify();
@@ -1061,9 +1359,30 @@ impl Questions {
             }
         }
         if self.step + 1 < self.fields.len() {
-            self.move_to(self.step + 1, true, w, cx)
+            self.move_to(self.step + 1, w, cx)
         } else {
             self.answer(json!({"action":"accept","content":content}), cx)
+        }
+    }
+    /// Typing on the card goes into the field of this step, so that none is lost.
+    fn write(&mut self, key: &Keystroke, w: &mut Window, cx: &mut Context<Self>) {
+        let text = match &key.key_char {
+            Some(text) => text.clone(),
+            None if key.key.chars().count() == 1 => key.key.clone(),
+            None => return,
+        };
+        let chosen = self.fields.get(self.step);
+        // An option is not replaced by a stray key.
+        if text.chars().any(char::is_control)
+            || chosen.is_none_or(|f| !f.choices.is_empty() && !f.empty())
+            || !self.focus_text(w, cx)
+        {
+            return;
+        }
+        if let Some(field) = &self.text {
+            field.update(cx, |s, cx| s.insert(text, w, cx));
+        } else if let Some(field) = &self.input {
+            field.update(cx, |s, cx| s.insert(text, w, cx));
         }
     }
     fn typing(&self, w: &Window, cx: &App) -> bool {
@@ -1076,7 +1395,9 @@ impl Questions {
     }
     fn key(&mut self, e: &KeyDownEvent, w: &mut Window, cx: &mut Context<Self>) {
         let k = &e.keystroke;
-        self.enter = k.key == "enter";
+        self.repeats = e.is_held || self.enter;
+        // macOS reports no release for a key that goes with Command.
+        self.enter = k.key == "enter" && !k.modifiers.platform;
         if k.modifiers.platform || k.modifiers.control || k.modifiers.alt || k.key == "tab" {
             return;
         }
@@ -1086,8 +1407,25 @@ impl Questions {
         if self.scroll_key(&k.key, cx) {
             return cx.stop_propagation();
         }
+        if cfg!(desktop)
+            && k.key == "enter"
+            && !k.modifiers.shift
+            && let Some(text) = &self.text
+            && self.typing(w, cx)
+        {
+            if !text.read(cx).is_composing() {
+                self.press_enter(w, cx);
+                w.prevent_default();
+                cx.stop_propagation();
+            }
+            return;
+        }
         if k.key == "escape" {
-            if !e.is_held {
+            if self.typing(w, cx) && !self.fields[self.step].empty() {
+                // Leaves the text first. Going on to dismiss takes another press.
+                self.focus.focus(w, cx);
+                self.settle(cx);
+            } else if !e.is_held {
                 self.answer(json!({"action":"cancel"}), cx)
             }
         } else if ui::activates(k, w) || self.typing(w, cx) {
@@ -1105,8 +1443,14 @@ impl Questions {
                     // Child zero is the question text. The numbered rows follow it.
                     self.scroll.scroll_to_item(i);
                     self.select(i - 1, w, cx);
+                } else {
+                    self.write(k, w, cx);
                 }
+            } else {
+                self.write(k, w, cx);
             }
+        } else if !e.is_held && self.text.is_some() {
+            self.write(k, w, cx);
         }
         cx.stop_propagation();
     }
@@ -1783,8 +2127,18 @@ impl Questions {
                         .flex_none()
                         .border_1()
                         .border_color(rgb(EDGE))
+                        // The field binds Tab to indentation, which traps the keyboard.
+                        .capture_action(|_: &IndentInline, w, cx| {
+                            w.focus_next(cx);
+                            cx.stop_propagation();
+                        })
+                        .capture_action(|_: &OutdentInline, w, cx| {
+                            w.focus_prev(cx);
+                            cx.stop_propagation();
+                        })
                         .child(
                             Textarea::new(text)
+                                .aria_label(field.title().to_owned())
                                 .appearance(false)
                                 .bordered(false)
                                 .text_size(scaled(13.)),
@@ -1796,6 +2150,7 @@ impl Questions {
                 options.push(
                     row()
                         .id("question-input")
+                        .capture_any_mouse_down(cx.listener(|this, _, _, cx| this.use_typed(cx)))
                         .flex_none()
                         .border_1()
                         .border_color(rgb(EDGE))
@@ -1817,11 +2172,40 @@ impl Questions {
                         .into_any_element(),
                 );
             }
+            if field.unused() {
+                options.push(
+                    hint("What you typed is kept but not sent, because an option is selected.")
+                        .flex_none()
+                        .pt(px(6.))
+                        .into_any_element(),
+                );
+            }
             if self.attempted {
                 error = field.content(&mut json!({})).err();
             }
         }
         let agent = self.agent();
+        // Say so before it goes out, wherever in the question that is.
+        let last = self.step + 1 >= count;
+        let empty: Vec<_> = self
+            .fields
+            .iter()
+            .filter(|f| !f.required && f.empty())
+            .collect();
+        let empty = (last && error.is_none() && !empty.is_empty()).then(|| {
+            let names: Vec<_> = empty.iter().map(|f| format!("“{}”", f.title())).collect();
+            let text = format!("No answer to {}. It will be sent empty.", names.join(", "));
+            hint(text.clone())
+                .id("left-empty")
+                .role(Role::Status)
+                .aria_label(text)
+                .text_color(rgb(AMBER))
+        });
+        let skips = !last
+            && self
+                .fields
+                .get(self.step)
+                .is_some_and(|f| !f.required && f.empty());
         let error = error.map(|err| hint(err).text_color(rgb(RED)));
         let warning = error
             .is_none()
@@ -1847,11 +2231,13 @@ impl Questions {
             ))
             .on_click(cx.listener(|this, _, _, cx| this.answer(json!({"action":"decline"}), cx)));
         let back = button("back", "Back", false).on_click(
-            cx.listener(|this, _, w, cx| this.move_to(this.step.saturating_sub(1), true, w, cx)),
+            cx.listener(|this, _, w, cx| this.move_to(this.step.saturating_sub(1), w, cx)),
         );
         let next = button(
             "next",
-            if self.step + 1 < count {
+            if skips {
+                "Skip"
+            } else if !last {
                 "Next"
             } else {
                 "Submit"
@@ -1882,6 +2268,7 @@ impl Questions {
             .px(px(if narrow { 8. } else { 18. }))
             .py(px(if narrow { 8. } else { 12. }))
             .children(error)
+            .children(empty)
             .when(self.below, |s| {
                 s.child(hint("↓ Scroll for more.").text_color(rgb(AMBER)))
             })
@@ -1969,8 +2356,25 @@ impl Render for Questions {
 mod tests {
     use super::{
         Guard, Instant, Press, SETTLE, Value, always_note, details, excerpt, fields, force_option,
-        json, ordered, pick, press, primary, shorten, target, visible,
+        json, ordered, pick, press, primary, refusal, shorten, target, visible,
     };
+    #[test]
+    fn refusing_never_picks_an_option_that_could_approve() {
+        let no = json!({"kind":"reject_once","optionId":"no"});
+        let yes = json!({"kind":"allow_once","optionId":"yes"});
+        let never = json!({"kind":"reject_always","optionId":"never"});
+        assert_eq!(refusal(&[yes.clone(), never.clone(), no.clone()]), Some(2));
+        assert_eq!(refusal(&[yes, never]), None);
+        // The same ID twice, once to allow.
+        assert_eq!(
+            refusal(&[no, json!({"kind":"allow_once","optionId":"no"})]),
+            None
+        );
+        assert_eq!(
+            refusal(&[json!({"kind":"reject_once","optionId":" "})]),
+            None
+        );
+    }
     #[test]
     fn decisions_in_flight_do_not_reach_a_new_prompt() {
         let start = Instant::now();
@@ -2049,7 +2453,8 @@ mod tests {
         assert_eq!(ordered(&options), [2, 1, 0]);
         assert_eq!(primary(&options[..1]), None);
         let note = always_note(&options, "Kit").unwrap();
-        assert!(note.contains("“Always allow” is remembered by Kit"));
+        assert!(note.starts_with("“Always allow” is all Kit says about what this will allow"));
+        assert!(note.contains("cannot undo it"));
         assert_eq!(always_note(&options[1..], "Kit"), None);
         let known = json!({"kind":"allow_always","optionId":"a","description":"git status only"});
         assert_eq!(
@@ -2134,7 +2539,7 @@ mod tests {
                 state.pending = vec![a.clone(), b.clone()];
                 let show = |q: &mut super::Questions, i: usize, w: &mut _, cx: &mut _| {
                     let event = if i == 0 { &a } else { &b };
-                    q.show(event, &wire, &state, i, "Studio", true, w, cx);
+                    q.show(event, &wire, &state, i, "Studio", None, true, w, cx);
                 };
                 show(q, 0, w, cx);
                 // A new request never takes a decision at once.

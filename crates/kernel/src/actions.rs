@@ -60,6 +60,7 @@ impl Kernel {
             }
             EditorEvent::Error(e) => self.fail(Some(key), "", e),
             EditorEvent::Cancel => self.cancel(key, cx),
+            EditorEvent::Redirect => self.redirect(key, w, cx),
             EditorEvent::Config { id, value } => self.configure(key, id, value, None),
             EditorEvent::DisableForce(scope) => self.disable_force(key, scope, cx),
             EditorEvent::Configuration(id) => {
