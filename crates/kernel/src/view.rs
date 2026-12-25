@@ -81,6 +81,27 @@ fn cancel(cx: &Context<Kernel>) -> ui::Control {
     ui::button("cancel", "Cancel", ui::Kind::Secondary)
         .on_click(cx.listener(|app, _, w, cx| app.show(Panel::None, w, cx)))
 }
+/// A part of the window that the keyboard can go to directly.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Region {
+    Sidebar,
+    Conversation,
+    Request,
+    Composer,
+}
+/// What holds the keyboard for the parts without a control of their own.
+pub(super) struct Regions {
+    pub sidebar: FocusHandle,
+    pub conversation: FocusHandle,
+}
+impl Regions {
+    pub(super) fn new(cx: &mut App) -> Self {
+        Self {
+            sidebar: cx.focus_handle(),
+            conversation: cx.focus_handle(),
+        }
+    }
+}
 /// The narrowest window that shows the sidebar beside the page.
 const DRAWER: f32 = 900.;
 /// The widths the user can give the sidebar.
@@ -428,11 +449,11 @@ impl Kernel {
                 self.run(Command::Roster, w, cx)
             }
             "home" | "end" | "pageup" | "pagedown"
-                if self.panel == Panel::None
+                if (self.panel == Panel::None || self.dock_child_active())
                     && (key.modifiers.control || key.key.starts_with("page")) =>
             {
-                if let Some(v) = self.session().and_then(|s| s.views.as_ref()) {
-                    v.timeline.update(cx, |t, cx| {
+                if let Some(timeline) = self.shown_timeline() {
+                    timeline.update(cx, |t, cx| {
                         t.list.pause_following_tail();
                         match key.key.as_str() {
                             "end" => t.bottom(cx),
@@ -459,6 +480,14 @@ impl Kernel {
                     || self.panel == Panel::None && self.session().is_none())
                     && self.workspace.update(cx, |p, cx| p.escape(w, cx)) => {}
             "escape" if self.panel == Panel::File => self.leave_file(w, cx),
+            "escape"
+                if self.dock_child_active()
+                    && self
+                        .shown_timeline()
+                        .is_some_and(|t| t.read(cx).finding(w, cx)) =>
+            {
+                return;
+            }
             "escape" if self.panel != Panel::None => self.show(Panel::None, w, cx),
             "up" | "down" | "pageup" | "pagedown" | "home" | "end"
                 if self.panel == Panel::Environment && self.scroll_changes(&key.key) => {}
@@ -499,24 +528,41 @@ impl Kernel {
 
     /// The harness, workspace and machine of a session, and its ID to copy.
     fn session_info(&self, entry: &Entry, session: &Session) -> Div {
-        let mut metadata = format!(
+        let metadata = format!(
             "{} · {}",
             workspace::harness_name(&entry.harness),
             workspace(entry)
         );
+        let mut machine = None;
         if !entry.host.is_empty() {
             let name = self
                 .hosts
                 .get(&entry.host)
                 .and_then(|host| host["name"].as_str())
                 .unwrap_or(&entry.host);
-            metadata.push_str(&format!(" · {name}"));
+            machine = Some(name.to_owned());
         }
         row()
             .flex_1()
             .min_w_0()
             .gap(px(5.))
-            .child(mono().text_color(rgb(DIM)).truncate().child(metadata))
+            .child(
+                mono()
+                    .min_w_0()
+                    .text_color(rgb(DIM))
+                    .truncate()
+                    .child(metadata),
+            )
+            // Where commands run matters more than what runs them.
+            .when_some(machine, |info, name| {
+                info.child(
+                    mono()
+                        .min_w_0()
+                        .truncate()
+                        .text_color(rgb(MUTED))
+                        .child(format!("on {name}")),
+                )
+            })
             .when_some(entry.session_id.as_ref(), |info, id| {
                 let resume = session.wire["info"]["name"] == "kit"
                     && session.wire["capabilities"]["session"]["resume"].is_object();
@@ -541,15 +587,31 @@ impl Kernel {
         let (Some(entry), Some(session)) = (self.current(), self.session()) else {
             return div();
         };
-        let activity = self.activity(entry);
-        let (status, color) = self.state_label(entry);
-        let dot = div().size(px(6.)).flex_none().bg(rgb(match activity {
-            Activity::Ready => GREEN,
-            Activity::Offline | Activity::Idle => DIM,
-            _ if activity.busy() => TX,
-            _ => color,
-        }));
-        let indicator = mono()
+        let agent = self.shown_agent();
+        let (status, color, mark) = match &agent {
+            Some(dock::Shown {
+                asks: Some(ask), ..
+            }) => (*ask, AMBER, AMBER),
+            Some(agent) if agent.failed => (agent.status, RED, RED),
+            Some(agent) if agent.working => (agent.status, MUTED, TX),
+            Some(agent) => (agent.status, MUTED, DIM),
+            None => {
+                let activity = self.activity(entry);
+                let (status, color) = self.state_label(entry);
+                match activity {
+                    Activity::Ready => (status, color, GREEN),
+                    Activity::Offline | Activity::Idle => (status, color, DIM),
+                    // The conversation shows the progress. This only names the state.
+                    _ if activity.busy() => (status, MUTED, TX),
+                    _ => (status, color, color),
+                }
+            }
+        };
+        let dot = div().size(px(6.)).flex_none().bg(rgb(mark));
+        // A sentence of its own, unlike the details around it.
+        let indicator = div()
+            .font_family(SANS)
+            .text_size(scaled(12.5))
             .id("session-state")
             .role(Role::Status)
             .aria_label(status)
@@ -560,24 +622,20 @@ impl Kernel {
             .when(!narrow, |el| el.flex_none())
             .gap(px(8.))
             .text_color(rgb(color))
-            .child(if !self.reduced_motion && activity.busy() {
-                dot.with_animation(
-                    "working-status",
-                    Animation::new(Duration::from_millis(1200))
-                        .repeat_synced()
-                        .with_steps(2),
-                    |dot, phase| dot.opacity(if phase < 0.5 { 1. } else { 0.25 }),
-                )
-                .into_any_element()
-            } else {
-                dot.into_any_element()
-            })
+            .child(dot)
             .child(div().min_w_0().truncate().child(if narrow {
                 format!("{status} · {}", workspace(entry))
             } else {
                 status.to_owned()
             }));
-        let name = self.session_title(entry);
+        let name = agent
+            .as_ref()
+            .map_or_else(|| self.session_title(entry), |agent| agent.name.clone());
+        let timeline = match (&agent, &session.views) {
+            (Some(agent), _) => Some(agent.timeline.clone()),
+            (None, Some(views)) => Some(views.timeline.clone()),
+            (None, None) => None,
+        };
         let heading = div()
             .min_w_0()
             .max_w_full()
@@ -585,22 +643,19 @@ impl Kernel {
             .font_weight(FontWeight::MEDIUM)
             .text_size(scaled(14.))
             .child(name.clone());
-        let heading = match &session.views {
-            Some(views) => {
-                let timeline = views.timeline.clone();
-                ui::control(
-                    "timeline-title",
-                    Role::Button,
-                    format!("{name}. Go to the start of the conversation"),
-                )
-                .min_w_0()
-                .max_w_full()
-                .when(!narrow, |el| el.flex_none())
-                .child(heading)
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .on_click(move |_, _, cx| timeline.update(cx, |t, cx| t.top(cx)))
-                .into_any_element()
-            }
+        let heading = match timeline {
+            Some(timeline) => ui::control(
+                "timeline-title",
+                Role::Button,
+                format!("{name}. Go to the start of the conversation"),
+            )
+            .min_w_0()
+            .max_w_full()
+            .when(!narrow, |el| el.flex_none())
+            .child(heading)
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(move |_, _, cx| timeline.update(cx, |t, cx| t.top(cx)))
+            .into_any_element(),
             None => heading.into_any_element(),
         };
         let labels = div()
@@ -651,6 +706,10 @@ impl Kernel {
                         .child(self.session_info(entry, session)),
                 )
                 .child(indicator);
+        }
+        // The rest acts on the session, which is one step back.
+        if agent.is_some() {
+            return header;
         }
         if !entry.workspace_draft
             // On a phone the title needs this space. It is under session actions.
@@ -733,6 +792,66 @@ impl Kernel {
                 .and_then(|s| s.views.as_ref())
                 .is_some_and(|v| v.timeline.read(cx).inspecting())
     }
+    /// The part of the page that scrolls. It takes the keyboard as a whole, so
+    /// that Tab from there goes to what is in it.
+    pub(super) fn conversation(&self, timeline: Entity<Timeline>) -> Div {
+        col()
+            .track_focus(&self.regions.conversation)
+            .focus_visible(ui::focus_ring)
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .child(timeline)
+    }
+
+    /// The parts of the window that the keyboard can go to, as they read.
+    fn regions(&self) -> Vec<Region> {
+        let mut regions = Vec::new();
+        if self.sidebar && !self.compact {
+            regions.push(Region::Sidebar);
+        }
+        let agent = self.dock_child_active();
+        if agent || self.panel == Panel::None && self.session().is_some() {
+            regions.push(Region::Conversation);
+            if self.question.is_some() {
+                regions.push(Region::Request);
+            }
+        }
+        regions.push(Region::Composer);
+        regions
+    }
+
+    /// Take the keyboard to the next part of the window, or the one before it.
+    pub(super) fn step_region(&mut self, forward: bool, w: &mut Window, cx: &mut Context<Self>) {
+        if self.dialog_open() || self.compact && self.sidebar {
+            return;
+        }
+        let regions = self.regions();
+        let here = if self.regions.sidebar.contains_focused(w, cx) {
+            Region::Sidebar
+        } else if self.regions.conversation.contains_focused(w, cx) {
+            Region::Conversation
+        } else if self.questions.read(cx).focused(w, cx) {
+            Region::Request
+        } else {
+            Region::Composer
+        };
+        let at = regions.iter().position(|r| *r == here);
+        let at = at.unwrap_or(regions.len() - 1) as isize;
+        let by = if forward { 1 } else { -1 };
+        match regions[(at + by).rem_euclid(regions.len() as isize) as usize] {
+            Region::Sidebar => w.focus(&self.regions.sidebar, cx),
+            Region::Conversation => w.focus(&self.regions.conversation, cx),
+            Region::Request => self.questions.update(cx, |q, cx| q.take_focus(w, cx)),
+            Region::Composer => {
+                if !self.focus_agent(w, cx) {
+                    self.focus(w, cx)
+                }
+            }
+        }
+        cx.notify();
+    }
+
     fn main_view(&mut self, w: &mut Window, cx: &mut Context<Self>) -> Div {
         let mut body = col().min_h_0().flex_1().w_full();
         if self.panel == Panel::None && cfg!(desktop) {
@@ -762,7 +881,7 @@ impl Kernel {
             }
         }
         if self.dock_child_active() {
-            return body.child(self.dock_panel(w, cx));
+            return self.agent_page(w, cx);
         }
         let dock = self.dock_view(w, cx);
         let branches = self.branch_bar(cx);
@@ -780,6 +899,7 @@ impl Kernel {
                     cx,
                 );
             });
+            body = body.children(self.parent_bar(cx));
             if let Some(key) = self.current().filter(|e| e.archived).map(|e| e.key.clone()) {
                 body = body.child(
                     row()
@@ -805,7 +925,7 @@ impl Kernel {
                 );
             }
             // Takes the room that is left, however long the conversation is.
-            body = body.child(col().flex_1().min_h_0().w_full().child(v.timeline.clone()));
+            body = body.child(self.conversation(v.timeline.clone()));
             body = body.children(self.connection_bar(cx));
             if self.question.is_some() {
                 body = body.child(self.questions.clone());
@@ -941,7 +1061,11 @@ impl Render for Kernel {
         let alerts = self.alerts(w, cx);
         let clear = alerts.is_none() && launching && cfg!(desktop) && self.compact;
         let alerts = alerts.map(|strip| div().flex_none().w_full().pt(px(top)).child(strip));
+        // Tab starts on the page, where the work is, and reaches the sidebar last.
         let body = col()
+            .tab_group()
+            .tab_index(0)
+            .tab_stop(false)
             .relative()
             .flex_1()
             .min_w_0()

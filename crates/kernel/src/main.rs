@@ -248,6 +248,7 @@ enum Panel {
 struct Kernel {
     // Holds focus for dialogs without a text field, so Escape reaches them.
     root: FocusHandle,
+    regions: view::Regions,
     dialog: dialog::Focus,
     palette_scroll: UniformListScrollHandle,
     deleting: HashSet<String>,
@@ -372,6 +373,8 @@ impl Kernel {
         shortcuts::init(cx.weak_entity(), w.window_handle(), cx);
         let mut app = Self {
             root: cx.focus_handle(),
+            regions: view::Regions::new(cx),
+
             dialog: dialog::Focus::new(cx),
             palette_scroll: UniformListScrollHandle::new(),
             deleting: HashSet::new(),
@@ -635,6 +638,12 @@ impl Kernel {
                 .catalog
                 .get(&key)
                 .and_then(|entry| self.missing_history(entry, session));
+            let gate = self
+                .catalog
+                .get(&key)
+                .map(|entry| self.gate(entry, session))
+                .unwrap_or_default();
+
             views.timeline.update(cx, |t, cx| {
                 t.cwd = session.wire["harness"]["cwd"]
                     .as_str()
@@ -664,14 +673,8 @@ impl Kernel {
             let asked = state.pending.get(place).filter(|_| !preview);
             views.editor.update(cx, |ed, cx| {
                 self.sync_execution(ed, &key, preview, cx);
-                ed.sync(
-                    &session.wire,
-                    state,
-                    false,
-                    editor::Gate::new(session, self.preferences_blocked(&key))
-                        .asking(asked, session),
-                    cx,
-                )
+                let gate = gate.asking(asked, session);
+                ed.sync(&session.wire, state, false, gate, cx)
             });
             if session.connected()
                 && !self.preferences_blocked(&key)
@@ -709,18 +712,15 @@ impl Kernel {
         // The last request went, and the keyboard was on it.
         let done = self.question.is_some()
             && question.is_none()
-            && self.panel == Panel::None
+            && (self.panel == Panel::None || self.dock_child_active())
             && self.questions.read(cx).focused(w, cx);
         self.question = question;
         if done
             && cfg!(desktop)
-            && let Some(views) = self.session().and_then(|s| s.views.as_ref())
+            && let Some(editor) = self.composer()
         {
             let enter = std::mem::take(&mut self.questions.update(cx, |q, _| q.enter));
-            views
-                .editor
-                .clone()
-                .update(cx, |ed, cx| ed.resume(enter, w, cx));
+            editor.update(cx, |ed, cx| ed.resume(enter, w, cx));
         }
         self.reach_request(w, cx);
         self.reveal_message(w, cx);

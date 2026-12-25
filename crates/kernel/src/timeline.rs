@@ -67,7 +67,11 @@ fn activity_summary(items: &[Activity]) -> (String, String) {
         latest = item;
     }
     let title = latest.preview_title();
-    let caption = if latest.category == "tool_call" {
+    // Many titles begin with the kind of work already.
+    let named = title
+        .to_lowercase()
+        .starts_with(&format!("{} ", latest.kind.to_lowercase()));
+    let caption = if latest.category == "tool_call" && !named {
         format!("{} {title}", latest.kind)
     } else {
         title
@@ -83,6 +87,23 @@ fn activity_summary(items: &[Activity]) -> (String, String) {
     .collect::<Vec<_>>()
     .join(" · ");
     (caption, counts)
+}
+
+/// What a folded run of tool calls worked on: its files and commands, in order.
+fn run_title(calls: &[&Activity]) -> String {
+    let mut titles: Vec<String> = Vec::new();
+    for call in calls {
+        let title = call.preview_title();
+        let title = if title.trim().is_empty() {
+            call.kind.clone()
+        } else {
+            title
+        };
+        if titles.last() != Some(&title) {
+            titles.push(title);
+        }
+    }
+    titles.join(" · ")
 }
 
 pub(super) fn elapsed_label(elapsed: Duration) -> String {
@@ -579,6 +600,18 @@ impl Message {
         }
     }
 
+    /// The text after the last activity is the answer. Earlier replies narrate.
+    /// A request that ends later says nothing about the answer.
+    fn answer(&self) -> Option<usize> {
+        let worked = self.tools.iter().rposition(|t| t.category != "decision");
+        let worked = worked.map_or(0, |i| i + 1);
+        let last = self
+            .replies
+            .iter()
+            .rposition(|(_, text, _)| !text.is_empty());
+        last.filter(|&i| self.replies[i].0 >= worked)
+    }
+
     fn ends_in_context(&self) -> bool {
         self.tools.last().is_some_and(Activity::is_context)
             && !self
@@ -691,6 +724,8 @@ pub(super) struct Timeline {
     error: Option<String>,
     recovery: Option<Recovery>,
     pub disconnected: bool,
+    /// This subagent waits for an answer, which its own transcript cannot know.
+    pub held: bool,
     /// The user asked this turn to stop and the agent hasn't yet.
     pub stopping: bool,
     /// Why an existing conversation has nothing to show.
@@ -738,6 +773,7 @@ impl Timeline {
             unread: false,
             harness: "unknown",
             awaiting: false,
+            held: false,
             agent: String::new(),
             cwd: String::new(),
             file_search: false,
@@ -984,7 +1020,8 @@ impl Timeline {
         if tool.category == "decision" {
             let line = tool.preview_title();
             return panel.child(
-                row()
+                // Like other records, and unlike what the agent says.
+                mono()
                     .id("decision")
                     .role(Role::Label)
                     .aria_label(line.clone())
@@ -1015,10 +1052,9 @@ impl Timeline {
                 .when_some(tool.state(), |s, state| {
                     let lost = self.disconnected && tool.running();
                     let state = if lost { "Was running" } else { state };
+                    // The end of the conversation has the only moving mark.
                     s.when(state != "Done", |s| s.child(state))
-                        .child(if tool.running() && !lost {
-                            spinner().into_any_element()
-                        } else if mark.is_empty() {
+                        .child(if mark.is_empty() {
                             div().size(px(6.)).bg(rgb(color)).into_any_element()
                         } else {
                             icon(mark, 12., color).into_any_element()
@@ -1192,20 +1228,7 @@ impl Timeline {
         let (title, summary) = if context {
             activity_summary(tools)
         } else {
-            let mut kinds: Vec<(&str, usize)> = vec![];
-            for tool in &calls {
-                if let Some((_, n)) = kinds.iter_mut().find(|(kind, _)| *kind == tool.kind) {
-                    *n += 1;
-                } else {
-                    kinds.push((&tool.kind, 1));
-                }
-            }
-            let title = kinds
-                .iter()
-                .map(|(kind, n)| format!("{kind} {n}"))
-                .collect::<Vec<_>>()
-                .join(" · ");
-            (title, String::new())
+            (run_title(&calls), String::new())
         };
         let count = calls.len();
         let chevron = if open {
@@ -1293,13 +1316,11 @@ impl Timeline {
                     row.h(px(if narrow { 44. } else { 26. }))
                         .gap(px(10.))
                         .child(icon(chevron, 12., DIM))
-                        .child(div().flex_none().child(calls))
-                        .child(
-                            preview_slot()
-                                .text_size(scaled(11.5))
-                                .text_color(rgb(DIM))
-                                .child(title.clone()),
-                        )
+                        .child(preview_slot().child(title.clone()))
+                        // One call is counted by its own name.
+                        .when(count > 1, |row| {
+                            row.child(small().child(if narrow { count.to_string() } else { calls }))
+                        })
                 },
             )
             .when(failed > 0, |s| {
@@ -1318,7 +1339,6 @@ impl Timeline {
             })
             .when(running, |s| {
                 s.child(small().text_color(rgb(TX)).child("Running"))
-                    .when(!live, |s| s.child(spinner()))
             })
             .when(context && !narrow, |s| {
                 s.child(
@@ -1491,7 +1511,7 @@ impl Timeline {
     }
 
     fn reconcile(&mut self, transcript: &Transcript) -> bool {
-        let awaiting = !transcript.pending.is_empty();
+        let awaiting = self.held || !transcript.pending.is_empty();
         if self.truncated == transcript.truncated
             && self.awaiting == awaiting
             && self.revision == Some(transcript.revision)
@@ -1867,10 +1887,10 @@ impl Timeline {
         frame.child(panel)
     }
 
-    fn footer(&self, window: &mut Window, cx: &mut Context<Self>) -> Div {
+    fn footer(&self, plan: bool, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let mut footer = col().w_full().gap(px(8.));
         // Agent status already lives in the dock above the composer.
-        if !self.plan.is_empty() {
+        if plan && !self.plan.is_empty() {
             footer = footer.child(self.plans(window, cx));
         }
         if let Some(error) = self.error.as_ref().filter(|_| !self.disconnected) {
@@ -2053,31 +2073,33 @@ impl Timeline {
             );
         }
         let mut next = 0;
-        // Text after the last activity is the answer. Earlier replies narrate.
-        let answer = message
-            .replies
-            .iter()
-            .rposition(|(_, text, _)| !text.is_empty())
-            .filter(|&i| message.replies[i].0 >= message.tools.len());
+        let answer = message.answer();
+        // Once the turn is over, the answer ends the conversation and the plan
+        // belongs to the work before it.
+        let result = answer.filter(|_| !(last && self.running));
+        let plan_above = last && result.is_some() && !self.plan.is_empty();
         for (i, (position, reply, media)) in message.replies.iter().enumerate() {
             let after_activity = *position > next;
             if *position > next {
                 body = body.child(self.activity(index, next, *position, window, cx));
                 next = *position;
             }
+            let concludes = result == Some(i) && (next > 0 || plan_above || i > 0);
+            if plan_above && result == Some(i) {
+                body = body.child(self.plans(window, cx));
+            }
             if !reply.is_empty() {
                 body = body.child(
                     col()
                         .id(("assistant", i))
-                        .text_color(rgb(match (answer == Some(i), is_light()) {
-                            (true, true) => 0x232322,
-                            (true, false) => 0xdededc,
-                            (false, true) => 0x4a4843,
-                            (false, false) => 0xb8b8b5,
-                        }))
+                        .text_color(rgb(if answer == Some(i) { TX } else { MUTED }))
                         .group("message")
                         .w_full()
                         .when(after_activity && answer == Some(i), |s| s.mt(px(8.)))
+                        // A rule sets the result apart from the work and its notes.
+                        .when(concludes, |s| {
+                            s.pt(px(18.)).border_t_1().border_color(rgb(EDGE))
+                        })
                         .child(content::render_acp(
                             format!("reply-{index}-{i}"),
                             reply,
@@ -2111,10 +2133,10 @@ impl Timeline {
         }
         if last
             && ((self.error.is_some() && !self.disconnected)
-                || !self.plan.is_empty()
+                || (!self.plan.is_empty() && !plan_above)
                 || self.busy())
         {
-            body = body.child(self.footer(window, cx));
+            body = body.child(self.footer(!plan_above, window, cx));
         }
         col()
             .id(("turn", index))
@@ -2465,7 +2487,7 @@ impl Timeline {
                                 .text_size(scaled(13.))
                                 .child(missing.reason.clone()),
                         )
-                        .child(self.footer(window, cx).mt(px(16.))),
+                        .child(self.footer(true, window, cx).mt(px(16.))),
                 );
             }
             if self.busy() || (self.error.is_some() && !self.disconnected) || !self.plan.is_empty()
@@ -2473,7 +2495,7 @@ impl Timeline {
                 return frame
                     .overflow_y_scroll()
                     .pt(px(24.))
-                    .child(content.child(self.footer(window, cx)));
+                    .child(content.child(self.footer(true, window, cx)));
             }
             let content = content
                 .pt(window.viewport_size().height * if narrow { 0.08 } else { 0.16 })
@@ -2559,6 +2581,19 @@ mod tests {
             assert!(simmer(delay + 1.25, layer) > 0.999);
             assert_eq!(simmer(delay + 0.6, layer), 0.);
         }
+    }
+
+    #[::core::prelude::v1::test]
+    fn a_folded_run_names_its_files_and_commands_once_each() {
+        let call = |title: &str| Activity {
+            title: title.into(),
+            kind: "read".into(),
+            ..Default::default()
+        };
+        let calls = [call("cargo test"), call("cargo test"), call("cargo fmt")];
+        let calls: Vec<_> = calls.iter().collect();
+        assert_eq!(run_title(&calls), "cargo test · cargo fmt");
+        assert_eq!(run_title(&[&call(" ")]), "read", "never blank");
     }
 
     #[::core::prelude::v1::test]
@@ -2654,6 +2689,13 @@ mod tests {
             };
             assert_eq!(activity_summary(&[tool]).0, "run python3 - <<'E'...");
         }
+        let read = Activity {
+            category: "tool_call",
+            kind: "read".into(),
+            title: "Read src/main.rs".into(),
+            ..Default::default()
+        };
+        assert_eq!(activity_summary(&[read]).0, "Read src/main.rs");
     }
 
     #[::core::prelude::v1::test]
@@ -2682,6 +2724,26 @@ mod tests {
                 "2 tool groups · 1 thought · 1 background result".into()
             )
         );
+    }
+
+    #[::core::prelude::v1::test]
+    fn decisions_are_never_folded_and_leave_the_answer_alone() {
+        let item = |category| Activity {
+            category,
+            ..Default::default()
+        };
+        assert!(!item("decision").is_context());
+        let reply = |at: usize| (at, SharedString::from("Done"), Vec::new());
+        let mut message = Message::default();
+        message.tools = vec![item("tool_call"), item("decision")];
+        message.replies = vec![reply(0), reply(2)];
+        assert_eq!(message.answer(), Some(1));
+        // A request can end after the agent has given its answer.
+        message.tools.push(item("decision"));
+        assert_eq!(message.answer(), Some(1));
+        // More work means that the text was a note after all.
+        message.tools.push(item("tool_call"));
+        assert_eq!(message.answer(), None);
     }
 
     #[::core::prelude::v1::test]

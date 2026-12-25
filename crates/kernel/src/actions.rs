@@ -58,6 +58,13 @@ impl Kernel {
                 }
                 self.send(key, text.clone(), blocks.clone(), cx);
             }
+            EditorEvent::Hold { text, blocks } => {
+                self.name_draft(key, text);
+                self.unsent.hold(key, [(text.clone(), blocks.clone())]);
+                // The stored session comes first, so the message has a place to return to.
+                self.flush();
+                self.save_unsent(cx);
+            }
             EditorEvent::Error(e) => self.fail(Some(key), "", e),
             EditorEvent::Cancel => self.cancel(key, cx),
             EditorEvent::Redirect => self.redirect(key, w, cx),

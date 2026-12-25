@@ -331,7 +331,7 @@ pub(super) fn activates(key: &Keystroke, w: &Window) -> bool {
 
 /// Two inset bands. One of them contrasts with any fill, including the light
 /// primary button, and neither is clipped by a scrolling or hidden overflow.
-fn focus_ring(s: StyleRefinement) -> StyleRefinement {
+pub(super) fn focus_ring(s: StyleRefinement) -> StyleRefinement {
     let band = |color, width| {
         BoxShadow::new(px(0.), px(0.), rgb(color).into())
             .spread_radius(px(width))

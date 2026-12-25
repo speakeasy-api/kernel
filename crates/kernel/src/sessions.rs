@@ -807,6 +807,16 @@ impl Kernel {
         self.save_unsent(cx);
     }
 
+    /// A session that holds a message has to stay in the sidebar, even if its
+    /// agent never starts.
+    pub(super) fn name_draft(&mut self, key: &str, text: &str) {
+        if let Some(entry) = self.catalog.get_mut(key).filter(|e| e.workspace_draft) {
+            entry.workspace_draft = false;
+            entry.title = prompt_title(text);
+            self.dirty = true;
+        }
+    }
+
     /// Move the task from the new-session form into the session's queue, where it
     /// waits until the agent is ready. The session is named now, so that it stays
     /// in the sidebar with its message even if the agent never starts.
@@ -823,11 +833,7 @@ impl Kernel {
         let blocks = vec![json!({"type":"text", "text":text})];
         session.queued.push_back((text.clone(), blocks));
         session.halted = false;
-        if let Some(entry) = self.catalog.get_mut(key).filter(|e| e.workspace_draft) {
-            entry.workspace_draft = false;
-            entry.title = prompt_title(&text);
-            self.dirty = true;
-        }
+        self.name_draft(key, &text);
         self.workspace.update(cx, |form, cx| form.clear_task(w, cx));
         // The stored session comes first, then one write moves the task into it.
         // A crash can neither lose the task nor leave two copies.

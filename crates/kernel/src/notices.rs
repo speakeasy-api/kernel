@@ -393,6 +393,27 @@ impl Notices {
     }
 }
 
+/// The terminal command that an error asks the user to run.
+fn command(text: &str) -> Option<&str> {
+    let (command, _) = text.split_once("Run `")?.1.split_once('`')?;
+    (!command.is_empty()).then_some(command)
+}
+
+/// Copies just that command. Kernel never runs it.
+fn copy_command(text: &str) -> Option<impl IntoElement + use<>> {
+    let command = command(text)?.to_owned();
+    Some(
+        row().ml(px(-4.)).text_size(scaled(12.)).child(
+            content::CopyButton::icon(
+                "copy-command",
+                format!("Copy command: {command}"),
+                command.into(),
+            )
+            .words("Copy command"),
+        ),
+    )
+}
+
 /// The original text of an explained error, closed until asked for.
 #[derive(IntoElement)]
 pub(super) struct Details {
@@ -510,6 +531,7 @@ impl Problem {
 impl RenderOnce for Problem {
     fn render(self, _: &mut Window, _: &mut App) -> impl IntoElement {
         let Explained { text, details, .. } = self.explained;
+        let copy = copy_command(&text);
         div()
             .id(self.id.clone())
             .flex()
@@ -527,6 +549,7 @@ impl RenderOnce for Problem {
                             .assertive()
                             .text_color(rgb(RED)),
                     )
+                    .children(copy)
                     .when_some(details, |el, raw| el.child(Details::new("details", raw))),
             )
     }
@@ -687,6 +710,7 @@ impl Kernel {
                                     ),
                                 )
                             })
+                            .children(copy_command(&notice.explained.text))
                             .when_some(notice.explained.details.clone(), |el, raw| {
                                 el.child(Details::new("details", raw))
                             }),
@@ -1006,6 +1030,8 @@ mod tests {
             "Codex isn’t signed in. Run `codex login` in a terminal."
         );
         assert_eq!(e.details.as_deref(), Some(raw));
+        assert_eq!(command(&e.text), Some("codex login"));
+        assert_eq!(command("Run it again, then `wait`."), None);
         assert!(
             explain("Linux is offline.")
                 .text

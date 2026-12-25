@@ -19,6 +19,11 @@ pub(super) enum EditorEvent {
         blocks: Vec<Value>,
         steer: bool,
     },
+    /// Sent while no agent is connected. It waits for the user, not the agent.
+    Hold {
+        text: String,
+        blocks: Vec<Value>,
+    },
     Draft(String),
     Execution(String),
     CancelPreparation,
@@ -454,19 +459,30 @@ impl Menu {
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub(super) enum Lock {
     Connecting,
+    /// Nothing can be sent, but a message can be held until the user sends it.
     Offline,
+    /// The conversation cannot be resumed, so a held message could never go out.
+    Ended,
     Request,
     Settings,
+    /// A subagent that takes no messages from the user, and why.
+    Agent(&'static str),
 }
 
 impl Lock {
     fn reason(self) -> &'static str {
         match self {
             Self::Connecting => "Connecting. You can send when the agent is ready.",
-            Self::Offline => "Disconnected. Reconnect this session to send.",
+            Self::Offline => "This can change once the session is connected.",
+            Self::Ended => "This session can’t be resumed. Start a new one to send.",
             Self::Request => "Answer the request above to continue.",
             Self::Settings => "Applying settings. You can send in a moment.",
+            Self::Agent(reason) => reason,
         }
+    }
+    /// Whether the agent process is out of reach.
+    fn lost(self) -> bool {
+        matches!(self, Self::Offline | Self::Ended)
     }
 }
 
@@ -487,9 +503,44 @@ pub(super) struct Gate {
     asked: Option<Asked>,
     tool_running: bool,
     stopping: Option<Instant>,
+    /// A subagent whose harness cannot stop it alone.
+    unstoppable: bool,
+    /// A request is open above the composer of a subagent, which does not answer it.
+    beside: bool,
 }
 
 impl Gate {
+    /// For a subagent. `refusal` says why it takes no messages.
+    pub(super) fn agent(
+        refusal: Option<&'static str>,
+        stopping: bool,
+        stoppable: bool,
+        beside: bool,
+    ) -> Self {
+        Self {
+            lock: refusal.map(Lock::Agent),
+            asked: None,
+            tool_running: false,
+            stopping: stopping.then(Instant::now),
+            unstoppable: !stoppable,
+            beside,
+        }
+    }
+    /// A request is open. Esc answers that and nothing else.
+    fn waits(self) -> bool {
+        self.beside || self.lock == Some(Lock::Request)
+    }
+    /// Whether ⌘↵ does something other than sending.
+    fn taken(self) -> bool {
+        self.beside || self.asked.is_some()
+    }
+    /// The session is over, so nothing may be held for it.
+    pub(super) fn ended(mut self) -> Self {
+        if self.lock == Some(Lock::Offline) {
+            self.lock = Some(Lock::Ended);
+        }
+        self
+    }
     pub(super) fn new(session: &Session, configuring: bool) -> Self {
         let lock = if session.connecting {
             Some(Lock::Connecting)
@@ -505,6 +556,8 @@ impl Gate {
             asked: None,
             tool_running: session.state.running && dock::foreground(session),
             stopping: session.stopping,
+            unstoppable: false,
+            beside: false,
         }
     }
 
@@ -559,14 +612,16 @@ impl Delivery {
         }
     }
 
-    fn explain(self, touch: bool) -> String {
-        let (key, stop) = if touch {
-            ("Send".into(), String::new())
+    fn explain(self, touch: bool, stoppable: bool) -> String {
+        let key = if touch {
+            "Send".into()
         } else {
-            (
-                shortcuts::format("enter"),
-                format!(" · {} stops", shortcuts::format("escape")),
-            )
+            shortcuts::format("enter")
+        };
+        let stop = if stoppable && !touch {
+            format!(" · {} stops", shortcuts::format("escape"))
+        } else {
+            String::new()
         };
         if self == Self::AfterStop {
             return format!("{key} {}", self.promise());
@@ -933,6 +988,8 @@ pub(super) struct Editor {
     menu: Option<Menu>,
     dismissed: Option<(Menu, Instant)>,
     preview: bool,
+    /// Writes to a subagent, which takes text and has no settings of its own.
+    agent: bool,
     model_picker: model_picker::ModelPicker,
     selected: usize,
     scroll: ScrollHandle,
@@ -981,7 +1038,8 @@ impl Editor {
                     this.refused = false;
                     let state = input.read(cx);
                     let text = state.value();
-                    let menu = trigger(&text, state.cursor(), accepts(&this.wire, "fileSearch"));
+                    let menu = trigger(&text, state.cursor(), accepts(&this.wire, "fileSearch"))
+                        .filter(|_| !this.agent);
                     if this.menu != menu {
                         this.files.clear();
                         // Drop the old task when typing advances. Until the next
@@ -1009,7 +1067,7 @@ impl Editor {
                 InputEvent::PressEnter {
                     shift: false,
                     secondary,
-                } if (!MOBILE || *secondary) && !(*secondary && this.gate.asked.is_some()) => {
+                } if (!MOBILE || *secondary) && !(*secondary && this.gate.taken()) => {
                     // This action runs before `key`, so it needs the same check.
                     if !this.enter && this.resumed.is_none_or(|guard| guard.open(Instant::now())) {
                         this.submit(w, cx)
@@ -1039,6 +1097,7 @@ impl Editor {
             menu: None,
             dismissed: None,
             preview: false,
+            agent: false,
             model_picker: Default::default(),
             selected: 0,
             scroll: ScrollHandle::new(),
@@ -1052,6 +1111,8 @@ impl Editor {
                 lock: Some(Lock::Connecting),
                 tool_running: false,
                 stopping: None,
+                unstoppable: false,
+                beside: false,
             },
             notice: None,
             refused: false,
@@ -1071,6 +1132,13 @@ impl Editor {
             recall: 0,
             profiles: vec![],
         }
+    }
+
+    /// The composer of a subagent. It looks and works like that of a session.
+    pub(super) fn for_agent(w: &mut Window, cx: &mut Context<Self>) -> Self {
+        let mut editor = Self::new(w, cx);
+        editor.agent = true;
+        editor
     }
 
     pub(super) fn set_execution(
@@ -1314,9 +1382,14 @@ impl Editor {
         !self.input.read(cx).text().chars().all(char::is_whitespace) || !self.attachments.is_empty()
     }
 
+    /// Send keeps the message here instead, because no agent can take it now.
+    fn holding(&self) -> bool {
+        self.gate.lock == Some(Lock::Offline)
+    }
+
     // The one reason Send cannot work now, in words the user can act on.
     fn blocked(&self) -> Option<String> {
-        if let Some(lock) = self.gate.lock {
+        if let Some(lock) = self.gate.lock.filter(|_| !self.holding()) {
             return Some(lock.reason().into());
         }
         if self.pending > 0 {
@@ -1427,7 +1500,7 @@ impl Editor {
 
     // Esc leaves the turn alone while a request is open.
     fn stop_key(&self) -> String {
-        shortcuts::format(if self.gate.lock == Some(Lock::Request) {
+        shortcuts::format(if self.gate.waits() {
             "ctrl-c"
         } else {
             "escape"
@@ -1436,6 +1509,9 @@ impl Editor {
 
     fn delivery(&self) -> Option<Delivery> {
         self.running.then(|| {
+            if self.agent {
+                return Delivery::Steer;
+            }
             if self.gate.stopping.is_some() {
                 return Delivery::AfterStop;
             }
@@ -1454,12 +1530,16 @@ impl Editor {
 
     // Attachment types are unknown until the agent has connected once.
     fn can_attach(&mut self, cx: &mut Context<Self>) -> bool {
-        if self.wire["sessionId"].is_string() {
+        let reason = if self.agent {
+            "This agent takes text only."
+        } else if self.wire["sessionId"].is_string() {
             return true;
-        }
-        self.notice = Some(Notice::Info(
-            "Still connecting. Attach files when the agent is ready.".into(),
-        ));
+        } else if self.holding() {
+            "You can attach files once the session is connected."
+        } else {
+            "Still connecting. Attach files when the agent is ready."
+        };
+        self.notice = Some(Notice::Info(reason.into()));
         cx.notify();
         false
     }
@@ -1522,6 +1602,24 @@ impl Editor {
         }
     }
 
+    /// Follow a subagent. `usage` is its own context and cost, and `started` when
+    /// its current work began, or nothing while it is idle.
+    pub(super) fn sync_agent(
+        &mut self,
+        wire: &Value,
+        usage: &Value,
+        started: Option<Instant>,
+        gate: Gate,
+        cx: &mut Context<Self>,
+    ) {
+        // Only when stopping began is new on every frame.
+        let mut gate = gate;
+        if gate.stopping.is_some() {
+            gate.stopping = self.gate.stopping.or(gate.stopping);
+        }
+        self.apply(wire, &[], &[], usage, None, started, gate, cx);
+    }
+
     pub(super) fn sync(
         &mut self,
         wire: &Value,
@@ -1532,11 +1630,9 @@ impl Editor {
     ) {
         self.preview = preview;
         self.fresh = state.turns.is_empty();
-        let config = state.config.as_slice();
-        let commands = state.commands.as_slice();
-        let usage = &state.usage;
         // Without a connection nobody can say whether the turn goes on.
-        let running = !preview && state.running && gate.lock != Some(Lock::Offline);
+        let running = !preview && state.running && !gate.lock.is_some_and(Lock::lost);
+        let started = running.then(|| state.started.unwrap_or_else(Instant::now));
         let force = if preview {
             None
         } else {
@@ -1545,6 +1641,31 @@ impl Editor {
                 (scope, end)
             })
         };
+        self.apply(
+            wire,
+            &state.config,
+            &state.commands,
+            &state.usage,
+            force,
+            started,
+            gate,
+            cx,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn apply(
+        &mut self,
+        wire: &Value,
+        config: &[Value],
+        commands: &[Value],
+        usage: &Value,
+        force: Option<(&'static str, Option<u64>)>,
+        started: Option<Instant>,
+        gate: Gate,
+        cx: &mut Context<Self>,
+    ) {
+        let running = started.is_some();
         if self.wire == *wire
             && self.force == force
             && self.config == config
@@ -1600,8 +1721,7 @@ impl Editor {
         self.force = force;
         self.usage = usage.clone();
         if self.running != running {
-            self.turn_clock = running.then(|| {
-                let start = state.started.unwrap_or_else(Instant::now);
+            self.turn_clock = started.map(|start| {
                 let task = cx.spawn(async move |editor, cx| {
                     loop {
                         cx.background_executor().timer(Duration::from_secs(1)).await;
@@ -1705,6 +1825,9 @@ impl Editor {
     }
 
     fn local_commands(&self) -> Vec<(&'static str, &'static str)> {
+        if self.agent {
+            return Vec::new();
+        }
         let mut local = vec![
             ("new", "Start a new session"),
             ("sessions", "Browse sessions"),
@@ -2129,6 +2252,13 @@ impl Editor {
             )));
             return;
         }
+        if self.holding() && local {
+            self.notice = Some(Notice::Info(format!(
+                "/{token} is available once the session is connected."
+            )));
+            cx.notify();
+            return;
+        }
         self.menu = None;
         if local && matches!(token, "model" | "effort") {
             let kind = if token == "model" {
@@ -2180,7 +2310,7 @@ impl Editor {
         }
         // Keep the editor intact until the destination is ready. A cancelled or
         // failed preparation needs no reconstruction of mentions or attachments.
-        let preparing = self.execution.should_prepare(local, self.running);
+        let preparing = !self.holding() && self.execution.should_prepare(local, self.running);
         if !preparing {
             self.remember(&text);
         }
@@ -2209,6 +2339,8 @@ impl Editor {
                     blocks,
                     uploads,
                 }
+            } else if self.holding() {
+                EditorEvent::Hold { text, blocks }
             } else {
                 EditorEvent::Send {
                     text,
@@ -2372,7 +2504,7 @@ impl Editor {
             }
         } else if searching {
             return;
-        } else if self.running && key == "escape" && self.gate.lock == Some(Lock::Request) {
+        } else if self.running && key == "escape" && self.gate.waits() && !self.gate.unstoppable {
             // In the request, Esc only cancels that. It must not do more here.
             // Once stopping, the status line already says what happens.
             if self.gate.stopping.is_none() {
@@ -2382,6 +2514,7 @@ impl Editor {
                 )));
             }
         } else if self.running
+            && !self.gate.unstoppable
             && (key == "escape" || (ctrl && key == "c" && input.selected_range().is_empty()))
         {
             self.stop(cx);
@@ -2405,6 +2538,12 @@ impl Editor {
             });
         } else if key == "enter" && (mods.alt || mods.shift) {
             self.input.update(cx, |s, cx| s.replace("\n", w, cx));
+        } else if key == "enter" && (mods.platform || mods.control) && self.gate.beside {
+            // On the page of the main agent this refuses the request.
+            self.notice = Some(Notice::Info(format!(
+                "Not sent. {} messages this agent. To reject the request, use its own buttons.",
+                if MOBILE { "Send" } else { "Enter" }
+            )));
         } else if key == "enter"
             && (mods.platform || mods.control)
             && self.gate.asked.is_some()
@@ -2611,7 +2750,10 @@ impl Editor {
         let blocked = self
             .blocked()
             .filter(|_| {
-                self.pending > 0 || self.has_input(cx) || asked && self.gate.stopping.is_none()
+                self.pending > 0
+                    || self.has_input(cx)
+                    || asked && self.gate.stopping.is_none()
+                    || matches!(self.gate.lock, Some(Lock::Agent(_)))
             })
             .map(|reason| {
                 if asked && !MOBILE {
@@ -2647,8 +2789,18 @@ impl Editor {
                     self.stop_key()
                 )
             }
+        } else if self.holding() {
+            if !self.has_input(cx) {
+                return None;
+            }
+            self.hold_hint()
+        } else if self.gate.beside && self.delivery().is_some() {
+            if !self.has_input(cx) {
+                return None;
+            }
+            self.beside_hint()
         } else {
-            self.delivery()?.explain(MOBILE)
+            self.delivery()?.explain(MOBILE, !self.gate.unstoppable)
         };
         let clock = self
             .turn_clock
@@ -2715,11 +2867,33 @@ impl Editor {
                         mono()
                             .ml_auto()
                             .flex_none()
-                            .text_color(rgb(MUTED))
+                            .text_color(rgb(DIM))
                             .child(clock),
                     )
                 }),
         )
+    }
+
+    // Not an answer, although a request is open above.
+    fn beside_hint(&self) -> String {
+        let key = if MOBILE {
+            "Send".into()
+        } else {
+            shortcuts::format("enter")
+        };
+        format!("{key} messages this agent. The request stays open.")
+    }
+
+    // What Send does while no agent is connected.
+    fn hold_hint(&self) -> String {
+        if MOBILE {
+            "Stays here until you choose to send it".into()
+        } else {
+            format!(
+                "{} keeps it here until you choose to send it",
+                shortcuts::format("enter")
+            )
+        }
     }
 
     fn attachment_strip(&self, w: &Window, cx: &Context<Self>) -> Div {
@@ -3035,7 +3209,23 @@ impl Editor {
         let caret = || mono().mt(px(-4.)).text_color(rgb(DIM)).child("⌄");
         let has_input = self.has_input(cx);
         let delivery = self.delivery();
-        let action = delivery.map_or("Send", Delivery::action);
+        let action = if self.holding() {
+            "Send later"
+        } else if self.gate.beside {
+            "Message agent"
+        } else {
+            delivery.map_or("Send", Delivery::action)
+        };
+        let hint = if self.holding() {
+            self.hold_hint()
+        } else if self.gate.beside {
+            self.beside_hint()
+        } else {
+            delivery.map_or_else(
+                || format!("Send ({})", shortcuts::format("enter")),
+                |d| d.explain(false, !self.gate.unstoppable),
+            )
+        };
         let send_blocked = self
             .blocked()
             .or_else(|| (!has_input).then(|| "Type a message or attach a file to send.".into()));
@@ -3068,7 +3258,8 @@ impl Editor {
             .w_full()
             .mt(px(if narrow { 4. } else { 8. }))
             .gap(px(2.))
-            .when(!MOBILE || cfg!(target_os = "ios"), |s| {
+            .when(self.agent, |s| s.child(div().flex_1()))
+            .when(!self.agent && (!MOBILE || cfg!(target_os = "ios")), |s| {
                 s.child(
                     ui::icon_button("attach", "plus", "Attach files")
                         .size(size)
@@ -3104,7 +3295,7 @@ impl Editor {
                         .on_click(cx.listener(|this, _, w, cx| this.show(Menu::Execution, w, cx))),
                 )
             })
-            .when(!model_name.is_empty(), |bar| {
+            .when(!model_name.is_empty() && !self.agent, |bar| {
                 let trigger = gated(
                     picker(
                         "harness-model".into(),
@@ -3154,7 +3345,7 @@ impl Editor {
                         })),
                 )
             })
-            .when(!compact, |bar| {
+            .when(!compact && !self.agent, |bar| {
                 bar.child(
                     row()
                         .id("config-bar")
@@ -3246,8 +3437,12 @@ impl Editor {
             })
             .when(has_profiles, |s| {
                 s.child(
-                    ui::icon_button("profiles", "bookmark", "Apply or save a profile")
-                        .size(size)
+                    picker("profiles".into(), "Apply or save a profile".into())
+                        .flex_none()
+                        .tooltip(tip("Apply or save a profile"))
+                        .aria_expanded(self.menu == Some(Menu::Profiles))
+                        .child(mono().text_color(rgb(MUTED)).child("Profile"))
+                        .child(caret())
                         .on_click(cx.listener(|this, _, w, cx| this.show(Menu::Profiles, w, cx))),
                 )
             })
@@ -3287,18 +3482,14 @@ impl Editor {
                         .when_some(usage.label(width), |s, text| {
                             s.child(
                                 mono()
-                                    .text_color(rgb(if usage.nearly_full() {
-                                        AMBER
-                                    } else {
-                                        MUTED
-                                    }))
+                                    .text_color(rgb(if usage.nearly_full() { AMBER } else { DIM }))
                                     .child(text),
                             )
                         })
                         .on_click(cx.listener(|this, _, w, cx| this.show(Menu::Usage, w, cx))),
                 )
             })
-            .when(self.running, |s| {
+            .when(self.running && !self.gate.unstoppable, |s| {
                 s.child(
                     ui::icon_button("cancel", "stop", "Stop the agent")
                         .shortcut(self.stop_key())
@@ -3322,15 +3513,13 @@ impl Editor {
                     .group("send")
                     .text_color(rgb(BG))
                     .hover(|s| s.bg(amber_fill()).text_color(rgb(ON_AMBER)))
-                    .tooltip(tip(delivery.map_or_else(
-                        || format!("Send ({})", shortcuts::format("enter")),
-                        |d| d.explain(false),
-                    )))
+                    .tooltip(tip(hint))
                     .blocked(send_blocked)
                     .child(icon("up", 16., BG).group_hover("send", |s| s.text_color(rgb(ON_AMBER))))
-                    .when(delivery.is_some() && width > px(440.), |s| {
-                        s.pl(px(8.)).pr(px(10.)).child(mono().child(action))
-                    })
+                    .when(
+                        (delivery.is_some() || self.holding()) && width > px(440.),
+                        |s| s.pl(px(8.)).pr(px(10.)).child(mono().child(action)),
+                    )
                     .on_click(cx.listener(|this, _, w, cx| this.submit(w, cx))),
             )
     }
@@ -3411,9 +3600,14 @@ impl Render for Editor {
         let delivery = self
             .delivery()
             .filter(|_| self.gate.lock != Some(Lock::Request));
-        let placeholder = match self.gate.asked {
-            Some(_) => "Or say what to do instead".to_owned(),
-            None => composer_placeholder(&self.wire, delivery, MOBILE),
+        let placeholder = if self.gate.asked.is_some() {
+            "Or say what to do instead".to_owned()
+        } else if self.holding() {
+            "Write a message to send later".into()
+        } else if self.agent {
+            "Message this agent".into()
+        } else {
+            composer_placeholder(&self.wire, delivery, MOBILE)
         };
         if self.placeholder != placeholder {
             self.placeholder = placeholder.clone();
@@ -3954,6 +4148,7 @@ mod tests {
         cx.simulate_keystrokes("enter");
         assert_eq!(text(&editor, cx), "hi");
         assert!(editor.read_with(cx, |ed, _| ed.refused && ed.blocked().is_some()));
+
         // A harness that cannot take an attachment says which one to remove.
         editor.update(cx, |ed, _| {
             ed.gate = super::Gate::default();
@@ -3961,6 +4156,81 @@ mod tests {
             ed.attachments = vec![song.unwrap()];
             assert!(ed.blocked().unwrap().contains("Remove a.wav"));
         });
+    }
+
+    type Heard = std::rc::Rc<std::cell::RefCell<Vec<String>>>;
+
+    // What the composer asked the app to do.
+    fn listen(editor: &Entity<super::Editor>, cx: &mut VisualTestContext) -> Heard {
+        let heard = Heard::default();
+        let log = heard.clone();
+        cx.update(|_, cx| {
+            cx.subscribe(editor, move |_, event, _| {
+                log.borrow_mut().push(match event {
+                    super::EditorEvent::Send { text, .. } => format!("send {text}"),
+                    super::EditorEvent::Hold { text, .. } => format!("hold {text}"),
+                    super::EditorEvent::Cancel => "stop".into(),
+                    _ => return,
+                })
+            })
+            .detach()
+        });
+        heard
+    }
+
+    #[gpui_kit::test]
+    fn an_offline_message_is_held_and_an_ended_session_takes_none(cx: &mut TestAppContext) {
+        let (editor, cx) = composer(cx);
+        let heard = listen(&editor, cx);
+        editor.update(cx, |ed, _| ed.gate.lock = Some(super::Lock::Offline));
+        cx.simulate_keystrokes("h i enter");
+        assert_eq!(heard.take(), ["hold hi"]);
+        assert_eq!(text(&editor, cx), "");
+        // A command needs the agent now, so it is not kept for later.
+        cx.simulate_keystrokes("/ n e w space enter");
+        assert!(heard.take().is_empty());
+        assert!(editor.read_with(cx, |ed, _| ed.notice.is_some()));
+        cx.update(|w, cx| editor.update(cx, |ed, cx| ed.set_draft("yo".into(), w, cx)));
+        editor.update(cx, |ed, _| ed.gate = ed.gate.ended());
+        cx.simulate_keystrokes("enter");
+        assert!(heard.take().is_empty());
+        assert_eq!(text(&editor, cx), "yo");
+    }
+
+    #[gpui_kit::test]
+    fn a_subagent_uses_the_same_keys_and_offers_only_what_it_can_do(cx: &mut TestAppContext) {
+        let (editor, cx) = composer(cx);
+        let heard = listen(&editor, cx);
+        editor.update(cx, |ed, _| {
+            ed.agent = true;
+            ed.running = true;
+            ed.gate = super::Gate::agent(None, false, false, false);
+            assert_eq!(ed.delivery(), Some(super::Delivery::Steer));
+            assert!(ed.local_commands().is_empty());
+        });
+        cx.simulate_keystrokes("/ h i enter escape");
+        assert_eq!(heard.take(), ["send /hi"], "Esc has nothing to stop");
+        editor.update(cx, |ed, _| {
+            ed.gate = super::Gate::agent(None, false, true, false)
+        });
+        cx.simulate_keystrokes("escape");
+        assert_eq!(heard.take(), ["stop"]);
+        // The shortcut that refuses a request elsewhere neither refuses nor sends.
+        editor.update(cx, |ed, _| {
+            ed.gate = super::Gate::agent(None, false, true, true)
+        });
+        cx.simulate_keystrokes("o k cmd-enter ctrl-enter escape");
+        assert!(heard.take().is_empty());
+        assert!(editor.read_with(cx, |ed, _| ed.notice.is_some()));
+        assert_eq!(text(&editor, cx), "ok");
+        cx.simulate_keystrokes("enter");
+        assert_eq!(heard.take(), ["send ok"]);
+        editor.update(cx, |ed, _| {
+            ed.gate = super::Gate::agent(Some("It isn’t running."), false, false, false)
+        });
+        cx.simulate_keystrokes("h i enter");
+        assert!(heard.take().is_empty());
+        assert_eq!(text(&editor, cx), "hi");
     }
 
     #[gpui_kit::test]

@@ -584,6 +584,8 @@ pub(super) struct Workspace {
     touched: bool,
     // Set once Start was refused, to emphasize what is missing.
     refused: bool,
+    // Enter was pressed without a task. It says so instead of starting.
+    untasked: bool,
     folder_problem: Option<(String, String)>,
     pub(super) closable: bool,
     pub(super) epoch: u64,
@@ -721,6 +723,7 @@ impl Workspace {
             picker: 0,
             touched: false,
             refused: false,
+            untasked: false,
             folder_problem: None,
             closable: false,
             epoch: 0,
@@ -785,6 +788,7 @@ impl Workspace {
         self.approvals = Value::Null;
         self.copied.clear();
         self.refused = false;
+        self.untasked = false;
         self.folder_problem = None;
         self.template = harness;
         if resume {
@@ -940,7 +944,10 @@ impl Workspace {
 
     /// Enter starts a session from here, so focus lands where typing helps most.
     pub(super) fn focus(&self, w: &mut Window, cx: &mut Context<Self>) {
-        if cfg!(desktop) && self.page == Page::Form && self.cwd.read(cx).value().is_empty() {
+        if cfg!(desktop) && self.page == Page::Form && self.unready(cx) {
+            // The harness comes first, and it is chosen rather than typed.
+            self.focus.focus(w, cx);
+        } else if cfg!(desktop) && self.page == Page::Form && self.cwd.read(cx).value().is_empty() {
             self.cwd.update(cx, |input, cx| input.focus(w, cx));
         } else if cfg!(desktop) && self.page == Page::Form {
             self.task.update(cx, |input, cx| input.focus(w, cx));
@@ -1197,13 +1204,14 @@ impl Workspace {
             .collect()
     }
 
-    fn harness(&self, cx: &App) -> Result<Value, String> {
-        if !self.hosts.contains(&self.host) {
-            return Err("Select an online machine.".into());
-        }
-        let cwd = self.cwd(cx)?;
-        let cwd = cwd.as_str();
-        let mut harness = match self.selection {
+    /// Whether the form knows that no harness can run yet.
+    fn unready(&self, cx: &App) -> bool {
+        !self.discovering() && self.agent("", cx).is_err()
+    }
+
+    /// The chosen harness, launched in `cwd`.
+    fn agent(&self, cwd: &str, cx: &App) -> Result<Value, String> {
+        Ok(match self.selection {
             Choice::Auto if self.discovering() => {
                 return Err("Checking installed harnesses…".into());
             }
@@ -1241,7 +1249,19 @@ impl Workspace {
                     .map_err(|_| format!("Finish setting up {}, then check again.", p.name))?;
                 p.launch(path, cwd)
             }
-        };
+        })
+    }
+
+    /// What to launch, or the first thing that is missing, in the order of the
+    /// form on first run: the machine, the harness, then the folder.
+    fn harness(&self, cx: &App) -> Result<Value, String> {
+        if !self.hosts.contains(&self.host) {
+            return Err("Select an online machine.".into());
+        }
+        let folder = self.cwd(cx);
+        let mut harness = self.agent(folder.as_deref().unwrap_or_default(), cx)?;
+        let cwd = folder?;
+        let cwd = cwd.as_str();
         let mut dirs = Vec::new();
         for path in self.extra.read(cx).value().lines().map(str::trim) {
             if path.is_empty() {
@@ -2123,7 +2143,7 @@ impl Workspace {
         if ready {
             Some(
                 "Kernel is a window for coding agents that run on your computer. \
-                 Pick a project folder and the agent, called a harness, that will work in it.",
+                 Pick the agent, called a harness, and the project folder it will work in.",
             )
         } else if self.paths.is_null() {
             None
@@ -2131,7 +2151,7 @@ impl Workspace {
             Some(
                 "Kernel is a window for coding agents that run on your computer, such as \
                  Claude Code or Codex. It calls them harnesses. None is ready yet, \
-                 so choose one below to set it up.",
+                 so first choose one below to set it up.",
             )
         }
     }
@@ -2143,6 +2163,7 @@ impl Workspace {
             self.folder_open = true;
             self.harness_open = true;
         }
+        self.harness_open |= self.unready(cx);
         let Ok(cwd) = self.cwd(cx) else {
             self.folder_open = true;
             return;
@@ -2170,7 +2191,8 @@ impl Workspace {
     }
 
     /// The task, then where and how it runs. A returning user sees those as two
-    /// buttons with the last choices.
+    /// buttons with the last choices. On first run nothing can start without a
+    /// harness and a folder, so those are asked for first.
     fn form(&self, width: f32, cx: &Context<Self>) -> Div {
         let folder = self.cwd.read(cx).value().to_string();
         let closed = |id: &'static str, name: &'static str, icon_name, value: String| {
@@ -2223,6 +2245,17 @@ impl Workspace {
                     ),
                 )
             });
+        let first = self.welcome_needed();
+        let task = col()
+            .gap(px(10.))
+            .when(first, |el| el.mt(px(10.)))
+            .child(caption("Task"))
+            .child(
+                Textarea::new(&self.task)
+                    .aria_label("Task")
+                    .rounded(px(0.))
+                    .text_size(scaled(14.)),
+            );
         col()
             .w_full()
             .gap(px(10.))
@@ -2236,18 +2269,19 @@ impl Workspace {
                         .child(text),
                 )
             })
-            .child(caption("Task"))
-            .child(
-                Textarea::new(&self.task)
-                    .aria_label("Task")
-                    .rounded(px(0.))
-                    .text_size(scaled(14.)),
-            )
+            // Both parts are open on first run.
+            .when(first, |el| {
+                el.child(self.harness_choices(width, cx))
+                    .child(self.folder_choices(cx))
+            })
+            .child(task)
             .when(!self.folder_open || !self.harness_open, |el| {
                 el.child(settings)
             })
-            .when(self.folder_open, |el| el.child(self.folder_choices(cx)))
-            .when(self.harness_open, |el| {
+            .when(!first && self.folder_open, |el| {
+                el.child(self.folder_choices(cx))
+            })
+            .when(!first && self.harness_open, |el| {
                 el.child(self.harness_choices(width, cx))
             })
     }
@@ -2551,7 +2585,7 @@ impl Workspace {
     /// Try to start. When something is missing, say so and go to it.
     fn submit(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         self.start(Page::Form, cx);
-        if self.refused && cfg!(desktop) && self.cwd(cx).is_err() {
+        if self.refused && cfg!(desktop) && !self.unready(cx) && self.cwd(cx).is_err() {
             self.cwd.update(cx, |input, cx| input.focus(w, cx));
         }
     }
@@ -2580,7 +2614,14 @@ impl Workspace {
                 || fields
                     .iter()
                     .any(|input| input.focus_handle(cx).is_focused(w)));
-        if plain || key.modifiers.secondary(cx) {
+        // Enter is easy to press by accident. Only Start and its shortcut begin a
+        // session without a task.
+        if plain && self.task.read(cx).value().trim().is_empty() && self.blocked(cx).is_none() {
+            cx.stop_propagation();
+            self.untasked = true;
+            self.task.update(cx, |input, cx| input.focus(w, cx));
+            cx.notify();
+        } else if plain || key.modifiers.secondary(cx) {
             cx.stop_propagation();
             self.submit(w, cx);
         }
@@ -3078,6 +3119,7 @@ impl Render for Workspace {
             .when_some(blocked.clone(), |b, reason| b.blocked(Some(reason)))
             .when(mobile, |b| b.w_full());
             let refused = self.refused;
+            let untasked = self.untasked && self.task.read(cx).value().trim().is_empty();
             let gutter = px(if mobile { 16. } else { 32. });
             let form = col()
                 .flex_none()
@@ -3100,6 +3142,10 @@ impl Render for Workspace {
                 .map(|el| match (error, blocked) {
                     (Some(error), _) => el.child(problem(error, true)),
                     (None, Some(reason)) => el.child(problem(reason, refused)),
+                    (None, None) if untasked => el.child(problem(
+                        "Write a task first, or choose Start session to begin without one.".into(),
+                        false,
+                    )),
                     (None, None) => el,
                 });
             let form = col().size_full().relative().child(
@@ -3262,6 +3308,7 @@ mod tests {
         PRESETS, custom, discovery_args, environment, from_template, listed_sessions, split_path,
         transfer_addresses,
     };
+    use gpui_kit::Focusable;
     use serde_json::json;
 
     #[test]
@@ -3503,7 +3550,55 @@ mod tests {
         assert!(opened.take().is_empty(), "new line");
         cx.simulate_keystrokes(super::START);
         assert_eq!(opened.take(), [""], "directories field");
+        // Enter alone never starts an empty session. It asks for the task.
+        open(cx);
+        form.update_in(cx, |p, w, cx| {
+            p.selection = Choice::Custom;
+            set(&p.executable, "agent", w, cx);
+            p.select_path(path.clone(), w, cx);
+            p.cwd.update(cx, |input, cx| input.focus(w, cx));
+        });
+        cx.run_until_parked();
+        cx.simulate_keystrokes("enter enter");
+        assert!(opened.take().is_empty(), "no task");
+        form.update_in(cx, |p, w, cx| {
+            assert!(p.untasked && p.task.focus_handle(cx).is_focused(w));
+        });
+        cx.simulate_input("Go");
+        cx.simulate_keystrokes("enter");
+        assert_eq!(opened.take(), ["Go"], "with a task");
     }
+
+    #[gpui_kit::test]
+    fn first_run_asks_for_the_agent_before_the_folder(cx: &mut gpui_kit::TestAppContext) {
+        use super::{Choice, Workspace};
+        use gpui_kit::{AppContext as _, VisualTestContext};
+        cx.update(gpui_kit::init);
+        let mut form = None;
+        let window = cx.add_window(|w, cx| {
+            let view = cx.new(|cx| Workspace::new(w, cx));
+            form = Some(view.clone());
+            gpui_kit::component::Root::new(view, w, cx)
+        });
+        let form = form.unwrap();
+        let cx = VisualTestContext::from_window(window.into(), cx).into_mut();
+        let claude = PRESETS.iter().position(|p| p.id == "claude").unwrap();
+        form.update_in(cx, |p, w, cx| {
+            p.hosts = vec!["".into()];
+            p.paths = json!({});
+            assert_eq!(p.blocked(cx).unwrap(), "Choose a harness to set up.");
+            p.focus(w, cx);
+            assert!(p.focus.is_focused(w) && !p.cwd.focus_handle(cx).is_focused(w));
+            p.selection = Choice::Preset(claude);
+            assert!(p.blocked(cx).unwrap().starts_with("Finish setting up"));
+            // Installed: the folder is what is left.
+            p.paths = json!({"claude":"/bin/claude","claude-agent-acp":"/bin/a"});
+            assert!(p.blocked(cx).unwrap().contains("project folder"));
+            p.submit(w, cx);
+            assert!(p.cwd.focus_handle(cx).is_focused(w));
+        });
+    }
+
     #[gpui_kit::test]
     fn a_returning_user_gets_the_last_choices_and_missing_ones_open(
         cx: &mut gpui_kit::TestAppContext,

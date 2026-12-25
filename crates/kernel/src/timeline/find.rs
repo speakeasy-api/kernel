@@ -345,6 +345,13 @@ impl Timeline {
         }
     }
 
+    /// Whether the keyboard is in the search field, which then handles Esc.
+    pub fn finding(&self, window: &Window, cx: &App) -> bool {
+        self.find
+            .as_ref()
+            .is_some_and(|find| find.input.focus_handle(cx).is_focused(window))
+    }
+
     fn close_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(find) = self.find.take() else {
             return;

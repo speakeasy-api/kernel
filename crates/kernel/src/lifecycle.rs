@@ -102,16 +102,16 @@ enum Step {
 }
 
 // `work` is `None` once the process has gone.
-fn step(work: Option<Work>, resumable: bool, archive: bool, ending: bool, late: bool) -> Step {
+fn step(work: Option<Work>, archive: bool, ending: bool, late: bool) -> Step {
     match work {
         None => Step::Done,
         Some(_) if ending => Step::Wait,
+        // Archiving stops the work. The process stays, as it does for idle sessions.
+        Some(Work::Idle) if archive => Step::Done,
+        Some(_) if archive && late => Step::Fail,
+        Some(_) if archive => Step::Wait,
         Some(work) if work > Work::Background && !late => Step::Wait,
-        Some(_) if resumable || !archive => Step::End,
-        // Ending this process would lose the conversation. Archiving must not.
-        Some(Work::Idle) => Step::Done,
-        Some(_) if !late => Step::Wait,
-        Some(_) => Step::Fail,
+        Some(_) => Step::End,
     }
 }
 
@@ -278,6 +278,13 @@ impl Kernel {
                 (work > Work::Idle).then_some((key, work, attached))
             })
             .collect()
+    }
+
+    /// A session whose only work goes on until its process ends.
+    fn unstoppable(&self, busy: &[(String, Work, bool)]) -> Option<String> {
+        busy.iter()
+            .find(|(key, work, _)| *work == Work::Background && !self.background_stoppable(key))
+            .map(|(key, ..)| key.clone())
     }
 
     pub(super) fn archive_session(&mut self, key: &str, w: &mut Window, cx: &mut Context<Self>) {
@@ -524,6 +531,9 @@ impl Kernel {
             {
                 self.cancel(key, cx);
             }
+            if archive {
+                self.stop_background(key, cx);
+            }
         }
         self.lifecycle.stops.insert(
             key.into(),
@@ -548,19 +558,15 @@ impl Kernel {
             for key in stop.waiting.clone() {
                 let session = self.sessions.get(&key).filter(|s| s.connected());
                 let work = session.map(|s| Work::of(s, self.background_work(&key)));
-                let resumable = self
-                    .catalog
-                    .get(&key)
-                    .is_some_and(|e| resumable(e, session));
                 let ending = stop.ending.contains(&key);
-                match step(work, resumable, stop.archive, ending, now >= stop.deadline) {
+                match step(work, stop.archive, ending, now >= stop.deadline) {
                     Step::Wait => (),
                     Step::Done => {
                         stop.waiting.remove(&key);
                     }
                     Step::End => {
                         stop.ending.insert(key.clone());
-                        end.push((key, !stop.archive));
+                        end.push(key);
                     }
                     Step::Fail => failed = true,
                 }
@@ -569,7 +575,7 @@ impl Kernel {
                 let title = self.named(&origin);
                 self.warn(
                     None,
-                    format!("“{title}” did not stop, so it was not archived."),
+                    format!("“{title}” did not stop, so it was not archived. You can end its agent process in the session actions."),
                 );
             } else if !stop.waiting.is_empty() {
                 self.lifecycle.stops.insert(origin, stop);
@@ -577,8 +583,8 @@ impl Kernel {
                 stopped.push((origin, stop.reopen));
             }
         }
-        for (key, announce) in end {
-            self.close_now(&key, announce);
+        for key in end {
+            self.close_now(&key, true);
         }
         for (key, reopen) in stopped {
             let left = self.archive_family(&key, "Stopped and archived “{}”.", reopen);
@@ -772,6 +778,9 @@ impl Kernel {
                             .into(),
                     );
                     ("Cancel", "Open session")
+                } else if self.unstoppable(&busy).is_some() {
+                    lines.push("Its background work can’t be stopped separately. End the agent process to stop it, then archive the session.".into());
+                    ("Keep working", "End agent process…")
                 } else {
                     lines.push("Stopping interrupts the work. The conversation and any unsent messages are kept, and you can restore it from Archived.".into());
                     ("Keep working", "Stop and archive")
@@ -843,6 +852,9 @@ impl Kernel {
                     self.select(other, w, cx);
                 } else if busy.is_empty() {
                     self.archive_now(&key, w, cx);
+                } else if let Some(other) = self.unstoppable(&busy) {
+                    // It asks for itself, because it can lose the conversation.
+                    self.close_session(&other, w, cx);
                 } else {
                     let busy = busy.into_iter().map(|(key, _, _)| key).collect();
                     self.begin_stop(&key, busy, true, cx);
@@ -880,11 +892,9 @@ impl Kernel {
         let ending = self.is_stopping(&key);
         let ready = session.connected() && !ending && session.stopping.is_none();
         let says = if session.stopping.is_some() || ending {
-            "You can send once the agent has stopped."
-        } else if ready {
-            "Nothing is sent until you choose."
+            "You can send once the agent has stopped.".into()
         } else {
-            "Reconnect to send."
+            self.waits_for(self.current()?, session)
         };
         let all = key.clone();
         let mut list = col()
@@ -893,7 +903,7 @@ impl Kernel {
             .aria_label("Messages that were not sent")
             .w_full()
             .max_w(px(780.))
-            .max_h(px(if cfg!(mobile) { 180. } else { 156. }))
+            .max_h(waiting_height(w))
             .overflow_y_scroll()
             .px(px(14.))
             .py(px(6.))
@@ -967,30 +977,22 @@ impl Kernel {
                     cx.notify();
                 }))
             };
-            list = list.child(
-                row()
-                    .id(("held-message", index))
-                    .flex_none()
-                    .min_h(px(if cfg!(mobile) { ui::TOUCH } else { 32. }))
-                    .gap(px(8.))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .child(text.trim().to_owned()),
-                    )
-                    .when(!files.is_empty(), |el| {
-                        el.child(mono().flex_none().text_color(rgb(MUTED)).child(files))
-                    })
-                    .when(ready, |el| {
-                        el.child(tool("send", "Send", |app, key, _, message, _, cx| {
-                            app.send(key, message.0, message.1, cx)
-                        }))
-                    })
-                    .child(tool("edit", "Edit", Self::edit_held))
-                    .child(tool("remove", "Remove", Self::remove_held)),
-            );
+            let note = (!files.is_empty()).then(|| {
+                mono()
+                    .text_color(rgb(MUTED))
+                    .child(files)
+                    .into_any_element()
+            });
+            let mut tools = Vec::new();
+            if ready {
+                let send: Run =
+                    |app, key, _, message, _, cx| app.send(key, message.0, message.1, cx);
+                tools.push(tool("send", "Send", send));
+            }
+            tools.push(tool("edit", "Edit", Self::edit_held));
+            tools.push(tool("remove", "Remove", Self::remove_held));
+            list = list
+                .child(waiting_message(w, text.trim(), note, tools).id(("held-message", index)));
         }
         Some(held_frame(w, list))
     }
@@ -1041,6 +1043,61 @@ impl Kernel {
         }
         self.focus(w, cx);
     }
+}
+
+/// Room for two such messages with their actions, before the list scrolls.
+pub(super) fn waiting_height(w: &Window) -> Pixels {
+    let size = w.viewport_size();
+    let room = scaled(240.).to_pixels(w.rem_size());
+    room.min(size.height * 0.38)
+}
+
+/// A message that has not reached the agent. Its text comes first at every size.
+/// Where one line cannot hold everything, the rest moves below the text.
+pub(super) fn waiting_message(
+    w: &Window,
+    text: &str,
+    note: Option<AnyElement>,
+    tools: Vec<ui::Control>,
+) -> Div {
+    let text = if text.is_empty() {
+        "(attachments)".to_owned()
+    } else {
+        text.to_owned()
+    };
+    let note = note.map(|note| div().min_w_0().child(note));
+    if cfg!(desktop) && w.viewport_size().width > scaled(760.).to_pixels(w.rem_size()) {
+        return row()
+            .flex_none()
+            .w_full()
+            .min_h(px(32.))
+            .gap(px(8.))
+            .child(div().flex_1().min_w_0().truncate().child(text))
+            .children(note)
+            .children(tools);
+    }
+    let tools = row().flex_wrap().justify_end().ml_auto().children(tools);
+    col()
+        .flex_none()
+        .w_full()
+        .pt(px(6.))
+        .child(
+            div()
+                .w_full()
+                .min_w_0()
+                .line_clamp(2)
+                .text_ellipsis()
+                .child(text),
+        )
+        .child(
+            row()
+                .w_full()
+                .flex_wrap()
+                .justify_between()
+                .gap_x(px(8.))
+                .children(note)
+                .child(tools),
+        )
 }
 
 fn held_frame(w: &Window, list: Stateful<Div>) -> Div {
@@ -1100,21 +1157,20 @@ pub(super) mod tests {
     fn stopping_waits_for_the_agent_and_never_loses_a_conversation() {
         use Work::*;
         // A gone process is finished, whatever else is true.
-        assert_eq!(step(None, false, true, true, true), Step::Done);
+        assert_eq!(step(None, true, true, true), Step::Done);
         // Give the turn time to end, then end the process once.
-        assert_eq!(step(Some(Working), true, true, false, false), Step::Wait);
-        assert_eq!(step(Some(Approval), true, false, false, false), Step::Wait);
-        assert_eq!(step(Some(Working), true, true, false, true), Step::End);
-        assert_eq!(step(Some(Idle), true, true, false, false), Step::End);
-        assert_eq!(step(Some(Background), true, true, false, false), Step::End);
-        assert_eq!(step(Some(Idle), true, true, true, true), Step::Wait);
-        // Closing was confirmed with the loss spelled out.
-        assert_eq!(step(Some(Idle), false, false, false, false), Step::End);
-        // Archiving promised to keep the conversation.
-        assert_eq!(step(Some(Idle), false, true, false, false), Step::Done);
-        assert_eq!(step(Some(Working), false, true, false, false), Step::Wait);
-        assert_eq!(step(Some(Working), false, true, false, true), Step::Fail);
-        assert_eq!(step(Some(Background), false, true, false, true), Step::Fail);
+        assert_eq!(step(Some(Working), false, false, false), Step::Wait);
+        assert_eq!(step(Some(Approval), false, false, false), Step::Wait);
+        assert_eq!(step(Some(Working), false, false, true), Step::End);
+        assert_eq!(step(Some(Idle), false, false, false), Step::End);
+        assert_eq!(step(Some(Background), false, false, false), Step::End);
+        assert_eq!(step(Some(Idle), false, true, true), Step::Wait);
+        // Archiving stops the work and never ends the process.
+        assert_eq!(step(Some(Idle), true, false, false), Step::Done);
+        for work in [Background, Working, Question, Approval] {
+            assert_eq!(step(Some(work), true, false, false), Step::Wait);
+            assert_eq!(step(Some(work), true, false, true), Step::Fail);
+        }
     }
 
     #[test]
@@ -1321,15 +1377,42 @@ pub(super) mod tests {
             finish(app, &key);
             app.dequeue(&key, cx);
             app.advance_stops(w, cx);
-            assert!(!app.sessions[&key].state.running);
-            assert!(!archived(app, &key), "its process has not ended yet");
-            app.drop_session(&key, cx);
-            app.advance_stops(w, cx);
             assert!(archived(app, &key) && !app.is_stopping(&key));
+            // Like an idle session, it keeps its process.
+            let s = &app.sessions[&key];
+            assert!(s.connected() && !s.closing && !s.state.running);
+            assert!(!app.asks(app.catalog.get(&key).unwrap()));
             assert_eq!(held(app, &key), ["next", "late"]);
             app.undo(w, cx);
             assert!(!archived(app, &key));
             assert_eq!(held(app, &key), ["next", "late"]);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn archiving_never_ends_a_process_that_does_not_stop(cx: &mut TestAppContext) {
+        let (app, cx) = open(cx);
+        app.update_in(cx, |app, w, cx| {
+            // Ending it is not a way out, even if the agent says it can resume.
+            let key = add(app, "a", true, w, cx);
+            work_on(app, &key);
+            app.confirmed(Action::Archive(key.clone()), w, cx);
+            app.lifecycle.stops.get_mut(&key).unwrap().deadline = Instant::now();
+            app.advance_stops(w, cx);
+            assert!(!archived(app, &key) && !app.is_stopping(&key));
+            assert!(app.sessions[&key].connected() && !app.sessions[&key].closing);
+            assert!(app.has_notices());
+            finish(app, &key);
+
+            // Only the end of the process stops this agent, so that is asked.
+            let wire = app.sessions[&key].wire.clone();
+            app.dock_connected(&key, &wire);
+            let data = json!({"event":"subagent_state_changed","id":"child","name":"Load","generation":1,"status":"working"});
+            event(app, "a", "runtime", data, w, cx);
+            app.archive_session(&key, w, cx);
+            app.confirmed(Action::Archive(key.clone()), w, cx);
+            assert!(app.panel == Panel::Confirm(Action::Close(key.clone())));
+            assert!(!archived(app, &key) && app.sessions[&key].connected());
         });
     }
 

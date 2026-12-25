@@ -72,6 +72,8 @@ const SCENES: &[(&str, &str)] = &[
     ),
     ("agents", "Subagent roster"),
     ("agents-stop", "Subagents that can be stopped one by one"),
+    ("agent-page", "One subagent, opened from the roster"),
+    ("agent-request", "One subagent that asks for approval"),
     ("permission", "Permission prompt"),
     ("question", "Three-step question"),
     ("failed", "Failed turn with provider retries and an error"),
@@ -93,6 +95,10 @@ const SCENES: &[(&str, &str)] = &[
     ("disconnected", "Session whose harness process exited"),
     ("remote", "Session on another machine"),
     ("offline", "Session on a machine that is offline"),
+    (
+        "offline-held",
+        "Offline session with its conversation in memory and a message to send later",
+    ),
     ("force", "Force approval on for this session"),
     (
         "force-timed",
@@ -696,9 +702,9 @@ impl World {
             "empty" => None,
             "working" | "compact" | "stopping" | "stopped" => Some("steer"),
             "send-blocked" => Some("contrast"),
-            "agents" | "agents-stop" => Some("roster"),
+            "agents" | "agents-stop" | "agent-page" | "agent-request" => Some("roster"),
             "permission" | "permission-several" | "crowded" => Some("permission"),
-            "offline" => Some("offline"),
+            "offline" | "offline-held" => Some("offline"),
             "confirm-archive" | "confirm-close" => Some("steer"),
             "question" => Some("question"),
             "failed" => Some("failed"),
@@ -2102,6 +2108,59 @@ fn stage(app: &mut Kernel, scene: &str, w: &mut Window, cx: &mut Context<Kernel>
                 live(app, "roster", "update", update, w, cx);
             }
             app.show_dock(w, cx)
+        }
+        "agent-page" | "agent-request" => {
+            let mut s = Script {
+                session: "child-auth".into(),
+                events: vec![],
+            };
+            s.user(500, "Check every admin route for a role guard");
+            s.say(490, "I'll list the routes first, then read each guard.");
+            s.tool(
+                480,
+                "search",
+                "Search for admin routes",
+                "completed",
+                json!({"content":text("src/routes/admin.rs:12\nsrc/routes/admin.rs:48")}),
+            );
+            s.tool(
+                30,
+                "read",
+                "Read src/routes/admin.rs",
+                "in_progress",
+                json!({}),
+            );
+            for event in s.events {
+                live(app, "roster", "update", event["data"].clone(), w, cx);
+            }
+            app.open_agent("child-auth", w, cx);
+            if scene == "agent-request" {
+                let data = json!({"requestId":"permission-8", "sessionId":"child-auth", "title":"Run a command",
+                    "subject":{"type":"command", "command":"cargo test routes::admin", "cwd":FERRY},
+                    "options":[{"optionId":"once", "name":"Allow once", "kind":"allow_once"},
+                        {"optionId":"no", "name":"Reject", "kind":"reject_once"}]});
+                live(app, "roster", "permission", data, w, cx);
+            }
+        }
+        "offline-held" => {
+            let mut s = Script {
+                session: "offline".into(),
+                events: vec![],
+            };
+            s.user(4300, "Sketch a layout for the ticket kiosk.");
+            s.say(4280, "The kiosk shows the next three sailings first. Buying a ticket takes two steps, and the language can be changed at any time.");
+            s.idle(4280);
+            if let Some(session) = app.sessions.get_mut("offline") {
+                session.state.connected(&json!({"sessionId":"offline"}));
+                for event in &s.events {
+                    session.state.event(event);
+                }
+            }
+            let text = "Make the language button larger";
+            app.unsent.hold(
+                "offline",
+                [(text.to_owned(), vec![json!({"type":"text", "text":text})])],
+            );
         }
         "launch-task" => app.workspace.update(cx, |form, cx| {
             form.set_task(

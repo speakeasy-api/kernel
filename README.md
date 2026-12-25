@@ -5,7 +5,7 @@ Kernel provides the window; your harness owns models, credentials, tools, execut
 
 Kernel negotiates **ACP v2 or v1** over stdio. It offers v2 first, including support for optional Kit extensions. Available commands, attachment types, steering, configuration and session actions depend on the connected harness.
 
-On macOS and Linux, quitting Kernel leaves local harnesses running in a detached session host. Reopen Kernel and select the session in the sidebar to pick up the same process, even if the harness has no resume support. The host keeps a bounded replay in memory, so older messages can be missing after reattachment. Archiving an idle session keeps its process. To end a process when the last viewer leaves, choose **End agent process** in the session actions. Kernel saves queued messages and draft attachments. After a restart queued messages stay paused until you send, edit or remove them. Restarting the computer ends these processes. Windows still ends local harnesses on quit, so Kernel asks first if one is working or cannot resume.
+On macOS and Linux, quitting Kernel leaves local harnesses running in a detached session host. Reopen Kernel and select the session in the sidebar to pick up the same process, even if the harness has no resume support. The host keeps a bounded replay in memory, so older messages can be missing after reattachment. Archiving a session keeps its process. If the agent is working, Kernel asks first and stops the work. To end a process when the last viewer leaves, choose **End agent process** in the session actions. Kernel saves queued messages and draft attachments. After a restart queued messages stay paused until you send, edit or remove them. Restarting the computer ends these processes. Windows still ends local harnesses on quit, so Kernel asks first if one is working or cannot resume.
 
 Compatible desktop updates reuse the same session host for your user account. After a host protocol change, older hosts keep active sessions and sessions that cannot resume. Kernel disconnects idle, resumable sessions on those hosts after a one-minute grace period unless you’re viewing them or related work is still running. Reopening a disconnected session resumes it on the current host. Each older host exits when its last session and viewer have disconnected.
 
@@ -47,7 +47,7 @@ APPLE_DEVELOPMENT_TEAM=YOUR_TEAM_ID bash crates/kernel/ios/run.sh --device YOUR_
 
 ## Start a session
 
-Describe the task, check the project folder and harness, and choose **Start session** (Enter in the task field, or ⌘↵; Ctrl+Enter elsewhere). Kernel suggests the folder, harness and profile you used last. The task becomes the first message, and you can leave it empty. A task you have not started yet is kept when Kernel restarts. If a harness is missing, selecting it shows the commands to install it and sign in. Kernel copies these commands but never runs them. Choose **Check again** afterwards, or return to the window. Use **Manage harnesses** to change which choices appear. Examples:
+Describe the task, check the project folder and harness, and choose **Start session** (Enter in the task field, or ⌘↵; Ctrl+Enter elsewhere). Kernel suggests the folder, harness and profile you used last. The task becomes the first message. To begin without one, choose **Start session** or press ⌘↵; Enter alone waits for a task. A task you have not started yet is kept when Kernel restarts. If a harness is missing, selecting it shows the commands to install it and sign in. Kernel copies these commands but never runs them. Choose **Check again** afterwards, or return to the window. Use **Manage harnesses** to change which choices appear. Examples:
 
 | Harness | Required commands |
 | --- | --- |
@@ -112,6 +112,9 @@ Upgrading stops Kernel’s old private sync service on each updated host. Existi
 - To refuse a request and say what to do instead, type in the composer and press ⌘↵ (Ctrl+Enter), or choose **Reject and send**. Agents do not accept a reason with a refusal, so Kernel refuses first and then sends your text as the next message.
 - Every answered request leaves a line in the conversation that says what was decided and by whom. These lines last as long as the agent process. Reopening a saved session after that shows only the history that the harness keeps.
 - A partly answered question keeps your answers while you look at something else, and across a restart of Kernel, until it is answered or withdrawn.
+- Press F6 to move between the sidebar, conversation, request and composer, and ⇧F6 to go back.
+- When a session is disconnected, messages you write are kept in it as paused messages. Kernel never sends them until you choose **Send**.
+- Open a subagent from the **Agents** list to read its conversation. If its harness allows it, message or stop it there. **Back to** the main agent is above the conversation.
 - Select **Changes** to review what differs from the last commit in the session’s folder, on any machine and without hosting or pairing. Reviewing only reads: it doesn't touch the repository or its index, or run programs that the repository configures.
 - Search finds sessions, archived ones included, by title and by what was said. Kernel keeps no copy of your conversations. It reads the history that Kit and Claude Code save on each machine, plus any session you have opened since starting Kernel. Search says how many sessions it could not cover.
 - Attach images or audio if the harness supports them. Each prompt accepts up to eight attachments, at most 10 MiB each and 20 MiB total.

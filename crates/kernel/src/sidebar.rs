@@ -1585,6 +1585,11 @@ impl Kernel {
             format!("{connected} connected")
         };
         div()
+            .track_focus(&self.regions.sidebar)
+            .tab_group()
+            .tab_index(1)
+            .tab_stop(false)
+            .focus_visible(ui::focus_ring)
             .relative()
             .flex_none()
             .w(px(width))

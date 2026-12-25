@@ -471,10 +471,10 @@ impl Kernel {
                 row()
                     .flex_wrap()
                     .gap_x(px(10.))
-                    .child(format!(
+                    .child(div().min_w_0().max_w_full().child(format!(
                         "{files} changed {}, compared with {against}",
                         if files == 1 { "file" } else { "files" }
-                    ))
+                    )))
                     // Part of a patch has only part of the numbers.
                     .when(!review.truncated, |s| {
                         s.child(timeline::stats((added, removed)))

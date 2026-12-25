@@ -9,6 +9,7 @@ use std::sync::{
 pub(super) struct Dock {
     live: HashMap<String, Live>,
     inspector: Option<Inspector>,
+    page: Option<Page>,
     roster_key: Option<String>,
 }
 
@@ -40,9 +41,35 @@ struct Agent {
     info: Value,
     activity: String,
     transcript: Transcript,
+    /// What the user typed for this agent and has not sent.
+    draft: String,
+    /// Messages on their way to it.
+    sending: Vec<String>,
 }
 
 impl Agent {
+    /// Why it takes no messages from the user right now.
+    fn refusal(&self, session: &Session) -> Option<&'static str> {
+        if !session.connected() {
+            Some("Not connected. You can message this agent once its session is back.")
+        } else if !self.working() {
+            Some("This agent isn’t running. Ask the main agent to continue it.")
+        } else if !self.grant || !kit(&session.wire) {
+            Some("You can’t message this agent directly. Ask the main agent to pass it on.")
+        } else {
+            None
+        }
+    }
+    /// When its current work began, while it works.
+    fn started(&self, now: i64) -> Option<Instant> {
+        self.working().then(|| {
+            let start = self.info["generation_started_at_unix_ms"]
+                .as_i64()
+                .unwrap_or(now);
+            let age = Duration::from_millis(now.saturating_sub(start).max(0) as u64);
+            Instant::now().checked_sub(age).unwrap_or_else(Instant::now)
+        })
+    }
     fn working(&self) -> bool {
         matches!(self.status.as_str(), "working" | "starting")
     }
@@ -455,15 +482,31 @@ pub(super) fn running(s: &Session) -> impl DoubleEndedIterator<Item = &transcrip
 
 #[derive(Clone)]
 enum Target {
-    Child(String),
     Local(usize, String, Vec<Value>),
     Remote(String),
 }
+/// The dialog that edits a queued message.
 struct Inspector {
-    timeline: Entity<Timeline>,
     key: String,
     target: Target,
     input: Entity<TextareaState>,
+}
+/// A subagent opened in place of its session, with the same parts.
+struct Page {
+    key: String,
+    id: String,
+    timeline: Entity<Timeline>,
+    editor: Entity<Editor>,
+}
+/// What the header says about an open subagent.
+pub(super) struct Shown {
+    pub name: String,
+    pub status: &'static str,
+    pub working: bool,
+    pub failed: bool,
+    /// What the user has to do before it goes on, as the sidebar says it.
+    pub asks: Option<&'static str>,
+    pub timeline: Entity<Timeline>,
 }
 struct Pending {
     id: String,
@@ -546,6 +589,11 @@ impl Kernel {
         if let Some(old) = self.dock.live.remove(key) {
             for event in old.backlog {
                 live.event(&event);
+            }
+            for (id, old) in old.agents {
+                if let Some(agent) = live.agents.get_mut(&id) {
+                    agent.draft = old.draft;
+                }
             }
         }
         self.dock.live.retain(|k, _| self.sessions.contains_key(k));
@@ -869,10 +917,41 @@ impl Kernel {
             .map_or(0, |s| running(s).filter(|t| t.background()).count());
         agents + tools
     }
+    /// The background work that can be stopped by itself: tools, then agents.
+    fn background_stops(&self, key: &str) -> (Vec<String>, Vec<String>) {
+        let session = self.sessions.get(key).filter(|s| kit(&s.wire));
+        let tools = session.into_iter().flat_map(running);
+        let agents = self.dock.live.get(key).into_iter().flat_map(|l| &l.agents);
+        (
+            tools
+                .filter(|t| t.background())
+                .map(|t| t.id.clone())
+                .collect(),
+            agents
+                .filter(|(_, a)| a.cancel && a.working())
+                .map(|(id, _)| id.clone())
+                .collect(),
+        )
+    }
+    /// Whether all of its background work can stop while the process stays.
+    pub(super) fn background_stoppable(&self, key: &str) -> bool {
+        let (tools, agents) = self.background_stops(key);
+        tools.len() + agents.len() == self.background_work(key)
+    }
+    pub(super) fn stop_background(&mut self, key: &str, cx: &mut Context<Self>) {
+        let (tools, agents) = self.background_stops(key);
+        for id in tools {
+            self.tool_action(key, &id, true, cx);
+        }
+        for id in agents {
+            self.stop_agent(key, &id, cx);
+        }
+    }
     pub(super) fn close_roster(&mut self) -> bool {
         self.dock.roster_key.take().is_some()
     }
     pub(super) fn dock_closed(&mut self, cx: &mut Context<Self>) {
+        self.dock.page = None;
         if let Some(view) = self.dock.inspector.take()
             && matches!(view.target, Target::Local(..))
         {
@@ -962,6 +1041,7 @@ impl Kernel {
             cx.notify();
         } else {
             self.dock.inspector = None;
+            self.dock.page = None;
             self.show(Panel::Dock, w, cx);
         }
     }
@@ -988,49 +1068,168 @@ impl Kernel {
             }
         })
         .detach();
-        let editable = match &target {
-            Target::Child(id) => {
-                self.dock
-                    .live
-                    .get(&key)
-                    .and_then(|l| l.agents.get(id))
-                    .is_some_and(|a| a.grant)
-                    && self.session().is_some_and(|s| kit(&s.wire))
-            }
-            _ => true,
-        };
-        if editable && cfg!(desktop) {
+        if cfg!(desktop) {
             input.update(cx, |s, cx| s.focus(w, cx));
         }
+        self.dock.inspector = Some(Inspector { key, target, input });
+    }
+
+    /// Open a subagent like a session: its conversation above its own composer.
+    pub(super) fn open_agent(&mut self, id: &str, w: &mut Window, cx: &mut Context<Self>) {
+        let Some(key) = self.active().map(str::to_owned) else {
+            return;
+        };
+        let live = self.dock.live.get(&key);
+        let Some(draft) = live.and_then(|l| l.agents.get(id)).map(|a| a.draft.clone()) else {
+            return;
+        };
+        let editor = cx.new(|cx| {
+            let mut editor = Editor::for_agent(w, cx);
+            editor.set_draft(draft, w, cx);
+            editor
+        });
+        let agent = id.to_owned();
+        let session = key.clone();
+        cx.subscribe_in(&editor, w, move |app, _, event: &EditorEvent, w, cx| {
+            app.agent_event(&session, &agent, event, w, cx)
+        })
+        .detach();
         let cwd = self.sessions[&key].wire["harness"]["cwd"]
             .as_str()
             .unwrap_or_default();
         let timeline = Timeline::for_session(&key, cwd, cx);
         cx.subscribe_in(&timeline, w, |app, _, event: &TimelineEvent, w, cx| {
-            let Some(view) = app.dock.inspector.as_ref() else {
+            let Some(page) = app.dock.page.as_ref() else {
                 return;
             };
+            let key = page.key.clone();
             if matches!(event, TimelineEvent::Open(_)) {
-                let key = view.key.clone();
                 app.timeline_event(&key, event, w, cx);
                 return;
             }
-            if let Some(l) = app.dock.live.get_mut(&view.key) {
+            if let Some(l) = app.dock.live.get_mut(&key) {
                 l.problem = Some(match event {
                     TimelineEvent::Error(e) => e.clone(),
-                    _ => "Return to the parent session to change the conversation.".into(),
+                    _ => "Return to the main agent to change the conversation.".into(),
                 });
                 cx.notify();
             }
         })
         .detach();
-        self.dock.inspector = Some(Inspector {
+        self.dock.inspector = None;
+        self.dock.page = Some(Page {
             key,
-            target,
-            input,
+            id: id.to_owned(),
             timeline,
+            editor: editor.clone(),
         });
+        self.transition = Instant::now();
+        self.show(Panel::Dock, w, cx);
+        if cfg!(desktop) {
+            editor.update(cx, |ed, cx| ed.focus(w, cx));
+        }
     }
+
+    fn agent_event(
+        &mut self,
+        key: &str,
+        id: &str,
+        event: &EditorEvent,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match event {
+            EditorEvent::Draft(text) => {
+                if let Some(agent) = self
+                    .dock
+                    .live
+                    .get_mut(key)
+                    .and_then(|l| l.agents.get_mut(id))
+                {
+                    agent.draft.clone_from(text);
+                }
+                return;
+            }
+            EditorEvent::Send { text, .. } => self.steer_agent(key, id, text, w, cx),
+            EditorEvent::Cancel => self.stop_agent(key, id, cx),
+            EditorEvent::Error(error) => self.fail(Some(key), "", error),
+            _ => return,
+        }
+        cx.notify();
+    }
+
+    fn steer_agent(
+        &mut self,
+        key: &str,
+        id: &str,
+        text: &str,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (Some(s), Some(live)) = (self.sessions.get(key), self.dock.live.get_mut(key)) else {
+            return;
+        };
+        let Some(agent) = live.agents.get_mut(id) else {
+            return;
+        };
+        if agent.refusal(s).is_some() {
+            // It finished between the keystroke and this call.
+            return self.return_steer(key, id, text, w, cx);
+        }
+        live.problem = None;
+        agent.sending.push(text.to_owned());
+        let params = json!({"session_id":s.wire["sessionId"],"id":id,"generation":agent.generation,"prompt":text});
+        let (id, text) = (id.to_owned(), text.to_owned());
+        self.rpc(
+            key,
+            "acp_request",
+            json!({"method":"kit/subagent/steer","params":params}),
+            move |app, key, result, w, cx| {
+                if let Some(live) = app.dock.live.get_mut(&key) {
+                    if let Some(agent) = live.agents.get_mut(&id)
+                        && let Some(i) = agent.sending.iter().position(|t| *t == text)
+                    {
+                        agent.sending.remove(i);
+                    }
+                    if let Err(error) = result {
+                        live.problem = Some(error);
+                        app.return_steer(&key, &id, &text, w, cx);
+                    }
+                }
+                cx.notify();
+            },
+        );
+    }
+
+    /// Put a message that was not delivered back before what was typed since.
+    fn return_steer(
+        &mut self,
+        key: &str,
+        id: &str,
+        text: &str,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let live = self.dock.live.get_mut(key);
+        let Some(agent) = live.and_then(|l| l.agents.get_mut(id)) else {
+            return;
+        };
+        if agent.draft.trim().is_empty() {
+            agent.draft = text.to_owned();
+        } else {
+            agent.draft = format!("{text}\n{}", agent.draft);
+        }
+        let draft = agent.draft.clone();
+        if let Some(page) = self
+            .dock
+            .page
+            .as_ref()
+            .filter(|p| p.key == key && p.id == id)
+        {
+            page.editor.update(cx, |ed, cx| ed.set_draft(draft, w, cx));
+        }
+    }
+
     fn dock_save(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         let Some(view) = self
             .dock
@@ -1045,52 +1244,9 @@ impl Kernel {
         if text.is_empty() {
             return;
         }
-        if let Target::Child(id) = &view.target {
-            let Some(s) = self
-                .sessions
-                .get(&key)
-                .filter(|s| s.connected() && kit(&s.wire))
-            else {
-                return;
-            };
-            let Some(live) = self.dock.live.get_mut(&key) else {
-                return;
-            };
-            let Some(agent) = live.agents.get(id).filter(|a| a.grant) else {
-                return;
-            };
-            let busy = format!("child:{id}");
-            if !live.busy.insert(busy.clone()) {
-                return;
-            }
-            live.problem = None;
-            let params = json!({"session_id":s.wire["sessionId"],"id":id,"generation":agent.generation,"prompt":text});
-            let input_id = view.input.entity_id();
-            self.rpc(
-                &key,
-                "acp_request",
-                json!({"method":"kit/subagent/steer","params":params}),
-                move |app, key, result, w, cx| {
-                    if let Some(live) = app.dock.live.get_mut(&key) {
-                        live.busy.remove(&busy);
-                        if let Err(error) = result {
-                            live.problem = Some(error);
-                        } else if let Some(v) = &app.dock.inspector
-                            && v.input.entity_id() == input_id
-                            && v.input.read(cx).value().trim() == text
-                        {
-                            v.input.update(cx, |s, cx| s.set_value("", w, cx));
-                        }
-                    }
-                    cx.notify();
-                },
-            );
-            cx.notify();
-        } else {
-            let target = view.target.clone();
-            self.change_steer(&key, target, Some(text), cx);
-            self.show(Panel::None, w, cx);
-        }
+        let target = view.target.clone();
+        self.change_steer(&key, target, Some(text), cx);
+        self.show(Panel::None, w, cx);
     }
     fn change_steer(
         &mut self,
@@ -1279,11 +1435,7 @@ impl Kernel {
         let Some(live) = self.dock.live.get_mut(key) else {
             return;
         };
-        let Some(agent) = live
-            .agents
-            .get_mut(id)
-            .filter(|a| a.cancel && a.working() && !a.stopping)
-        else {
+        let Some(agent) = live.agents.get_mut(id).filter(|a| a.cancel && a.working()) else {
             return;
         };
         // The agent confirms by going idle. Accepting the request is not enough.
@@ -1358,40 +1510,30 @@ impl Kernel {
         editable: bool,
         label: &str,
         busy: bool,
+        w: &Window,
         cx: &Context<Self>,
     ) -> Stateful<Div> {
-        let mut r = row()
-            .id(("queued", index))
-            .gap(px(12.))
-            .min_h(px(if cfg!(mobile) { 44. } else { 28. }))
-            .text_color(rgb(MUTED))
-            .flex_none()
-            .child(
-                mono()
-                    .flex_none()
-                    .text_color(rgb(DIM))
-                    .child(format!("⇥ {}", capital(label))),
-            )
-            .child(summary(if text.is_empty() {
-                "(attachments)"
-            } else {
-                text
-            }));
+        let note = mono()
+            .text_color(rgb(DIM))
+            .child(format!("⇥ {}", capital(label)))
+            .into_any_element();
+        let mut tools = Vec::new();
         if !busy {
             if editable {
                 let target = target.clone();
                 let text = text.to_owned();
-                r = r.child(action("Edit").on_click(cx.listener(move |app, _, w, cx| {
+                tools.push(action("Edit").on_click(cx.listener(move |app, _, w, cx| {
                     app.inspect(target.clone(), text.clone(), w, cx)
                 })));
             }
             let key = key.to_owned();
-            r =
-                r.child(action("Remove").on_click(cx.listener(move |app, _, _, cx| {
-                    app.change_steer(&key, target.clone(), None, cx)
-                })));
+            tools.push(action("Remove").on_click(
+                cx.listener(move |app, _, _, cx| app.change_steer(&key, target.clone(), None, cx)),
+            ));
         }
-        r
+        lifecycle::waiting_message(w, text, Some(note), tools)
+            .text_color(rgb(TX))
+            .id(("queued", index))
     }
     fn has_roster(&self) -> bool {
         self.session().is_some_and(|session| {
@@ -1544,6 +1686,7 @@ impl Kernel {
                             editor::Delivery::Steer.promise()
                         },
                         p.sending || p.withdrawal.is_some(),
+                        w,
                         cx,
                     )
                     .into_any_element(),
@@ -1572,6 +1715,7 @@ impl Kernel {
                     true,
                     label,
                     false,
+                    w,
                     cx,
                 )
                 .into_any_element(),
@@ -1595,7 +1739,7 @@ impl Kernel {
                             .w_full()
                             .max_w(px(780.))
                             .overflow_y_scroll()
-                            .max_h(px(124.))
+                            .max_h(lifecycle::waiting_height(w))
                             .flex_none()
                             .px(px(14.))
                             .py(px(4.))
@@ -1626,9 +1770,19 @@ impl Kernel {
 
     pub(super) fn dock_child_active(&self) -> bool {
         self.panel == Panel::Dock
-            && self.dock.inspector.as_ref().is_some_and(|v| {
-                matches!(v.target, Target::Child(_)) && self.active() == Some(&v.key)
-            })
+            && self
+                .dock
+                .page
+                .as_ref()
+                .is_some_and(|page| self.active() == Some(&page.key))
+    }
+
+    /// The conversation on screen, which is the subagent's while its page is open.
+    pub(super) fn shown_timeline(&self) -> Option<Entity<Timeline>> {
+        if self.dock_child_active() {
+            return self.dock.page.as_ref().map(|page| page.timeline.clone());
+        }
+        Some(self.session()?.views.as_ref()?.timeline.clone())
     }
 
     /// `alone` is false under the dock row, which already names the list and counts it.
@@ -1731,9 +1885,7 @@ impl Kernel {
                 .child(div().mt(px(2.)).flex_none().child(mark))
                 .child(details)
                 .children(stop)
-                .on_click(cx.listener(move |app, _, w, cx| {
-                    app.inspect(Target::Child(target.clone()), String::new(), w, cx)
-                })),
+                .on_click(cx.listener(move |app, _, w, cx| app.open_agent(&target, w, cx))),
             );
         }
         list.when_some(session.filter(|_| stuck), |list, (_, s)| {
@@ -1748,6 +1900,214 @@ impl Kernel {
                     .child(cannot_stop(&s.wire)),
             )
         })
+    }
+
+    fn agent_asks(&self, key: &str, id: &str) -> Option<&'static str> {
+        let pending = &self.sessions.get(key)?.state.pending;
+        let event = pending.iter().find(|p| p["data"]["sessionId"] == id)?;
+        Some(if event["kind"] == "permission" {
+            "Approve"
+        } else {
+            "Answer"
+        })
+    }
+
+    /// The open subagent, for the header.
+    pub(super) fn shown_agent(&self) -> Option<Shown> {
+        let page = self
+            .dock
+            .page
+            .as_ref()
+            .filter(|_| self.dock_child_active())?;
+        let agent = self.dock.live.get(&page.key)?.agents.get(&page.id)?;
+        Some(Shown {
+            name: agent.name.clone(),
+            status: agent.status_label(),
+            working: agent.working(),
+            failed: agent.info["outcome"] == "failed",
+            asks: self.agent_asks(&page.key, &page.id),
+            timeline: page.timeline.clone(),
+        })
+    }
+
+    /// The composer on screen: that of the open subagent, or of the session.
+    pub(super) fn composer(&self) -> Option<Entity<Editor>> {
+        if self.dock_child_active() {
+            return self.dock.page.as_ref().map(|page| page.editor.clone());
+        }
+        let views = self.session()?.views.as_ref()?;
+        Some(views.editor.clone())
+    }
+
+    pub(super) fn focus_agent(&self, w: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(page) = self.dock.page.as_ref().filter(|_| self.dock_child_active()) else {
+            return false;
+        };
+        page.editor.update(cx, |ed, cx| ed.focus(w, cx));
+        true
+    }
+
+    /// The way back to the agent that started this one. A subagent has it here,
+    /// whether the harness runs it or it is a session of its own.
+    pub(super) fn parent_bar(&self, cx: &mut Context<Self>) -> Option<Div> {
+        let entry = self.current()?;
+        let (parent, key, task) = if self.dock_child_active() {
+            let page = self.dock.page.as_ref()?;
+            let agent = self.dock.live.get(&page.key)?.agents.get(&page.id);
+            let task = agent.map(|a| a.task.clone()).unwrap_or_default();
+            (self.session_title(entry), None, task)
+        } else {
+            let mut others = self.catalog.sessions.iter();
+            let parent = others.find(|p| p.key != entry.key && sidebar::is_child(p, entry))?;
+            let key = Some(parent.key.clone());
+            (self.session_title(parent), key, String::new())
+        };
+        let name = format!("Back to {parent}");
+        Some(
+            row()
+                .flex_none()
+                .w_full()
+                .gap(px(12.))
+                .px(px(if cfg!(mobile) { 8. } else { 24. }))
+                .border_b_1()
+                .border_color(rgb(LINE))
+                .text_size(scaled(12.5))
+                .text_color(rgb(MUTED))
+                .child(
+                    ui::control("to-parent", Role::Button, name.clone())
+                        .min_w_0()
+                        .min_h(px(if cfg!(mobile) { ui::TOUCH } else { 32. }))
+                        .px(px(8.))
+                        .gap(px(8.))
+                        .hover(|s| s.text_color(rgb(TX)))
+                        .child(icon("chevron-left", 14., MUTED))
+                        .child(div().min_w_0().truncate().child(name))
+                        .on_click(cx.listener(move |app, _, w, cx| match &key {
+                            Some(key) => app.select(&key.clone(), w, cx),
+                            None => app.show(Panel::None, w, cx),
+                        })),
+                )
+                .when(!task.is_empty() && !cfg!(mobile), |el| {
+                    el.child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_right()
+                            .text_color(rgb(DIM))
+                            .child(task),
+                    )
+                }),
+        )
+    }
+
+    /// A subagent, laid out like the session that it belongs to.
+    pub(super) fn agent_page(&self, w: &mut Window, cx: &mut Context<Self>) -> Div {
+        let body = col()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .children(self.parent_bar(cx));
+        let Some((page, s)) = self.dock.page.as_ref().zip(self.session()) else {
+            return body;
+        };
+        let live = self.dock.live.get(&page.key);
+        let Some(agent) = live.and_then(|l| l.agents.get(&page.id)) else {
+            return body.child(
+                div()
+                    .p(px(24.))
+                    .text_color(rgb(MUTED))
+                    .child("The main agent no longer keeps this agent."),
+            );
+        };
+        let now = chrono::Utc::now().timestamp_millis();
+        let held = self.agent_asks(&page.key, &page.id).is_some();
+        page.timeline.update(cx, |t, cx| {
+            t.disconnected = !s.connected();
+            t.held = held;
+            t.preferences(
+                true,
+                self.catalog.settings.collapse_activity,
+                self.reduced_motion,
+                cx,
+            );
+            t.sync(&agent.transcript, cx)
+        });
+        let gate = editor::Gate::agent(
+            agent.refusal(s),
+            agent.stopping,
+            agent.cancel,
+            self.question.is_some(),
+        );
+        let started = agent.started(now).filter(|_| s.connected());
+        page.editor.update(cx, |ed, cx| {
+            ed.sync_agent(&s.wire, &agent.info, started, gate, cx)
+        });
+        let column = || {
+            col()
+                .w_full()
+                .flex_none()
+                .items_center()
+                .px(editor::composer_edge(w))
+        };
+        let problem = live.and_then(|l| l.problem.as_ref());
+        let stuck = agent.working() && s.connected() && !agent.cancel;
+        body.child(self.conversation(page.timeline.clone()))
+            .children(self.connection_bar(cx))
+            // It may be this agent that asks, and it waits until then.
+            .when(self.question.is_some(), |el| {
+                el.child(self.questions.clone())
+            })
+            .children(problem.map(|error| {
+                column().pb(px(8.)).child(
+                    div()
+                        .w_full()
+                        .max_w(px(780.))
+                        .child(notices::Problem::new("agent-problem", error)),
+                )
+            }))
+            .when(stuck, |el| {
+                el.child(
+                    column().pb(px(8.)).child(
+                        div()
+                            .w_full()
+                            .max_w(px(780.))
+                            .text_size(scaled(12.5))
+                            .line_height(scaled(18.))
+                            .text_color(rgb(MUTED))
+                            .child(cannot_stop(&s.wire)),
+                    ),
+                )
+            })
+            .when(!agent.sending.is_empty(), |el| {
+                el.child(
+                    column().child(
+                        col()
+                            .id("agent-sending")
+                            .w_full()
+                            .max_w(px(780.))
+                            .max_h(lifecycle::waiting_height(w))
+                            .overflow_y_scroll()
+                            .px(px(14.))
+                            .py(px(4.))
+                            .text_size(scaled(12.5))
+                            .border_t_1()
+                            .border_l_1()
+                            .border_r_1()
+                            .border_color(rgb(EDGE))
+                            .children(agent.sending.iter().map(|text| {
+                                let note = mono().text_color(rgb(DIM)).child("⇥ Sending");
+                                lifecycle::waiting_message(
+                                    w,
+                                    text,
+                                    Some(note.into_any_element()),
+                                    Vec::new(),
+                                )
+                            })),
+                    ),
+                )
+            })
+            .child(page.editor.clone())
     }
 
     pub(super) fn dock_panel(&self, _w: &mut Window, cx: &mut Context<Self>) -> AnyElement {
@@ -1769,80 +2129,11 @@ impl Kernel {
                 .child(self.roster_view(live, true, cx).flex_1().min_h_0())
                 .into_any_element();
         };
-        let mut label = "Save";
         let editable;
         if let Some(error) = live.and_then(|l| l.problem.as_ref()) {
             panel = panel.child(notices::Problem::new("dock-problem", error));
         }
         match &v.target {
-            Target::Child(id) => {
-                let back = action("Back to main")
-                    .on_click(cx.listener(|app, _, w, cx| app.show(Panel::None, w, cx)));
-                let Some(a) = live.and_then(|l| l.agents.get(id)) else {
-                    return panel
-                        .child(back)
-                        .child("Agent no longer available.")
-                        .into_any_element();
-                };
-                let mut description = a.status_label().to_owned();
-                if !a.task.is_empty() {
-                    description.push_str(" · ");
-                    description.push_str(&a.task);
-                }
-                let live_agent = a.working() && s.connected();
-                panel = panel.child(
-                    row()
-                        .gap(px(8.))
-                        .flex_none()
-                        .child(
-                            col()
-                                .flex_1()
-                                .min_w_0()
-                                .child(div().truncate().child(a.name.clone()))
-                                .child(mono().truncate().text_color(rgb(MUTED)).child(description)),
-                        )
-                        .children(
-                            (live_agent && a.cancel)
-                                .then(|| self.stop_button(key, id, a, cx).flex_none()),
-                        )
-                        .child(back),
-                );
-                if a.transcript.turns.is_empty() {
-                    panel = panel.child(
-                        div()
-                            .flex_1()
-                            .text_color(rgb(MUTED))
-                            .child("No messages yet."),
-                    );
-                } else {
-                    v.timeline.update(cx, |t, cx| t.sync(&a.transcript, cx));
-                    panel = panel.child(v.timeline.clone());
-                }
-                editable = a.grant && kit(&s.wire) && s.connected();
-                label = if live.is_some_and(|l| l.busy.contains(&format!("child:{id}"))) {
-                    "Sending…"
-                } else {
-                    "Steer"
-                };
-                let mut notes = Vec::new();
-                if !editable {
-                    notes.push(if a.working() {
-                        "You can’t message this agent directly."
-                    } else {
-                        "This agent isn’t running. Ask the main agent to continue it."
-                    });
-                }
-                let reason = (live_agent && !a.cancel).then(|| cannot_stop(&s.wire));
-                notes.extend(reason.as_deref());
-                if !notes.is_empty() {
-                    panel = panel.child(
-                        div()
-                            .flex_none()
-                            .text_color(rgb(MUTED))
-                            .child(notes.join(" ")),
-                    );
-                }
-            }
             Target::Local(i, text, blocks) => {
                 editable = s
                     .queued
@@ -1857,13 +2148,11 @@ impl Kernel {
                 });
             }
         }
-        if matches!(v.target, Target::Local(..) | Target::Remote(_)) {
-            panel = panel.child(if editable {
-                "Edit queued message"
-            } else {
-                "Message is no longer queued."
-            });
-        }
+        panel = panel.child(if editable {
+            "Edit queued message"
+        } else {
+            "Message is no longer queued."
+        });
         if editable {
             panel = panel.child(
                 row()
@@ -1876,8 +2165,7 @@ impl Kernel {
                             .child(Textarea::new(&v.input).text_size(scaled(14.))),
                     )
                     .child(
-                        action(label)
-                            .text_color(rgb(GREEN))
+                        ui::button("save-queued", "Save", ui::Kind::Primary)
                             .on_click(cx.listener(|app, _, w, cx| app.dock_save(w, cx))),
                     ),
             );
@@ -2087,5 +2375,102 @@ mod tests {
         assert_eq!(force(&a, &h), Some("harness"));
         a["harnesses"] = json!([]);
         assert_eq!(force(&a, &h), None);
+    }
+
+    #[gpui_kit::test]
+    fn a_subagent_is_opened_steered_and_left_like_a_session(cx: &mut gpui_kit::TestAppContext) {
+        use super::*;
+        use lifecycle::tests::{add, event, open};
+        let (app, cx) = open(cx);
+        app.update_in(cx, |app, w, cx| {
+            let (service, mut jobs) = Runtime::fake();
+            app.service = Some(service);
+            let key = add(app, "root", true, w, cx);
+            app.catalog.active = Some(key.clone());
+            let s = app.sessions.get_mut(&key).unwrap();
+            s.wire["info"] = json!({"name":"kit"});
+            s.wire["harness"] = json!({"executable":"kit","args":[],"cwd":"/work/root"});
+            let wire = s.wire.clone();
+            app.dock_connected(&key, &wire);
+            for data in [
+                json!({"event":"subagent_state_changed","id":"child","name":"Load","generation":1,"status":"working"}),
+                json!({"event":"subagent_capabilities","id":"child","generation":1,"can_steer":true}),
+            ] {
+                event(app, "root", "runtime", data, w, cx);
+            }
+            app.open_agent("child", w, cx);
+            assert_eq!(app.shown_agent().unwrap().name, "Load");
+            assert!(app.parent_bar(cx).is_some());
+            // Find and the page keys act on the conversation that is on screen.
+            let page = app.dock.page.as_ref().unwrap().timeline.clone();
+            app.run(palette::Command::Find, w, cx);
+            assert!(app.dock_child_active(), "searching stays on the page");
+            assert!(app.shown_timeline().unwrap() == page);
+
+            let text = |app: &Kernel| app.dock.live[&key].agents["child"].draft.clone();
+            let draft = EditorEvent::Draft("Also test holds".into());
+            app.agent_event(&key, "child", &draft, w, cx);
+            app.show(Panel::None, w, cx);
+            assert!(app.shown_agent().is_none());
+            assert!(app.parent_bar(cx).is_none(), "the main agent has no parent");
+            assert!(app.shown_timeline().unwrap() != page);
+            assert_eq!(text(app), "Also test holds", "kept for the next visit");
+            app.open_agent("child", w, cx);
+
+            while jobs.try_recv().is_ok() {}
+            let send = EditorEvent::Send {
+                text: "Use 400 users".into(),
+                blocks: vec![],
+                steer: true,
+            };
+            app.agent_event(&key, "child", &send, w, cx);
+            let mut steers = Vec::new();
+            while let Ok(job) = jobs.try_recv() {
+                if let runtime::Job::Call(_, _, args, _) = job
+                    && args["method"] == "kit/subagent/steer"
+                {
+                    steers.push(args["params"].clone());
+                }
+            }
+            assert_eq!(steers.len(), 1);
+            assert_eq!(steers[0]["id"], "child");
+            assert_eq!(steers[0]["prompt"], "Use 400 users");
+
+            // It asks where it is being read, and its composer still belongs to it.
+            let ask = json!({"requestId":"p","sessionId":"child","subject":{"command":"k6 run"},
+                "options":[{"optionId":"no","kind":"reject_once","name":"Deny"}]});
+            event(app, "root", "permission", ask, w, cx);
+            assert!(app.question.is_some() && app.dock_child_active());
+            assert_eq!(app.shown_agent().unwrap().asks, Some("Approve"));
+            let page = app.dock.page.as_ref().unwrap().editor.clone();
+            assert!(app.composer().unwrap() == page);
+
+            // A message for an agent that has just finished returns to the draft.
+            let done = json!({"event":"subagent_state_changed","id":"child","generation":1,"status":"idle"});
+            event(app, "root", "runtime", done, w, cx);
+            app.agent_event(&key, "child", &send, w, cx);
+            assert!(text(app).starts_with("Use 400 users\n"));
+        });
+
+        // Esc closes the search first, and only then the page.
+        app.update_in(cx, |app, w, cx| {
+            app.question = None;
+            let said = json!({"sessionId":"child","update":{"sessionUpdate":"agent_message_chunk",
+                "messageId":"m","content":{"type":"text","text":"Holds expire on time."}}});
+            event(app, "root", "update", said, w, cx);
+        });
+        cx.run_until_parked();
+        app.update_in(cx, |app, w, cx| {
+            app.run(palette::Command::Find, w, cx);
+            assert!(app.shown_timeline().unwrap().read(cx).finding(w, cx));
+        });
+        cx.run_until_parked();
+        cx.simulate_keystrokes("escape");
+        app.update_in(cx, |app, w, cx| {
+            assert!(app.dock_child_active());
+            assert!(!app.shown_timeline().unwrap().read(cx).finding(w, cx));
+        });
+        cx.simulate_keystrokes("escape");
+        app.update(cx, |app, _| assert!(!app.dock_child_active()));
     }
 }

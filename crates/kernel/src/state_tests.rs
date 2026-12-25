@@ -471,6 +471,98 @@ fn continue_and_send_again_say_what_they_send(cx: &mut TestAppContext) {
     });
 }
 
+#[gpui_kit::test]
+fn an_offline_message_waits_until_the_user_sends_it(cx: &mut TestAppContext) {
+    let (app, cx) = open(cx);
+    app.update_in(cx, |app, w, cx| {
+        let mut jobs = serve(app);
+        let key = open_session(app, "a", w, cx);
+        say(app, &key, "Before", cx);
+        idle(app, "a", "end_turn", w, cx);
+        let turns = app.sessions[&key].state.turns.len();
+        let alias = std::mem::take(&mut app.sessions.get_mut(&key).unwrap().alias);
+        app.catalog.get_mut(&key).unwrap().host = "desk".into();
+        app.sync(w, cx);
+        let _ = calls(&mut jobs);
+
+        let (text, blocks) = message("Later");
+        app.edit(&key, &EditorEvent::Hold { text, blocks }, w, cx);
+        app.sync(w, cx);
+        assert_eq!(held(app, &key), ["Later"]);
+        assert_eq!(app.sessions[&key].state.turns.len(), turns, "still shown");
+        assert!(turns > 0);
+        let says = app.waits_for(app.catalog.get(&key).unwrap(), &app.sessions[&key]);
+        assert!(says.contains("Nothing is sent until you choose"), "{says}");
+
+        // Coming back sends nothing by itself.
+        app.catalog.get_mut(&key).unwrap().host.clear();
+        app.sessions.get_mut(&key).unwrap().alias = alias;
+        app.sync(w, cx);
+        idle(app, "a", "end_turn", w, cx);
+        assert_eq!(held(app, &key), ["Later"]);
+        assert!(take(&mut jobs, "session/prompt").is_empty());
+    });
+}
+
+#[gpui_kit::test]
+fn the_keyboard_moves_between_the_parts_of_the_window(cx: &mut TestAppContext) {
+    let (app, cx) = open(cx);
+    app.update_in(cx, |app, w, cx| {
+        open_session(app, "a", w, cx);
+        app.panel = Panel::None;
+        app.sidebar = true;
+        app.focus(w, cx);
+        cx.notify();
+    });
+    cx.run_until_parked();
+    let at = |app: &Kernel, w: &Window, cx: &App| {
+        if app.regions.sidebar.contains_focused(w, cx) {
+            "sidebar"
+        } else if app.regions.conversation.contains_focused(w, cx) {
+            "conversation"
+        } else if app.questions.read(cx).focused(w, cx) {
+            "request"
+        } else {
+            "composer"
+        }
+    };
+    let mut step = |forward: bool| {
+        app.update_in(cx, |app, w, cx| app.step_region(forward, w, cx));
+        cx.run_until_parked();
+        app.update_in(cx, |app, w, cx| at(app, w, cx))
+    };
+    let there = [step(true), step(true), step(true)];
+    assert_eq!(there, ["sidebar", "conversation", "composer"]);
+    let back = [step(false), step(false), step(false)];
+    assert_eq!(back, ["conversation", "sidebar", "composer"]);
+
+    // A question that takes text leaves the keyboard with the draft.
+    app.update_in(cx, |app, w, cx| {
+        let question = json!({"requestId":"q","sessionId":"a","message":"Which port?",
+            "requestedSchema":{"properties":{"port":{"type":"string"}}}});
+        event(app, "a", "elicitation", question, w, cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(app.update_in(cx, |app, w, cx| at(app, w, cx)), "composer");
+    cx.simulate_keystrokes("shift-f6");
+    cx.simulate_keystrokes("8 0");
+    cx.run_until_parked();
+    app.update_in(cx, |app, w, cx| {
+        assert_eq!(at(app, w, cx), "request");
+        assert_eq!(app.questions.read(cx).filled().1, json!({"port":"80"}));
+    });
+    // The way on works from inside the text field, too.
+    cx.simulate_keystrokes("f6");
+    cx.run_until_parked();
+    assert_eq!(app.update_in(cx, |app, w, cx| at(app, w, cx)), "composer");
+    cx.simulate_keystrokes("shift-f6 shift-f6");
+    cx.run_until_parked();
+    assert_eq!(
+        app.update_in(cx, |app, w, cx| at(app, w, cx)),
+        "conversation"
+    );
+}
+
 #[test]
 fn an_unseen_outcome_is_optional_in_saved_sessions() {
     let old: Entry = serde_json::from_value(json!({"key":"a","title":"Old"})).unwrap();

@@ -28,9 +28,11 @@ fn outage(entry: &Entry, offline: Option<&str>, error: Option<&str>) -> Outage {
         (false, true, _) => "No conversation has started. Anything you typed is kept.",
         (false, false, _) => "No conversation has started. Anything you typed is kept.",
         _ if ended => "It can’t be resumed. Messages shown here stay until you close Kernel.",
-        (true, true, Some(false)) => "Kernel can’t reach it until the machine is back.",
+        (true, true, Some(false)) => {
+            "Kernel reconnects when it is back. Messages you write now wait here."
+        }
         (true, true, _) => {
-            "Your history is saved on that machine. Kernel reconnects when it is back."
+            "Kernel reconnects when it is back. Your history is saved on that machine, and messages you write now wait here."
         }
         (true, false, Some(true)) => "Your history is saved by the agent.",
         (true, false, _) => "Reconnecting loads the history the agent has saved.",
@@ -75,6 +77,42 @@ impl Kernel {
                 || self.mesh["network"].as_str().unwrap_or_default() != entry.network
         };
         missing.then(|| self.machine_label(&entry.host))
+    }
+
+    /// What the composer allows. Nothing is held for a session that cannot go on.
+    pub(super) fn gate(&self, entry: &Entry, session: &Session) -> editor::Gate {
+        let gate = editor::Gate::new(session, self.preferences_blocked(&entry.key));
+        if self.over(entry, session) {
+            gate.ended()
+        } else {
+            gate
+        }
+    }
+
+    fn over(&self, entry: &Entry, session: &Session) -> bool {
+        let offline = self.unreachable_machine(entry);
+        !session.connected()
+            && !session.connecting
+            && outage(entry, offline.as_deref(), session.state.error.as_deref()).ended
+    }
+
+    /// When messages that wait here can go out. The connection bar says the same.
+    pub(super) fn waits_for(&self, entry: &Entry, session: &Session) -> String {
+        const CHOICE: &str = "Nothing is sent until you choose.";
+        if session.connected() {
+            CHOICE.into()
+        } else if session.connecting {
+            format!("You can send once the agent is ready. {CHOICE}")
+        } else if self.unreachable_machine(entry).is_some() {
+            // The bar right above says when that can be.
+            CHOICE.into()
+        } else if self.over(entry, session) {
+            "This session can’t be resumed. Edit a message to copy it into a new one.".into()
+        } else if entry.session_id.is_some() {
+            format!("Reconnect to send. {CHOICE}")
+        } else {
+            format!("Try again to start the agent. {CHOICE}")
+        }
     }
 
     /// Why an existing conversation is empty. It must not look like a new one.
@@ -217,7 +255,8 @@ impl Kernel {
                     .child(
                         col()
                             .flex_1()
-                            .min_w(px(180.))
+                            // The buttons move below before the text gets cramped.
+                            .min_w(scaled(240.))
                             .gap(px(2.))
                             .child(
                                 row()
@@ -332,6 +371,7 @@ mod tests {
             "an old error is not the cause"
         );
         assert!(o.note.contains("saved on that machine"));
+        assert!(o.note.contains("Kernel reconnects") && o.note.contains("wait here"));
 
         let gone = r#"Agent error: {"code":-32002,"message":"Session not found."}"#;
         assert!(outage(&e, None, Some(gone)).ended);

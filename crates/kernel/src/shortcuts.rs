@@ -74,6 +74,18 @@ pub(super) fn all() -> Vec<Shortcut> {
         const { &[primary!("\\")] },
     );
     add(
+        Command::Region(true),
+        "Go to the next part: sidebar, conversation, request, composer",
+        GENERAL,
+        &["f6"],
+    );
+    add(
+        Command::Region(false),
+        "Go to the previous part",
+        GENERAL,
+        &["shift-f6"],
+    );
+    add(
         Command::Waiting,
         "Next session that needs you",
         SESSIONS,
@@ -401,6 +413,9 @@ fn menus() -> Vec<Menu> {
             item("Find Next", Command::FindStep(true)),
             item("Find Previous", Command::FindStep(false)),
             MenuItem::separator(),
+            item("Go to Next Part of Window", Command::Region(true)),
+            item("Go to Previous Part of Window", Command::Region(false)),
+            MenuItem::separator(),
             item("Show or Hide Sidebar", Command::Sidebar),
             item("Show or Hide Agents and Tasks", Command::Roster),
             item("Expand or Fold Thoughts", Command::Thoughts),
@@ -443,6 +458,7 @@ mod tests {
         assert_eq!(format_for("ctrl-shift-tab", false), "Ctrl+Shift+Tab");
         assert_eq!(format_for("shift-enter", false), "Shift+Enter");
         assert_eq!(format_for("ctrl-\\", false), "Ctrl+\\");
+        assert_eq!(format_for("shift-f6", true), "⇧F6");
     }
 
     #[test]

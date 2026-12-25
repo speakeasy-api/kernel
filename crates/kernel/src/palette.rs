@@ -26,6 +26,8 @@ pub(super) enum Command {
     Session(SessionAction, Option<String>),
     Theme(Appearance),
     Sidebar,
+    /// Take the keyboard to the next part of the window, or the one before it.
+    Region(bool),
     Diffs,
     /// The next session under "Needs you".
     Waiting,
@@ -934,6 +936,7 @@ impl Kernel {
         // These leave whatever is open alone.
         match command {
             Command::Sidebar => return self.toggle(w, cx),
+            Command::Region(forward) => return self.step_region(forward, w, cx),
             Command::Hide => return cx.hide(),
             Command::HideOthers => return cx.hide_other_apps(),
             Command::ShowAll => return cx.unhide_other_apps(),
@@ -949,7 +952,12 @@ impl Kernel {
             }
             _ => {}
         }
-        if self.panel != Panel::None {
+        // These act on the conversation on screen, which may be a subagent's.
+        let reads = matches!(
+            command,
+            Command::Find | Command::FindStep(_) | Command::Thoughts
+        );
+        if self.panel != Panel::None && !(reads && self.dock_child_active()) {
             self.show(Panel::None, w, cx);
         }
         match command {
@@ -1004,20 +1012,18 @@ impl Kernel {
                 }
             }
             Command::Find => {
-                if let Some(v) = self.session().and_then(|s| s.views.as_ref()) {
-                    v.timeline.clone().update(cx, |t, cx| t.find(w, cx));
+                if let Some(timeline) = self.shown_timeline() {
+                    timeline.update(cx, |t, cx| t.find(w, cx));
                 }
             }
             Command::FindStep(forward) => {
-                if let Some(v) = self.session().and_then(|s| s.views.as_ref()) {
-                    v.timeline
-                        .clone()
-                        .update(cx, |t, cx| t.find_step(forward, w, cx));
+                if let Some(timeline) = self.shown_timeline() {
+                    timeline.update(cx, |t, cx| t.find_step(forward, w, cx));
                 }
             }
             Command::Thoughts => {
-                if let Some(v) = self.session().and_then(|s| s.views.as_ref()) {
-                    v.timeline.update(cx, |t, cx| t.toggle_thoughts(cx));
+                if let Some(timeline) = self.shown_timeline() {
+                    timeline.update(cx, |t, cx| t.toggle_thoughts(cx));
                 }
             }
             Command::Roster => self.show_dock(w, cx),
@@ -1038,6 +1044,7 @@ impl Kernel {
             Command::Select(_)
             | Command::Message { .. }
             | Command::Sidebar
+            | Command::Region(_)
             | Command::Hide
             | Command::HideOthers
             | Command::ShowAll
