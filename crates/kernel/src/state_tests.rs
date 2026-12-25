@@ -72,8 +72,7 @@ fn activity(app: &Kernel, key: &str) -> Activity {
 fn asks(app: &mut Kernel, key: &str, w: &mut Window, cx: &mut Context<Kernel>) -> bool {
     let entry = app.catalog.get(key).unwrap();
     let asks = app.asks(entry);
-    let rows = app.catalog_rows();
-    let waiting: Vec<_> = app.waiting(&rows).iter().map(|e| e.key.clone()).collect();
+    let waiting: Vec<_> = app.needs_you().iter().map(|e| e.key.clone()).collect();
     assert_eq!(waiting.iter().any(|k| k == key), asks, "next session");
     let count = waiting.len();
     app.attention_tick(w, cx);
@@ -477,4 +476,442 @@ fn an_unseen_outcome_is_optional_in_saved_sessions() {
     let old: Entry = serde_json::from_value(json!({"key":"a","title":"Old"})).unwrap();
     assert!(old.unseen.is_none());
     assert!(serde_json::to_value(&old).unwrap().get("unseen").is_none());
+}
+
+// Overview
+
+fn permission(app: &mut Kernel, id: &str, w: &mut Window, cx: &mut Context<Kernel>) {
+    let data = json!({"requestId":format!("ask-{id}")});
+    event(app, id, "permission", data, w, cx);
+}
+
+fn answered(app: &mut Kernel, id: &str, w: &mut Window, cx: &mut Context<Kernel>) {
+    let data = json!({"requestId":format!("ask-{id}")});
+    event(app, id, "action-resolved", data, w, cx);
+}
+
+#[gpui_kit::test]
+fn nothing_hides_a_session_that_waits(cx: &mut TestAppContext) {
+    type Hide = fn(&mut Kernel, &str);
+    let ways: [(&str, Hide); 9] = [
+        ("nothing", |_, _| ()),
+        ("hidden workspace", |app, _| {
+            let hidden = &mut app.catalog.settings.hidden_workspaces;
+            hidden.insert("/work/a".into());
+        }),
+        ("folded workspace", |app, _| {
+            let folded = &mut app.catalog.settings.folded_workspaces;
+            folded.insert("/work/a".into());
+        }),
+        ("another machine chosen", |app, _| {
+            app.show_machine(Some("desk"))
+        }),
+        ("archived", |app, key| app.set_archived(key, true)),
+        ("no name", |app, key| {
+            app.catalog.get_mut(key).unwrap().title.clear();
+        }),
+        ("not started yet", |app, key| {
+            app.catalog.get_mut(key).unwrap().workspace_draft = true;
+        }),
+        ("a child the list leaves out", |app, key| {
+            app.catalog.get_mut(key).unwrap().listed_child = true;
+        }),
+        ("behind Show more", |app, key| {
+            app.catalog.get_mut(key).unwrap().saved_at = "2001-01-01T00:00:00Z".into();
+            for i in 0..8 {
+                let harness = json!({"executable":"agent","args":[],"cwd":"/work/a"});
+                let key = app.catalog.create(String::new(), harness);
+                let entry = app.catalog.get_mut(&key).unwrap();
+                entry.title = format!("Newer {i}");
+                entry.session_id = Some(format!("newer-{i}"));
+                entry.saved_at = "2030-01-01T00:00:00Z".into();
+            }
+        }),
+    ];
+    let (app, cx) = open(cx);
+    for (how, hide) in ways {
+        app.update_in(cx, |app, w, cx| {
+            app.catalog.active = None;
+            app.catalog.sessions.clear();
+            app.sessions.clear();
+            app.catalog.settings = Default::default();
+            app.show_machine(None);
+            let key = add(app, "a", true, w, cx);
+            open_session(app, "b", w, cx);
+            hide(app, &key);
+            let event = json!({"kind":"permission","data":{"requestId":"ask"}});
+            let session = app.sessions.get_mut(&key).unwrap();
+            session.state.event(&event);
+            app.attend(&key, &event, w, cx);
+            app.sync(w, cx);
+            assert!(asks(app, &key, w, cx), "{how}: counted");
+            assert_eq!(app.badge_count(), Some(1), "{how}: badge");
+            assert_eq!(app.waiting_rows(), [key.clone()], "{how}: listed");
+            assert_eq!(app.sidebar_order()[0], key, "{how}: first");
+            assert!(app.has_alert(&key), "{how}: announced");
+            app.execute(palette::Command::Waiting, w, cx);
+            assert_eq!(app.active(), Some(key.as_str()), "{how}: shortcut");
+        });
+    }
+}
+
+#[gpui_kit::test]
+fn an_older_version_and_a_folded_child_still_ask(cx: &mut TestAppContext) {
+    let (app, cx) = open(cx);
+    app.update_in(cx, |app, w, cx| {
+        let old = add(app, "a", true, w, cx);
+        let new = add(app, "a2", true, w, cx);
+        let harness = app.catalog.get(&old).unwrap().harness.clone();
+        for (key, year) in [(&old, 2020), (&new, 2021)] {
+            let entry = app.catalog.get_mut(key).unwrap();
+            entry.harness = harness.clone();
+            entry.branch = Some(json!({"root":"a"}));
+            entry.saved_at = format!("{year}-01-01T00:00:00Z");
+        }
+        assert!(!app.sidebar_order().contains(&old));
+        permission(app, "a", w, cx);
+        assert_eq!(app.waiting_rows(), [old.clone()]);
+        answered(app, "a", w, cx);
+
+        // A child stays in view while its parent's disclosure is closed.
+        let parent = add(app, "parent", true, w, cx);
+        let first = add(app, "first", true, w, cx);
+        let second = add(app, "second", true, w, cx);
+        for key in [&first, &second] {
+            let entry = app.catalog.get_mut(key).unwrap();
+            entry.harness["parentKey"] = json!("agent\n/work/parent\nparent");
+        }
+        app.catalog.active = None;
+        permission(app, "parent", w, cx);
+        assert_eq!(app.waiting_rows(), [parent.clone()]);
+        permission(app, "second", w, cx);
+        assert_eq!(app.waiting_rows(), [parent, second.clone()]);
+        assert!(asks(app, &second, w, cx));
+        assert_eq!(app.badge_count(), Some(2));
+    });
+}
+
+#[gpui_kit::test]
+fn answering_lowers_the_count_but_keeps_the_row(cx: &mut TestAppContext) {
+    let (app, cx) = open(cx);
+    app.update_in(cx, |app, w, cx| {
+        let first = add(app, "a", true, w, cx);
+        let second = add(app, "b", true, w, cx);
+        for (key, id, year) in [(&first, "a", 2021), (&second, "b", 2020)] {
+            app.catalog.get_mut(key).unwrap().saved_at = format!("{year}-01-01T00:00:00Z");
+            permission(app, id, w, cx);
+        }
+        let order = [first.clone(), second.clone()];
+        assert_eq!(app.waiting_rows(), order);
+        app.select(&first, w, cx);
+        answered(app, "a", w, cx);
+        app.catalog.get_mut(&first).unwrap().saved_at = "2001-01-01T00:00:00Z".into();
+        assert!(!asks(app, &first, w, cx));
+        assert_eq!(app.badge_count(), Some(1));
+        assert_eq!(app.waiting_rows(), order, "the row stays under the pointer");
+        app.select(&second, w, cx);
+        assert_eq!(app.waiting_rows(), [second.clone()]);
+
+        // The open session is listed too when it asks, and stays after that.
+        app.held = None;
+        app.sync(w, cx);
+        answered(app, "b", w, cx);
+        assert!(!asks(app, &second, w, cx));
+        assert_eq!(app.waiting_rows(), [second]);
+        assert_eq!(app.badge_count(), Some(0));
+    });
+}
+
+#[gpui_kit::test]
+fn another_machine_that_starts_to_wait_is_announced_once(cx: &mut TestAppContext) {
+    let (app, cx) = open(cx);
+    app.update_in(cx, |app, w, cx| {
+        let mut keys = Vec::new();
+        for id in ["old", "new"] {
+            let harness = json!({"executable":"agent","args":[],"cwd":"/work/far"});
+            let key = app.catalog.create("desk".into(), harness);
+            let entry = app.catalog.get_mut(&key).unwrap();
+            entry.title = id.into();
+            entry.session_id = Some(id.into());
+            keys.push(key);
+        }
+        app.mesh = json!({"joined":true, "hosts":{"desk":[]}});
+        let mut report = |app: &mut Kernel, states: Value| {
+            let info = json!({"name":"Desk", "states":states});
+            app.hosts.insert("desk".into(), info);
+            app.attention_tick(w, cx);
+        };
+        report(app, json!({"old":"attention", "new":"working"}));
+        assert_eq!(app.badge_count(), Some(1), "it waited before: listed only");
+        assert!(!app.has_alert(&keys[0]) && !app.has_alert(&keys[1]));
+        report(app, json!({"old":"attention", "new":"attention"}));
+        assert_eq!(app.badge_count(), Some(2));
+        assert!(app.has_alert(&keys[1]) && !app.has_alert(&keys[0]));
+        // Attaching to it does not make the count flicker.
+        app.sessions.entry(keys[1].clone()).or_default().connecting = true;
+        report(app, json!({"old":"attention", "new":"attention"}));
+        assert_eq!(app.badge_count(), Some(2));
+        app.sessions.clear();
+        report(app, json!({"old":"attention"}));
+        assert_eq!(app.badge_count(), Some(1));
+        assert!(!app.has_alert(&keys[1]), "answered somewhere else");
+    });
+}
+
+#[gpui_kit::test]
+fn rows_say_only_what_is_known_about_a_working_agent(cx: &mut TestAppContext) {
+    let (app, cx) = open(cx);
+    app.update_in(cx, |app, w, cx| {
+        let key = add(app, "a", true, w, cx);
+        open_session(app, "b", w, cx);
+        app.sidebar = true;
+        let ago = |minutes: u64| Instant::now().checked_sub(Duration::from_secs(minutes * 60 + 1));
+        let update = |u: Value| json!({"kind":"update","data":{"sessionId":"a","update":u}});
+        let mut says = |app: &mut Kernel| {
+            app.sample_progress(cx);
+            app.progress
+                .get(&key)
+                .map(|p| (p.step.clone(), p.time.clone()))
+                .unwrap_or_default()
+        };
+        let say = |step: &str, time: &str| (step.to_owned(), time.to_owned());
+        assert_eq!(says(app), say("", ""), "idle");
+
+        let state = &mut app.sessions.get_mut(&key).unwrap().state;
+        state.submit("Do it".into(), false);
+        state.event(&update(json!({"sessionUpdate":"agent_thought_chunk",
+            "content":{"type":"text","text":"Hm"}})));
+        state.started = ago(4);
+        assert_eq!(says(app), say("Thinking", "Working · 4m"));
+
+        let state = &mut app.sessions.get_mut(&key).unwrap().state;
+        state.heard = ago(6);
+        assert_eq!(
+            says(app),
+            say("", "Quiet for 6m"),
+            "not writing or thinking"
+        );
+
+        let state = &mut app.sessions.get_mut(&key).unwrap().state;
+        state.event(&update(
+            json!({"sessionUpdate":"tool_call","toolCallId":"t",
+            "title":"cargo test\n--all","status":"in_progress"}),
+        ));
+        state.started = ago(64);
+        assert_eq!(says(app), say("cargo test", "Working · 1h 4m"));
+        app.sessions.get_mut(&key).unwrap().state.heard = ago(6);
+        assert_eq!(says(app), say("cargo test", "Quiet for 6m"));
+
+        // A replay without ages does not tell when the turn began.
+        let mut state = Transcript::default();
+        let running = update(json!({"sessionUpdate":"state_update","state":"running"}));
+        state.connected(&json!({"sessionId":"a","meshReplay":[running]}));
+        assert!(state.running && state.begun().is_none());
+        app.sessions.get_mut(&key).unwrap().state = state;
+        assert_eq!(says(app), say("", ""));
+    });
+}
+
+#[gpui_kit::test]
+fn background_progress_does_not_redraw_the_window(cx: &mut TestAppContext) {
+    use std::{cell::Cell, rc::Rc};
+    let (app, cx) = open(cx);
+    app.update_in(cx, |app, w, cx| {
+        let key = add(app, "a", true, w, cx);
+        open_session(app, "b", w, cx);
+        work_on(app, &key);
+    });
+    cx.run_until_parked();
+    let redraws = Rc::new(Cell::new(0));
+    let seen = redraws.clone();
+    cx.update(|_, cx| {
+        cx.observe(&app, move |_, _| seen.set(seen.get() + 1))
+            .detach();
+    });
+    let mut send = |id: &str, u: Value| {
+        let before = redraws.get();
+        app.update_in(cx, |app, w, cx| {
+            let event = json!([{"connectionId":format!("alias-{id}"),"kind":"update",
+                "data":{"sessionId":id,"update":u}}]);
+            let message = runtime::Message::Event("acp-events".into(), event);
+            app.receive(std::iter::once(message), w, cx);
+        });
+        cx.run_until_parked();
+        redraws.get() - before
+    };
+    let text = || {
+        json!({"sessionUpdate":"agent_message_chunk","messageId":"m",
+            "content":{"type":"text","text":"x"}})
+    };
+    for _ in 0..20 {
+        assert_eq!(send("a", text()), 0);
+    }
+    assert!(send("b", text()) > 0, "the open session does");
+    let done = json!({"sessionUpdate":"state_update","state":"idle","stopReason":"end_turn"});
+    assert!(send("a", done) > 0, "and so does a new state");
+}
+
+#[gpui_kit::test]
+fn sessions_that_approve_by_themselves_are_marked(cx: &mut TestAppContext) {
+    let (app, cx) = open(cx);
+    app.update_in(cx, |app, w, cx| {
+        let key = add(app, "a", true, w, cx);
+        let marked = |app: &Kernel| app.unattended(app.catalog.get(&key).unwrap());
+        assert!(!marked(app));
+        let session = app.sessions.get_mut(&key).unwrap();
+        session.state.approvals = json!({"session":true});
+        assert!(marked(app));
+        // Nobody tells this about a session that is not attached here.
+        app.sessions.remove(&key);
+        assert!(!marked(app));
+    });
+}
+
+#[gpui_kit::test]
+fn numbers_keep_their_sessions_while_the_modifier_is_down(cx: &mut TestAppContext) {
+    let (app, cx) = open(cx);
+    let (a, b) = app.update_in(cx, |app, w, cx| {
+        let keys = (add(app, "a", true, w, cx), add(app, "b", true, w, cx));
+        app.sidebar = true;
+        w.activate_window();
+        app.focus(w, cx);
+        keys
+    });
+    cx.run_until_parked();
+    let held = cx.update(|_, cx| Modifiers::secondary_key(cx));
+    cx.simulate_modifiers_change(held);
+    app.update_in(cx, |app, w, cx| {
+        assert_eq!(app.sidebar_order(), [a.clone(), b.clone()]);
+        permission(app, "b", w, cx);
+        assert_eq!(app.sidebar_order()[0], b, "the rows moved");
+        assert_eq!(app.number(&a), None, "a quick press shows nothing");
+    });
+    cx.executor().advance_clock(Duration::from_millis(400));
+    cx.run_until_parked();
+    app.update_in(cx, |app, w, cx| {
+        assert_eq!((app.number(&a), app.number(&b)), (Some(1), Some(2)));
+        app.execute(palette::Command::Jump(0), w, cx);
+        assert_eq!(app.active(), Some(a.as_str()));
+    });
+    cx.simulate_modifiers_change(Modifiers::default());
+    app.update_in(cx, |app, w, cx| {
+        assert_eq!(app.number(&a), None);
+        app.execute(palette::Command::Jump(0), w, cx);
+        assert_eq!(app.active(), Some(b.as_str()), "the order as it is now");
+    });
+}
+
+#[gpui_kit::test]
+fn an_archived_session_keeps_its_process_until_the_user_ends_it(cx: &mut TestAppContext) {
+    let (app, cx) = open(cx);
+    app.update_in(cx, |app, w, cx| {
+        let mut jobs = serve(app);
+        let key = open_session(app, "a", w, cx);
+        app.archive_session(&key, w, cx);
+        app.notices = Default::default();
+        for _ in 0..3 {
+            app.lifecycle_tick(w, cx);
+        }
+        assert!(take(&mut jobs, "acp_disconnect").is_empty());
+        assert!(app.catalog.get(&key).unwrap().archived);
+        assert!(app.has_process(app.catalog.get(&key).unwrap()));
+
+        // Opened from Archived, its menu still offers the deliberate way.
+        app.select(&key, w, cx);
+        let groups = app.session_commands();
+        let last = groups.last().unwrap().1.last().unwrap();
+        assert_eq!(last.1, "End agent process");
+        app.execute(last.0.clone(), w, cx);
+        let (_, done) = take(&mut jobs, "acp_disconnect").remove(0);
+        done(app, Ok(Value::Null), w, cx);
+        let entry = app.catalog.get(&key).unwrap();
+        assert!(entry.archived && !app.has_process(entry));
+    });
+}
+
+#[gpui_kit::test]
+fn a_request_that_the_agent_takes_back_stops_asking(cx: &mut TestAppContext) {
+    let (app, cx) = open(cx);
+    app.update_in(cx, |app, w, cx| {
+        let key = add(app, "a", true, w, cx);
+        open_session(app, "b", w, cx);
+        work_on(app, &key);
+        permission(app, "a", w, cx);
+        assert!(asks(app, &key, w, cx) && app.has_alert(&key));
+        let data = json!({"requestId":"ask-a", "withdrawn":true});
+        event(app, "a", "action-resolved", data, w, cx);
+        assert!(!asks(app, &key, w, cx));
+        assert_eq!(app.badge_count(), Some(0));
+        assert!(app.waiting_rows().is_empty() && !app.has_alert(&key));
+        assert_eq!(activity(app, &key), Activity::Working);
+    });
+}
+
+#[gpui_kit::test]
+fn a_message_after_a_refusal_does_not_keep_the_session_asking(cx: &mut TestAppContext) {
+    let (app, cx) = open(cx);
+    let key = app.update_in(cx, |app, w, cx| {
+        let key = open_session(app, "a", w, cx);
+        work_on(app, &key);
+        let options = json!([{"optionId":"r","name":"Reject","kind":"reject_once"}]);
+        let data = json!({"requestId":"1","sessionId":"a","title":"Run","options":options});
+        event(app, "a", "permission", data, w, cx);
+        assert!(asks(app, &key, w, cx));
+        let editor = app.sessions[&key].views.as_ref().unwrap().editor.clone();
+        editor.update(cx, |ed, cx| ed.set_draft("no".into(), w, cx));
+        app.questions.update(cx, |q, _| q.settled());
+        app.redirect(&key, w, cx);
+        assert_eq!(app.sessions[&key].queued.len(), 1);
+        key
+    });
+    cx.run_until_parked();
+    app.update_in(cx, |app, w, cx| {
+        app.answer_settled(&key, "1", Ok(()), w, cx);
+        app.sync(w, cx);
+        assert!(!asks(app, &key, w, cx), "the message goes out by itself");
+        assert_eq!(app.badge_count(), Some(0));
+        assert_eq!(
+            app.waiting_rows(),
+            [key],
+            "its row stays until another opens"
+        );
+    });
+}
+
+#[gpui_kit::test]
+fn session_actions_start_with_the_everyday_ones(cx: &mut TestAppContext) {
+    let (app, cx) = open(cx);
+    app.update_in(cx, |app, w, cx| {
+        open_session(app, "a", w, cx);
+        let groups = app.session_commands();
+        let names: Vec<_> = groups.iter().map(|(name, _)| *name).collect();
+        assert_eq!(names, ["Conversation", "Session", "Agent"]);
+        assert_eq!(groups[1].1[0].1, "Archive session");
+        assert_eq!(groups[2].1.last().unwrap().1, "End agent process");
+        let flat: Vec<_> = groups.into_iter().flat_map(|(_, list)| list).collect();
+        assert!(flat == app.commands(true)[0], "search offers the same");
+    });
+}
+
+#[gpui_kit::test]
+fn a_phone_names_the_machine_only_when_it_helps(cx: &mut TestAppContext) {
+    let (app, cx) = open(cx);
+    app.update(cx, |app, _| {
+        let mut add = |host: &str, cwd: &str| {
+            let harness = json!({"executable":"agent","args":[],"cwd":cwd});
+            let key = app.catalog.create(host.into(), harness);
+            let entry = app.catalog.get_mut(&key).unwrap();
+            entry.title = "Task".into();
+            entry.session_id = Some(key.clone());
+            key
+        };
+        let alone = add("desk", "/work/alone");
+        let shared = add("desk", "/work/shared");
+        let away = add("laptop", "/work/other");
+        add("tower", "/work/shared");
+        app.mesh = json!({"hosts":{"desk":[], "tower":[]}});
+        let helps = |key: &str, phone| app.machine_helps(app.catalog.get(key).unwrap(), phone);
+        assert!(!helps(&alone, true) && helps(&alone, false));
+        assert!(helps(&shared, true) && helps(&away, true));
+    });
 }

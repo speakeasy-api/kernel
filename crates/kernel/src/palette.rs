@@ -27,12 +27,13 @@ pub(super) enum Command {
     Theme(Appearance),
     Sidebar,
     Diffs,
-    /// The next session that is waiting or has an unread result.
+    /// The next session under "Needs you".
     Waiting,
     /// The open session's request, or the next one of several.
     Answer,
     /// Forwards or backwards in sidebar order.
     Step(bool),
+    /// The session with this number, counted from zero.
     Jump(usize),
     Copy,
     Find,
@@ -332,7 +333,13 @@ impl Kernel {
         if fork && online {
             actions.push((SessionAction::Fork, "Fork into a new session", "fork"));
         }
-        if archive && online {
+        // Without its process, a conversation that cannot be resumed has nothing
+        // left to lose.
+        let over = !self
+            .sessions
+            .get(&e.key)
+            .is_some_and(|s| s.connected() || s.connecting);
+        if (archive || over && !e.workspace_draft) && online {
             actions.push((SessionAction::Archive, "Archive", "archive"));
         }
         actions
@@ -379,18 +386,6 @@ impl Kernel {
         }
     }
 
-    /// Sessions that need the user, most urgent first, then most recent.
-    pub(super) fn waiting<'a>(&self, entries: &[&'a Entry]) -> Vec<&'a Entry> {
-        let mut rows: Vec<_> = entries
-            .iter()
-            .copied()
-            .filter(|e| listed(e) && self.asks(e))
-            .map(|e| (self.activity(e), e))
-            .collect();
-        rows.sort_by(|(a, x), (b, y)| a.cmp(b).then_with(|| y.sort_time().cmp(x.sort_time())));
-        rows.into_iter().map(|(_, e)| e).collect()
-    }
-
     fn session_match(&self, entry: &Entry, group: &'static str) -> Match {
         let mut detail = view::workspace(entry);
         if !entry.host.is_empty() && local_host(&self.mesh) != Some(entry.host.as_str()) {
@@ -412,11 +407,11 @@ impl Kernel {
         }
     }
 
-    // Commands for the open session, then for the app.
-    pub(super) fn commands(&self, narrow: bool) -> [Vec<(Command, String)>; 2] {
+    /// What the open session offers, in groups with the everyday ones first.
+    pub(super) fn session_commands(&self) -> Vec<(&'static str, Vec<(Command, String)>)> {
         use Command::*;
-        let mut session = Vec::new();
-        let mut add = |action, label: &str| session.push((action, label.to_owned()));
+        let (mut talk, mut keep, mut agent) = (Vec::new(), Vec::new(), Vec::new());
+        let add = |list: &mut Vec<_>, action, label: &str| list.push((action, label.to_owned()));
         if let Some(entry) = self.current() {
             for (action, label, _) in self.session_actions(entry) {
                 let label = match action {
@@ -426,52 +421,61 @@ impl Kernel {
                     SessionAction::Archive => "Archive session",
                     _ => label,
                 };
-                add(Session(action, None), label);
+                let everyday = action == SessionAction::Archive;
+                let place = if everyday { 0 } else { keep.len() };
+                keep.insert(place, (Session(action, None), label.to_owned()));
             }
         }
         if let Some(s) = self.session() {
-            if s.connected() {
+            let connected = s.connected();
+            if self.question.is_some() {
+                add(&mut talk, Answer, "Go to the request");
+            }
+            let connection = Session(SessionAction::Connection, None);
+            if !connected && !s.connecting {
+                add(&mut talk, connection.clone(), "Reconnect session");
+            }
+            if self.current().is_some_and(|e| !e.workspace_draft) {
+                add(&mut talk, Changes, "Review workspace changes");
+            }
+            if connected
+                && (s.wire["info"]["name"] == "kit"
+                    || s.wire["capabilities"]["session"]["subagents"].is_object()
+                    || !s.state.agents.is_empty())
+            {
+                add(&mut talk, Roster, "Show or hide agents and tasks");
+            }
+            if !s.state.turns.is_empty() {
+                add(&mut talk, Find, "Find in conversation");
+            }
+            if connected {
+                add(&mut talk, Copy, "Copy the last reply");
+                add(&mut talk, Thoughts, "Expand or fold thoughts");
                 if s.state.config.iter().any(|c| {
                     c["category"] == "model"
                         || (c["category"].is_null() && c["configId"] == "model")
                 }) {
-                    add(Model, "Choose model");
+                    add(&mut agent, Model, "Choose model");
                 }
-                add(Panel(super::Panel::Preferences), "Session settings");
-                if s.wire["info"]["name"] == "kit"
-                    || s.wire["capabilities"]["session"]["subagents"].is_object()
-                    || !s.state.agents.is_empty()
-                {
-                    add(Roster, "Show or hide agents and tasks");
-                }
-                if self.question.is_some() {
-                    add(Answer, "Go to the request");
-                }
-                add(Copy, "Copy the last reply");
-                add(Thoughts, "Expand or fold thoughts");
-                add(Browse, "Browse this workspace’s sessions");
+                let settings = Panel(super::Panel::Preferences);
+                add(&mut agent, settings, "Session settings");
+                add(&mut agent, Browse, "Browse this workspace’s sessions");
                 if self.online().len() > 1 {
-                    add(Transfer, "Copy workspace to another machine");
+                    add(&mut agent, Transfer, "Copy workspace to another machine");
                 }
-            }
-            if self.current().is_some_and(|e| !e.workspace_draft) {
-                add(Changes, "Review workspace changes");
-            }
-            if !s.connecting {
-                add(
-                    Session(SessionAction::Connection, None),
-                    if s.connected() {
-                        "Close session"
-                    } else {
-                        "Reconnect session"
-                    },
-                );
-            }
-            if !s.state.turns.is_empty() {
-                add(Find, "Find in conversation");
+                add(&mut agent, connection, "End agent process");
             }
         }
+        let mut groups = vec![("Conversation", talk), ("Session", keep), ("Agent", agent)];
+        groups.retain(|(_, commands)| !commands.is_empty());
+        groups
+    }
 
+    // Commands for the open session, then for the app.
+    pub(super) fn commands(&self, narrow: bool) -> [Vec<(Command, String)>; 2] {
+        use Command::*;
+        let session = self.session_commands();
+        let session = session.into_iter().flat_map(|(_, list)| list).collect();
         let mut app = Vec::new();
         let mut add = |action, label: &str| app.push((action, label.to_owned()));
         if let Some(label) = self.undo_label() {
@@ -493,7 +497,7 @@ impl Kernel {
                 "Show sidebar"
             },
         );
-        if !narrow {
+        if !narrow && cfg!(desktop) {
             add(
                 Diffs,
                 if self.catalog.settings.inline {
@@ -542,7 +546,7 @@ impl Kernel {
         let [session, mut app] = self.commands(narrow);
         if query.is_empty() {
             let waiting: Vec<_> = self
-                .waiting(&entries)
+                .needs_you()
                 .into_iter()
                 .filter(|e| self.active() != Some(&e.key))
                 .take(RECENT_LIMIT)
@@ -963,7 +967,7 @@ impl Kernel {
                 self.sync(w, cx);
             }
             Command::Waiting => {
-                let rows = self.waiting(&self.catalog_rows());
+                let rows = self.needs_you();
                 let next = rows
                     .iter()
                     .position(|e| self.active() == Some(&e.key))
@@ -984,7 +988,7 @@ impl Kernel {
                 }
             }
             Command::Jump(index) => {
-                if let Some(key) = self.sidebar_order().get(index).cloned() {
+                if let Some(key) = self.numbered(index) {
                     self.select(&key, w, cx);
                 }
             }

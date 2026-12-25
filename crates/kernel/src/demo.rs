@@ -35,6 +35,11 @@ const SCENES: &[(&str, &str)] = &[
         "Working, attention, unread, offline, remote and child sessions",
     ),
     ("sidebar-quiet", "Sidebar with nothing waiting for you"),
+    (
+        "sidebar-family",
+        "Waiting session with its children behind a disclosure",
+    ),
+    ("numbers", "Sidebar while the number shortcuts are held"),
     ("focus-sidebar", "Keyboard focus on a sidebar row"),
     ("empty", "New session before the first prompt"),
     (
@@ -166,9 +171,14 @@ enum Step {
     Click(Point<Pixels>),
     /// Requests ignore keys that come too soon.
     Wait(u64),
+    /// Press the modifier of the shortcuts and keep it down.
+    Hold,
 }
 impl Step {
     fn parse(text: &str) -> Result<Self, String> {
+        if text == "hold" {
+            return Ok(Self::Hold);
+        }
         if let Some(ms) = text.strip_prefix("wait:") {
             let ms = ms.parse().ok().filter(|ms| *ms <= 5000);
             return ms
@@ -197,6 +207,14 @@ impl Step {
             }
             Self::Click(position) => position,
             Self::Wait(_) => return,
+            Self::Hold => {
+                let held = ModifiersChangedEvent {
+                    modifiers: Modifiers::secondary_key(cx),
+                    capslock: Default::default(),
+                };
+                w.dispatch_event(PlatformInput::ModifiersChanged(held), cx);
+                return;
+            }
         };
         let (button, modifiers) = (MouseButton::Left, Modifiers::default());
         for event in [
@@ -698,7 +716,7 @@ impl World {
                 entry["harness"][field] = agent[field].clone();
             }
         }
-        if scene == "force" {
+        if matches!(scene, "force" | "sidebar") {
             world.approvals["sessions"] = json!(["forced"]);
         }
         if scene == "force-timed" {
@@ -1034,6 +1052,18 @@ fn script(id: &str) -> Vec<Value> {
                 "options":[{"optionId":"once", "name":"Allow once", "kind":"allow_once"},
                     {"optionId":"always", "name":"Always allow psql", "kind":"allow_always"},
                     {"optionId":"reject", "name":"Reject", "kind":"reject_once"}]}));
+        }
+        "release" => {
+            s.user(300, "Draft the release notes for 2.4 and tag it.");
+            s.say(290, "The notes are ready. Tagging publishes them.");
+            s.kind(
+                284,
+                "permission",
+                json!({"requestId":"release-1", "sessionId":id, "title":"Tag the release",
+                "subject":{"type":"command", "command":"git tag v2.4.0"},
+                "options":[{"optionId":"once", "name":"Allow once", "kind":"allow_once"},
+                    {"optionId":"reject", "name":"Reject", "kind":"reject_once"}]}),
+            );
         }
         "question" => {
             s.user(
@@ -1424,6 +1454,10 @@ impl Demo {
                 })
                 .collect(),
             "acp_connect" => return self.connect(host, alias, args),
+            // One archived session still has its agent process.
+            "acp_states" if options().is_some_and(|o| o.scene == "archive") => {
+                json!({"old-man":"ready"})
+            }
             "acp_states" => json!({}),
             "acp_disconnect" => {
                 self.connections.lock().unwrap().remove(alias);
@@ -1797,6 +1831,7 @@ fn keys(options: &Options) -> Vec<Step> {
         "find-none" => "cmd-f z e b r a",
         "focus-form" => "tab tab tab tab tab tab tab tab tab tab",
         "focus-sidebar" => "tab tab tab tab tab tab",
+        "numbers" => "hold",
         _ => "",
     };
     preset
@@ -1888,7 +1923,7 @@ fn stage(app: &mut Kernel, scene: &str, w: &mut Window, cx: &mut Context<Kernel>
     }
     // A phone starts on its list of sessions.
     app.sidebar &= cfg!(desktop) || !(scene.starts_with("launch") || scene == "notices-form");
-    app.sidebar |= scene.starts_with("sidebar") || scene == "focus-sidebar";
+    app.sidebar |= scene.starts_with("sidebar") || matches!(scene, "focus-sidebar" | "numbers");
     let draft = |app: &mut Kernel, text: &str, w: &mut Window, cx: &mut Context<Kernel>| {
         let Some(key) = app.catalog.active.clone() else {
             return;
@@ -1954,6 +1989,23 @@ fn stage(app: &mut Kernel, scene: &str, w: &mut Window, cx: &mut Context<Kernel>
                 .settings
                 .hidden_workspaces
                 .insert("workspace:tide-cli".into());
+            let ago = |minutes: u64| Instant::now().checked_sub(Duration::from_secs(minutes * 60));
+            for (key, begun, heard) in [("steer", 4, 0), ("roster", 72, 11)] {
+                if let Some(session) = app.sessions.get_mut(key) {
+                    session.state.started = ago(begun);
+                    session.state.heard = ago(heard);
+                }
+            }
+        }
+        "sidebar-family" => {
+            for (key, title) in [
+                ("roster", "Read the production access log"),
+                ("child-load", "Send 500 requests to staging"),
+            ] {
+                let subject = json!({"type":"command", "command":"tail -n 500 access.log"});
+                let data = json!({"requestId":key, "title":title, "subject":subject});
+                request(app, key, data, w, cx);
+            }
         }
         "empty" => {
             app.open_session(

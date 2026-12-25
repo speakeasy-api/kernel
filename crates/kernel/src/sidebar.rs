@@ -16,8 +16,15 @@ pub(super) const IDLE: f32 = 0.8;
 struct SidebarRows {
     waiting: Vec<SidebarRow>,
     workspaces: Vec<SidebarRow>,
-    waiting_count: usize,
     count: usize,
+}
+
+/// A session opened from "Needs you". It keeps its place there, although it no
+/// longer counts, until another session opens.
+pub(super) struct Held {
+    pub(super) key: String,
+    rank: Activity,
+    time: String,
 }
 
 enum SidebarRow {
@@ -45,19 +52,25 @@ enum SidebarRow {
     },
 }
 
-fn append_family(rows: &mut Vec<SidebarRow>, family: &[&Entry], waiting: bool, expanded: bool) {
-    let visible = if expanded { family } else { &family[..1] };
-    for (i, e) in visible.iter().enumerate() {
-        rows.push(SidebarRow::Session {
-            key: e.key.clone(),
-            child: i != 0,
-            children: if waiting && i == 0 {
-                family.len() - 1
-            } else {
-                0
-            },
-            waiting,
-        });
+/// `keep` names the children that a disclosure never hides. Families outside
+/// "Needs you" have no disclosure.
+fn append_family(
+    rows: &mut Vec<SidebarRow>,
+    family: &[&Entry],
+    waiting: bool,
+    expanded: bool,
+    keep: impl Fn(&Entry) -> bool,
+) {
+    let foldable = family[1..].iter().filter(|e| waiting && !keep(e)).count();
+    for (i, e) in family.iter().enumerate() {
+        if i == 0 || !waiting || expanded || keep(e) {
+            rows.push(SidebarRow::Session {
+                key: e.key.clone(),
+                child: i != 0,
+                children: if i == 0 { foldable } else { 0 },
+                waiting,
+            });
+        }
     }
 }
 
@@ -368,7 +381,7 @@ pub(super) fn remove_mirrors(
     entries.retain(|entry| !hidden.contains(entry.key.as_str()));
 }
 
-fn is_child(parent: &Entry, session: &Entry) -> bool {
+pub(super) fn is_child(parent: &Entry, session: &Entry) -> bool {
     let Some(key) = session.harness["parentKey"].as_str() else {
         return false;
     };
@@ -475,21 +488,13 @@ impl Kernel {
         if self.offline(e) {
             return Activity::Offline;
         }
-        let remote = self
-            .hosts
-            .get(if e.host.is_empty() {
-                super::local_host(&self.mesh).unwrap_or("")
-            } else {
-                &e.host
-            })
-            .zip(e.session_id.as_ref())
-            .and_then(|(host, id)| host["states"][id].as_str());
+        let remote = self.reported(e);
         let lost = s.is_some_and(|s| s.state.error.is_some());
         match (e.unseen, remote) {
+            (_, Some("waiting" | "attention")) => Activity::Attention,
             (Some(Outcome::Failed), _) => Activity::Failed,
             (Some(Outcome::Disconnected), _) => Activity::Disconnected,
             _ if lost => Activity::Disconnected,
-            (_, Some("waiting" | "attention")) => Activity::Attention,
             (_, Some("working")) => Activity::Working,
             _ if s.is_some_and(|s| s.flagged) => Activity::Attention,
             (Some(Outcome::Finished), _) => Activity::Unread,
@@ -499,14 +504,99 @@ impl Kernel {
         }
     }
 
+    /// What the session's machine last said about it. Sessions that this window
+    /// is attached to know better.
+    pub(super) fn reported(&self, e: &Entry) -> Option<&str> {
+        let id = e.session_id.as_ref()?;
+        let host = if e.host.is_empty() {
+            super::local_host(&self.mesh).unwrap_or("")
+        } else {
+            &e.host
+        };
+        self.hosts
+            .get(host)
+            .and_then(|host| host["states"][id].as_str())
+            .or_else(|| self.local_state(e))
+    }
+
+    /// Whether an agent process is known to be alive for this session.
+    pub(super) fn has_process(&self, e: &Entry) -> bool {
+        let attached = self.sessions.get(&e.key).is_some_and(|s| s.connected());
+        attached || !self.offline(e) && self.reported(e).is_some()
+    }
+
+    /// Whether the agent cannot go on without an answer. None while this is not
+    /// known, because its machine is away or still being reached.
+    pub(super) fn blocked(&self, e: &Entry) -> Option<bool> {
+        match self.sessions.get(&e.key) {
+            Some(s) if s.connected() => Some(!s.state.pending.is_empty()),
+            Some(s) if s.connecting => None,
+            _ if self.offline(e) => None,
+            _ => {
+                let waits = |state| matches!(state, "waiting" | "attention");
+                Some(self.reported(e).is_some_and(waits))
+            }
+        }
+    }
+
     /// Whether the session waits for the user: for a decision, or to be looked
     /// at after its work ended. Its state stays visible after that, but it no
-    /// longer asks.
+    /// longer asks. Putting a session away settles what happened to it, but
+    /// never a question that its agent still waits on.
     pub(super) fn asks(&self, e: &Entry) -> bool {
         match self.activity(e) {
-            Activity::Attention => true,
-            Activity::Failed | Activity::Disconnected | Activity::Unread => e.unseen.is_some(),
+            Activity::Attention => listed(e) || self.blocked(e) == Some(true),
+            // Still waiting while this window attaches to it.
+            Activity::Connecting => matches!(self.reported(e), Some("waiting" | "attention")),
+            Activity::Failed | Activity::Disconnected | Activity::Unread => {
+                e.unseen.is_some() && listed(e)
+            }
             _ => false,
+        }
+    }
+
+    /// Every session that waits for the user, most urgent first, then most
+    /// recent. The sidebar, its count, the badge, the alerts, the palette and the
+    /// next-session shortcut all use this list, so they cannot disagree. Nothing
+    /// that hides sessions elsewhere removes one from here.
+    pub(super) fn needs_you(&self) -> Vec<&Entry> {
+        let mut rows = self.catalog.visible();
+        remove_mirrors(&mut rows, self.own_host(), self.active());
+        let mut rows: Vec<_> = rows
+            .into_iter()
+            .filter(|e| self.asks(e))
+            .map(|e| (self.urgency(e), e))
+            .collect();
+        rows.sort_by(|(a, x), (b, y)| a.cmp(b).then_with(|| y.sort_time().cmp(x.sort_time())));
+        rows.into_iter().map(|(_, e)| e).collect()
+    }
+
+    fn urgency(&self, e: &Entry) -> Activity {
+        match self.activity(e) {
+            Activity::Connecting if self.asks(e) => Activity::Attention,
+            activity => activity,
+        }
+    }
+
+    fn own_host(&self) -> Option<&str> {
+        super::local_host(&self.mesh).or_else(|| self.mesh["local"].as_str())
+    }
+
+    pub(super) fn hold(&self, e: &Entry) -> Held {
+        Held {
+            key: e.key.clone(),
+            rank: self.urgency(e),
+            time: e.sort_time().to_owned(),
+        }
+    }
+
+    /// The open session joined "Needs you". Answering it must not move its row.
+    pub(super) fn hold_open(&mut self) {
+        if let Some(e) = self.current()
+            && self.held.as_ref().is_none_or(|held| held.key != e.key)
+            && self.asks(e)
+        {
+            self.held = Some(self.hold(e));
         }
     }
 
@@ -523,6 +613,18 @@ impl Kernel {
             None => activity.name(),
         };
         (label, activity.color())
+    }
+
+    /// Whether naming the machine tells the user something. On a phone every
+    /// session is on another machine, so there it does only when that machine is
+    /// away, or when the project is on several.
+    pub(super) fn machine_helps(&self, e: &Entry, phone: bool) -> bool {
+        self.remote(e)
+            && (!phone
+                || self.offline(e)
+                || self.catalog.visible().into_iter().any(|other| {
+                    other.host != e.host && !other.archived && workspace(other) == workspace(e)
+                }))
     }
 
     fn sidebar_mark(&self, e: &Entry, size: f32) -> AnyElement {
@@ -718,27 +820,57 @@ impl Kernel {
         };
         let remote = self.remote(e);
         let offline = self.offline(e);
-        let (status, color) = self.session_status(e);
+        let (mut status, color) = self.session_status(e);
         // A state such as "Working" would cost a single line most of its title.
         let stated = !status.is_empty() && color != DIM;
-        let label = if remote {
-            self.machine_label(&e.host)
-        } else if search || waiting {
-            workspace(e)
-        } else if stated {
-            workspace::harness_name(&e.harness).to_owned()
+        let activity = self.activity(e);
+        let progress = self
+            .progress
+            .get(key)
+            .filter(|_| activity == Activity::Working);
+        if let Some(time) = progress.map(|p| &p.time).filter(|time| !time.is_empty()) {
+            status.clone_from(time);
+        }
+        let step = progress.map(|p| p.step.as_str()).filter(|s| !s.is_empty());
+        let machine = self
+            .machine_helps(e, cfg!(mobile))
+            .then(|| self.machine_label(&e.host));
+        // Archiving keeps the agent process, which the user may want to end.
+        let process = search && e.archived && self.has_process(e);
+        // Outside its workspace a session is known by its project.
+        let mut parts = Vec::new();
+        if search || waiting {
+            parts.push(workspace(e));
+            parts.extend(machine);
+            if process {
+                parts.push("process running".into());
+            }
         } else {
-            String::new()
-        };
+            parts.extend(machine);
+            if let Some(step) = step {
+                parts.push(step.to_owned());
+            } else if stated && parts.is_empty() {
+                parts.push(workspace::harness_name(&e.harness).to_owned());
+            }
+        }
+        let label = parts.join(" · ");
+        let unattended = self.unattended(e);
         let key = key.to_owned();
         let name = self.session_title(e);
         let rename = row_actions(e)[0] && !search;
-        let activity = self.activity(e);
         let mut spoken = vec![
             name.clone(),
             workspace::harness_name(&e.harness).to_owned(),
             activity.name().to_lowercase(),
         ];
+        if let Some(progress) = progress {
+            spoken.push(progress.time.to_lowercase());
+            spoken.extend(step.map(str::to_owned));
+            spoken.retain(|text| !text.is_empty());
+        }
+        if unattended {
+            spoken.push("approves its requests by itself".into());
+        }
         if e.pinned {
             spoken.push("pinned".into());
         }
@@ -747,10 +879,14 @@ impl Kernel {
         } else if matches!(activity, Activity::Ready | Activity::Idle) && !status.is_empty() {
             spoken.push(format!("last active {status}"));
         }
+        if search || waiting {
+            spoken.push(workspace(e));
+        }
+        if process {
+            spoken.push("process running".into());
+        }
         if remote {
             spoken.push(format!("on {}", self.machine_label(&e.host)));
-        } else if search || waiting {
-            spoken.push(label.clone());
         }
         let full = reveal == Reveal::All;
         let tools = cfg!(desktop)
@@ -795,6 +931,9 @@ impl Kernel {
                             description.push_str(" · ");
                             description.push_str(&unsent);
                         }
+                        if unattended {
+                            description.push_str(" · approves its requests by itself");
+                        }
                         if remote {
                             description.push_str(" · ");
                             description.push_str(&self.machine_label(&e.host));
@@ -809,6 +948,9 @@ impl Kernel {
                         )))
                     }),
             )
+            .when(unattended, |s| {
+                s.child(approval_bolt(true).size(px(11.)).text_color(rgb(MUTED)))
+            })
             .when(e.pinned && !search, |s| s.child(icon("pin", 11., MUTED)))
             .children(state)
             .when(tools && !two_lines, |el| {
@@ -866,7 +1008,17 @@ impl Kernel {
                     },
                 )
             })
-            .child(self.sidebar_mark(e, 16.))
+            .child(match self.number(&key).filter(|_| !search) {
+                Some(number) => mono()
+                    .w(px(16.))
+                    .flex_none()
+                    .text_center()
+                    .text_size(scaled(13.))
+                    .text_color(rgb(TX))
+                    .child(number.to_string())
+                    .into_any_element(),
+                None => self.sidebar_mark(e, 16.),
+            })
             .child(col().flex_1().min_w_0().child(line).children(second))
             .when(
                 self.audio.as_ref().is_some_and(|t| t.playing_in(&key)),
@@ -903,10 +1055,15 @@ impl Kernel {
     }
 
     pub(super) fn catalog_rows(&self) -> Vec<&Entry> {
-        let mut entries = self.catalog.visible();
-        let own = super::local_host(&self.mesh).or_else(|| self.mesh["local"].as_str());
+        let mut entries = self.all_rows();
         entries.retain(|e| self.machine_visible(&e.host));
-        remove_mirrors(&mut entries, own, self.active());
+        entries
+    }
+
+    /// The sessions of every machine, whichever one the sidebar shows.
+    fn all_rows(&self) -> Vec<&Entry> {
+        let mut entries = self.catalog.visible();
+        remove_mirrors(&mut entries, self.own_host(), self.active());
         // Keep workspace templates (including blank drafts) for their + action,
         // but never count them or render an ID in the conversation list.
         entries.retain(|e| listed(e) || e.workspace_draft || e.host == self.host);
@@ -926,23 +1083,53 @@ impl Kernel {
             .collect()
     }
 
+    #[cfg(test)]
+    pub(super) fn waiting_rows(&self) -> Vec<String> {
+        let rows = self.sidebar_rows().waiting.into_iter();
+        rows.filter_map(|row| match row {
+            SidebarRow::Session { key, .. } => Some(key),
+            _ => None,
+        })
+        .collect()
+    }
+
     // The open session stays where it is, so selecting one never moves it.
     fn belongs_in_waiting(&self, e: &Entry) -> bool {
-        if self.active() == Some(&e.key) {
-            self.held.as_deref() == Some(&e.key)
-        } else {
-            self.asks(e)
-        }
+        self.asks(e) || self.holding(e).is_some()
+    }
+
+    fn holding(&self, e: &Entry) -> Option<&Held> {
+        let held = self.held.as_ref()?;
+        (held.key == e.key && self.active() == Some(&e.key)).then_some(held)
     }
 
     fn sidebar_rows(&self) -> SidebarRows {
-        let entries = self.catalog_rows();
         let settings = &self.catalog.settings;
+        let needs_you = self.needs_you();
+        let mut placed = HashSet::new();
         let mut count = 0;
         let mut rows = Vec::new();
         let mut waiting = Vec::new();
         let mut removed = Vec::new();
-        for (id, mut families) in groups(entries) {
+        for (id, mut families) in groups(self.all_rows()) {
+            for family in &mut families {
+                // Move the whole family before filtering individual children. Otherwise
+                // the first remaining sibling becomes the apparent parent.
+                if self.belongs_in_waiting(family[0]) {
+                    family.retain(|e| listed(e) || self.belongs_in_waiting(e));
+                    placed.extend(family.iter().map(|e| e.key.as_str()));
+                    waiting.push(family.clone());
+                } else {
+                    for e in family.iter().filter(|e| self.belongs_in_waiting(e)) {
+                        placed.insert(e.key.as_str());
+                        waiting.push(vec![*e]);
+                    }
+                }
+            }
+            families.retain(|family| self.machine_visible(&family[0].host));
+            if families.is_empty() {
+                continue;
+            }
             if settings.hidden_workspaces.contains(&id) {
                 removed.push(SidebarRow::ShowWorkspace {
                     id,
@@ -966,19 +1153,7 @@ impl Kernel {
             for family in &mut families {
                 family.retain(|entry| listed(entry));
                 count += family.len();
-                // Move the whole family before filtering individual children. Otherwise
-                // the first remaining sibling becomes the apparent parent.
-                if let Some(&parent) = family.first().filter(|e| self.belongs_in_waiting(e)) {
-                    waiting.push((self.activity(parent), std::mem::take(family)));
-                    continue;
-                }
-                family.retain(|e| {
-                    let moved = self.belongs_in_waiting(e);
-                    if moved {
-                        waiting.push((self.activity(e), vec![*e]));
-                    }
-                    !moved
-                });
+                family.retain(|e| !placed.contains(e.key.as_str()));
             }
             families.retain(|family| !family.is_empty());
             let working = |families: &[Vec<&Entry>]| {
@@ -1018,7 +1193,7 @@ impl Kernel {
                 e.pinned || self.active() == Some(&e.key) || self.unsent.held(&e.key).is_some()
             });
             for family in shown {
-                append_family(&mut rows, &family, false, true);
+                append_family(&mut rows, &family, false, true, |_| true);
             }
             if foldable || !hidden.is_empty() {
                 rows.push(SidebarRow::More {
@@ -1028,23 +1203,29 @@ impl Kernel {
                 });
             }
         }
-        // A held session has been read, so its state no longer orders it.
-        waiting.sort_by(|(a, x), (b, y)| {
-            let rank = |activity: &Activity| (*activity).min(Activity::Unread);
-            rank(a)
-                .cmp(&rank(b))
-                .then_with(|| y[0].sort_time().cmp(x[0].sort_time()))
+        // Archived sessions, earlier versions and sessions without a name have no
+        // row of their own below.
+        let open = self.current().filter(|e| self.holding(e).is_some());
+        for e in needs_you.into_iter().chain(open) {
+            if placed.insert(&e.key) {
+                waiting.push(vec![e]);
+            }
+        }
+        // A held session keeps the place that it had when it was opened.
+        let place = |e: &Entry| match self.holding(e) {
+            Some(held) => (held.rank, held.time.clone()),
+            None => (self.urgency(e), e.sort_time().to_owned()),
+        };
+        waiting.sort_by_cached_key(|family| {
+            let (rank, time) = place(family[0]);
+            (rank, std::cmp::Reverse(time))
         });
         let mut waiting_rows = Vec::new();
-        let mut waiting_count = waiting.len();
-        for (_, family) in waiting {
-            // Expanding a family must not change how many sessions need attention.
-            waiting_count += family[1..]
-                .iter()
-                .filter(|e| self.belongs_in_waiting(e))
-                .count();
+        for family in waiting {
             let expanded = self.expanded_waiting.contains(&family[0].key);
-            append_family(&mut waiting_rows, &family, true, expanded);
+            append_family(&mut waiting_rows, &family, true, expanded, |e| {
+                self.belongs_in_waiting(e) || self.active() == Some(&e.key)
+            });
         }
         if !removed.is_empty() {
             rows.push(SidebarRow::HiddenWorkspaces(removed.len()));
@@ -1055,7 +1236,6 @@ impl Kernel {
         SidebarRows {
             waiting: waiting_rows,
             workspaces: rows,
-            waiting_count,
             count,
         }
     }
@@ -1079,7 +1259,7 @@ impl Kernel {
                     Some(touch) => self.touch_session(key, i, *waiting, touch, cx),
                     None => self.session_row(key, i, false, *waiting, reveal, cx),
                 };
-                let gutter = if cfg!(mobile) { 44. } else { 32. };
+                let gutter = if cfg!(mobile) { 44. } else { 24. };
                 if *children > 0 {
                     let expanded = self.expanded_waiting.contains(key);
                     let key = key.clone();
@@ -1090,7 +1270,8 @@ impl Kernel {
                     )
                     .aria_expanded(expanded)
                     .w(px(gutter))
-                    .h(row_height())
+                    // Beside the middle of the row, which has two lines here.
+                    .h(scaled(TALL_ROW))
                     .flex_none()
                     .justify_center()
                     .cursor_pointer()
@@ -1337,9 +1518,9 @@ impl Kernel {
         let SidebarRows {
             waiting,
             workspaces: rows,
-            waiting_count: total,
             count,
         } = self.sidebar_rows();
+        let total = self.needs_you().len();
         let catalog = |rows: Vec<SidebarRow>, whole: bool, cx: &mut Context<Self>| CatalogList {
             whole,
             kernel: cx.entity(),
@@ -1352,7 +1533,7 @@ impl Kernel {
             rows,
         };
         // Fixed above the workspaces, so it is in view however far they scroll.
-        let needs_you = (count > 0).then(|| {
+        let needs_you = (count > 0 || !waiting.is_empty()).then(|| {
             col()
                 .id("needs-you")
                 .flex_none()
@@ -1372,7 +1553,7 @@ impl Kernel {
                             "None".into()
                         })),
                 )
-                .when(total > 0, |el| {
+                .when(!waiting.is_empty(), |el| {
                     // A half row shows that a long list scrolls.
                     let whole = waiting.len() <= WAITING_ROWS;
                     el.child(
@@ -1621,17 +1802,15 @@ mod tests {
                     json!("agent\n/work/parent\nparent");
             }
             app.catalog.active = Some(parent.clone());
-            app.held = Some(parent.clone());
+            app.held = Some(app.hold(app.catalog.get(&parent).unwrap()));
             let rows = app.sidebar_rows();
             assert_eq!(rows.count, 3);
-            assert_eq!(rows.waiting_count, 1);
             assert!(
                 matches!(rows.waiting.as_slice(), [Session { key, children: 2, .. }] if key == &parent)
             );
             assert!(!rows.workspaces.iter().any(|row| matches!(row, Session { .. })));
             app.expanded_waiting.insert(parent);
             let rows = app.sidebar_rows();
-            assert_eq!(rows.waiting_count, 1);
             assert!(matches!(
                 rows.waiting.as_slice(),
                 [

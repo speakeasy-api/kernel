@@ -25,7 +25,7 @@ impl Action {
     pub(super) fn heading(&self) -> &'static str {
         match self {
             Action::Archive(_) => "Archive this session?",
-            Action::Close(_) => "Close session?",
+            Action::Close(_) => "End agent process?",
             Action::Quit => "Quit Kernel?",
         }
     }
@@ -225,15 +225,14 @@ impl Kernel {
         if let Some(s) = self.sessions.get(&entry.key).filter(|s| s.connected()) {
             return (Work::of(s, self.background_work(&entry.key)), true);
         }
-        let states = if entry.host.is_empty() {
-            Some(&self.lifecycle.local)
-        } else {
-            self.hosts.get(&entry.host).map(|host| &host["states"])
-        };
-        let state = states
-            .zip(entry.session_id.as_ref())
-            .and_then(|(states, id)| states[id].as_str());
-        (Work::reported(state), false)
+        (Work::reported(self.reported(entry)), false)
+    }
+
+    /// The state of a local agent that this window has not attached to.
+    pub(super) fn local_state(&self, entry: &Entry) -> Option<&str> {
+        let id = entry.session_id.as_ref()?;
+        let local = &self.lifecycle.local;
+        local[id].as_str().filter(|_| entry.host.is_empty())
     }
 
     fn named(&self, key: &str) -> String {
@@ -417,7 +416,7 @@ impl Kernel {
         }
     }
 
-    // Close
+    // End the process
 
     /// Ends the agent process. Another device viewing the session keeps it alive.
     pub(super) fn close_session(&mut self, key: &str, w: &mut Window, cx: &mut Context<Self>) {
@@ -456,7 +455,8 @@ impl Kernel {
                         && let Some(entry) = app.catalog.get(&key)
                         && resumable(entry, None)
                     {
-                        let mut text = format!("Closed “{title}”. The conversation is saved.");
+                        let mut text =
+                            format!("Ended the agent of “{title}”. The conversation is saved.");
                         let waiting = app.unsent.count(&key);
                         if waiting > 0 {
                             text = format!("{text} {} kept.", unsent_label(waiting));
@@ -470,7 +470,7 @@ impl Kernel {
                 Err(e) => {
                     app.sessions.get_mut(&key).unwrap().closing = false;
                     app.lifecycle.stops.retain(|_, s| !s.waiting.contains(&key));
-                    app.fail(Some(&key), "Could not close the session.", &e);
+                    app.fail(Some(&key), "Could not end the agent process.", &e);
                 }
             },
         );
@@ -663,14 +663,16 @@ impl Kernel {
         self.check_offers(cx);
         self.advance_stops(w, cx);
         self.watch_archive(cx);
+        // Restored sessions stay watched until they are attached or done.
+        let watched = |e: &Entry| {
+            e.host.is_empty()
+                && !self.sessions.get(&e.key).is_some_and(Session::connected)
+                && (e.archived || self.local_state(e).is_some())
+        };
         if cfg!(desktop)
             && self.tick % 8 == 0
             && !self.lifecycle.polling
-            && self
-                .catalog
-                .sessions
-                .iter()
-                .any(|e| e.archived && e.host.is_empty())
+            && self.catalog.sessions.iter().any(watched)
         {
             self.lifecycle.polling = true;
             self.call("", "acp_states", json!({}), |app, result, _, _| {
@@ -781,9 +783,9 @@ impl Kernel {
                 let title = self.named(key);
                 if work > Work::Idle {
                     lines.push(format!("“{title}” {}.", work.says()));
-                    lines.push("Closing stops it and ends its agent process.".into());
+                    lines.push("Ending the process stops it.".into());
                 } else {
-                    lines.push(format!("Closing “{title}” ends its agent process."));
+                    lines.push(format!("This ends the agent process of “{title}”."));
                 }
                 lines.push(
                     if entry.is_some_and(|e| resumable(e, self.sessions.get(key))) {
@@ -799,9 +801,9 @@ impl Kernel {
                     lines.push(format!("{} will be kept.", unsent_label(waiting)));
                 }
                 if work > Work::Idle {
-                    ("Keep working", "Stop and close")
+                    ("Keep working", "Stop and end process")
                 } else {
-                    ("Keep open", "Close session")
+                    ("Keep running", "End process")
                 }
             }
             Action::Quit => {

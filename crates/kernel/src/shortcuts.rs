@@ -114,7 +114,11 @@ pub(super) fn all() -> Vec<Shortcut> {
     for (index, keys) in JUMPS.into_iter().enumerate() {
         add(
             Command::Jump(index),
-            "Open a session by position",
+            if APPLE {
+                "Open a session by its number (hold ⌘ to see them)"
+            } else {
+                "Open a session by its number (hold Ctrl to see them)"
+            },
             SESSIONS,
             keys,
         );
@@ -416,7 +420,7 @@ fn menus() -> Vec<Menu> {
             session("Rename…", SessionAction::Rename),
             session("Fork", SessionAction::Fork),
             session("Archive", SessionAction::Archive),
-            session("Close or Reconnect", SessionAction::Connection),
+            session("End Agent or Reconnect", SessionAction::Connection),
         ]),
         Menu::new("Window").items([
             item("Minimize", Command::Minimize),

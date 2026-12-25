@@ -91,6 +91,8 @@ pub(super) struct Attention {
     requested: bool,
     badge: Option<usize>,
     pending_open: Option<(Target, Instant)>,
+    /// Whether each session waited for an answer when that was last known.
+    waited: HashMap<String, bool>,
 }
 
 fn preview(text: &str) -> String {
@@ -133,6 +135,14 @@ impl Kernel {
         self.attention.badge
     }
 
+    #[cfg(test)]
+    pub(super) fn has_alert(&self, key: &str) -> bool {
+        let toasts = &self.attention.toasts;
+        toasts
+            .iter()
+            .any(|t| t.target.key == key && t.request.is_some())
+    }
+
     pub(super) fn notification_setting(&mut self, _cx: &mut Context<Self>) {
         if self.catalog.settings.notifications {
             self.attention.requested = true;
@@ -150,6 +160,7 @@ impl Kernel {
     ) {
         if let Some(notice) = request_notice(event) {
             let request = event["data"]["requestId"].clone();
+            self.attention.waited.insert(key.into(), true);
             self.alert(key, notice, Some(request), w, cx);
         }
     }
@@ -175,15 +186,13 @@ impl Kernel {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(s) = self.sessions.get(key) else {
-            return;
-        };
-        if s.connecting || self.benchmarking {
+        let session = self.sessions.get(key);
+        if session.is_some_and(|s| s.connecting) || self.benchmarking {
             return;
         }
         let needs_you = request.is_some();
-        let pending = s.state.pending.clone();
-        let Some(e) = self.catalog.get(key).filter(|e| !e.archived) else {
+        let pending = session.map_or_else(Vec::new, |s| s.state.pending.clone());
+        let Some(e) = self.catalog.get(key).filter(|e| needs_you || !e.archived) else {
             return;
         };
         // The connection bar explains a stopped session that is already open.
@@ -272,10 +281,45 @@ impl Kernel {
         cx.notify();
     }
 
+    /// Requests also appear without an event: in sessions that another machine
+    /// runs, and after coming back to one. What waited when this window first saw
+    /// it is listed, but not announced.
+    fn notice_requests(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        let mut waited = std::mem::take(&mut self.attention.waited);
+        let mut fresh = Vec::new();
+        let entries = self.catalog.visible();
+        for e in &entries {
+            let Some(now) = self.blocked(e) else {
+                continue;
+            };
+            if waited.insert(e.key.clone(), now) == Some(false) && now {
+                fresh.push(e.key.clone());
+            }
+        }
+        if waited.len() > entries.len() {
+            waited.retain(|key, _| self.catalog.get(key).is_some());
+        }
+        self.attention.waited = waited;
+        // One session can be reachable by two routes. Announce the listed one.
+        let listed: Vec<_> = self.needs_you().iter().map(|e| e.key.clone()).collect();
+        for key in fresh.into_iter().filter(|key| listed.contains(key)) {
+            let pending = self.sessions.get(&key).map(|s| &s.state.pending);
+            let first = pending.and_then(|p| p.first());
+            let request = first.map_or(Value::Null, |event| event["data"]["requestId"].clone());
+            let notice = first.and_then(request_notice).unwrap_or_else(|| {
+                let host = self.catalog.get(&key).map_or("", |e| &e.host);
+                let place = self.machine_label(host);
+                ("Needs you", format!("Open it to answer. On {place}."))
+            });
+            self.alert(&key, notice, Some(request), w, cx);
+        }
+    }
+
     pub(super) fn attention_tick(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         if self.benchmarking {
             return;
         }
+        self.notice_requests(w, cx);
         if let Some(target) = native::take() {
             cx.activate(true);
             w.activate_window();
@@ -299,31 +343,43 @@ impl Kernel {
         {
             self.notification_setting(cx);
         }
-        // Counts exactly what the sidebar lists under Needs you.
-        let count = self.waiting(&self.catalog_rows()).len();
+        let count = self.needs_you().len();
         let screen = self.screen();
         let a = &mut self.attention;
         let now = Instant::now();
-        let state = |a: &Attention| -> Vec<_> {
-            a.toasts
+        let state = |toasts: &VecDeque<Toast>| -> Vec<_> {
+            toasts
                 .iter()
                 .map(|t| (t.request.clone(), t.waiting))
                 .collect()
         };
-        let before = state(a);
-        a.toasts.retain_mut(|t| {
+        let mut toasts = std::mem::take(&mut a.toasts);
+        let before = state(&toasts);
+        toasts.retain_mut(|t| {
             let pending = self
                 .sessions
                 .get(&t.target.key)
                 .map_or(&[][..], |s| s.state.pending.as_slice());
-            (t.request.is_none() || t.follow(pending))
-                && !t.clock.tick(now, notices::Timed::Toast(t.id), &screen)
-                && self
-                    .catalog
-                    .get(&t.target.key)
-                    .is_some_and(|e| !e.archived && t.target.matches(e))
+            let Some(entry) = self
+                .catalog
+                .get(&t.target.key)
+                .filter(|e| t.target.matches(e))
+            else {
+                return false;
+            };
+            // Another machine says that a session waits, but not for what.
+            let unnamed = t.request == Some(Value::Null) && pending.is_empty();
+            let current = match t.request {
+                None => !entry.archived,
+                Some(_) if unnamed => self.blocked(entry) != Some(false),
+                Some(_) => t.follow(pending),
+            };
+            current && !t.clock.tick(now, notices::Timed::Toast(t.id), &screen)
         });
-        if before != state(a) {
+        let changed = before != state(&toasts);
+        let a = &mut self.attention;
+        a.toasts = toasts;
+        if changed {
             cx.notify();
         }
         if a.badge != Some(count) {

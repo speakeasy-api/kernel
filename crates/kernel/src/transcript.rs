@@ -25,6 +25,15 @@ pub struct Transcript {
     pub(super) started: Option<Instant>,
     replay_at: Option<Instant>,
     untimed_replay: bool,
+    /// This replayed event does not say when it happened.
+    undated: bool,
+    /// The turn was already running, and nobody said since when.
+    begun_before: bool,
+    /// When the agent last reported anything, or at the latest when this window
+    /// attached to it.
+    pub(super) heard: Option<Instant>,
+    /// What the agent does between its tool calls.
+    pub(super) doing: &'static str,
     pub(super) root: Option<String>,
     connection: Option<String>,
     backlog: Vec<Value>,
@@ -454,8 +463,10 @@ impl Transcript {
                 .as_u64()
                 .and_then(|ms| attached.checked_sub(std::time::Duration::from_millis(ms)))
                 .or(Some(attached));
+            self.undated = !event["meshAgeMs"].is_u64();
             self.event(event);
         }
+        self.undated = false;
         self.replay_at = None;
         self.untimed_replay = false;
     }
@@ -476,6 +487,10 @@ impl Transcript {
         let session = d["sessionId"].as_str().unwrap_or(root).to_owned();
         let child = session != root;
         self.revision += 1;
+        // Settings and account changes do not come from the agent's work.
+        if event["kind"] != "approval-state" {
+            self.heard = Some(self.replay_at.unwrap_or_else(Instant::now));
+        }
         match event["kind"].as_str().unwrap_or_default() {
             "update" => self.update(&session, child, &d["update"]),
             "permission" | "elicitation" if d["requestId"].is_string() => {
@@ -680,7 +695,10 @@ impl Transcript {
         self.returned = false;
         if !steer || self.started.is_none() {
             self.started = Some(Instant::now());
+            self.begun_before = false;
         }
+        self.heard = Some(Instant::now());
+        self.doing = "";
         self.running = true;
         let index = self.turns.len();
         self.turns.push(Turn {
@@ -759,6 +777,10 @@ impl Transcript {
             self.sent = None;
         }
         if status == "Running" {
+            if self.started.is_none() {
+                self.begun_before = self.undated;
+                self.doing = "";
+            }
             self.started
                 .get_or_insert_with(|| self.replay_at.unwrap_or_else(Instant::now));
         }
@@ -822,6 +844,11 @@ impl Transcript {
                 break;
             }
         }
+    }
+
+    /// When the running turn began, if that is known.
+    pub(super) fn begun(&self) -> Option<Instant> {
+        self.started.filter(|_| self.running && !self.begun_before)
     }
 
     /// How the turn ended, unless somebody stopped it.
@@ -984,6 +1011,14 @@ impl Transcript {
     fn update(&mut self, session: &str, child: bool, u: &Value) {
         let kind = u["sessionUpdate"].as_str().unwrap_or_default();
         let chunk = kind.ends_with("_chunk");
+        if !child {
+            match kind {
+                "agent_message" | "agent_message_chunk" => self.doing = "Writing",
+                "agent_thought" | "agent_thought_chunk" => self.doing = "Thinking",
+                "user_message" | "tool_call" | "state_update" => self.doing = "",
+                _ => (),
+            }
+        }
         match kind {
             "subagent_update" => patch(self.agents.entry(string(&u["sessionId"])).or_default(), u),
             "state_update" if child => patch(self.agents.entry(session.into()).or_default(), u),

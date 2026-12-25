@@ -699,29 +699,25 @@ impl Kernel {
                     .on_click(cx.listener(|a, _, w, cx| a.show(Panel::Actions, w, cx))),
             );
         }
-        header.child(
-            ui::control(
-                "close-session",
-                Role::Button,
-                format!("Close session {}, {status}", self.session_title(entry)),
-            )
-            .flex_none()
-            .h(px(26.))
-            .px(px(6.))
-            .font_family(MONO)
-            .text_size(scaled(11.))
-            .text_color(rgb(DIM))
-            .hover(|s| s.text_color(rgb(TX)))
-            .child("Close session")
-            .disabled(!session.connected())
-            .on_click(cx.listener(|a, _, w, cx| {
-                a.execute(
-                    Command::Session(palette::SessionAction::Connection, None),
-                    w,
-                    cx,
+        let archive = palette::SessionAction::Archive;
+        let available = self.session_actions(entry);
+        header
+            .when(available.iter().any(|(a, ..)| *a == archive), |el| {
+                el.child(
+                    button("archive-session", "Archive")
+                        .label(format!("Archive {}", self.session_title(entry)))
+                        .text_color(rgb(MUTED))
+                        .on_click(cx.listener(move |a, _, w, cx| {
+                            a.execute(Command::Session(archive, None), w, cx)
+                        })),
                 )
-            })),
-        )
+            })
+            .child(
+                control("more")
+                    .size(px(26.))
+                    .aria_expanded(self.panel == Panel::Actions)
+                    .on_click(cx.listener(|a, _, w, cx| a.show(Panel::Actions, w, cx))),
+            )
     }
     /// Whether tool details open beside the conversation instead of inside it.
     fn docks_inspector(&self, w: &Window) -> bool {
@@ -1107,6 +1103,9 @@ impl Render for Kernel {
             )
             .track_focus(&self.root)
             .capture_key_down(cx.listener(Self::key))
+            .on_modifiers_changed(
+                cx.listener(|a, e: &ModifiersChangedEvent, w, cx| a.modifiers(e.modifiers, w, cx)),
+            )
             .on_mouse_move(cx.listener(|a, e: &MouseMoveEvent, _, cx| {
                 if a.resizing {
                     a.resize_sidebar(f32::from(e.position.x), cx);
@@ -1259,7 +1258,7 @@ impl Kernel {
                 pane = pane
                     .w(px(width.min(CONFIRM)))
                     .child(dialog_text().child(format!(
-                        "“{name}” leaves the sidebar. Its files and sessions stay, and you can show it again from Hidden workspaces."
+                        "“{name}” leaves the sidebar. Its files and sessions stay, and sessions that need you still appear at the top. Show it again from Hidden workspaces."
                     )))
                     .child(
                         dialog_actions().child(cancel(cx)).child(
@@ -1373,9 +1372,9 @@ impl Kernel {
                             .child(self.session_info(entry, session)),
                     );
                 }
-                // The same list as search shows for this session.
-                let [commands, _] = self.commands(true);
-                if commands.is_empty() {
+                // The same commands as search shows for this session.
+                let groups = self.session_commands();
+                if groups.is_empty() {
                     content = content.child(
                         div()
                             .p(px(12.))
@@ -1383,7 +1382,24 @@ impl Kernel {
                             .child("Open a session to see what you can do with it."),
                     );
                 }
-                for (i, (command, label)) in commands.into_iter().enumerate() {
+                let mut i = 0usize;
+                for (command, label) in groups.into_iter().flat_map(|(caption, commands)| {
+                    let caption = (None, caption.to_owned());
+                    let commands = commands.into_iter().map(|(c, label)| (Some(c), label));
+                    std::iter::once(caption).chain(commands)
+                }) {
+                    let Some(command) = command else {
+                        content = content.child(
+                            sidebar::heading(&label.to_uppercase())
+                                .flex_none()
+                                .px(px(12.))
+                                .pt(px(if i == 0 { 6. } else { 14. }))
+                                .pb(px(6.))
+                                .text_color(rgb(DIM)),
+                        );
+                        continue;
+                    };
+                    i += 1;
                     let keys = shortcuts::keys(&command);
                     content = content.child(
                         ui::control(("session-action", i), Role::Button, label.clone())

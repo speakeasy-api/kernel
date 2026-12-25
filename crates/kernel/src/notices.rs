@@ -322,6 +322,9 @@ impl Notices {
         let index = self.items.iter().position(|n| n.id == id)?;
         self.items.remove(index)?.offer
     }
+    pub(super) fn count(&self) -> usize {
+        self.items.len()
+    }
     pub(super) fn latest_offer(&self, wanted: impl Fn(&Offer) -> bool) -> Option<(usize, &Offer)> {
         let mut items = self.items.iter().rev();
         items.find_map(|n| Some((n.id, n.offer.as_ref().filter(|o| wanted(o))?)))

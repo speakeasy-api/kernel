@@ -73,6 +73,8 @@ pub(super) struct MeshSync {
     archived: RefCell<HashMap<String, HashSet<String>>>,
     catalog: RefCell<HashMap<String, Uuid>>,
     info: HashMap<String, Uuid>,
+    /// Which requests each machine approves by itself, for sessions that are not open.
+    rules: HashMap<String, Value>,
     recovery: HashMap<String, RemoteRecovery>,
 }
 
@@ -174,6 +176,10 @@ fn reference(e: &Entry) -> Option<(String, Value, String)> {
 impl Kernel {
     pub(super) fn machine_visible(&self, host: &str) -> bool {
         self.mesh_sync.filter.as_deref().is_none_or(|id| id == host)
+    }
+    #[cfg(test)]
+    pub(super) fn show_machine(&mut self, id: Option<&str>) {
+        self.mesh_sync.filter = id.map(str::to_owned);
     }
     pub(super) fn online(&self) -> Vec<String> {
         let mut hosts: Vec<String> = self.mesh["hosts"]
@@ -566,12 +572,38 @@ impl Kernel {
                     && local_host(&app.mesh) == Some(peer.as_str());
                 app.hosts.insert(peer.clone(), info);
                 app.recover_remote(&peer);
+                app.sync_rules(&peer);
                 if local_viewer && !app.mesh_sync.tried_viewer {
                     app.mesh_sync.tried_viewer = true;
                     app.recover_viewer(w, cx);
                 }
             }
         });
+    }
+
+    fn sync_rules(&mut self, id: &str) {
+        let active = |state: &Value| matches!(state.as_str(), Some("working" | "attention"));
+        let states = self.hosts.get(id).and_then(|h| h["states"].as_object());
+        if !states.is_some_and(|states| states.values().any(active)) {
+            self.mesh_sync.rules.remove(id);
+            return;
+        }
+        let peer = id.to_owned();
+        self.call(id, "acp_approvals", json!({}), move |app, result, _, cx| {
+            // Unknown is better than out of date.
+            let rules = result.unwrap_or_default();
+            if app.mesh_sync.rules.insert(peer, rules.clone()) != Some(rules) {
+                cx.notify();
+            }
+        });
+    }
+    pub(super) fn machine_rules(&self, host: &str) -> Option<&Value> {
+        let host = if host.is_empty() {
+            local_host(&self.mesh)?
+        } else {
+            host
+        };
+        self.mesh_sync.rules.get(host)
     }
 
     fn sync_catalog(&self, id: &str) {

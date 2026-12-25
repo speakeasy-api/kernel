@@ -440,7 +440,7 @@ pub(super) fn foreground(s: &Session) -> bool {
         })
     })
 }
-fn running(s: &Session) -> impl DoubleEndedIterator<Item = &transcript::Tool> {
+pub(super) fn running(s: &Session) -> impl DoubleEndedIterator<Item = &transcript::Tool> {
     s.state
         .turns
         .iter()

@@ -43,6 +43,7 @@ mod management;
 mod messages;
 mod network;
 mod notices;
+mod overview;
 mod questions;
 mod runtime;
 mod sessions;
@@ -293,8 +294,9 @@ struct Kernel {
     slide: Option<(Instant, f32)>,
     drawer_drag: Option<f32>,
     resizing: bool,
-    // Opened from "Needs you". It keeps its place there until another opens.
-    held: Option<String>,
+    held: Option<sidebar::Held>,
+    progress: HashMap<String, overview::Progress>,
+    numbers: overview::Numbers,
     expanded_waiting: HashSet<String>,
     show_hidden_workspaces: bool,
     transition: Instant,
@@ -415,6 +417,8 @@ impl Kernel {
             drawer_drag: None,
             resizing: false,
             held: None,
+            progress: HashMap::new(),
+            numbers: Default::default(),
             expanded_waiting: HashSet::new(),
             show_hidden_workspaces: false,
             transition: Instant::now(),
@@ -457,6 +461,8 @@ impl Kernel {
             app.apply_theme(w, cx);
             // The user returns from the system settings to an active window.
             cx.observe_window_activation(w, |app, w, cx| {
+                // The release of a held key goes to the next app.
+                app.modifiers(w.modifiers(), w, cx);
                 if w.is_window_active() {
                     app.catalog.settings.motion.apply(cx);
                     app.apply_text_size(cx);
@@ -478,18 +484,8 @@ impl Kernel {
                 while let Ok(first) = rx.recv().await {
                     if this
                         .update_in(cx, |app, w, cx| {
-                            for msg in std::iter::once(first)
-                                .chain(std::iter::from_fn(|| rx.try_recv().ok()).take(127))
-                            {
-                                match msg {
-                                    Message::Result(done, result) => done(app, result, w, cx),
-                                    Message::Event(name, data) => app.events(&name, data, w, cx),
-                                    Message::Error(error) => {
-                                        app.fail(None, "Could not save your sessions.", &error)
-                                    }
-                                }
-                            }
-                            app.sync(w, cx);
+                            let more = std::iter::from_fn(|| rx.try_recv().ok()).take(127);
+                            app.receive(std::iter::once(first).chain(more), w, cx);
                         })
                         .is_err()
                     {
@@ -509,6 +505,9 @@ impl Kernel {
                             app.audio_tick(cx);
                             app.feedback_tick(cx);
                             app.lifecycle_tick(w, cx);
+                            if app.tick % 4 == 0 {
+                                app.sample_progress(cx);
+                            }
                             app.flush();
                             app.tick += 1;
                             // Discover an already-running desktop viewer promptly;
@@ -611,9 +610,15 @@ impl Kernel {
         }
     }
     fn sync(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.settle(w, cx);
+        cx.notify();
+    }
+    /// Bring the open session and pending work up to date without a redraw.
+    fn settle(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         self.check_preparation(cx);
         self.poll_management(w, cx);
         self.advance_stops(w, cx);
+        self.hold_open();
         let preview = self.sync_preview(w, cx);
         if let Some((key, _)) = &self.preferences.resume_picker
             && (self.active() != Some(key.as_str()) || self.panel != Panel::None)
@@ -719,7 +724,6 @@ impl Kernel {
         }
         self.reach_request(w, cx);
         self.reveal_message(w, cx);
-        cx.notify();
     }
     /// Show another waiting request of this session. It has to settle like a new one.
     fn browse_requests(&mut self, by: isize, w: &mut Window, cx: &mut Context<Self>) {

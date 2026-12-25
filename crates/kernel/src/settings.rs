@@ -295,8 +295,11 @@ impl Kernel {
             .when(cfg!(target_os = "ios"), |body| {
                 body.child(hint("Adds to the text size chosen in iOS Settings.").mt(px(14.)))
             })
-            .child(diffs.mt(px(16.)))
-            .child(hint("Narrow windows always show diffs inline.").mt(px(14.)))
+            // A phone has no room for the inspector.
+            .when(cfg!(desktop), |el| {
+                el.child(diffs.mt(px(16.)))
+                    .child(hint("Narrow windows always show diffs inline.").mt(px(14.)))
+            })
             .child(collapse.mt(px(16.)))
             .child(
                 hint(concat!(

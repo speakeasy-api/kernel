@@ -301,8 +301,8 @@ impl Kernel {
                 .sessions
                 .get(key)
                 .is_some_and(|s| !s.connected() && !s.state.turns.is_empty());
-        if self.held.as_deref() != Some(key) {
-            self.held = self.asks(entry).then(|| key.into());
+        if self.held.as_ref().is_none_or(|held| held.key != key) {
+            self.held = self.asks(entry).then(|| self.hold(entry));
         }
         self.restore_key = None;
         self.host = entry.host.clone();
