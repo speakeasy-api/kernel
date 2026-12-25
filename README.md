@@ -11,16 +11,16 @@ Compatible desktop updates reuse the same session host for your user account. Af
 
 ## Run locally
 
-### Native GPUI preview
+### Native GPUI client
 
 Use Bun, Rust and Xcode on macOS. The native client is under development; some features described below are available only in the Tauri client.
 
 ```sh
-bun run native:build  # Build target/native/Kernel Native.app without installing it
+bun run native:build  # Build target/native/Kernel.app without installing it
 bun run native        # Build and open the app
 ```
 
-Kernel Native has its own bundle identifier and leaves `/Applications/Kernel.app` in place. Both clients use the same local Kernel data, so quit one before opening the other. The build uses the configured Kernel signing identity when available and ad hoc signing otherwise. Set `APPLE_SIGNING_IDENTITY` to select another identity or `-` for local signing.
+`bun run install:macos` builds and installs the signed app at `/Applications/Kernel.app`. The native and Tauri clients share the same application identity and session hosts. Quit the running client before switching. Local builds can use `APPLE_SIGNING_IDENTITY=-` for ad hoc signing; installation requires the Kernel signing identity.
 
 For iOS on Apple silicon, boot an iPhone simulator in Xcode, then run:
 

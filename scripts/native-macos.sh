@@ -18,10 +18,10 @@ out=target/native
 mkdir -p "$out"
 stage=$(mktemp -d "$out/.build.XXXXXX")
 trap 'rm -rf "$stage"' EXIT
-app="$stage/Kernel Native.app"
+app="$stage/Kernel.app"
 contents="$app/Contents"
 mkdir -p "$contents/MacOS" "$contents/Resources"
-install -m 755 "$binary" "$contents/MacOS/kernel-gpui"
+install -m 755 "$binary" "$contents/MacOS/kernel"
 cp src-tauri/icons/icon.icns "$contents/Resources/"
 cp gpui-poc/packaging/Info.plist "$contents/Info.plist"
 plutil -lint "$contents/Info.plist"
@@ -37,7 +37,7 @@ fi
 codesign --force --options runtime --sign "$identity" "$app"
 codesign --verify --deep --strict "$app"
 
-bundle="$out/Kernel Native.app"
+bundle="$out/Kernel.app"
 if [[ -e "$bundle" ]]; then
     mv "$bundle" "$stage/previous.app"
 fi

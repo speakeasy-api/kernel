@@ -55,14 +55,7 @@ fn socket_dir() -> io::Result<PathBuf> {
     Ok(dir)
 }
 
-// A keeper accepts one desktop relay. The separately installed native app
-// attaches to the other desktop's live sessions as a mesh viewer instead.
-const PREFIX: &str = match (cfg!(native_gpui), cfg!(debug_assertions)) {
-    (true, true) => "native-dev-",
-    (true, false) => "native-",
-    (false, true) => "dev-",
-    (false, false) => "",
-};
+const PREFIX: &str = if cfg!(debug_assertions) { "dev-" } else { "" };
 
 // Bump when the desktop needs a new host capability or incompatible IPC.
 // Compatible desktop builds must share the same per-user socket and lock.
@@ -75,6 +68,9 @@ fn endpoint() -> io::Result<PathBuf> {
 }
 
 fn socket_protocol(name: &str) -> Option<u32> {
+    // The side-by-side GPUI preview started its own keepers. Drain those
+    // sessions through the legacy relay without starting new preview hosts.
+    let name = name.strip_prefix("native-").unwrap_or(name);
     let version = name
         .strip_prefix(PREFIX)?
         .strip_prefix('v')?
@@ -88,7 +84,8 @@ fn socket_protocol(name: &str) -> Option<u32> {
 }
 
 fn previous_host(name: &str) -> bool {
-    socket_protocol(name).is_some_and(|n| n < HOST_PROTOCOL)
+    socket_protocol(name)
+        .is_some_and(|n| n < HOST_PROTOCOL || (n == HOST_PROTOCOL && name.starts_with("native-")))
 }
 
 fn previous_hosts(current: &Path) -> io::Result<Vec<PathBuf>> {
@@ -483,7 +480,16 @@ mod tests {
         assert!(previous(&format!("{PREFIX}v3-{}.sock", "b".repeat(32))));
         assert!(previous(&format!("{PREFIX}v1.sock")));
         assert!(previous(&format!("{PREFIX}v2.sock")));
-        for prefix in ["", "dev-", "native-", "native-dev-"] {
+        assert!(previous(&format!("native-{PREFIX}v{HOST_PROTOCOL}.sock")));
+        assert!(!previous(&format!(
+            "native-{PREFIX}v{}.sock",
+            HOST_PROTOCOL + 1
+        )));
+        for prefix in ["", "dev-"] {
+            assert_eq!(
+                previous(&format!("native-{prefix}v2.sock")),
+                prefix == PREFIX
+            );
             assert_eq!(previous(&format!("{prefix}v2.sock")), prefix == PREFIX);
         }
         assert!(!previous(&format!("{PREFIX}v3-bad.sock")));

@@ -26,21 +26,17 @@ trap 'rm -rf "$stage"' EXIT
 if [[ $target == aarch64-apple-ios-sim ]]; then
     app="$stage/Kernel.app"
     mkdir "$app"
-    cp "$binary" ios/Info.plist "${icons[@]}" "$app/"
+    install -m 755 "$binary" "$app/kernel"
+    cp ios/Info.plist "${icons[@]}" "$app/"
     codesign --force --sign - "$app"
     xcrun simctl install "$device" "$app"
     xcrun simctl launch --terminate-running-process "$device" "$bundle_id"
 else
     mkdir "$stage/Icons"
     cp "${icons[@]}" "$stage/Icons/"
-    cp "$binary" ios/Info.plist packaging/ios.yml "$stage/"
+    install -m 755 "$binary" "$stage/kernel"
+    cp ios/Info.plist packaging/ios.yml "$stage/"
     cd "$stage"
-    # Personal teams may need their own app ID. Only modify the staged device build.
-    if [[ -n ${KERNEL_IOS_BUNDLE_ID:-} ]]; then
-        bundle_id="$KERNEL_IOS_BUNDLE_ID"
-        plutil -replace CFBundleIdentifier -string "$bundle_id" Info.plist
-    fi
-    plutil -replace CFBundleDisplayName -string 'Kernel Native' Info.plist
     xcodegen generate --spec ios.yml
     xcodebuild -project Kernel.xcodeproj -scheme Kernel -configuration Debug \
         -destination "platform=iOS,id=$device" -derivedDataPath DerivedData \

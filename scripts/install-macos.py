@@ -34,4 +34,4 @@ def install(build, destination):
 
 
 if __name__ == "__main__":
-    install(Path("src-tauri/target/release/bundle/macos/kernel.app"), Path("/Applications/Kernel.app"))
+    install(Path("target/native/Kernel.app"), Path("/Applications/Kernel.app"))

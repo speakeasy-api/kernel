@@ -5,9 +5,9 @@
 	<key>CFBundleDevelopmentRegion</key>
 	<string>en</string>
 	<key>CFBundleExecutable</key>
-	<string>kernel-gpui</string>
+	<string>kernel</string>
 	<key>CFBundleIdentifier</key>
-	<string>com.danielkov.kernel.native</string>
+	<string>com.danielkov.kernel</string>
 	<key>CFBundleInfoDictionaryVersion</key>
 	<string>6.0</string>
 	<key>CFBundleName</key>

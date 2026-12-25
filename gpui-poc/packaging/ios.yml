@@ -8,10 +8,10 @@ targets:
     sources:
       - path: Icons
         buildPhase: resources
-      - path: kernel-gpui
+      - path: kernel
         buildPhase: resources
     settings:
       base:
         INFOPLIST_FILE: Info.plist
-        EXECUTABLE_NAME: kernel-gpui
+        EXECUTABLE_NAME: kernel
         CODE_SIGN_STYLE: Automatic
