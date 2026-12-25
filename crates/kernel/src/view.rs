@@ -111,7 +111,7 @@ impl Kernel {
                 });
             }
             Panel::Machines => {
-                w.blur(cx);
+                w.focus(&self.root, cx);
                 self.refresh_mesh();
             }
             Panel::Workspace => {
@@ -125,7 +125,7 @@ impl Kernel {
                 }
                 self.prepare_workspace(w, cx);
             }
-            _ => w.blur(cx),
+            _ => w.focus(&self.root, cx),
         }
         cx.notify();
     }
@@ -881,6 +881,7 @@ impl Render for Kernel {
                     && matches!(self.panel, Panel::None | Panel::Workspace),
                 |el| el.on_back_gesture(cx.listener(Self::drawer_gesture)),
             )
+            .track_focus(&self.root)
             .capture_key_down(cx.listener(Self::key))
             .on_mouse_move(cx.listener(|a, e: &MouseMoveEvent, w, cx| {
                 if a.resizing {

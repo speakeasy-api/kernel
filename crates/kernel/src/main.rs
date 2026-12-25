@@ -208,6 +208,8 @@ enum Panel {
     Report(String, String),
 }
 struct Kernel {
+    // Holds focus for dialogs without a text field, so Escape reaches them.
+    root: FocusHandle,
     palette_scroll: UniformListScrollHandle,
     deleting: HashSet<String>,
     attention: attention::Attention,
@@ -293,6 +295,7 @@ impl Kernel {
         let error = loaded.as_ref().err().cloned();
         shortcuts::init(cx.weak_entity(), w.window_handle(), cx);
         let mut app = Self {
+            root: cx.focus_handle(),
             palette_scroll: UniformListScrollHandle::new(),
             deleting: HashSet::new(),
             attention: Default::default(),
