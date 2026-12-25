@@ -7,7 +7,7 @@ use std::{
     io::{self, Write},
     path::{Path, PathBuf},
     sync::{atomic::Ordering, Arc, Mutex, Weak},
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 const MAX_MINUTES: u64 = 24 * 60;
@@ -55,30 +55,18 @@ struct Rules {
     harnesses_until: BTreeMap<String, u64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     sessions_until: Vec<(SessionKey, u64)>,
+    /// When the user made the temporary grants, by their end.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    granted: BTreeMap<u64, u64>,
 }
 
-/// A deadline beyond the longest allowed grant means the clock moved back, so it
-/// no longer counts.
-fn lasts(until: u64, now: u64) -> bool {
-    until > now && until - now <= MAX_MINUTES * 60
-}
+/// Clocks are corrected by a few seconds all the time.
+const SKEW: u64 = 60;
 
 impl Rules {
-    /// The end of a temporary grant for everything while it lasts.
-    fn deadline(&self, now: u64) -> Option<u64> {
-        self.global_until.filter(|until| lasts(*until, now))
-    }
-
-    fn harness_deadline(&self, key: &str, now: u64) -> Option<u64> {
-        let until = self.harnesses_until.get(key).copied();
-        until.filter(|until| lasts(*until, now))
-    }
-
-    fn session_deadline(&self, key: &SessionKey, now: u64) -> Option<u64> {
+    fn session_deadline(&self, key: &SessionKey) -> Option<u64> {
         let grant = self.sessions_until.iter().find(|(k, _)| k == key);
-        grant
-            .map(|(_, until)| *until)
-            .filter(|until| lasts(*until, now))
+        grant.map(|(_, until)| *until)
     }
 
     fn deadlines(&self) -> impl Iterator<Item = u64> + '_ {
@@ -88,27 +76,41 @@ impl Rules {
             .chain(self.sessions_until.iter().map(|(_, until)| *until))
     }
 
+    /// Whether a grant still counts. A time before the grant means that the clock
+    /// moved back, and then nothing tells how much of it is left.
+    fn lasts(&self, until: u64, now: u64) -> bool {
+        let since = self.granted.get(&until).copied();
+        let since = since.unwrap_or(until.saturating_sub(MAX_MINUTES * 60));
+        now < until && since <= now + SKEW
+    }
+
     /// Drop temporary grants that ended. Returns whether there were any.
-    fn expire(&mut self, now: u64) -> bool {
+    fn expire(&mut self, now: u64, ended: impl Fn(u64) -> bool) -> bool {
+        let left: BTreeSet<_> = self
+            .deadlines()
+            .filter(|until| self.lasts(*until, now) && !ended(*until))
+            .collect();
         let before = self.deadlines().count();
-        self.global_until = self.deadline(now);
-        self.harnesses_until.retain(|_, until| lasts(*until, now));
-        self.sessions_until.retain(|(_, until)| lasts(*until, now));
+        self.global_until = self.global_until.filter(|until| left.contains(until));
+        self.harnesses_until.retain(|_, until| left.contains(until));
+        self.sessions_until
+            .retain(|(_, until)| left.contains(until));
+        self.granted.retain(|until, _| left.contains(until));
         self.deadlines().count() != before
     }
 
     fn global_enabled(&self) -> bool {
-        self.global || self.deadline(now()).is_some()
+        self.global || self.global_until.is_some()
     }
 
     fn session_enabled(&self, c: &Connection) -> bool {
         SessionKey::from_connection(c).is_some_and(|key| {
-            self.sessions.contains(&key) || self.session_deadline(&key, now()).is_some()
+            self.sessions.contains(&key) || self.session_deadline(&key).is_some()
         })
     }
 
     fn harness_enabled(&self, key: &str) -> bool {
-        self.harnesses.contains(key) || self.harness_deadline(key, now()).is_some()
+        self.harnesses.contains(key) || self.harnesses_until.contains_key(key)
     }
 
     fn load(path: &Path) -> io::Result<Option<Self>> {
@@ -135,6 +137,9 @@ impl Rules {
     /// Replace one rule. The latest choice replaces any earlier one, lasting or not.
     fn change(&mut self, rule: &Rule, enabled: bool, until: Option<u64>) {
         let lasting = enabled && until.is_none();
+        if let Some(until) = until {
+            self.granted.insert(until, now());
+        }
         match rule {
             Rule::Global => {
                 self.global = lasting;
@@ -224,7 +229,7 @@ impl Store {
     }
 
     /// Change one rule in the files as they are now, not as they were read once.
-    fn change(&self, rule: &Rule, enabled: bool, until: Option<u64>) -> io::Result<Rules> {
+    fn change(&self, rule: &Rule, enabled: bool, until: Option<u64>) -> io::Result<()> {
         let _lock = self.lock()?;
         let mut rules = self.load()?;
         rules.change(rule, enabled, until);
@@ -234,7 +239,17 @@ impl Store {
         shared.change(rule, enabled, until);
         rules.save(&self.own)?;
         shared.save(&self.path)?;
-        self.load()
+        Ok(())
+    }
+
+    /// Keep a grant that ended from coming back when the clock moves.
+    fn forget(&self, left: &BTreeSet<u64>) -> io::Result<()> {
+        let _lock = self.lock()?;
+        let mut rules = self.load()?;
+        if rules.expire(now(), |until| !left.contains(&until)) {
+            rules.save(&self.own)?;
+        }
+        Ok(())
     }
 }
 
@@ -243,6 +258,9 @@ struct Policy {
     dir: Option<tempfile::TempDir>,
     store: Result<Store, String>,
     rules: Rules,
+    /// When each temporary grant ends by a clock that nobody can set. It may stand
+    /// still while the computer sleeps, so the time of day counts as well.
+    ends: BTreeMap<u64, Instant>,
     listeners: Vec<Weak<Connection>>,
     watching: bool,
 }
@@ -282,6 +300,7 @@ impl Approvals {
                 Store::open(path).map_err(|e| format!("Cannot read approval rules: {e}"))
             }),
             rules: Rules::default(),
+            ends: BTreeMap::new(),
             listeners: vec![],
             watching: false,
         };
@@ -379,9 +398,10 @@ impl Approvals {
         };
         let mut policy = self.0.lock().unwrap();
         let store = policy.store.as_ref().map_err(Clone::clone)?;
-        policy.rules = store
+        store
             .change(&rule, enabled, until)
             .map_err(|e| format!("Cannot save approval rules: {e}"))?;
+        policy.refresh();
         policy.broadcast();
         self.watch(&mut policy);
         Ok(())
@@ -396,16 +416,28 @@ impl Policy {
             Ok(store) => store.load().unwrap_or_default(),
             Err(_) => self.rules.clone(),
         };
-        rules.expire(now());
+        let now = now();
+        let ended = |ends: &BTreeMap<u64, Instant>, until| {
+            ends.get(&until).is_some_and(|end| *end <= Instant::now())
+        };
+        if rules.expire(now, |until| ended(&self.ends, until)) {
+            if let Ok(store) = &self.store {
+                let _ = store.forget(&rules.deadlines().collect());
+            }
+        }
+        for until in rules.deadlines() {
+            let left = Duration::from_secs(until - now);
+            self.ends
+                .entry(until)
+                .or_insert_with(|| Instant::now() + left);
+        }
         let changed = rules != self.rules;
         self.rules = rules;
         changed
     }
 
     fn snapshot(&self, c: Option<&Connection>) -> Value {
-        let now = now();
-        let mut ends = self.rules.harnesses_until.clone();
-        ends.retain(|_, until| lasts(*until, now));
+        let ends = &self.rules.harnesses_until;
         let harnesses: BTreeSet<_> = self.rules.harnesses.iter().chain(ends.keys()).collect();
         // `timed` tells viewers that this host enforces time limits for all
         // sessions, and `timedScopes` for one session or harness too. Older hosts
@@ -416,7 +448,7 @@ impl Policy {
             "timed": true,
             "timedScopes": true,
         });
-        if let Some(until) = self.rules.deadline(now).filter(|_| !self.rules.global) {
+        if let Some(until) = self.rules.global_until {
             state["globalUntil"] = json!(until);
         }
         if !ends.is_empty() {
@@ -424,8 +456,8 @@ impl Policy {
         }
         if let Some(c) = c {
             state["session"] = json!(self.rules.session_enabled(c));
-            if let Some(until) = SessionKey::from_connection(c)
-                .and_then(|key| self.rules.session_deadline(&key, now))
+            if let Some(until) =
+                SessionKey::from_connection(c).and_then(|key| self.rules.session_deadline(&key))
             {
                 state["sessionUntil"] = json!(until);
             }
@@ -608,23 +640,41 @@ mod tests {
     }
 
     #[test]
-    fn temporary_grant_expires_and_reads_as_off_to_older_versions() {
-        let rules = Rules {
-            global_until: Some(1000),
-            ..Default::default()
-        };
-        assert_eq!(rules.deadline(999), Some(1000));
-        assert_eq!(rules.deadline(1000), None);
-        // A clock that moved back must not extend the grant.
-        assert_eq!(
-            Rules {
-                global_until: Some(MAX_MINUTES * 60 + 2),
+    fn a_grant_never_outlasts_its_limit_when_the_clock_moves() {
+        const HOUR: u64 = 3600;
+        let granted = 1_000_000;
+        let lasts = |now| {
+            let rules = Rules {
+                global_until: Some(granted + HOUR),
+                granted: [(granted + HOUR, granted)].into(),
                 ..Default::default()
-            }
-            .deadline(1),
-            None
-        );
+            };
+            rules.lasts(granted + HOUR, now)
+        };
+        assert!(lasts(granted) && lasts(granted + HOUR - 1) && !lasts(granted + HOUR));
+        assert!(lasts(granted - 5), "an ordinary correction");
+        for back in [HOUR, 20 * HOUR, 30 * HOUR] {
+            assert!(!lasts(granted - back), "set back by {back} s");
+        }
 
+        // The end that this process measured counts even if the time of day, set
+        // back within the hour, says that the grant still lasts. It stays ended.
+        let rules = Approvals::default();
+        rules.set("global", true, None, None, Some(60)).unwrap();
+        assert_eq!(allowed(&rules)[0], true);
+        let path = {
+            let mut policy = rules.0.lock().unwrap();
+            for end in policy.ends.values_mut() {
+                *end = Instant::now();
+            }
+            policy.file()
+        };
+        assert_eq!(allowed(&rules)[0], false);
+        assert_eq!(allowed(&Approvals::open(Ok(path)))[0], false);
+    }
+
+    #[test]
+    fn temporary_grant_expires_and_reads_as_off_to_older_versions() {
         let backend = Backend::default();
         for (scope, enabled, minutes) in [
             ("global", true, 0),
@@ -732,8 +782,8 @@ mod tests {
                 (&json!([]), &json!([]))
             );
             let end = now() + 60 * 60 + 1;
-            assert!(policy.rules.expire(end));
-            assert!(!policy.rules.expire(end));
+            assert!(policy.rules.expire(end, |_| false));
+            assert!(!policy.rules.expire(end, |_| false));
             assert!(
                 !policy.rules.session_enabled(&c) && !policy.rules.harness_enabled(&c.harness_key)
             );
