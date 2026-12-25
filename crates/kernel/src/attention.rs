@@ -165,7 +165,7 @@ fn notice<'a>(
 
 impl Kernel {
     pub(super) fn notification_setting(&mut self, _cx: &mut Context<Self>) {
-        if self.catalog.settings.notifications {
+        if self.catalog.settings.notifications && !demo::active() {
             self.attention.requested = true;
             native::request();
         }
@@ -210,7 +210,8 @@ impl Kernel {
         };
         // The connection bar explains a stopped session that is already open.
         let viewed = self.active() == Some(key);
-        let focused = w.is_window_active();
+        // A demo window always shows toasts and never posts to the system.
+        let focused = demo::active() || w.is_window_active();
         let notify = !focused && self.catalog.settings.notifications;
         // A request keeps its toast even if it arrives in the background or in the
         // open session. The toast is hidden while its session is on screen.
@@ -249,7 +250,8 @@ impl Kernel {
             label,
             title,
             text,
-            expires: (!needs_you).then(|| Instant::now() + Duration::from_secs(8)),
+            expires: (!needs_you && !demo::active())
+                .then(|| Instant::now() + Duration::from_secs(8)),
             request: needs_you.then(|| event["data"]["requestId"].clone()),
             waiting: 1,
         };

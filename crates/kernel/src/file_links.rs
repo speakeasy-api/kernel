@@ -64,6 +64,9 @@ pub(super) fn kind(path: &str) -> &'static str {
 pub(super) fn external(path: &str) -> Result<(), String> {
     #[cfg(desktop)]
     {
+        if crate::demo::active() {
+            return Err("Demo mode does not open other apps.".into());
+        }
         let path = std::path::Path::new(path);
         if !path.is_absolute() || !path.is_file() {
             return Err("Could not open file externally.".into());

@@ -1,0 +1,1485 @@
+//! Service-free scenes for judging the interface from pixels. Every view is the
+//! real one; only the runtime is replaced, by canned replies with invented data.
+//! Storage goes to a scratch directory, so nothing reaches the user's sessions,
+//! composer database, keychain, notifications, network or session host.
+use super::*;
+use runtime::Job;
+use std::collections::BTreeMap;
+use std::sync::{Arc, LazyLock, Mutex, OnceLock};
+use tokio::sync::mpsc;
+
+/// Name and what a reviewer should see.
+const SCENES: &[(&str, &str)] = &[
+    ("first-run", "First launch with no harness installed"),
+    (
+        "launch",
+        "New session form with harnesses, recents and profiles",
+    ),
+    (
+        "sidebar",
+        "Working, attention, unread, offline, remote and child sessions",
+    ),
+    ("empty", "New session before the first prompt"),
+    (
+        "conversation",
+        "Tools, diffs, thoughts, plan, failed tool, code and table",
+    ),
+    (
+        "working",
+        "Agent running with a typed draft and queued messages",
+    ),
+    ("agents", "Subagent roster"),
+    ("permission", "Permission prompt"),
+    ("question", "Three-step question"),
+    ("failed", "Failed turn with provider retries and an error"),
+    ("start-error", "Harness that could not start"),
+    ("connecting", "Session still connecting"),
+    ("disconnected", "Session whose harness process exited"),
+    ("remote", "Session on another machine"),
+    ("force", "Force approval active"),
+    ("toasts", "Notification toasts from other sessions"),
+    ("palette", "Search palette"),
+    ("settings", "Settings"),
+    ("machines", "Paired and discovered machines"),
+    ("pairing", "Pairing invitation with QR code"),
+    ("pairing-request", "Incoming pairing request"),
+    ("archive", "Archived sessions"),
+    ("delete", "Delete an archived session"),
+    ("rename", "Rename a session"),
+    ("hide-workspace", "Hide a workspace from the sidebar"),
+    ("actions", "Session actions"),
+    ("configuration", "Session configuration"),
+    ("file", "File preview"),
+];
+
+struct Options {
+    scene: &'static str,
+    theme: &'static str,
+    size: Option<(f32, f32)>,
+    background: bool,
+}
+
+fn parse(args: &[String]) -> Result<Option<Options>, String> {
+    let value = |name: &str| {
+        args.iter()
+            .position(|a| a == name)
+            .map(|i| args.get(i + 1).map(String::as_str).unwrap_or_default())
+    };
+    let Some(scene) = value("--demo") else {
+        return Ok(None);
+    };
+    let scene = SCENES
+        .iter()
+        .map(|(name, _)| *name)
+        .find(|name| *name == scene)
+        .ok_or_else(|| format!("Unknown demo scene “{scene}”. Run --demo list."))?;
+    let theme = match value("--theme") {
+        None => "system",
+        Some("light") => "light",
+        Some("dark") => "dark",
+        Some(other) => return Err(format!("Unknown theme “{other}”. Use light or dark.")),
+    };
+    let size = value("--size")
+        .map(|text| {
+            text.split_once('x')
+                .and_then(|(w, h)| Some((w.parse::<f32>().ok()?, h.parse::<f32>().ok()?)))
+                .filter(|(w, h)| (320.0..=8000.).contains(w) && (320.0..=8000.).contains(h))
+                .ok_or_else(|| format!("Invalid size “{text}”. Use WIDTHxHEIGHT."))
+        })
+        .transpose()?;
+    Ok(Some(Options {
+        scene,
+        theme,
+        size,
+        background: args.iter().any(|a| a == "--background"),
+    }))
+}
+
+static OPTIONS: LazyLock<Result<Option<Options>, String>> =
+    LazyLock::new(|| parse(&std::env::args().skip(1).collect::<Vec<_>>()));
+static ROOT: OnceLock<PathBuf> = OnceLock::new();
+
+fn options() -> Option<&'static Options> {
+    // An invalid request must never fall through to the real app: init exits.
+    OPTIONS.as_ref().ok().and_then(Option::as_ref)
+}
+pub(super) fn active() -> bool {
+    options().is_some()
+}
+pub(super) fn storage() -> Result<PathBuf, String> {
+    ROOT.get()
+        .cloned()
+        .ok_or_else(|| "Demo storage is not ready".into())
+}
+/// Launch without taking keyboard focus from the frontmost app.
+pub(super) fn background() -> bool {
+    options().is_some_and(|o| o.background)
+}
+#[cfg(not(target_os = "ios"))]
+pub(super) fn window_size() -> Option<Size<Pixels>> {
+    let (w, h) = options()?.size?;
+    Some(size(px(w), px(h)))
+}
+
+/// Call before anything else in main. Returns true when the process is done.
+pub(super) fn init() -> bool {
+    let mut args = std::env::args().skip_while(|a| a != "--demo").skip(1);
+    if args.next().as_deref() == Some("list") {
+        for (name, about) in SCENES {
+            println!("{name:<18}{about}");
+        }
+        return true;
+    }
+    let options = match &*OPTIONS {
+        Ok(None) => return false,
+        Ok(Some(options)) => options,
+        Err(error) => {
+            eprintln!("{error}");
+            std::process::exit(2);
+        }
+    };
+    let root = std::env::temp_dir().join(format!("kernel-demo-{}", std::process::id()));
+    if let Err(error) = World::new(options.scene).seed(&root, options.theme) {
+        eprintln!("Could not prepare demo storage: {error}");
+        std::process::exit(1);
+    }
+    ROOT.set(root).expect("demo starts once");
+    false
+}
+
+// --- Invented data ---------------------------------------------------------
+
+const NETWORK: &str = "demo-mesh";
+const LOCAL: &str = "100.64.10.1";
+const STUDIO: &str = "100.64.10.2";
+const BUILDER: &str = "100.64.10.3";
+const LAPTOP: &str = "100.64.10.4";
+const KIT: &str = "/opt/homebrew/bin/kit";
+const CLAUDE: &str = "/opt/homebrew/bin/claude-agent-acp";
+const CODEX: &str = "/opt/homebrew/bin/codex-acp";
+
+/// Phones have no local harnesses, so their "local" sessions live on Studio.
+fn home() -> &'static str {
+    if cfg!(mobile) { STUDIO } else { "" }
+}
+
+fn harness(id: &str, cwd: &str) -> Value {
+    let (executable, args) = match id {
+        "claude" => (CLAUDE, json!([])),
+        "codex" => (CODEX, json!([])),
+        _ => (
+            KIT,
+            json!(["acp", "--protocol-version", "2", "--root", cwd]),
+        ),
+    };
+    json!({"harnessId":id, "executable":executable, "args":args, "cwd":cwd, "additionalDirectories":[]})
+}
+
+fn stamp(minutes: i64) -> String {
+    (chrono::Utc::now() - chrono::Duration::minutes(minutes)).to_rfc3339()
+}
+fn unix_ms(seconds: i64) -> i64 {
+    (chrono::Utc::now() - chrono::Duration::seconds(seconds)).timestamp_millis()
+}
+
+struct World {
+    sessions: Vec<Value>,
+    /// Sessions whose harness is already running when the window opens.
+    running: Vec<&'static str>,
+    active: Option<&'static str>,
+    mesh: Value,
+    paths: Value,
+    approvals: Value,
+}
+
+const FERRY: &str = "/Users/maya/code/ferry-api";
+const WEB: &str = "/Users/maya/code/harbor-web";
+const TIDE: &str = "/Users/maya/code/tide-cli";
+
+impl World {
+    fn new(scene: &str) -> Self {
+        let mut world = Self {
+            sessions: vec![],
+            running: vec![],
+            active: None,
+            mesh: json!({
+                "mobile":cfg!(mobile), "joined":true, "network":NETWORK, "local":LOCAL,
+                "hosting":if cfg!(mobile) { Value::Null } else { json!(LOCAL) },
+                "inviting":false, "reconnecting":false, "warning":null,
+                "known":[STUDIO, BUILDER, LAPTOP],
+                "hosts":{STUDIO:[STUDIO], BUILDER:[STUDIO, BUILDER]}
+            }),
+            paths: json!({
+                "kit":KIT, "claude":"/opt/homebrew/bin/claude", "claude-agent-acp":CLAUDE,
+                "codex":"/opt/homebrew/bin/codex", "codex-acp":CODEX, "gemini":"/opt/homebrew/bin/gemini"
+            }),
+            approvals: json!({"global":false, "harnesses":[], "sessions":[]}),
+        };
+        if scene == "first-run" {
+            world.mesh = json!({"mobile":cfg!(mobile), "joined":false, "network":null, "local":null,
+                "hosting":null, "inviting":false, "reconnecting":false, "warning":null, "known":[], "hosts":{}});
+            world.paths = json!({});
+            return world;
+        }
+        let quiet = scene == "launch";
+        for (id, title, agent, cwd, host, minutes) in [
+            (
+                "refunds",
+                "Refund partially used return tickets",
+                "kit",
+                FERRY,
+                home(),
+                4,
+            ),
+            (
+                "steer",
+                "Move seat locks from Redis to Postgres",
+                "kit",
+                FERRY,
+                home(),
+                2,
+            ),
+            (
+                "roster",
+                "Audit the booking API before launch",
+                "kit",
+                FERRY,
+                home(),
+                9,
+            ),
+            (
+                "permission",
+                "Backfill missing departure ports",
+                "claude",
+                FERRY,
+                home(),
+                1,
+            ),
+            (
+                "failed",
+                "Speed up the timetable import",
+                "codex",
+                FERRY,
+                home(),
+                38,
+            ),
+            (
+                "forced",
+                "Regenerate the OpenAPI client",
+                "kit",
+                FERRY,
+                home(),
+                52,
+            ),
+            (
+                "locks",
+                "Why do seat holds expire early?",
+                "claude",
+                FERRY,
+                home(),
+                190,
+            ),
+            (
+                "logs",
+                "Trim noisy payment webhook logs",
+                "codex",
+                FERRY,
+                home(),
+                1500,
+            ),
+            (
+                "broken",
+                "Tidy the fare rules module",
+                "claude",
+                FERRY,
+                home(),
+                2900,
+            ),
+            (
+                "question",
+                "Plan the accessible seat map",
+                "kit",
+                WEB,
+                home(),
+                3,
+            ),
+            (
+                "contrast",
+                "Fix contrast in the timetable, keeping the brand blues",
+                "claude",
+                WEB,
+                home(),
+                16,
+            ),
+            (
+                "exited",
+                "Cache timetable tiles offline",
+                "kit",
+                WEB,
+                home(),
+                27,
+            ),
+            (
+                "remote",
+                "Run the end-to-end suite on Linux",
+                "kit",
+                WEB,
+                BUILDER,
+                6,
+            ),
+            (
+                "visual",
+                "Record visual baselines",
+                "codex",
+                WEB,
+                BUILDER,
+                70,
+            ),
+            (
+                "offline",
+                "Sketch the kiosk layout",
+                "claude",
+                WEB,
+                LAPTOP,
+                4300,
+            ),
+            (
+                "tide",
+                "Add a --json flag to tide forecast",
+                "codex",
+                TIDE,
+                home(),
+                240,
+            ),
+            (
+                "release",
+                "Prepare the 2.4 release notes",
+                "kit",
+                TIDE,
+                STUDIO,
+                600,
+            ),
+        ] {
+            let mut entry = json!({
+                "key":id, "sessionId":id, "title":title, "host":host,
+                "network":if host.is_empty() { "" } else { NETWORK },
+                "harness":harness(agent, cwd), "savedAt":stamp(minutes), "pinned":id == "refunds",
+                "features":{"resume":true, "fork":agent != "codex", "list":true, "delete":agent != "claude", "rename":agent == "kit"}
+            });
+            // Checkouts of one project on several machines share a workspace.
+            entry["harness"]["workspaceId"] = json!(cwd.rsplit('/').next());
+            entry["harness"]["workspaceName"] = json!(cwd.rsplit('/').next());
+            world.sessions.push(entry);
+        }
+        let parent = format!("{KIT}\n{FERRY}\nroster");
+        for (id, title) in [
+            ("child-auth", "Check auth on admin routes"),
+            ("child-load", "Load test the hold endpoint"),
+        ] {
+            let mut entry = json!({"key":id, "sessionId":id, "title":title, "host":home(),
+                "network":if home().is_empty() { "" } else { NETWORK }, "savedAt":stamp(8), "harness":harness("kit", FERRY),
+                "features":{"resume":true, "rename":true}});
+            entry["harness"]["parentKey"] = json!(parent);
+            entry["harness"]["workspaceId"] = json!("ferry-api");
+            entry["harness"]["workspaceName"] = json!("ferry-api");
+            world.sessions.push(entry);
+        }
+        for (id, title, agent, cwd, minutes) in [
+            ("old-stripe", "Upgrade the Stripe SDK", "kit", FERRY, 11_000),
+            (
+                "old-icons",
+                "Replace the icon font with SVGs",
+                "claude",
+                WEB,
+                16_000,
+            ),
+            (
+                "old-tz",
+                "Handle daylight saving in sailings",
+                "codex",
+                FERRY,
+                23_000,
+            ),
+            (
+                "old-man",
+                "Generate a man page from clap",
+                "kit",
+                TIDE,
+                41_000,
+            ),
+        ] {
+            world.sessions.push(json!({"key":id, "sessionId":id, "title":title, "host":home(), "archived":true,
+                "network":if home().is_empty() { "" } else { NETWORK }, "savedAt":stamp(minutes), "harness":harness(agent, cwd),
+                "features":{"resume":true, "delete":agent != "claude"}}));
+        }
+        if !quiet {
+            world.running = vec![
+                "refunds",
+                "steer",
+                "roster",
+                "permission",
+                "failed",
+                "forced",
+                "question",
+                "contrast",
+                "exited",
+                "tide",
+                "child-auth",
+                "child-load",
+            ];
+        }
+        world.active = match scene {
+            "launch" => None,
+            "empty" => None,
+            "working" => Some("steer"),
+            "agents" => Some("roster"),
+            "permission" => Some("permission"),
+            "question" => Some("question"),
+            "failed" => Some("failed"),
+            "disconnected" => Some("exited"),
+            "force" => Some("forced"),
+            "remote" => Some("remote"),
+            _ => Some("refunds"),
+        };
+        if scene == "force" {
+            world.approvals["sessions"] = json!(["forced"]);
+        }
+        if scene == "settings" {
+            world.approvals["harnesses"] =
+                json!([json!([CODEX, Vec::<String>::new()]).to_string()]);
+        }
+        world
+    }
+
+    fn seed(&self, root: &std::path::Path, theme: &str) -> Result<(), String> {
+        std::fs::create_dir_all(root).map_err(|e| e.to_string())?;
+        let catalog = json!({
+            "settings":{"theme":theme}, "sessions":self.sessions, "active":self.active,
+            "history":{FERRY:["Run the refund tests again", "Summarise the open questions"]}
+        });
+        std::fs::write(root.join("gpui-sessions.json"), catalog.to_string())
+            .map_err(|e| e.to_string())?;
+        if self.sessions.is_empty() {
+            return Ok(());
+        }
+        // An offline machine is only named by what was cached while it was online.
+        let laptop = json!([NETWORK, LAPTOP]).to_string();
+        let cache = json!({"pending":{}, "names":{laptop:"Travel laptop"}});
+        std::fs::write(root.join("gpui-mesh.json"), cache.to_string())
+            .map_err(|e| e.to_string())?;
+        let db =
+            rusqlite::Connection::open(root.join("composer.sqlite")).map_err(|e| e.to_string())?;
+        db.execute_batch("CREATE TABLE composer(scope TEXT PRIMARY KEY, data TEXT NOT NULL)")
+            .map_err(|e| e.to_string())?;
+        for (order, (agent, name, picks)) in [
+            ("kit", "Deep work", ["opus-large", "high", "auto"]),
+            ("kit", "Quick fixes", ["swift-small", "low", "ask"]),
+            (
+                "claude",
+                "Careful reviewer",
+                ["opus-large", "medium", "ask"],
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let launch = harness(agent, FERRY);
+            let scope = json!([
+                "profiles",
+                "",
+                "",
+                agent,
+                launch["executable"],
+                launch["args"]
+            ])
+            .to_string();
+            let read = |scope: &str| {
+                db.query_row("SELECT data FROM composer WHERE scope=?", [scope], |r| {
+                    r.get::<_, String>(0)
+                })
+                .ok()
+                .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+                .unwrap_or_else(|| json!({}))
+            };
+            let mut data = read(&scope);
+            let details_scope = format!("details:{scope}");
+            let mut details = read(&details_scope);
+            let mut options = vec![];
+            for (option, pick) in config().iter().zip(picks) {
+                let label = option["options"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .find(|o| o["value"] == pick)
+                    .map(|o| o["name"].clone());
+                data[name][option["configId"].as_str().unwrap()] = json!(pick);
+                options.push(json!({"configId":option["configId"], "name":option["name"], "category":option["category"],
+                    "type":"select", "value":pick, "label":label}));
+            }
+            details[name] = json!({"order":order, "harnessId":agent, "options":options});
+            for (scope, data) in [(scope, data), (details_scope, details)] {
+                db.execute(
+                    "INSERT OR REPLACE INTO composer VALUES (?,?)",
+                    [scope, data.to_string()],
+                )
+                .map_err(|e| e.to_string())?;
+            }
+        }
+        Ok(())
+    }
+}
+
+fn config() -> Vec<Value> {
+    let option = |id: &str, name: &str, category: &str, current: &str, choices: &[[&str; 3]]| {
+        json!({"configId":id, "name":name, "category":category, "type":"select", "currentValue":current,
+            "options":choices.iter().map(|[value, name, about]| json!({"value":value, "name":name, "description":about})).collect::<Vec<_>>()})
+    };
+    vec![
+        option(
+            "model",
+            "Model",
+            "model",
+            "opus-large",
+            &[
+                ["opus-large", "Aurora Large", "Best for long, careful work"],
+                ["sonnet-medium", "Aurora Medium", "Balanced speed and depth"],
+                [
+                    "swift-small",
+                    "Aurora Small",
+                    "Fast answers and small edits",
+                ],
+            ],
+        ),
+        option(
+            "effort",
+            "Reasoning effort",
+            "thought_level",
+            "medium",
+            &[
+                ["low", "Low", "Answer quickly"],
+                ["medium", "Medium", "Think before larger changes"],
+                ["high", "High", "Explore alternatives first"],
+            ],
+        ),
+        option(
+            "mode",
+            "Mode",
+            "mode",
+            "ask",
+            &[
+                [
+                    "ask",
+                    "Ask first",
+                    "Request permission for edits and commands",
+                ],
+                ["auto", "Accept edits", "Ask only for commands"],
+                ["plan", "Plan only", "Read, think and propose"],
+            ],
+        ),
+    ]
+}
+
+struct Script {
+    session: String,
+    events: Vec<Value>,
+}
+impl Script {
+    fn kind(&mut self, age: u64, kind: &str, data: Value) {
+        self.events
+            .push(json!({"kind":kind, "meshAgeMs":age * 1000, "data":data}));
+    }
+    fn update(&mut self, age: u64, update: Value) {
+        let data = json!({"sessionId":self.session, "update":update});
+        self.kind(age, "update", data);
+    }
+    fn user(&mut self, age: u64, text: &str) {
+        let id = format!("user-{}", self.events.len());
+        self.update(
+            age,
+            json!({"sessionUpdate":"user_message", "messageId":id, "content":[{"type":"text", "text":text}]}),
+        );
+        self.update(
+            age,
+            json!({"sessionUpdate":"state_update", "state":"running"}),
+        );
+    }
+    fn say(&mut self, age: u64, text: &str) {
+        let id = format!("agent-{}", self.events.len());
+        self.update(
+            age,
+            json!({"sessionUpdate":"agent_message", "messageId":id, "content":[{"type":"text", "text":text}]}),
+        );
+    }
+    fn think(&mut self, age: u64, text: &str) {
+        let id = format!("thought-{}", self.events.len());
+        self.update(
+            age,
+            json!({"sessionUpdate":"agent_thought", "messageId":id, "content":[{"type":"text", "text":text}]}),
+        );
+    }
+    fn tool(&mut self, age: u64, kind: &str, title: &str, status: &str, extra: Value) {
+        let mut update = json!({"sessionUpdate":"tool_call", "toolCallId":format!("tool-{}", self.events.len()),
+            "kind":kind, "title":title, "status":status});
+        for (key, value) in extra.as_object().into_iter().flatten() {
+            update[key] = value.clone();
+        }
+        self.update(age, update);
+    }
+    fn idle(&mut self, age: u64) {
+        self.update(
+            age,
+            json!({"sessionUpdate":"state_update", "state":"idle", "stopReason":"end_turn"}),
+        );
+    }
+}
+fn text(text: &str) -> Value {
+    json!([{"type":"content", "content":{"type":"text", "text":text}}])
+}
+
+const POLICY_OLD: &str = "pub fn refund(ticket: &Ticket, now: Timestamp) -> Money {\n    if ticket.legs.iter().any(Leg::used) {\n        return Money::ZERO;\n    }\n    ticket.price\n}\n";
+const POLICY_NEW: &str = "pub fn refund(ticket: &Ticket, now: Timestamp) -> Money {\n    let unused = ticket\n        .legs\n        .iter()\n        .filter(|leg| !leg.used() && leg.departs_after(now));\n    unused.map(|leg| leg.fare).sum()\n}\n";
+
+fn script(id: &str) -> Vec<Value> {
+    let mut s = Script {
+        session: id.into(),
+        events: vec![],
+    };
+    s.update(
+        4000,
+        json!({"sessionUpdate":"available_commands_update", "availableCommands":[
+        {"name":"review", "description":"Review uncommitted changes"},
+        {"name":"compact", "description":"Summarise earlier turns to free context"},
+        {"name":"test", "description":"Run the tests related to the current diff"}]}),
+    );
+    s.update(4000, json!({"sessionUpdate":"usage_update", "used":68_400, "size":200_000, "cost":{"amount":0.84, "currency":"USD"}}));
+    match id {
+        "refunds" => {
+            s.user(900, "A passenger used the outbound leg and wants the return leg refunded. We currently refund nothing. Can you find out why?");
+            s.tool(896, "search", "Search for refund", "completed", json!({"rawInput":{"pattern":"fn refund", "path":"src"}, "content":text("src/fares/policy.rs:41\nsrc/fares/policy.rs:88\nsrc/routes/refunds.rs:17")}));
+            s.tool(892, "read", "Read src/fares/policy.rs", "completed", json!({"locations":[{"path":"src/fares/policy.rs", "line":41}], "content":text(POLICY_OLD)}));
+            s.say(884, "`refund` returns zero as soon as **any** leg has been used, so a half-used return ticket loses its whole value. The fare is already stored per leg, so we can refund only the unused legs.\n\nShall I change it?");
+            s.idle(884);
+            s.user(
+                420,
+                "Yes please. Add tests, and tell me what changes for each ticket type.",
+            );
+            s.think(416, "**Checking how leg fares are rounded**\n\nThe outbound and return fares are stored separately. Discounts are applied before the split, so summing the unused legs should never exceed what the passenger paid.");
+            s.update(412, json!({"sessionUpdate":"plan_update", "plan":{"planId":"refunds", "entries":[
+                {"content":"Refund each unused leg", "status":"completed", "priority":"high"},
+                {"content":"Cover used, unused and departed legs with tests", "status":"completed", "priority":"high"},
+                {"content":"Update the refund guide for support staff", "status":"pending", "priority":"medium"}]}}));
+            s.tool(400, "edit", "Edit src/fares/policy.rs", "completed", json!({"locations":[{"path":"src/fares/policy.rs", "line":41}],
+                "content":[{"type":"diff", "path":"src/fares/policy.rs", "oldText":POLICY_OLD, "newText":POLICY_NEW}]}));
+            s.tool(380, "execute", "cargo test fares::policy", "failed", json!({"rawInput":{"command":"cargo test fares::policy"},
+                "content":text("running 6 tests\ntest departed_leg_is_not_refunded ... FAILED\n\nassertion `left == right` failed\n  left: Money(1850)\n right: Money(0)\n\ntest result: FAILED. 5 passed; 1 failed")}));
+            s.say(366, "One test failed: a leg that has departed but was never scanned still counted as unused. I'll compare against the departure time in the port's own time zone.");
+            s.tool(350, "edit", "Edit src/fares/leg.rs", "completed", json!({"content":[{"type":"diff", "path":"src/fares/leg.rs",
+                "oldText":"        self.departure > now\n", "newText":"        self.departure.in_zone(self.port.zone) > now\n"}]}));
+            s.tool(330, "execute", "cargo test fares::policy", "completed", json!({"rawInput":{"command":"cargo test fares::policy"},
+                "content":text("running 6 tests\n......\ntest result: ok. 6 passed; 0 failed; finished in 0.42s")}));
+            s.say(318, "Return tickets now refund every leg that is unused **and** has not departed. All six tests pass.\n\n### What changes\n\n| Ticket | Before | Now |\n|---|---|---|\n| Return, outbound used | £0.00 | £18.50 |\n| Return, nothing used | £37.00 | £37.00 |\n| Single, departed | £0.00 | £0.00 |\n| Island pass | Not refundable | Not refundable |\n\nThe core of the change:\n\n```rust\nlet unused = ticket\n    .legs\n    .iter()\n    .filter(|leg| !leg.used() && leg.departs_after(now));\nunused.map(|leg| leg.fare).sum()\n```\n\nTwo things to check before you ship:\n\n1. Support staff still see the old wording in [docs/refunds.md](docs/refunds.md).\n2. Tickets sold before March have no per-leg fare. They fall back to an even split.");
+            s.idle(312);
+        }
+        "steer" => {
+            s.user(
+                260,
+                "Move seat locks from Redis to Postgres advisory locks. Keep the ten-minute hold.",
+            );
+            s.think(256, "**Finding every place that takes a lock**\n\nThe hold endpoint, the checkout worker and the expiry job all touch the same key.");
+            s.tool(
+                250,
+                "read",
+                "Read src/holds/lock.rs",
+                "completed",
+                json!({"content":text("pub async fn hold(seat: SeatId) -> Result<Hold> { … }")}),
+            );
+            s.say(240, "Three callers share one lock key. I'll add the Postgres version behind the same trait, then switch the callers over one at a time.");
+            s.tool(210, "edit", "Edit src/holds/lock.rs", "completed", json!({"content":[{"type":"diff", "path":"src/holds/lock.rs",
+                "oldText":"let lock = redis.set_nx(key, holder, 600).await?;\n", "newText":"let lock = db.try_advisory_lock(seat.lock_id()).await?;\nholds.insert(seat, holder, now + HOLD_FOR).await?;\n"}]}));
+            s.tool(
+                14,
+                "execute",
+                "cargo test --test holds -- --test-threads 8",
+                "in_progress",
+                json!({"rawInput":{"command":"cargo test --test holds -- --test-threads 8"}}),
+            );
+        }
+        "roster" => {
+            s.user(540, "Audit the booking API before launch. Split the work between agents and report anything that would block us.");
+            s.say(530, "I'll split this into three parts: access control, load and data retention. Each agent reports back here.");
+            for (id, name, task, status, start, used) in [
+                (
+                    "child-auth",
+                    "Access control",
+                    "Check every admin route for a role guard",
+                    "working",
+                    500,
+                    41_000,
+                ),
+                (
+                    "child-load",
+                    "Load",
+                    "Load test the hold endpoint at 400 requests per second",
+                    "working",
+                    490,
+                    23_500,
+                ),
+                (
+                    "retention",
+                    "Data retention",
+                    "List personal data kept longer than 90 days",
+                    "idle",
+                    495,
+                    57_200,
+                ),
+            ] {
+                let mut data = json!({"event":"subagent_state_changed", "id":id, "name":name, "task":task, "status":status,
+                    "generation":1, "generation_started_at_unix_ms":unix_ms(start), "model":"Aurora Medium",
+                    "used":used, "size":200_000, "cost":{"amount":0.126, "currency":"USD"}});
+                if status == "idle" {
+                    data["generation_finished_at_unix_ms"] = json!(unix_ms(90));
+                }
+                s.kind(500, "runtime", data);
+            }
+            s.kind(500, "runtime", json!({"event":"subagent_capabilities", "id":"child-auth", "generation":1, "can_steer":true}));
+            s.kind(30, "runtime", json!({"event":"subagent_activity", "id":"child-auth", "generation":1, "activity":{"kind":"tool", "title":"Read src/routes/admin.rs"}}));
+            s.kind(20, "runtime", json!({"event":"subagent_activity", "id":"child-load", "generation":1, "activity":{"kind":"tool", "title":"k6 run load/holds.js"}}));
+            s.say(88, "**Data retention** finished: contact details from abandoned bookings are never deleted. Waiting for the other two agents.");
+        }
+        "permission" => {
+            s.user(
+                75,
+                "Some sailings have no departure port. Backfill them from the timetable.",
+            );
+            s.tool(60, "execute", "Count affected rows", "completed", json!({"rawInput":{"command":"psql ferry_dev -c 'select count(*) from sailings where port_id is null'"}, "content":text(" count\n-------\n   312\n(1 row)")}));
+            s.say(50, "312 sailings are missing a port. The timetable has a match for all of them. I'll fill them in inside one transaction.");
+            s.tool(
+                45,
+                "execute",
+                "Backfill departure ports",
+                "pending",
+                json!({"rawInput":{"command":"psql ferry_dev -f scripts/backfill_ports.sql"}}),
+            );
+            s.kind(44, "permission", json!({"requestId":"permission-1", "sessionId":id, "title":"Run a command",
+                "subject":{"type":"command", "command":"psql ferry_dev -f scripts/backfill_ports.sql"},
+                "options":[{"optionId":"once", "name":"Allow once", "kind":"allow_once"},
+                    {"optionId":"always", "name":"Always allow psql", "kind":"allow_always"},
+                    {"optionId":"reject", "name":"Reject", "kind":"reject_once"}]}));
+        }
+        "question" => {
+            s.user(
+                200,
+                "Plan an accessible seat map. Ask me anything you need first.",
+            );
+            s.say(188, "The current map relies on colour and hover. I have three quick questions before I draft a plan.");
+            s.kind(180, "elicitation", json!({"requestId":"question-1", "sessionId":id, "message":"A few choices will shape the plan.",
+                "requestedSchema":{"type":"object", "properties":{
+                    "layout":{"type":"string", "title":"How should seats be presented on small screens?", "oneOf":[
+                        {"const":"list", "title":"A list grouped by deck", "description":"Easiest to read aloud and to use with one hand"},
+                        {"const":"map", "title":"The full map with zoom", "description":"Keeps the spatial layout, needs panning"},
+                        {"const":"both", "title":"List first, map on request"}]},
+                    "layout_other":{"type":"string"},
+                    "needs":{"type":"array", "title":"Which needs must the first release cover?", "items":{"oneOf":[
+                        {"const":"keyboard", "title":"Keyboard only"}, {"const":"reader", "title":"Screen readers"},
+                        {"const":"wheelchair", "title":"Wheelchair spaces"}, {"const":"companion", "title":"Companion seats together"}]}, "minItems":1},
+                    "deadline":{"type":"string", "title":"Is there a date this must ship by?", "description":"Leave blank if there isn't one."}},
+                    "required":["needs"],
+                    "_meta":{"kit/questions":{"order":["layout", "needs", "deadline"], "require_answer":[{"selection":"layout", "custom":"layout_other"}]}}}}));
+        }
+        "failed" => {
+            s.user(
+                2400,
+                "The nightly timetable import takes 40 minutes. Find the slow part and fix it.",
+            );
+            s.tool(
+                2390,
+                "execute",
+                "cargo flamegraph --bin import",
+                "completed",
+                json!({"content":text("Wrote flamegraph.svg · 71% in Port::lookup")}),
+            );
+            s.say(2370, "Most of the time goes into looking up one port per row. Loading all ports once should cut this to a few minutes.");
+            for (age, status, attempts) in [(2340, "scheduled", 1), (2330, "stopped", 3)] {
+                s.update(age, json!({"sessionUpdate":"notice", "severity":"warning",
+                    "title":if status == "stopped" { "Stopped retrying the model provider" } else { "Retrying the model provider" },
+                    "description":"The provider returned 529 Overloaded.",
+                    "_meta":{"kit/providerRetry":{"status":status, "route":"open_ai_responses", "attempts":attempts, "next_delay_ms":4000, "category":"http_status"}}}));
+            }
+            s.update(2330, json!({"sessionUpdate":"state_update", "state":"idle", "stopReason":"error",
+                "error":{"message":"The model provider is overloaded (529). No files were changed after the last step."}}));
+        }
+        "forced" => {
+            s.user(
+                3100,
+                "Regenerate the OpenAPI client and fix whatever breaks.",
+            );
+            for (age, title, body) in [
+                (3090, "npm run openapi:generate", "Generated 48 files"),
+                (3060, "npm run typecheck", "Found 0 errors"),
+            ] {
+                let call = format!("tool-{}", s.events.len() + 1);
+                s.kind(
+                    age,
+                    "permission-auto",
+                    json!({"sessionId":id, "toolCallId":call}),
+                );
+                s.tool(
+                    age,
+                    "execute",
+                    title,
+                    "completed",
+                    json!({"rawInput":{"command":title}, "content":text(body)}),
+                );
+            }
+            s.say(3040, "The client is regenerated and type checks cleanly. `BookingV1` was removed from the spec, so I moved its two callers to `Booking`.");
+            s.idle(3040);
+        }
+        "contrast" => {
+            s.user(
+                960,
+                "Fix contrast in the timetable, keeping the brand blues.",
+            );
+            s.say(930, "Delayed sailings now use a 5.2:1 blue with a clock icon, so the state no longer depends on colour.");
+            s.idle(930);
+        }
+        "exited" => {
+            s.user(
+                1600,
+                "Cache timetable tiles so the map works without a signal.",
+            );
+            s.tool(1580, "edit", "Edit src/service-worker.ts", "completed", json!({"content":[{"type":"diff", "path":"src/service-worker.ts", "oldText":"", "newText":"const TILES = 'tiles-v1';\n"}]}));
+            s.say(1570, "Tiles for the last three routes you opened are now kept for a week. Next I'll add a size limit.");
+            s.idle(1570);
+        }
+        "remote" => {
+            s.user(
+                360,
+                "Run the end-to-end suite on Linux and tell me what is flaky.",
+            );
+            s.tool(340, "execute", "npx playwright test", "completed", json!({"content":text("  214 passed (3.1m)\n  2 flaky\n    booking.spec.ts:88 › keeps the hold after reload\n    map.spec.ts:41 › pans with the keyboard")}));
+            s.say(130, "214 tests passed and 2 were flaky. Both wait for an animation instead of the state change, so they fail when the runner is slow.");
+            s.idle(128);
+        }
+        "child-auth" | "child-load" => {
+            s.user(
+                500,
+                "Work on your part of the audit and report to the parent session.",
+            );
+            s.tool(
+                30,
+                "read",
+                "Read src/routes/admin.rs",
+                "in_progress",
+                json!({}),
+            );
+        }
+        _ => {
+            s.user(
+                14_400,
+                "Add a --json flag to tide forecast, for use in scripts.",
+            );
+            s.say(14_300, "Added `--json`. It prints one object per tide with the time, height and port. The table stays the default.");
+            s.idle(14_300);
+        }
+    }
+    s.events
+}
+
+// --- Canned service --------------------------------------------------------
+
+struct Connection {
+    session: String,
+    executable: Value,
+    args: Value,
+    host: String,
+    turn: u64,
+}
+
+struct Demo {
+    out: async_channel::Sender<Message>,
+    world: World,
+    connections: Arc<Mutex<BTreeMap<String, Connection>>>,
+    fresh: u32,
+}
+
+fn send(out: &async_channel::Sender<Message>, host: &str, alias: &str, kind: &str, data: Value) {
+    let name = if host.is_empty() {
+        "acp-events".into()
+    } else {
+        format!("mesh-events-{}", host.replace('.', "-"))
+    };
+    let event = json!([{"connectionId":alias, "kind":kind, "data":data}]);
+    let _ = out.try_send(Message::Event(name, event));
+}
+
+/// Stands in for the service on the runtime thread.
+pub(super) fn serve(mut jobs: mpsc::UnboundedReceiver<Job>, out: async_channel::Sender<Message>) {
+    let Some(options) = options() else { return };
+    let mut demo = Demo {
+        out: out.clone(),
+        world: World::new(options.scene),
+        connections: Default::default(),
+        fresh: 0,
+    };
+    // Kit acknowledges a steer only once it is delivered. Hold it so the queued
+    // message stays visible, and answer it if the reviewer withdraws it.
+    let mut steers = HashMap::new();
+    while let Some(job) = jobs.blocking_recv() {
+        match job {
+            Job::Shutdown => break,
+            // The catalog was loaded from, and only knows, the scratch root.
+            Job::Save(catalog) => {
+                if let Err(error) = catalog.save() {
+                    let _ = out.try_send(Message::Error(error));
+                }
+            }
+            Job::Write(task, done) => {
+                let result = task().map(|_| Value::Null);
+                let _ = out.try_send(Message::Result(done, result));
+            }
+            Job::Call(host, command, args, done) => {
+                let steer = args["params"]["steerId"].as_str().map(str::to_owned);
+                match args["method"].as_str() {
+                    Some("kernel/steer") => {
+                        steers.insert(steer.unwrap_or_default(), done);
+                        continue;
+                    }
+                    Some("kernel/withdraw_steer") => {
+                        let _ = out.try_send(Message::Result(done, Ok(json!({}))));
+                        if let Some(done) = steer.and_then(|id| steers.remove(&id)) {
+                            let error = Err("Agent error: {\"code\":-32800}".into());
+                            let _ = out.try_send(Message::Result(done, error));
+                        }
+                        continue;
+                    }
+                    _ => {}
+                }
+                if let Some(result) = demo.reply(&host, &command, &args) {
+                    let _ = out.try_send(Message::Result(done, result));
+                }
+            }
+        }
+    }
+    if let Some(root) = ROOT.get() {
+        let _ = std::fs::remove_dir_all(root);
+    }
+}
+
+impl Demo {
+    /// None leaves the call unanswered, like a harness that is still starting.
+    fn reply(&mut self, host: &str, command: &str, args: &Value) -> Option<Response> {
+        let alias = args["connectionId"].as_str().unwrap_or_default();
+        let known = |id: &str| {
+            [
+                (STUDIO, "Studio"),
+                (BUILDER, "Build server"),
+                (LAPTOP, "Travel laptop"),
+            ]
+            .into_iter()
+            .find(|(ip, _)| *ip == id)
+            .map_or("This computer", |(_, name)| name)
+        };
+        Some(Ok(match command {
+            "mesh_status" => self.world.mesh.clone(),
+            "mesh_info" => {
+                let name = args["name"].as_str().unwrap_or(known(host));
+                let states = match host {
+                    BUILDER => json!({"visual":"working"}),
+                    STUDIO => json!({"release":"waiting"}),
+                    _ => json!({}),
+                };
+                json!({"name":name, "states":states})
+            }
+            "mesh_discover" => json!([
+                {"name":"Studio", "ip":STUDIO, "os":"macOS", "online":true},
+                {"name":"Build server", "ip":BUILDER, "os":"linux", "online":true},
+                {"name":"Workshop PC", "ip":"100.64.10.7", "os":"windows", "online":true},
+                {"name":"Maya's phone", "ip":"100.64.10.8", "os":"iOS", "online":true},
+                {"name":"Old laptop", "ip":"100.64.10.9", "os":"linux", "online":false}
+            ]),
+            "mesh_invite" => {
+                self.world.mesh["inviting"] = args["show"].clone();
+                json!(format!("kernel:pair:v1:{LOCAL}:{}", "d3".repeat(32)))
+            }
+            "mesh_join" => {
+                self.world.mesh = World::new("machines").mesh;
+                json!(if args["code"].is_string() { STUDIO } else { LOCAL })
+            }
+            "mesh_leave" => {
+                let local = self.world.mesh["local"].clone();
+                self.world.mesh = World::new("first-run").mesh;
+                self.world.mesh["local"] = local;
+                Value::Null
+            }
+            "mesh_provision" => json!("Kernel 0.1.0 · Kit and Codex are available."),
+            "mesh_request" | "mesh_respond" | "workspace_cancel" => Value::Null,
+            "mesh_directories" => {
+                let path = args["path"].as_str().filter(|p| !p.is_empty());
+                json!({"path":path.unwrap_or("/home/maya/code"), "directories":["ferry-api", "harbor-web", "tide-cli"]})
+            }
+            "discover_harnesses" => self.world.paths.clone(),
+            "acp_running" => self
+                .world
+                .sessions
+                .iter()
+                .filter(|s| s["host"] == "" && self.world.running.iter().any(|id| s["key"] == *id))
+                .map(|s| {
+                    let h = &s["harness"];
+                    json!({"sessionId":s["sessionId"], "cwd":h["cwd"], "executable":h["executable"], "args":h["args"]})
+                })
+                .collect(),
+            "acp_connect" => return self.connect(host, alias, args),
+            "acp_disconnect" => {
+                self.connections.lock().unwrap().remove(alias);
+                Value::Null
+            }
+            "acp_approvals" => self.approvals(alias),
+            "acp_set_approval" => {
+                self.approve(alias, &args["scope"], &args["harnessKey"], args["enabled"] == true);
+                Value::Null
+            }
+            "acp_permission" | "acp_elicitation" => {
+                if args["forceScope"].is_string() {
+                    self.approve(alias, &args["forceScope"], &Value::Null, true);
+                }
+                let option = args["optionId"].as_str().unwrap_or_default();
+                let accepted = matches!(option, "once" | "always") || args["response"]["action"] == "accept";
+                self.play(alias, if accepted {
+                    "Thanks. I'll carry on with that."
+                } else {
+                    "Understood, I've left that alone. Tell me how you'd like to continue."
+                });
+                Value::Null
+            }
+            "acp_cancel" => {
+                let mut connections = self.connections.lock().unwrap();
+                if let Some(connection) = connections.get_mut(alias) {
+                    connection.turn += 1;
+                    for request in ["permission-1", "question-1"] {
+                        send(&self.out, &connection.host, alias, "action-resolved", json!({"requestId":request}));
+                    }
+                    send(&self.out, &connection.host, alias, "update", json!({"sessionId":connection.session,
+                        "update":{"sessionUpdate":"state_update", "state":"idle", "stopReason":"cancelled"}}));
+                }
+                Value::Null
+            }
+            "acp_list_sessions" => json!([
+                {"sessionId":"listed-1", "title":"Explain the fare zones", "updatedAt":stamp(300), "cwd":args["cwd"]},
+                {"sessionId":"listed-2", "title":"Port the schedule parser", "updatedAt":stamp(5000), "cwd":args["cwd"]}
+            ]),
+            "acp_read_text" => json!(POLICY_NEW),
+            "workspace_prepare" => json!({"cwd":"/home/maya/Kernel Environments/ferry-api", "workspaceId":"ferry-api",
+                "workspaceName":"ferry-api", "environmentId":"demo-environment"}),
+            "workspace_progress" => json!("Copying files…"),
+            "workspace_review" => json!({"git":true, "worktrees":[args["path"]], "status":" M tests/booking.spec.ts",
+                "patch":"diff --git a/tests/booking.spec.ts b/tests/booking.spec.ts\n--- a/tests/booking.spec.ts\n+++ b/tests/booking.spec.ts\n@@ -88 +88 @@\n-  await page.waitForTimeout(300);\n+  await expect(hold).toBeVisible();\n", "truncated":false}),
+            "acp_request" => match args["method"].as_str().unwrap_or_default() {
+                "session/prompt" | "session/inject" => {
+                    self.play(alias, "This is a demo, so no agent is running. In a real session, the reply would stream in here.");
+                    json!({})
+                }
+                "kit/files/search" => json!({"matches":[{"relative_path":"src/fares/policy.rs"},
+                    {"relative_path":"src/fares/leg.rs"}, {"relative_path":"docs/refunds.md"}]}),
+                _ => json!({}),
+            },
+            "acp_delete_session" | "acp_management_reply" | "acp_management_notify" => Value::Null,
+            _ => return Some(Err("Not available in demo mode.".into())),
+        }))
+    }
+
+    fn connect(&mut self, host: &str, alias: &str, args: &Value) -> Option<Response> {
+        let saved = args["sessionId"]
+            .as_str()
+            .filter(|_| args["attach"] == "resume");
+        match saved {
+            Some("logs") => return None,
+            Some("broken") => {
+                return Some(Err("Claude Code is not signed in. Run claude in a terminal to sign in, then try again.".into()));
+            }
+            _ => {}
+        }
+        let replay = args["sessionId"].as_str().map(script).unwrap_or_default();
+        let id = saved.map(str::to_owned).unwrap_or_else(|| {
+            self.fresh += 1;
+            format!("new-{}", self.fresh)
+        });
+        let path = args["executable"].as_str().unwrap_or_default();
+        let (name, title) = match path.rsplit('/').next() {
+            Some("kit") => ("kit", "Kit"),
+            Some("claude-agent-acp") => ("claude", "Claude Code"),
+            Some("codex-acp") => ("codex", "Codex"),
+            _ => ("agent", "Agent"),
+        };
+        // Only Kit steers mid-turn; the others show Kernel's own queue.
+        let mut prompt = json!({"image":{}});
+        if name == "kit" {
+            prompt["delivery"] = json!({"steer":{}});
+        }
+        self.connections.lock().unwrap().insert(
+            alias.into(),
+            Connection {
+                session: id.clone(),
+                executable: args["executable"].clone(),
+                args: args["args"].clone(),
+                host: host.into(),
+                turn: 0,
+            },
+        );
+        Some(Ok(json!({
+            "sessionId":id, "connectionId":alias, "info":{"name":name, "title":title, "version":"1.0.0"},
+            "capabilities":{"session":{"prompt":prompt, "resume":{}, "fork":{}, "list":{}, "delete":{}}},
+            "configOptions":config(), "meshReplay":replay
+        })))
+    }
+
+    fn approvals(&self, alias: &str) -> Value {
+        let rules = &self.world.approvals;
+        let connections = self.connections.lock().unwrap();
+        let session = connections.get(alias).is_some_and(|c| {
+            rules["sessions"]
+                .as_array()
+                .is_some_and(|s| s.iter().any(|id| *id == c.session))
+        });
+        json!({"global":rules["global"], "harnesses":rules["harnesses"], "session":session, "seen":true})
+    }
+
+    fn approve(&mut self, alias: &str, scope: &Value, key: &Value, enabled: bool) {
+        let rule = {
+            let connections = self.connections.lock().unwrap();
+            let current = connections.get(alias);
+            match scope.as_str() {
+                Some("session") => current.map(|c| json!(c.session)),
+                Some("harness") if key.is_string() => Some(key.clone()),
+                _ => current.map(|c| json!(json!([c.executable, c.args]).to_string())),
+            }
+        };
+        let list = match scope.as_str() {
+            Some("global") => {
+                self.world.approvals["global"] = json!(enabled);
+                None
+            }
+            Some("session") => self.world.approvals["sessions"].as_array_mut(),
+            _ => self.world.approvals["harnesses"].as_array_mut(),
+        };
+        if let (Some(list), Some(rule)) = (list, rule) {
+            list.retain(|v| *v != rule);
+            if enabled {
+                list.push(rule);
+            }
+        }
+        let open: Vec<_> = {
+            let connections = self.connections.lock().unwrap();
+            connections
+                .iter()
+                .map(|(alias, c)| (alias.clone(), c.host.clone()))
+                .collect()
+        };
+        for (alias, host) in open {
+            let state = self.approvals(&alias);
+            send(&self.out, &host, &alias, "approval-state", state);
+        }
+    }
+
+    /// Stream a short reply, unless the turn is cancelled first.
+    fn play(&mut self, alias: &str, reply: &'static str) {
+        let (session, host, turn) = {
+            let mut connections = self.connections.lock().unwrap();
+            let Some(connection) = connections.get_mut(alias) else {
+                return;
+            };
+            connection.turn += 1;
+            (
+                connection.session.clone(),
+                connection.host.clone(),
+                connection.turn,
+            )
+        };
+        let (out, connections, alias) =
+            (self.out.clone(), self.connections.clone(), alias.to_owned());
+        std::thread::spawn(move || {
+            let id = format!("reply-{turn}");
+            let mut updates = vec![(
+                600,
+                json!({"sessionUpdate":"state_update", "state":"running"}),
+            )];
+            for word in reply.split_inclusive(' ') {
+                updates.push((60, json!({"sessionUpdate":"agent_message_chunk", "messageId":id, "content":{"type":"text", "text":word}})));
+            }
+            updates.push((
+                300,
+                json!({"sessionUpdate":"state_update", "state":"idle", "stopReason":"end_turn"}),
+            ));
+            for (delay, update) in updates {
+                std::thread::sleep(Duration::from_millis(delay));
+                if connections
+                    .lock()
+                    .unwrap()
+                    .get(&alias)
+                    .is_none_or(|c| c.turn != turn)
+                {
+                    return;
+                }
+                send(
+                    &out,
+                    &host,
+                    &alias,
+                    "update",
+                    json!({"sessionId":session, "update":update}),
+                );
+            }
+        });
+    }
+}
+
+// --- Staging ---------------------------------------------------------------
+
+/// Wait for the ordinary recovery path to attach every session, then open the
+/// scene the way a user would. Prints READY for scripts.
+pub(super) fn start(app: Entity<Kernel>, w: &mut Window, cx: &mut App) {
+    let Some(options) = options() else { return };
+    let running = World::new(options.scene).running;
+    w.spawn(cx, async move |cx| {
+        for _ in 0..100 {
+            cx.background_executor()
+                .timer(Duration::from_millis(50))
+                .await;
+            let ready = cx.update(|_, cx| {
+                let app = app.read(cx);
+                !app.mesh.is_null()
+                    && (cfg!(mobile)
+                        || running
+                            .iter()
+                            .all(|id| app.sessions.get(*id).is_some_and(Session::connected)))
+            });
+            if !matches!(ready, Ok(false)) {
+                break;
+            }
+        }
+        let _ = cx.update(|w, cx| {
+            app.update(cx, |app, cx| {
+                stage(app, options.scene, w, cx);
+                app.sync(w, cx);
+            })
+        });
+        println!("READY");
+    })
+    .detach();
+}
+
+fn live(
+    app: &mut Kernel,
+    key: &str,
+    kind: &str,
+    data: Value,
+    w: &mut Window,
+    cx: &mut Context<Kernel>,
+) {
+    if let Some(session) = app.sessions.get(key) {
+        let route = &session.route;
+        let name = if route.is_empty() {
+            "acp-events".to_owned()
+        } else {
+            format!("mesh-events-{}", route.replace('.', "-"))
+        };
+        let event = json!([{"connectionId":session.alias, "kind":kind, "data":data}]);
+        app.events(&name, event, w, cx);
+    }
+}
+
+fn stage(app: &mut Kernel, scene: &str, w: &mut Window, cx: &mut Context<Kernel>) {
+    if scene != "first-run"
+        && let Some(session) = app.sessions.get_mut("contrast")
+    {
+        session.unread = true;
+    }
+    if let Some(key) = World::new(scene).active {
+        app.select(key, w, cx);
+    }
+    let draft = |app: &mut Kernel, text: &str, w: &mut Window, cx: &mut Context<Kernel>| {
+        let Some(key) = app.catalog.active.clone() else {
+            return;
+        };
+        if let Some(views) = app.sessions.get(&key).and_then(|s| s.views.as_ref()) {
+            views
+                .editor
+                .update(cx, |ed, cx| ed.set_draft(text.into(), w, cx));
+        }
+        if let Some(entry) = app.catalog.get_mut(&key) {
+            entry.draft = text.into();
+        }
+    };
+    match scene {
+        "sidebar" => {
+            app.catalog
+                .settings
+                .hidden_workspaces
+                .insert("workspace:tide-cli".into());
+        }
+        "empty" => {
+            app.open_session(
+                home().into(),
+                harness("kit", FERRY),
+                None,
+                String::new(),
+                w,
+                cx,
+            );
+        }
+        "working" => {
+            for text in [
+                "Also remove the Redis container from docker-compose",
+                "Then update the runbook",
+            ] {
+                app.send(
+                    "steer",
+                    text.into(),
+                    vec![json!({"type":"text", "text":text})],
+                    cx,
+                );
+            }
+            draft(
+                app,
+                "Keep the old lock metrics so the dashboard still works",
+                w,
+                cx,
+            );
+        }
+        "agents" => app.show_dock(w, cx),
+        "start-error" => app.select("broken", w, cx),
+        "connecting" => app.select("logs", w, cx),
+        "disconnected" => {
+            let message = "Kit exited unexpectedly (signal 9).";
+            live(app, "exited", "exit", json!({"message":message}), w, cx);
+        }
+        "toasts" => {
+            let command = "terraform apply -target module.queue";
+            live(
+                app,
+                "tide",
+                "permission",
+                json!({"requestId":"permission-2", "sessionId":"tide", "title":"Run a command",
+                "subject":{"type":"command", "command":command}, "options":[{"optionId":"once", "name":"Allow once", "kind":"allow_once"}]}),
+                w,
+                cx,
+            );
+            live(
+                app,
+                "forced",
+                "exit",
+                json!({"message":"Kit exited unexpectedly (signal 9)."}),
+                w,
+                cx,
+            );
+            app.attention_tick(w, cx);
+            let done = json!({"sessionId":"child-load", "update":{"sessionUpdate":"agent_message", "messageId":"done",
+                "content":[{"type":"text", "text":"The hold endpoint stays under 80 ms at 400 requests per second."}]}});
+            live(app, "child-load", "update", done, w, cx);
+            live(
+                app,
+                "child-load",
+                "update",
+                json!({"sessionId":"child-load", "update":{"sessionUpdate":"state_update", "state":"idle", "stopReason":"end_turn"}}),
+                w,
+                cx,
+            );
+        }
+        "palette" => app.show(Panel::Search, w, cx),
+        "settings" => app.show(Panel::Settings, w, cx),
+        "machines" => app.show(Panel::Machines, w, cx),
+        "pairing" => {
+            app.show(Panel::Machines, w, cx);
+            app.machines.update(cx, |m, cx| m.invite(cx));
+        }
+        "pairing-request" => {
+            let request = json!({"id":"demo-request", "name":"Workshop PC", "ip":"100.64.10.7"});
+            app.events("mesh-request", request, w, cx);
+        }
+        "archive" => app.show(Panel::Archive, w, cx),
+        "delete" => app.show(Panel::Delete("old-stripe".into()), w, cx),
+        "rename" => app.show(Panel::Rename("refunds".into()), w, cx),
+        "hide-workspace" => app.show(
+            Panel::HideWorkspace {
+                id: "workspace:tide-cli".into(),
+                name: "tide-cli".into(),
+            },
+            w,
+            cx,
+        ),
+        "actions" => app.show(Panel::Actions, w, cx),
+        "configuration" => app.show(Panel::Configuration, w, cx),
+        "file" => app.open_file("refunds", "src/fares/policy.rs", None, w, cx),
+        _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(text: &str) -> Vec<String> {
+        text.split_whitespace().map(String::from).collect()
+    }
+
+    #[::core::prelude::v1::test]
+    fn invalid_requests_never_start_the_real_app() {
+        assert!(parse(&args("--replay")).unwrap().is_none());
+        for bad in [
+            "--demo",
+            "--demo nope",
+            "--demo launch --theme pink",
+            "--demo launch --size big",
+        ] {
+            assert!(parse(&args(bad)).is_err(), "{bad}");
+        }
+        let options = parse(&args("--demo launch --theme light --size 700x620"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(options.scene, "launch");
+        assert_eq!(options.size, Some((700., 620.)));
+        // Without --demo the real storage directory is still used.
+        assert!(!active());
+        assert!(storage().is_err());
+    }
+
+    #[::core::prelude::v1::test]
+    fn every_scene_loads_from_its_scratch_directory_and_connects() {
+        for (scene, _) in SCENES {
+            let world = World::new(scene);
+            let root = std::env::temp_dir().join(format!("kernel-demo-test-{}", Uuid::new_v4()));
+            world.seed(&root, "dark").unwrap();
+            let catalog = Catalog::load(root.clone()).unwrap();
+            assert_eq!(catalog.sessions.len(), world.sessions.len(), "{scene}");
+            assert_eq!(catalog.active.as_deref(), world.active, "{scene}");
+            catalog.save().unwrap();
+            std::fs::remove_dir_all(&root).unwrap();
+
+            let (out, _events) = async_channel::unbounded();
+            let mut demo = Demo {
+                out,
+                world,
+                connections: Default::default(),
+                fresh: 0,
+            };
+            for id in demo.world.running.clone() {
+                let entry = catalog.get(id).unwrap();
+                let wire = demo
+                    .reply(
+                        "",
+                        "acp_connect",
+                        &json!({"connectionId":id, "sessionId":id, "attach":"resume",
+                        "executable":entry.harness["executable"], "args":entry.harness["args"]}),
+                    )
+                    .unwrap()
+                    .unwrap();
+                let mut state = Transcript::default();
+                state.connected(&wire);
+                assert!(!state.turns.is_empty(), "{id}");
+                assert_eq!(
+                    state.pending.len(),
+                    usize::from(matches!(id, "permission" | "question"))
+                );
+            }
+            assert!(demo.reply("", "kit_cli", &json!({})).unwrap().is_err());
+        }
+    }
+}

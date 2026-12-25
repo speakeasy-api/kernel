@@ -297,6 +297,10 @@ impl Machines {
         cx.notify();
     }
 
+    pub(super) fn invite(&mut self, cx: &mut Context<Self>) {
+        self.start(Operation::Show, cx);
+    }
+
     fn discover(&mut self, cx: &mut Context<Self>) {
         if !self.discovering {
             self.discovering = true;
@@ -1011,7 +1015,9 @@ impl Machines {
                         "Install and connect Tailscale on both machines, signed in to the same account."
                     }))
                     .child(button("Get Tailscale ↗", TX, cx, |_, _, cx| {
-                        cx.open_url("https://tailscale.com/download")
+                        if !demo::active() {
+                            cx.open_url("https://tailscale.com/download")
+                        }
                     }));
             }
             actions = actions.child(button("Check again", TX, cx, |_, _, cx| {

@@ -16,7 +16,7 @@ pub(super) enum Message {
     Error(String),
 }
 
-enum Job {
+pub(super) enum Job {
     Call(String, String, Value, Callback),
     Save(Catalog),
     Write(Task, Callback),
@@ -32,6 +32,11 @@ impl Runtime {
     pub fn start() -> (Self, async_channel::Receiver<Message>) {
         let (tx, mut jobs) = mpsc::unbounded_channel();
         let (out, rx) = async_channel::unbounded();
+        if demo::active() {
+            let worker = std::thread::spawn(move || demo::serve(jobs, out));
+            let worker = Some(worker);
+            return (Self { tx, worker }, rx);
+        }
         let worker = std::thread::spawn(move || {
             let runtime = tokio::runtime::Runtime::new().expect("Kernel worker runtime");
             runtime.block_on(async move {

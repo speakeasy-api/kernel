@@ -262,7 +262,11 @@ impl Kernel {
             || target.starts_with("http://")
             || target.starts_with("mailto:")
         {
-            cx.open_url(target);
+            if demo::active() {
+                self.warn(None, "Demo mode does not open other apps.");
+            } else {
+                cx.open_url(target);
+            }
             return;
         }
         let Some(entry) = self.catalog.get(key) else {

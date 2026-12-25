@@ -28,6 +28,7 @@ mod preferences;
 
 mod bench;
 mod content;
+mod demo;
 mod dispatch;
 mod editor;
 mod file_links;
@@ -140,6 +141,9 @@ fn storage_root() -> Result<PathBuf, String> {
     // Tests must never open the files of an installed copy.
     if cfg!(test) {
         return Ok(std::env::temp_dir().join(format!("kernel-test-{}", std::process::id())));
+    }
+    if demo::active() {
+        return demo::storage();
     }
     let home = std::env::home_dir().ok_or("Missing home directory")?;
     let base = if cfg!(target_vendor = "apple") {
@@ -622,7 +626,8 @@ impl Drop for Kernel {
     }
 }
 fn main() {
-    if kernel_core::bootstrap() {
+    // Demo mode stops here for the list and never runs the backend's startup.
+    if demo::init() || (!demo::active() && kernel_core::bootstrap()) {
         return;
     }
     #[cfg(target_os = "ios")]
@@ -662,7 +667,8 @@ fn main() {
             );
             #[cfg(not(target_os = "ios"))]
             let bounds = {
-                let mut bounds = Bounds::centered(None, size(px(1280.), px(820.)), cx);
+                let window = demo::window_size().unwrap_or(size(px(1280.), px(820.)));
+                let mut bounds = Bounds::centered(None, window, cx);
                 // AppKit rounds fractional edges outwards on odd-sized displays.
                 bounds.origin.x = bounds.origin.x.floor();
                 bounds.origin.y = bounds.origin.y.floor();
@@ -693,6 +699,7 @@ fn main() {
                     if app.read(cx).benchmarking {
                         bench::start(app.clone(), w, cx)
                     }
+                    demo::start(app.clone(), w, cx);
                     app
                 },
             )
@@ -703,6 +710,8 @@ fn main() {
                 }
             })
             .detach();
-            cx.activate(true);
+            if !demo::background() {
+                cx.activate(true);
+            }
         });
 }
