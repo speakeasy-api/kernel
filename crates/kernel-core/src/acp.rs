@@ -342,18 +342,7 @@ impl Connection {
         } else if let Some(id) = value["id"].as_u64() {
             if let Some(Reply { tx, .. }) = self.pending.lock().unwrap().remove(&id) {
                 let result = if let Some(error) = value.get("error") {
-                    if error["code"] == -32000
-                        || error["message"].as_str().is_some_and(|message| {
-                            let message = message.to_lowercase();
-                            message.contains("auth")
-                                || message.contains("sign in")
-                                || message.contains("credential")
-                        })
-                    {
-                        Err("Agent authentication is required or failed. Sign in using the agent CLI outside Kernel (for Kit: kit auth login), then reconnect.".into())
-                    } else {
-                        Err(format!("Agent error: {error}"))
-                    }
+                    Err(crate::auth::describe(error))
                 } else if let Some(result) = value.get("result") {
                     Ok(result.clone())
                 } else {

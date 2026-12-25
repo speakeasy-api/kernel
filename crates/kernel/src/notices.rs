@@ -85,21 +85,19 @@ pub(super) fn explain(raw: &str) -> Explained {
             .any(|w| w == word)
     };
     let mut machines = false;
-    let text = if let Some(rest) = raw.strip_prefix("Cannot launch ") {
+    let text = if let Some((lead, _)) = raw
+        .split_once("\nAgent error:")
+        .filter(|(lead, _)| !lead.is_empty() && !lead.starts_with(kernel_core::auth::REQUIRED))
+    {
+        // Already explained for this harness, with the original after it.
+        short(lead)
+    } else if let Some(rest) = raw.strip_prefix("Cannot launch ") {
         let program = rest.split(": ").next().unwrap_or(rest);
         format!(
             "Kernel could not start {program}. Install it on this machine, or correct its path in Manage harnesses."
         )
-    } else if has(&[
-        "agent authentication is required",
-        "authentication required",
-        "authentication failed",
-        "authentication_error",
-        "not logged in",
-        "not signed in",
-        "invalid api key",
-        "unauthorized",
-    ]) || word("401")
+    } else if raw.starts_with(kernel_core::auth::REQUIRED)
+        || kernel_core::auth::asks_to_sign_in(raw)
     {
         "The agent needs you to sign in. Sign in with its command-line tool (for Kit, run kit auth login), then try again.".into()
     } else if has(&["session is actively locked"]) {
@@ -744,6 +742,13 @@ mod tests {
             assert_eq!(e.details.as_deref(), Some(raw));
         }
         assert!(explain("Host offline").machines);
+        let raw = "Codex isn’t signed in. Run `codex login` in a terminal.\nAgent error: {\"code\":-32000}";
+        let e = explain(raw);
+        assert_eq!(
+            e.text,
+            "Codex isn’t signed in. Run `codex login` in a terminal."
+        );
+        assert_eq!(e.details.as_deref(), Some(raw));
         assert!(
             explain("Linux is offline.")
                 .text

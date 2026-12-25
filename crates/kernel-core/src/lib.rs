@@ -3,6 +3,7 @@
 mod acp;
 #[cfg(desktop)]
 pub use acp::management::management_stdio;
+pub mod auth;
 #[cfg(desktop)]
 mod discovery;
 #[cfg(desktop)]

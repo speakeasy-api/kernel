@@ -401,9 +401,13 @@ fn check_folder(path: &str, read: bool) -> Result<(), String> {
 }
 
 pub(super) fn sign_in_error(harness: &Value, host: &str, error: String) -> String {
-    if !error.starts_with("Agent authentication is required") {
+    if !error.starts_with(kernel_core::auth::REQUIRED) {
         return error;
     }
+    // Keep the agent's own words for the error's details.
+    let original = error
+        .find("\nAgent error:")
+        .map_or("", |start| &error[start..]);
     let place = if host.is_empty() {
         "in a terminal".into()
     } else {
@@ -415,10 +419,12 @@ pub(super) fn sign_in_error(harness: &Value, host: &str, error: String) -> Strin
             sign_in: Some(command),
             ..
         }) => {
-            format!("{name} isn’t signed in. Run `{command}` {place}, then reconnect this session.")
+            format!(
+                "{name} isn’t signed in. Run `{command}` {place}, then reconnect this session.{original}"
+            )
         }
         _ => format!(
-            "{} isn’t signed in. Sign in with its own command {place}, then reconnect this session.",
+            "{} isn’t signed in. Sign in with its own command {place}, then reconnect this session.{original}",
             harness_name(harness)
         ),
     }
@@ -3333,6 +3339,12 @@ mod tests {
         );
         assert!(super::sign_in_error(&harness, "100.64.0.1", auth).contains("on 100.64.0.1"));
         assert_eq!(super::sign_in_error(&harness, "", "Other".into()), "Other");
+        let error = r#"Agent authentication is required or failed. Sign in.
+Agent error: {"code":-32000}"#;
+        assert!(
+            super::sign_in_error(&harness, "", error.into())
+                .ends_with("this session.\nAgent error: {\"code\":-32000}")
+        );
     }
     #[::core::prelude::v1::test]
     fn typed_arguments_and_remote_separators() {
