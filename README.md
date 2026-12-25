@@ -109,6 +109,9 @@ Upgrading stops Kernel’s old private sync service on each updated host. Existi
 ## Working in a session
 
 - Send a prompt to see streamed Markdown, tool calls and their results. Respond to questions and permission requests in the session. Press ⇧⌘J (Ctrl+Shift+J on Windows and Linux) to move from the composer to the request, and again to see the next one. Cancel an active turn to stop it.
+- To refuse a request and say what to do instead, type in the composer and press ⌘↵ (Ctrl+Enter), or choose **Reject and send**. Agents do not accept a reason with a refusal, so Kernel refuses first and then sends your text as the next message.
+- Every answered request leaves a line in the conversation that says what was decided and by whom. These lines last as long as the agent process. Reopening a saved session after that shows only the history that the harness keeps.
+- A partly answered question keeps your answers while you look at something else, and across a restart of Kernel, until it is answered or withdrawn.
 - Select **Changes** to review what differs from the last commit in the session’s folder, on any machine and without hosting or pairing. Reviewing only reads: it doesn't touch the repository or its index, or run programs that the repository configures.
 - Search finds sessions, archived ones included, by title and by what was said. Kernel keeps no copy of your conversations. It reads the history that Kit and Claude Code save on each machine, plus any session you have opened since starting Kernel. Search says how many sessions it could not cover.
 - Attach images or audio if the harness supports them. Each prompt accepts up to eight attachments, at most 10 MiB each and 20 MiB total.

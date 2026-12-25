@@ -1013,6 +1013,14 @@ fn script(id: &str) -> Vec<Value> {
                 "Some sailings have no departure port. Backfill them from the timetable.",
             );
             s.tool(60, "execute", "Count affected rows", "completed", json!({"rawInput":{"command":"psql ferry_dev -c 'select count(*) from sailings where port_id is null'"}, "content":text(" count\n-------\n   312\n(1 row)")}));
+            s.kind(62, "permission", json!({"requestId":"permission-0", "sessionId":id,
+                "subject":{"type":"command", "command":"psql ferry_dev -c 'select count(*) from sailings where port_id is null'"},
+                "options":[{"optionId":"once", "name":"Allow once", "kind":"allow_once"}]}));
+            s.kind(
+                61,
+                "action-resolved",
+                json!({"requestId":"permission-0", "by":"device", "optionId":"once"}),
+            );
             s.say(50, "312 sailings are missing a port. The timetable has a match for all of them. I'll fill them in inside one transaction.");
             s.tool(
                 45,
@@ -1074,6 +1082,14 @@ fn script(id: &str) -> Vec<Value> {
                 3100,
                 "Regenerate the OpenAPI client and fix whatever breaks.",
             );
+            s.kind(
+                3095,
+                "permission",
+                json!({"requestId":"permission-0", "sessionId":id,
+                "subject":{"type":"command", "command":"npm ci"},
+                "options":[{"optionId":"once", "name":"Allow once", "kind":"allow_once"}]}),
+            );
+            s.kind(3094, "action-resolved", json!({"requestId":"permission-0", "by":"you", "optionId":"once", "forceScope":"session", "forceMinutes":60}));
             for (age, title, body) in [
                 (3090, "npm run openapi:generate", "Generated 48 files"),
                 (3060, "npm run typecheck", "Found 0 errors"),
@@ -1082,7 +1098,7 @@ fn script(id: &str) -> Vec<Value> {
                 s.kind(
                     age,
                     "permission-auto",
-                    json!({"sessionId":id, "toolCallId":call}),
+                    json!({"sessionId":id, "toolCallId":call, "title":title, "scope":"session"}),
                 );
                 s.tool(
                     age,
