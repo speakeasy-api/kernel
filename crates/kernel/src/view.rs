@@ -905,11 +905,23 @@ impl Render for Kernel {
                 cx,
             );
             // Notices and pairing requests stay reachable from the dialog.
+            // Beside a narrow dialog they leave its title and close button clear.
+            let dialog = match self.panel {
+                Panel::Machines => 448.,
+                Panel::Preferences => 480.,
+                _ => available,
+            };
+            let beside = (available + dialog) / 2.;
+            let left = if available - beside >= 340. {
+                beside
+            } else {
+                0.
+            };
             let layer = div()
                 .absolute()
                 .inset_0()
                 .child(overlay)
-                .children(self.notices_view(0., 0., cx));
+                .children(self.notices_view(left, 0., cx));
             layout = layout.child(self.dialog.layer(self.dialog_title(), layer));
         } else {
             let left = if cfg!(mobile) { 0. } else { width };
