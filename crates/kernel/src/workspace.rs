@@ -3209,6 +3209,70 @@ mod tests {
             super::folder_error("/x", "Permission denied (os error 13)").contains("permissions")
         );
     }
+    #[gpui_kit::test]
+    fn enter_starts_once_and_closing_keeps_edits(cx: &mut gpui_kit::TestAppContext) {
+        use super::{Choice, Workspace, WorkspaceEvent, set};
+        use gpui_kit::{AppContext as _, VisualTestContext};
+        cx.update(gpui_kit::init);
+        let opened = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let events = opened.clone();
+        let mut form = None;
+        let window = cx.add_window(|w, cx| {
+            let view = cx.new(|cx| Workspace::new(w, cx));
+            cx.subscribe(&view, move |_, _, event: &WorkspaceEvent, _| {
+                if let WorkspaceEvent::Open { harness, .. } = event {
+                    events.borrow_mut().push(harness.clone());
+                }
+            })
+            .detach();
+            form = Some(view.clone());
+            gpui_kit::component::Root::new(view, w, cx)
+        });
+        let form = form.unwrap();
+        let cx = VisualTestContext::from_window(window.into(), cx).into_mut();
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().to_str().unwrap().to_owned();
+        let open = |cx: &mut VisualTestContext| {
+            form.update_in(cx, |p, w, cx| {
+                p.open("".into(), vec!["".into()], json!({"cwd":""}), w, cx);
+                p.focus(w, cx);
+            });
+            cx.run_until_parked();
+        };
+        // Edits survive closing and reopening the form.
+        open(cx);
+        form.update_in(cx, |p, w, cx| {
+            p.selection = Choice::Custom;
+            set(&p.executable, "agent", w, cx);
+            p.select_path(path.clone(), w, cx);
+        });
+        open(cx);
+        form.update_in(cx, |p, _, cx| assert_eq!(p.cwd(cx).unwrap(), path));
+
+        cx.simulate_keystrokes("enter");
+        assert_eq!(opened.take().len(), 1, "form");
+        // The next form starts clean, and a missing folder never launches.
+        open(cx);
+        form.update_in(cx, |p, w, cx| {
+            assert!(p.cwd(cx).is_err());
+            p.selection = Choice::Custom;
+            set(&p.executable, "agent", w, cx);
+            p.select_path(format!("{path}/missing"), w, cx);
+        });
+        cx.simulate_keystrokes("enter");
+        assert!(opened.take().is_empty());
+        form.update_in(cx, |p, w, cx| {
+            assert!(p.error.contains("doesn’t exist"));
+            p.select_path(path.clone(), w, cx);
+            p.show_extra = true;
+            p.extra.update(cx, |input, cx| input.focus(w, cx));
+        });
+        cx.run_until_parked();
+        cx.simulate_keystrokes("enter");
+        assert!(opened.take().is_empty(), "new line");
+        cx.simulate_keystrokes(super::START);
+        assert_eq!(opened.take().len(), 1, "directories field");
+    }
     #[::core::prelude::v1::test]
     fn setup_lists_only_what_is_missing() {
         let steps = |i: usize, paths: serde_json::Value, windows| {
