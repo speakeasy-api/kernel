@@ -352,6 +352,21 @@ impl Kernel {
         }
         self.sync(w, cx);
     }
+    // Like archiving, pinning belongs to the conversation, not one version of it.
+    pub(super) fn set_pinned(&mut self, key: &str, pinned: bool) {
+        let Some(entry) = self.catalog.get(key) else {
+            return;
+        };
+        let root = entry.archive_root();
+        let host = entry.host.clone();
+        let network = entry.network.clone();
+        for e in &mut self.catalog.sessions {
+            if e.host == host && e.network == network && e.archive_root() == root {
+                e.pinned = pinned;
+            }
+        }
+        self.dirty = true;
+    }
     pub(super) fn set_archived(&mut self, key: &str, archived: bool) {
         let Some(entry) = self.catalog.get(key) else {
             return;

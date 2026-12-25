@@ -265,12 +265,6 @@ impl Kernel {
         }
         cx.notify();
     }
-    pub(super) fn choose_result(&mut self, key: &str, w: &mut Window, cx: &mut Context<Self>) {
-        if self.panel == Panel::Archive {
-            self.set_archived(key, false);
-        }
-        self.select(key, w, cx);
-    }
     fn key(&mut self, e: &KeyDownEvent, w: &mut Window, cx: &mut Context<Self>) {
         if ui::activates(&e.keystroke, w) {
             return;
@@ -288,20 +282,12 @@ impl Kernel {
             cx.stop_propagation();
             return;
         }
+        // Command shortcuts are actions. See shortcuts.rs.
         let key = &e.keystroke;
-        let command = key.modifiers.platform
-            || (!cfg!(target_os = "macos") && !cfg!(mobile) && key.modifiers.control);
         match key.key.as_str() {
-            "j" if command => self.execute(Command::Next, w, cx),
-            "r" | "g" if key.modifiers.control => {
-                if self.panel == Panel::Dock {
-                    self.show(Panel::None, w, cx)
-                } else {
-                    self.execute(Command::Roster, w, cx)
-                }
+            "g" if key.modifiers.control && self.panel != Panel::Search => {
+                self.run(Command::Roster, w, cx)
             }
-            "t" if key.modifiers.control => self.execute(Command::Thoughts, w, cx),
-            "y" if key.modifiers.control => self.execute(Command::Copy, w, cx),
             "home" | "end" | "pageup" | "pagedown"
                 if self.panel == Panel::None
                     && (key.modifiers.control || key.key.starts_with("page")) =>
@@ -328,10 +314,6 @@ impl Kernel {
                     });
                 }
             }
-            "q" | "w" if key.modifiers.platform => cx.quit(),
-            "\\" if command => self.toggle(w, cx),
-            "k" if command || key.modifiers.control => self.show(Panel::Search, w, cx),
-            "n" if command => self.show(Panel::Workspace, w, cx),
             "escape" if self.panel != Panel::None => self.show(Panel::None, w, cx),
             "escape" if self.cancel_preview(w, cx) => {}
             "escape" if cfg!(mobile) && self.sidebar => self.toggle(w, cx),
@@ -346,7 +328,7 @@ impl Kernel {
                     "down" => self.selected = (self.selected + 1).min(ids.len().saturating_sub(1)),
                     _ => {
                         if let Some(k) = ids.get(self.selected) {
-                            self.choose_result(k, w, cx)
+                            self.select(k, w, cx)
                         }
                     }
                 }
@@ -562,9 +544,13 @@ impl Kernel {
                     .when(session.connected(), |b| {
                         b.cursor_pointer()
                             .hover(|s| s.text_color(rgb(TX)))
-                            .on_click(
-                                cx.listener(|a, _, w, cx| a.execute(Command::Disconnect, w, cx)),
-                            )
+                            .on_click(cx.listener(|a, _, w, cx| {
+                                a.execute(
+                                    Command::Session(palette::SessionAction::Connection, None),
+                                    w,
+                                    cx,
+                                )
+                            }))
                     })
                     .when(!session.connected(), |b| b.opacity(0.5)),
             )
@@ -628,6 +614,30 @@ impl Kernel {
                     cx,
                 );
             });
+            if let Some(key) = self.current().filter(|e| e.archived).map(|e| e.key.clone()) {
+                body = body.child(
+                    row()
+                        .flex_none()
+                        .w_full()
+                        .pl(px(if cfg!(mobile) { 16. } else { 32. }))
+                        .pr(px(8.))
+                        .border_b_1()
+                        .border_color(rgb(LINE))
+                        .bg(rgb(PANEL))
+                        .text_color(rgb(MUTED))
+                        .child(
+                            div()
+                                .flex_1()
+                                .child("Archived. Sending a message restores it to the sidebar."),
+                        )
+                        .child(button("restore-session", "Restore").on_click(cx.listener(
+                            move |a, _, w, cx| {
+                                a.set_archived(&key, false);
+                                a.sync(w, cx);
+                            },
+                        ))),
+                );
+            }
             body = body.child(v.timeline.clone());
             if !s.connected() && !s.connecting {
                 body = body.child(button("resume", "Reconnect session").on_click(cx.listener(
@@ -920,7 +930,7 @@ impl Kernel {
             .max_h(px(height))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
         let heading = match self.panel {
-            Panel::Archive => "Archived · Select to restore",
+            Panel::Archive => "Archived sessions",
             Panel::Rename(_) => "Rename session",
             Panel::Delete(_) => "Delete archived session?",
             Panel::RemoveWorkspace { .. } => "Remove workspace from sidebar?",
@@ -928,6 +938,7 @@ impl Kernel {
             Panel::Environment => "Environment changes",
             Panel::Preferences => "Session preferences",
             Panel::Settings => "Settings",
+            Panel::Shortcuts => "Keyboard shortcuts",
             Panel::Report(ref title, _) => title,
             Panel::Model(..) => "Switch model?",
             _ => "Session actions",
@@ -1003,7 +1014,7 @@ impl Kernel {
                             ids.len(),
                             cx.processor(move |a, range: std::ops::Range<usize>, _, cx| {
                                 range
-                                    .map(|i| a.session_row(&ids[i], i, true, false, cx))
+                                    .map(|i| a.session_row(&ids[i], i, true, false, false, cx))
                                     .collect::<Vec<_>>()
                             }),
                         )
@@ -1065,6 +1076,10 @@ impl Kernel {
                         .child(
                             ui::button("delete", "Delete session", ui::Kind::Danger).on_click(
                                 cx.listener(move |a, _, w, cx| {
+                                    // Archived sessions can be open for reading.
+                                    if a.active() == Some(&key) {
+                                        a.catalog.active = None;
+                                    }
                                     a.show(Panel::None, w, cx);
                                     a.delete(&key);
                                 }),
@@ -1073,6 +1088,7 @@ impl Kernel {
                 )
             }
             Panel::Settings => pane = pane.child(content.child(self.settings_controls(cx))),
+            Panel::Shortcuts => pane = pane.child(content.child(shortcuts::list())),
             Panel::Report(_, text) => {
                 pane = pane.child(
                     content.child(SelectableText::new("report", text.clone()).in_paint_order()),
@@ -1107,62 +1123,27 @@ impl Kernel {
                 pane = pane.child(content);
             }
             Panel::Actions => {
-                let pinned = self.current().is_some_and(|e| e.pinned);
-                let live = self.session().is_some_and(Session::connected);
-                for (action, label) in [
-                    ("rename", "Rename"),
-                    ("pin", if pinned { "Unpin" } else { "Pin" }),
-                    ("fork", "Fork session"),
-                    ("archive", "Archive"),
-                    ("disconnect", if live { "Disconnect" } else { "Reconnect" }),
-                    ("agents", "Agents and tasks"),
-                    ("browse", "Browse workspace sessions"),
-                ] {
-                    if action == "archive"
-                        && !self.current().is_some_and(|e| {
-                            e.features.as_ref().is_some_and(|f| f["resume"] == true)
-                        })
-                    {
-                        continue;
-                    }
-                    if action == "fork"
-                        && !self
-                            .current()
-                            .is_some_and(|e| e.features.as_ref().is_some_and(|f| f["fork"] == true))
-                    {
-                        continue;
-                    }
-                    content = content.child(button(action, label).on_click(cx.listener(
-                        move |a, _, w, cx| {
-                            let Some(key) = a.catalog.active.clone() else {
-                                return;
-                            };
-                            a.show(Panel::None, w, cx);
-                            match action {
-                                "rename" => a.show(Panel::Rename(key), w, cx),
-                                "agents" => a.show_dock(w, cx),
-                                "browse" => a.browse_sessions(w, cx),
-                                "fork" => a.fork(&key, w, cx),
-                                "disconnect" => {
-                                    if live {
-                                        a.close_session(&key)
-                                    } else {
-                                        a.select(&key, w, cx)
-                                    }
-                                }
-                                _ => {
-                                    if let Some(e) = a.catalog.get_mut(&key) {
-                                        if action == "pin" {
-                                            e.pinned = !e.pinned;
-                                        } else {
-                                            a.archive_session(&key, w, cx);
-                                        }
-                                        a.dirty = true;
-                                    }
-                                }
-                            }
-                        },
-                    )));
+                let mut items: Vec<_> = self
+                    .current()
+                    .map(|e| self.session_actions(e))
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|(action, label, _)| (Command::Session(action, None), label))
+                    .collect();
+                items.push((
+                    Command::Session(palette::SessionAction::Connection, None),
+                    if self.session().is_some_and(Session::connected) {
+                        "Disconnect"
+                    } else {
+                        "Reconnect"
+                    },
+                ));
+                items.push((Command::Roster, "Agents and tasks"));
+                items.push((Command::Browse, "Browse this workspace’s sessions"));
+                for (command, label) in items {
+                    content = content.child(button(label, label).on_click(
+                        cx.listener(move |a, _, w, cx| a.execute(command.clone(), w, cx)),
+                    ));
                 }
                 pane = pane.child(content);
             }

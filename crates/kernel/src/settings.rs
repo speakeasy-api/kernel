@@ -19,6 +19,8 @@ pub(super) struct Settings {
     pub collapse_activity: bool,
     pub sidebar_hidden: bool,
     pub hidden_workspaces: HashSet<String>,
+    pub folded_workspaces: HashSet<String>,
+    pub expanded_workspaces: HashSet<String>,
     pub sidebar_width: f32,
 }
 impl Default for Settings {
@@ -30,6 +32,8 @@ impl Default for Settings {
             collapse_activity: false,
             sidebar_hidden: false,
             hidden_workspaces: HashSet::new(),
+            folded_workspaces: HashSet::new(),
+            expanded_workspaces: HashSet::new(),
             sidebar_width: 320.,
         }
     }

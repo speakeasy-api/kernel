@@ -1,6 +1,7 @@
 use super::*;
 use crate::view::{button, workspace};
 use gpui_kit::component::tooltip::Tooltip;
+use palette::Command;
 
 fn hint(text: impl Into<SharedString>) -> impl Fn(&mut Window, &mut App) -> AnyView {
     let text = text.into();
@@ -10,7 +11,8 @@ fn hint(text: impl Into<SharedString>) -> impl Fn(&mut Window, &mut App) -> AnyV
 const SHOW_FAMILIES: usize = 6;
 
 enum SidebarRow {
-    Active(usize),
+    /// Always present, so the workspaces below keep their place.
+    Waiting(usize),
     HiddenWorkspaces(usize),
     RestoreWorkspace {
         id: String,
@@ -19,25 +21,40 @@ enum SidebarRow {
     Workspace {
         id: String,
         template: String,
-        live: Option<String>,
+        /// A session to show, and a count or state, while the workspace is folded.
+        live: Option<(Option<String>, String)>,
     },
     Session {
         key: String,
         child: bool,
+        waiting: bool,
     },
     More {
         id: String,
         hidden: usize,
+        working: usize,
     },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum Activity {
+pub(super) enum Activity {
     Attention,
     Unread,
     Working,
     Ready,
     Idle,
+}
+
+impl Activity {
+    fn name(self) -> &'static str {
+        match self {
+            Activity::Attention => "needs you",
+            Activity::Unread => "unread result",
+            Activity::Working => "working",
+            Activity::Ready => "ready",
+            Activity::Idle => "not running",
+        }
+    }
 }
 
 fn row_height() -> Pixels {
@@ -74,15 +91,11 @@ struct TouchRows {
     list: ListState,
 }
 
-fn has_more(entry: &Entry) -> bool {
-    !entry.host.is_empty() || row_actions(entry).into_iter().any(|action| action)
-}
-
 #[derive(gpui_kit::IntoElement)]
 struct CatalogList {
     kernel: Entity<Kernel>,
     rows: Vec<SidebarRow>,
-    active: Option<usize>,
+    active: Option<(String, usize)>,
 }
 
 impl RenderOnce for CatalogList {
@@ -91,7 +104,7 @@ impl RenderOnce for CatalogList {
         let state = window.use_state(cx, |_, _| {
             (
                 ListState::new(count, ListAlignment::Top, px(228.)),
-                std::cell::Cell::new(None),
+                std::cell::RefCell::new(None::<String>),
             )
         });
         let (list_state, previous_active) = state.read(cx);
@@ -104,14 +117,22 @@ impl RenderOnce for CatalogList {
             );
             state.remeasure();
         }
-        if previous_active.replace(self.active) != self.active
-            && let Some(index) = self.active
+        // Follow the selected session, not its index: state changes reorder rows
+        // and must not move the list under the pointer.
+        let selected = self.active.as_ref().map(|(key, _)| key.clone());
+        let last = previous_active.replace(selected.clone());
+        if last != selected
+            && let Some((_, index)) = self.active
         {
-            // Show the selected conversation with its workspace and nearby siblings.
-            state.scroll_to(ListOffset {
-                item_ix: index.saturating_sub(5),
-                offset_in_item: px(5.),
-            });
+            if last.is_none() {
+                // Show the selected conversation with its workspace and nearby siblings.
+                state.scroll_to(ListOffset {
+                    item_ix: index.saturating_sub(5),
+                    offset_in_item: px(5.),
+                });
+            } else {
+                state.scroll_to_reveal_item(index);
+            }
         }
         // Rows are virtual siblings. Share hover across each workspace section,
         // including its conversation rows, just like section:hover in Sidebar.
@@ -167,7 +188,7 @@ impl RenderOnce for CatalogList {
 }
 
 // Match catalogFeatures for references saved before capability negotiation.
-fn row_actions(entry: &Entry) -> [bool; 3] {
+pub(super) fn row_actions(entry: &Entry) -> [bool; 3] {
     if entry.session_id.is_none() {
         return [false; 3];
     }
@@ -295,8 +316,28 @@ fn groups<'a>(entries: Vec<&'a Entry>) -> Vec<(String, Vec<Vec<&'a Entry>>)> {
     result
 }
 
+// Split a workspace into the families to list and those behind "Show more".
+// Kept sessions are always listed. The flag says whether folding would hide any.
+fn fold<'a>(
+    families: Vec<Vec<&'a Entry>>,
+    expanded: bool,
+    keep: impl Fn(&Entry) -> bool,
+) -> (Vec<Vec<&'a Entry>>, Vec<Vec<&'a Entry>>, bool) {
+    let (mut shown, mut hidden, mut foldable) = (Vec::new(), Vec::new(), false);
+    for (index, family) in families.into_iter().enumerate() {
+        let extra = index >= SHOW_FAMILIES && !family.iter().any(|e| keep(e));
+        foldable |= extra && expanded;
+        if extra && !expanded {
+            hidden.push(family);
+        } else {
+            shown.push(family);
+        }
+    }
+    (shown, hidden, foldable)
+}
+
 impl Kernel {
-    fn activity(&self, e: &Entry) -> Activity {
+    pub(super) fn activity(&self, e: &Entry) -> Activity {
         let s = self.sessions.get(&e.key);
         let remote = self
             .hosts
@@ -340,6 +381,14 @@ impl Kernel {
             .into_any_element()
     }
 
+    fn remote(&self, e: &Entry) -> bool {
+        !e.host.is_empty() && super::local_host(&self.mesh) != Some(e.host.as_str())
+    }
+
+    pub(super) fn offline(&self, e: &Entry) -> bool {
+        self.remote(e) && self.mesh["hosts"].get(&e.host).is_none()
+    }
+
     pub(super) fn machine_label(&self, host: &str) -> String {
         if host.is_empty() {
             return if cfg!(target_os = "macos") {
@@ -356,7 +405,7 @@ impl Kernel {
             .to_owned()
     }
 
-    fn session_tools(&self, entry: &Entry, offline: bool, cx: &mut Context<Self>) -> Div {
+    fn session_tools(&self, entry: &Entry, cx: &mut Context<Self>) -> Div {
         let mut buttons = row().pl(px(8.)).gap(px(2.)).bg(rgb(HOVER));
         if cfg!(mobile) {
             buttons = buttons
@@ -366,7 +415,7 @@ impl Kernel {
                 .justify_end();
             if !entry.host.is_empty() {
                 let name = self.machine_label(&entry.host);
-                let device = if offline {
+                let device = if self.offline(entry) {
                     format!("{name} (offline)")
                 } else {
                     name
@@ -385,39 +434,37 @@ impl Kernel {
         } else {
             buttons = buttons.absolute().right(px(4.)).top_0().h_full();
         }
-        if !offline {
-            let [rename, fork, archive] = row_actions(entry);
-            for (enabled, name, tip) in [
-                (rename, "pencil", "Rename"),
-                (fork, "fork", "Fork into a new session"),
-                (archive, "archive", "Archive"),
-            ] {
-                if !enabled {
-                    continue;
-                }
-                let target = entry.key.clone();
-                buttons = buttons.child(
-                    row()
-                        .id(name)
-                        .group(name)
-                        .justify_center()
-                        .size(px(if cfg!(mobile) { 42. } else { 26. }))
-                        .flex_none()
-                        .cursor_pointer()
-                        .hover(|s| s.bg(rgb(EDGE)))
-                        .when(cfg!(desktop), |s| s.tooltip(hint(tip.to_owned())))
-                        .child(icon(name, 14., MUTED).group_hover(name, |s| s.text_color(rgb(TX))))
-                        .on_click(cx.listener(move |app, _, w, cx| {
-                            cx.stop_propagation();
-                            match name {
-                                "pencil" => app.show(Panel::Rename(target.clone()), w, cx),
-                                "fork" => app.fork(&target, w, cx),
-                                "archive" => app.archive_session(&target, w, cx),
-                                _ => unreachable!(),
-                            }
-                        })),
-                );
-            }
+        for (action, tip, name) in self.session_actions(entry) {
+            let target = entry.key.clone();
+            buttons = buttons.child(
+                row()
+                    .id(name)
+                    .group(name)
+                    .justify_center()
+                    .size(px(if cfg!(mobile) { 44. } else { 26. }))
+                    .flex_none()
+                    .cursor_pointer()
+                    .role(Role::Button)
+                    .aria_label(tip)
+                    .hover(|s| s.bg(rgb(EDGE)))
+                    .when(cfg!(desktop), |s| s.tooltip(hint(tip)))
+                    .child(
+                        icon(
+                            name,
+                            14.,
+                            if entry.pinned && name == "pin" {
+                                TX
+                            } else {
+                                MUTED
+                            },
+                        )
+                        .group_hover(name, |s| s.text_color(rgb(TX))),
+                    )
+                    .on_click(cx.listener(move |app, _, w, cx| {
+                        cx.stop_propagation();
+                        app.execute(Command::Session(action, Some(target.clone())), w, cx);
+                    })),
+            );
         }
         buttons
     }
@@ -426,6 +473,7 @@ impl Kernel {
         &self,
         key: &str,
         i: usize,
+        waiting: bool,
         touch: &TouchRows,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -452,9 +500,9 @@ impl Kernel {
                 .into_any_element();
         }
         let active = self.active() == Some(key);
-        let open = self.session_row(key, i, false, false, cx);
+        let open = self.session_row(key, i, false, waiting, false, cx);
         let mut line = row().w_full().child(div().min_w_0().flex_1().child(open));
-        let show_more = has_more(entry);
+        let show_more = self.remote(entry) || !self.session_actions(entry).is_empty();
         let expanded = show_more && touch.expanded.read(cx).contains(key);
         if show_more {
             let key = key.to_owned();
@@ -464,8 +512,11 @@ impl Kernel {
                 row()
                     .id(("more-actions", i))
                     .flex_none()
-                    .size(px(42.))
+                    .size(px(44.))
                     .justify_center()
+                    .role(Role::Button)
+                    .aria_label("Session actions")
+                    .aria_expanded(expanded)
                     .text_size(px(20.))
                     .text_color(rgb(MUTED))
                     .child("⋯")
@@ -486,12 +537,7 @@ impl Kernel {
             .w_full()
             .when(active, |el| el.bg(rgb(HOVER)))
             .child(line)
-            .when(expanded, |el| {
-                let offline = !entry.host.is_empty()
-                    && super::local_host(&self.mesh) != Some(entry.host.as_str())
-                    && self.mesh["hosts"].get(&entry.host).is_none();
-                el.child(self.session_tools(entry, offline, cx))
-            })
+            .when(expanded, |el| el.child(self.session_tools(entry, cx)))
             .when(active, |el| {
                 el.child(
                     div()
@@ -510,6 +556,7 @@ impl Kernel {
         key: &str,
         i: usize,
         search: bool,
+        waiting: bool,
         tools: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -521,23 +568,41 @@ impl Kernel {
         } else {
             self.active() == Some(key)
         };
-        let remote = !e.host.is_empty() && super::local_host(&self.mesh) != Some(e.host.as_str());
-        let offline = remote && self.mesh["hosts"].get(&e.host).is_none();
+        let remote = self.remote(e);
+        let offline = self.offline(e);
         let label = if offline {
-            format!("○ {}", self.machine_label(&e.host))
+            format!("{} offline", self.machine_label(&e.host))
         } else if remote {
             self.machine_label(&e.host)
-        } else if search {
+        } else if search || waiting {
             workspace(e)
         } else {
             String::new()
         };
         let key = key.to_owned();
         let name = self.session_title(e);
-        let [rename, fork, archive] = row_actions(e);
-        let rename = rename && !search;
+        let rename = row_actions(e)[0] && !search;
+        let activity = self.activity(e);
+        let (status, color) = self.session_status(e);
+        let mut spoken = vec![
+            name.clone(),
+            workspace::harness_name(&e.harness).to_owned(),
+            activity.name().to_owned(),
+        ];
+        if e.pinned {
+            spoken.push("pinned".into());
+        }
+        if activity >= Activity::Ready && !status.is_empty() {
+            spoken.push(format!("last active {status}"));
+        }
+        if !label.is_empty() {
+            spoken.push(label.clone());
+        }
         row()
             .id(("session", i))
+            .role(Role::Button)
+            .aria_label(spoken.join(", "))
+            .aria_selected(active)
             .relative()
             .h(row_height())
             .w_full()
@@ -572,8 +637,12 @@ impl Kernel {
                     .truncate()
                     .child(name.clone())
                     .when(cfg!(desktop), |row| {
-                        let mut description =
-                            format!("{} · {}", workspace::harness_name(&e.harness), name);
+                        let mut description = format!(
+                            "{name}\n{} · {}{}",
+                            workspace::harness_name(&e.harness),
+                            activity.name(),
+                            if e.pinned { " · pinned" } else { "" }
+                        );
                         if remote {
                             description.push_str(" · ");
                             description.push_str(&self.machine_label(&e.host));
@@ -588,7 +657,7 @@ impl Kernel {
                         )))
                     }),
             )
-            .when(label.is_empty() && cfg!(desktop), |s| s.pr(px(26.)))
+            .when(e.pinned && !search, |s| s.child(icon("pin", 11., MUTED)))
             .when(!label.is_empty(), |s| {
                 s.child(
                     mono()
@@ -599,13 +668,30 @@ impl Kernel {
                         .child(label),
                 )
             })
+            .when(!status.is_empty(), |s| {
+                s.child(
+                    mono()
+                        .when(cfg!(mobile), |el| el.text_size(px(12.)))
+                        .flex_none()
+                        .text_color(rgb(color))
+                        .child(status),
+                )
+            })
             .when(
                 self.audio.as_ref().is_some_and(|t| t.playing_in(&key)),
                 |row| row.child(content::file_icon("music", audio::color())),
             )
             .when(self.panel == Panel::Archive && search, |row| {
                 let id = key.clone();
-                row.child(
+                let restored = key.clone();
+                row.child(button("restore-archived", "Restore").on_click(cx.listener(
+                    move |a, _, w, cx| {
+                        cx.stop_propagation();
+                        a.set_archived(&restored, false);
+                        a.sync(w, cx);
+                    },
+                )))
+                .child(
                     button("remove-archived", "Delete…")
                         .text_color(rgb(RED))
                         .on_click(cx.listener(move |a, _, w, cx| {
@@ -615,8 +701,8 @@ impl Kernel {
                 )
             })
             .when(
-                tools && !offline && !search && (rename || fork || archive),
-                |s| s.child(self.session_tools(e, offline, cx)),
+                tools && !search && !self.session_actions(e).is_empty(),
+                |s| s.child(self.session_tools(e, cx)),
             )
             .when(!offline, |s| {
                 s.cursor_pointer()
@@ -625,7 +711,7 @@ impl Kernel {
                         if active && rename && event.click_count() == 2 {
                             a.show(Panel::Rename(key.clone()), w, cx);
                         } else {
-                            a.choose_result(&key, w, cx);
+                            a.select(&key, w, cx);
                         }
                     }))
             })
@@ -643,22 +729,44 @@ impl Kernel {
         self.branch_rows(entries)
     }
 
+    /// Session keys in the order the sidebar shows them.
+    pub(super) fn sidebar_order(&self) -> Vec<String> {
+        self.sidebar_rows()
+            .0
+            .into_iter()
+            .filter_map(|row| match row {
+                SidebarRow::Session { key, .. } => Some(key),
+                _ => None,
+            })
+            .collect()
+    }
+
+    // The open session stays where it is, so selecting one never moves it.
+    fn belongs_in_waiting(&self, e: &Entry, activity: Activity) -> bool {
+        if self.active() == Some(&e.key) {
+            self.held.as_deref() == Some(&e.key)
+        } else {
+            activity <= Activity::Unread
+        }
+    }
+
     fn sidebar_rows(&self) -> (Vec<SidebarRow>, usize) {
         let entries = self.catalog_rows();
+        let settings = &self.catalog.settings;
         let mut count = 0;
         let mut rows = Vec::new();
-        let mut busy = Vec::new();
+        let mut waiting = Vec::new();
         let mut removed = Vec::new();
         for (id, mut families) in groups(entries) {
-            if self.catalog.settings.hidden_workspaces.contains(&id) {
+            if settings.hidden_workspaces.contains(&id) {
                 removed.push(SidebarRow::RestoreWorkspace {
                     id,
                     template: families[0][0].key.clone(),
                 });
                 continue;
             }
-            let closed = self.folded.contains(&id);
-            let expanded = self.folded.contains(&format!("expanded:{id}"));
+            let closed = settings.folded_workspaces.contains(&id);
+            let expanded = settings.expanded_workspaces.contains(&id);
             let template = families
                 .iter()
                 .map(|f| f[0])
@@ -673,61 +781,86 @@ impl Kernel {
             for family in &mut families {
                 family.retain(|entry| listed(entry));
                 count += family.len();
+                // Each session has one row. It returns here once dealt with.
+                family.retain(|e| {
+                    let activity = self.activity(e);
+                    let moved = self.belongs_in_waiting(e, activity);
+                    if moved {
+                        waiting.push((activity, *e));
+                    }
+                    !moved
+                });
             }
             families.retain(|family| !family.is_empty());
-            let live = if closed {
+            let working = |families: &[Vec<&Entry>]| {
                 families
                     .iter()
                     .flatten()
-                    .find(|e| self.activity(e) != Activity::Idle || self.active() == Some(&e.key))
-                    .map(|e| e.key.clone())
-            } else {
-                None
+                    .filter(|e| self.activity(e) == Activity::Working)
+                    .count()
             };
+            let live = closed.then(|| {
+                let shown = families.iter().flatten();
+                let busy = working(&families);
+                if busy > 0 {
+                    let key = shown
+                        .clone()
+                        .find(|e| self.activity(e) == Activity::Working)
+                        .map(|e| e.key.clone());
+                    (key, format!("{busy} working"))
+                } else if let Some(e) = shown.clone().find(|e| self.active() == Some(&e.key)) {
+                    (Some(e.key.clone()), "Open".into())
+                } else {
+                    (None, shown.count().to_string())
+                }
+            });
             rows.push(SidebarRow::Workspace {
                 id: id.clone(),
                 template: template.key.clone(),
                 live,
             });
-            let mut hidden = 0;
-            for (index, family) in families.into_iter().enumerate() {
-                if closed
-                    || (!expanded
-                        && index >= SHOW_FAMILIES
-                        && !family.iter().any(|e| self.active() == Some(&e.key)))
-                {
-                    hidden += family.len();
-                    for e in family {
-                        let state = self.activity(e);
-                        if state < Activity::Ready {
-                            busy.push((state, e.key.clone()));
-                        }
-                    }
-                } else {
-                    rows.extend(
-                        family
-                            .into_iter()
-                            .enumerate()
-                            .map(|(i, e)| SidebarRow::Session {
-                                key: e.key.clone(),
-                                child: i != 0,
-                            }),
-                    );
-                }
+            if closed {
+                continue;
             }
-            if !closed && hidden > 0 {
-                rows.push(SidebarRow::More { id, hidden });
+            let (shown, hidden, foldable) = fold(families, expanded, |e| {
+                e.pinned || self.active() == Some(&e.key)
+            });
+            for family in shown {
+                rows.extend(
+                    family
+                        .into_iter()
+                        .enumerate()
+                        .map(|(i, e)| SidebarRow::Session {
+                            key: e.key.clone(),
+                            child: i != 0,
+                            waiting: false,
+                        }),
+                );
+            }
+            if foldable || !hidden.is_empty() {
+                rows.push(SidebarRow::More {
+                    id,
+                    hidden: hidden.iter().map(Vec::len).sum(),
+                    working: working(&hidden),
+                });
             }
         }
-        if !busy.is_empty() {
-            busy.sort_by_key(|(activity, _)| *activity);
-            let mut active = vec![SidebarRow::Active(busy.len())];
-            active.extend(
-                busy.into_iter()
-                    .map(|(_, key)| SidebarRow::Session { key, child: false }),
-            );
-            active.append(&mut rows);
-            rows = active;
+        if count > 0 {
+            // A held session has been read, so its state no longer orders it.
+            waiting.sort_by(|(a, x), (b, y)| {
+                let rank = |activity: &Activity| (*activity).min(Activity::Unread);
+                rank(a)
+                    .cmp(&rank(b))
+                    .then_with(|| y.sort_time().cmp(x.sort_time()))
+            });
+            let mut top = vec![SidebarRow::Waiting(waiting.len())];
+            top.extend(waiting.into_iter().map(|(_, e)| SidebarRow::Session {
+                key: e.key.clone(),
+                child: false,
+                waiting: true,
+            }));
+            top.append(&mut rows);
+            rows = top;
         }
         if !removed.is_empty() {
             rows.push(SidebarRow::HiddenWorkspaces(removed.len()));
@@ -747,10 +880,14 @@ impl Kernel {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         match item {
-            SidebarRow::Session { key, child } => {
+            SidebarRow::Session {
+                key,
+                child,
+                waiting,
+            } => {
                 let session = match touch {
-                    Some(touch) => self.touch_session(key, i, touch, cx),
-                    None => self.session_row(key, i, false, hovered, cx),
+                    Some(touch) => self.touch_session(key, i, *waiting, touch, cx),
+                    None => self.session_row(key, i, false, *waiting, hovered, cx),
                 };
                 if *child {
                     div()
@@ -810,27 +947,51 @@ impl Kernel {
                     }))
                     .into_any_element()
             }
-            SidebarRow::Active(count) => row()
+            SidebarRow::Waiting(count) => row()
                 .h(row_height())
                 .px(px(16.))
                 .justify_between()
-                .text_size(px(10.5))
-                .text_color(rgb(DIM))
-                .child(heading("ACTIVE"))
-                .child(count.to_string())
+                .text_color(rgb(if *count > 0 { AMBER } else { DIM }))
+                .child(heading("NEEDS YOU"))
+                .child(mono().child(if *count > 0 {
+                    count.to_string()
+                } else {
+                    "None".into()
+                }))
                 .into_any_element(),
-            SidebarRow::More { id, hidden } => {
+            SidebarRow::More {
+                id,
+                hidden,
+                working,
+            } => {
                 let id = id.clone();
+                let expand = *hidden > 0;
+                let mut label = if expand {
+                    format!("Show {hidden} more")
+                } else {
+                    "Show fewer".into()
+                };
+                if *working > 0 {
+                    label.push_str(&format!(" · {working} working"));
+                }
                 row()
                     .id(("more", i))
                     .h(row_height())
-                    .px(px(34.))
+                    .px(px(42.))
                     .cursor_pointer()
+                    .role(Role::Button)
+                    .aria_label(label.clone())
                     .text_color(rgb(MUTED))
                     .hover(|s| s.text_color(rgb(TX)))
-                    .child(format!("Show {hidden} more"))
+                    .child(label)
                     .on_click(cx.listener(move |app, _, _, cx| {
-                        app.folded.insert(format!("expanded:{id}"));
+                        let expanded = &mut app.catalog.settings.expanded_workspaces;
+                        if expand {
+                            expanded.insert(id.clone());
+                        } else {
+                            expanded.remove(&id);
+                        }
+                        app.dirty = true;
                         cx.notify();
                     }))
                     .into_any_element()
@@ -840,7 +1001,7 @@ impl Kernel {
                     return div().into_any_element();
                 };
                 let id = id.clone();
-                let closed = self.folded.contains(&id);
+                let closed = self.catalog.settings.folded_workspaces.contains(&id);
                 let h = entry.harness.clone();
                 let host = entry.host.clone();
                 let name = workspace(entry);
@@ -855,6 +1016,8 @@ impl Kernel {
                         .size(px(if cfg!(mobile) { ui::TOUCH } else { 26. }))
                         .flex_none()
                         .justify_center()
+                        .role(Role::Button)
+                        .aria_label(label.clone())
                         .when(cfg!(desktop), |s| {
                             s.tooltip(hint(label)).when(!hovered, |s| {
                                 s.opacity(0.)
@@ -865,6 +1028,12 @@ impl Kernel {
                 };
                 row()
                     .id(("group", i))
+                    .role(Role::Button)
+                    .aria_label(match live {
+                        Some((_, status)) => format!("{name}, folded, {status}"),
+                        None => name.clone(),
+                    })
+                    .aria_expanded(!closed)
                     .group("workspace-header")
                     .w_full()
                     .h(px(if cfg!(mobile) { 44. } else { 36. }))
@@ -897,10 +1066,12 @@ impl Kernel {
                                     .text_color(rgb(MUTED))
                                     .min_w_0(),
                             )
-                            .when_some(
-                                live.as_ref().and_then(|key| self.catalog.get(key)),
-                                |s, e| s.child(self.sidebar_mark(e, 12.)),
-                            ),
+                            .when_some(live.clone(), |s, (key, status)| {
+                                s.when_some(key.and_then(|key| self.catalog.get(&key)), |s, e| {
+                                    s.child(self.sidebar_mark(e, 12.))
+                                })
+                                .child(mono().flex_none().text_color(rgb(DIM)).child(status))
+                            }),
                     )
                     .child(
                         action("remove-workspace", format!("Remove {name} from sidebar"))
@@ -931,9 +1102,11 @@ impl Kernel {
                             })),
                     )
                     .on_click(cx.listener(move |a, _, _, cx| {
-                        if !a.folded.remove(&id) {
-                            a.folded.insert(id.clone());
+                        let folded = &mut a.catalog.settings.folded_workspaces;
+                        if !folded.remove(&id) {
+                            folded.insert(id.clone());
                         }
+                        a.dirty = true;
                         cx.notify();
                     }))
                     .into_any_element()
@@ -945,9 +1118,12 @@ impl Kernel {
         let (rows, count) = self.sidebar_rows();
         let list = CatalogList {
             kernel: cx.entity(),
-            active: rows.iter().position(
-                |row| matches!(row, SidebarRow::Session{key,..} if self.active() == Some(key)),
-            ),
+            active: rows.iter().enumerate().find_map(|(i, row)| match row {
+                SidebarRow::Session { key, .. } if self.active() == Some(key) => {
+                    Some((key.clone(), i))
+                }
+                _ => None,
+            }),
             rows,
         };
         let machine = if self.machine_visible("")
@@ -1013,7 +1189,8 @@ impl Kernel {
                             )
                             .child(
                                 control(if cfg!(mobile) { "x" } else { "panel-left" })
-                                    .when(cfg!(desktop), |s| s.size(px(26.)).shortcut("⌘\\"))
+                                    .when(cfg!(desktop), |s| s.size(px(26.)))
+                                    .shortcut(shortcuts::keys(&Command::Sidebar))
                                     .on_click(cx.listener(|a, _, w, cx| a.toggle(w, cx))),
                             ),
                     )
@@ -1052,7 +1229,14 @@ impl Kernel {
                             .child(
                                 row()
                                     .id("new")
-                                    .when(cfg!(desktop), |s| s.tooltip(hint("New session (⌘N)")))
+                                    .role(Role::Button)
+                                    .aria_label("New session")
+                                    .when(cfg!(desktop), |s| {
+                                        s.tooltip(hint(shortcuts::tip(
+                                            "New session",
+                                            &Command::Panel(Panel::Workspace),
+                                        )))
+                                    })
                                     .text_size(px(13.))
                                     .font_weight(FontWeight::NORMAL)
                                     .h(px(if cfg!(mobile) { 44. } else { 40. }))
@@ -1070,7 +1254,14 @@ impl Kernel {
                             .child(
                                 row()
                                     .id("search")
-                                    .when(cfg!(desktop), |s| s.tooltip(hint("Search (⌘K)")))
+                                    .role(Role::Button)
+                                    .aria_label("Search sessions and commands")
+                                    .when(cfg!(desktop), |s| {
+                                        s.tooltip(hint(shortcuts::tip(
+                                            "Search",
+                                            &Command::Panel(Panel::Search),
+                                        )))
+                                    })
                                     .cursor_pointer()
                                     .justify_center()
                                     .hover(|s| s.bg(rgb(HOVER)))
@@ -1084,7 +1275,9 @@ impl Kernel {
                             .child(
                                 row()
                                     .id("archive")
-                                    .when(cfg!(desktop), |s| s.tooltip(hint("Archived")))
+                                    .role(Role::Button)
+                                    .aria_label("Archived sessions")
+                                    .when(cfg!(desktop), |s| s.tooltip(hint("Archived sessions")))
                                     .cursor_pointer()
                                     .justify_center()
                                     .hover(|s| s.bg(rgb(HOVER)))
@@ -1111,6 +1304,14 @@ impl Kernel {
                             .child(
                                 mono()
                                     .id("settings")
+                                    .role(Role::Button)
+                                    .aria_label("Settings")
+                                    .when(cfg!(desktop), |s| {
+                                        s.tooltip(hint(shortcuts::tip(
+                                            "Settings",
+                                            &Command::Panel(Panel::Settings),
+                                        )))
+                                    })
                                     .when(cfg!(mobile), |el| el.flex().items_center().h(px(44.)))
                                     .cursor_pointer()
                                     .text_color(rgb(DIM))
@@ -1174,20 +1375,6 @@ mod tests {
         assert_eq!(super::row_actions(&e), [true, false, false]);
         e.session_id = None;
         assert_eq!(super::row_actions(&e), [false; 3]);
-    }
-
-    #[test]
-    fn touch_actions_show_for_device_details_even_without_session_actions() {
-        let mut e = entry("", "row");
-        e.features = Some(json!({"rename":false,"fork":false,"resume":false}));
-        assert!(!super::has_more(&e));
-        e.host = "100.64.1.1".into();
-        assert!(super::has_more(&e));
-        e.host.clear();
-        for action in ["rename", "fork", "resume"] {
-            e.features = Some(json!({(action):true}));
-            assert!(super::has_more(&e));
-        }
     }
 
     #[test]
@@ -1269,6 +1456,31 @@ mod tests {
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].0, "workspace:project");
         assert_eq!(rows[0].1.iter().flatten().filter(|e| listed(e)).count(), 1);
+    }
+
+    #[test]
+    fn show_more_keeps_pinned_sessions_and_can_be_reversed() {
+        let mut entries: Vec<_> = (0..9).map(|i| entry("", &i.to_string())).collect();
+        entries[8].pinned = true;
+        let families = || entries.iter().map(|e| vec![e]).collect::<Vec<_>>();
+        let (shown, hidden, foldable) = super::fold(families(), false, |e| e.pinned);
+        assert_eq!((shown.len(), hidden.len(), foldable), (7, 2, false));
+        assert_eq!(shown[6][0].key, "8");
+        let (shown, hidden, foldable) = super::fold(families(), true, |e| e.pinned);
+        assert_eq!((shown.len(), hidden.len(), foldable), (9, 0, true));
+        // Nothing to fold away, so no "Show fewer".
+        let (_, _, foldable) = super::fold(families(), true, |_| true);
+        assert!(!foldable);
+    }
+
+    #[test]
+    fn folded_and_expanded_workspaces_survive_reload() {
+        let mut settings: crate::settings::Settings = serde_json::from_value(json!({})).unwrap();
+        settings.folded_workspaces.insert("a".into());
+        settings.expanded_workspaces.insert("b".into());
+        let loaded: crate::settings::Settings = serde_json::from_value(json!(settings)).unwrap();
+        assert!(loaded.folded_workspaces.contains("a"));
+        assert!(loaded.expanded_workspaces.contains("b"));
     }
 
     #[test]

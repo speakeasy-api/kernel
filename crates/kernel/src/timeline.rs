@@ -1980,12 +1980,16 @@ impl Timeline {
                 return frame.child(content.child(heading).child(hint));
             }
             let child = self.agent.is_empty();
-            let mut tips = vec!["/  commands"];
+            let mut tips = vec!["/  commands".to_owned()];
             if self.file_search {
-                tips.push("@  files");
+                tips.push("@  files".into());
             }
             if !narrow {
-                tips.extend(["⇧↵  new line", "⌘K  search"]);
+                tips.push(format!("{}  new line", shortcuts::format("shift-enter")));
+                tips.push(format!(
+                    "{}  search",
+                    shortcuts::keys(&palette::Command::Panel(Panel::Search))
+                ));
             }
             return frame.child(content
                 .child(div().text_size(px(22.)).font_weight(FontWeight::MEDIUM)

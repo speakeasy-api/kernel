@@ -14,6 +14,7 @@ use uuid::Uuid;
 mod actions;
 mod palette;
 mod settings;
+mod shortcuts;
 use settings::{is_light, rgb};
 mod attention;
 mod audio;
@@ -188,6 +189,7 @@ enum Panel {
     Search,
     Actions,
     Settings,
+    Shortcuts,
     Rename(String),
     Delete(String),
     RemoveWorkspace {
@@ -242,7 +244,8 @@ struct Kernel {
     slide: Option<(Instant, f32)>,
     drawer_drag: Option<f32>,
     resizing: bool,
-    folded: HashSet<String>,
+    // Opened from "Needs you". It keeps its place there until another opens.
+    held: Option<String>,
     show_hidden_workspaces: bool,
     transition: Instant,
     modal_start: Instant,
@@ -288,6 +291,7 @@ impl Kernel {
             storage_root().and_then(Catalog::load)
         };
         let error = loaded.as_ref().err().cloned();
+        shortcuts::init(cx.weak_entity(), w.window_handle(), cx);
         let mut app = Self {
             palette_scroll: UniformListScrollHandle::new(),
             deleting: HashSet::new(),
@@ -328,7 +332,7 @@ impl Kernel {
             slide: None,
             drawer_drag: None,
             resizing: false,
-            folded: HashSet::new(),
+            held: None,
             show_hidden_workspaces: false,
             transition: Instant::now(),
             modal_start: Instant::now(),

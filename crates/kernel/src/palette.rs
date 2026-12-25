@@ -1,40 +1,146 @@
 use super::*;
 use settings::Appearance;
-use sidebar::listed;
+use sidebar::{Activity, listed};
 
-#[derive(Clone)]
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum SessionAction {
+    Pin,
+    Rename,
+    Fork,
+    Archive,
+    Connection,
+}
+
+#[derive(Clone, PartialEq)]
 pub(super) enum Command {
     Panel(Panel),
     Launch(String),
     Select(String),
+    /// Without a key, act on the open session.
+    Session(SessionAction, Option<String>),
     Theme(Appearance),
     Sidebar,
     Diffs,
-    Next,
+    /// The next session that is waiting or has an unread result.
+    Waiting,
+    /// Forwards or backwards in sidebar order.
+    Step(bool),
+    Jump(usize),
     Copy,
     Thoughts,
     Roster,
     Model,
     Browse,
-    Disconnect,
     Changes,
     Transfer,
+    Hide,
+    HideOthers,
+    ShowAll,
+    Minimize,
+    Zoom,
+    FullScreen,
+    CloseWindow,
+    Quit,
 }
-const RESULT_LIMIT: usize = 60;
+// Rows are not virtual. More than this is not useful to scan by eye.
+const SESSION_LIMIT: usize = 60;
+const RECENT_LIMIT: usize = 8;
+const WORKSPACE_LIMIT: usize = 5;
 
 struct Match {
     action: Command,
-    group: String,
+    group: &'static str,
     label: String,
+    detail: String,
     hint: String,
 }
 
-fn matches_query(query: &str, label: &str, detail: &str) -> bool {
-    if query.is_empty() {
-        return true;
+fn boundary(text: &[char], index: usize) -> bool {
+    text[index].is_alphanumeric() && (index == 0 || !text[index - 1].is_alphanumeric())
+}
+
+// Match word fragments in order: "nsk" or "newker" finds "New session in kernel".
+// Each fragment must start a word, so long titles do not match everything.
+// Work grows with word length times title length, whatever the text is.
+fn fragments(word: &str, text: &[char]) -> bool {
+    let mut ends: Option<Vec<bool>> = None;
+    for ch in word.chars() {
+        let mut next = vec![false; text.len()];
+        let mut earlier = ends.is_none();
+        for i in 0..text.len() {
+            let previous = i > 0 && ends.as_ref().is_some_and(|ends| ends[i - 1]);
+            earlier |= previous;
+            next[i] = text[i] == ch && (previous || earlier && boundary(text, i));
+        }
+        if !next.contains(&true) {
+            return false;
+        }
+        ends = Some(next);
     }
-    let haystack = format!("{label} {detail}").to_lowercase();
-    query.split_whitespace().all(|word| haystack.contains(word))
+    true
+}
+
+/// Rank a lowercase query against a label and its supporting detail. Every word
+/// must match. Titles beat details, and word starts beat the middle of words.
+fn score(query: &str, label: &str, detail: &str) -> Option<usize> {
+    let query = query.trim();
+    if query.is_empty() {
+        return Some(0);
+    }
+    let label = label.to_lowercase();
+    let detail = detail.to_lowercase();
+    let starts_word = |text: &str, at: usize| {
+        !text[..at]
+            .chars()
+            .next_back()
+            .is_some_and(char::is_alphanumeric)
+    };
+    let mut letters = None;
+    let mut total = 0;
+    let mut words = 0;
+    for word in query.split_whitespace() {
+        words += 1;
+        total += if label.starts_with(word) {
+            100
+        } else if label
+            .match_indices(word)
+            .any(|(at, _)| starts_word(&label, at))
+        {
+            80
+        } else if label.contains(word) {
+            50
+        } else if word.chars().nth(1).is_some()
+            && fragments(
+                word,
+                letters.get_or_insert_with(|| label.chars().take(160).collect::<Vec<_>>()),
+            )
+        {
+            40
+        } else {
+            let at = detail.find(word)?;
+            if starts_word(&detail, at) { 30 } else { 20 }
+        };
+    }
+    let phrase = if label == query {
+        60
+    } else if words > 1 && label.contains(query) {
+        30
+    } else {
+        0
+    };
+    Some(total / words + phrase)
+}
+
+fn step<'a>(keys: &'a [String], active: Option<&str>, forward: bool) -> Option<&'a str> {
+    let next = match keys.iter().position(|key| active == Some(key)) {
+        Some(i) if forward => (i + 1) % keys.len(),
+        Some(i) => (i + keys.len() - 1) % keys.len(),
+        None if forward => 0,
+        None => keys.len().checked_sub(1)?,
+    };
+    keys.get(next)
+        .map(String::as_str)
+        .filter(|key| active != Some(*key))
 }
 
 // Keep the first (most recent) position even when an original checkout later
@@ -144,7 +250,7 @@ impl Kernel {
         let mut entries = self.catalog.visible();
         entries.retain(|e| {
             e.archived
-                && matches_query(
+                && score(
                     &query,
                     &view::title(e),
                     &format!(
@@ -156,94 +262,196 @@ impl Kernel {
                         e.session_id.as_deref().unwrap_or_default()
                     ),
                 )
+                .is_some()
         });
         entries.sort_by(|a, b| b.saved_at.cmp(&a.saved_at));
         entries.into_iter().map(|e| e.key.clone()).collect()
     }
 
-    fn session_hint(&self, e: &Entry) -> String {
-        if self.active() == Some(&e.key) {
-            return "open".into();
+    /// The state or age shown beside a session, and its color.
+    pub(super) fn session_status(&self, e: &Entry) -> (String, u32) {
+        match self.activity(e) {
+            Activity::Attention => ("Needs you".into(), AMBER),
+            Activity::Unread => ("Unread".into(), GREEN),
+            Activity::Working => ("Working".into(), MUTED),
+            Activity::Ready | Activity::Idle => (
+                chrono::DateTime::parse_from_rfc3339(e.sort_time())
+                    .map(|date| age(chrono::Utc::now().timestamp() - date.timestamp()))
+                    .unwrap_or_default(),
+                DIM,
+            ),
         }
-        let session = self.sessions.get(&e.key);
-        let host = if e.host.is_empty() {
-            local_host(&self.mesh).unwrap_or_default()
-        } else {
-            &e.host
-        };
-        let state = self.hosts.get(host).and_then(|h| {
-            e.session_id
-                .as_ref()
-                .and_then(|id| h["states"][id].as_str())
-        });
-        if session.is_some_and(|s| !s.state.pending.is_empty())
-            || matches!(state, Some("waiting" | "attention"))
-        {
-            return "attention".into();
-        }
-        if session.is_some_and(|s| s.unread) {
-            return "unread".into();
-        }
-        if session.is_some_and(|s| s.state.running || s.connecting) || state == Some("working") {
-            return "working".into();
-        }
-        if session.is_some_and(Session::connected) || state == Some("ready") {
-            return "ready".into();
-        }
-        chrono::DateTime::parse_from_rfc3339(e.sort_time())
-            .map(|date| age(chrono::Utc::now().timestamp() - date.timestamp()))
-            .unwrap_or_default()
     }
 
-    fn palette(&self, narrow: bool, cx: &App) -> Vec<Match> {
-        use Command::*;
-        let query = self.search.read(cx).value().to_lowercase();
-        let mut rows = Vec::new();
-        let mut add = |action, label: &str, hint: &str| {
-            if rows.len() < RESULT_LIMIT && matches_query(&query, label, "Actions") {
-                rows.push(Match {
-                    action,
-                    group: "Actions".into(),
-                    label: label.into(),
-                    hint: hint.into(),
-                });
-            }
+    /// The one set of session actions, for the palette, the actions dialog and the sidebar.
+    pub(super) fn session_actions(
+        &self,
+        e: &Entry,
+    ) -> Vec<(SessionAction, &'static str, &'static str)> {
+        let mut actions = Vec::new();
+        if e.archived {
+            return actions;
+        }
+        let [rename, fork, archive] = sidebar::row_actions(e);
+        let online = !self.offline(e);
+        if listed(e) {
+            actions.push((
+                SessionAction::Pin,
+                if e.pinned { "Unpin" } else { "Pin to top" },
+                "pin",
+            ));
+        }
+        if rename && online {
+            actions.push((SessionAction::Rename, "Rename", "pencil"));
+        }
+        if fork && online {
+            actions.push((SessionAction::Fork, "Fork into a new session", "fork"));
+        }
+        if archive && online {
+            actions.push((SessionAction::Archive, "Archive", "archive"));
+        }
+        actions
+    }
+
+    fn run_session(
+        &mut self,
+        action: SessionAction,
+        key: Option<String>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(key) = key.or_else(|| self.catalog.active.clone()) else {
+            return;
         };
-        let mut entries = self.catalog_rows();
-        entries.sort_by(|a, b| {
-            listed(b)
-                .cmp(&listed(a))
-                .then_with(|| b.sort_time().cmp(a.sort_time()))
-        });
-        add(Panel(super::Panel::Archive), "Archived sessions", "");
-        add(Panel(super::Panel::Workspace), "New session…", "⌘N");
-        for entry in templates(&entries, &self.host) {
-            add(
-                Launch(entry.key.clone()),
-                &format!("New session in {}", view::workspace(entry)),
-                "",
-            );
+        let Some(entry) = self.catalog.get(&key) else {
+            return;
+        };
+        // The menu bar offers every action. Ignore those this session lacks.
+        if action != SessionAction::Connection
+            && !self
+                .session_actions(entry)
+                .iter()
+                .any(|(available, ..)| *available == action)
+        {
+            self.error = Some("That isn’t available for this session.".into());
+            return;
         }
-        if let Some(s) = self.session().filter(|s| s.connected()) {
-            if s.state.config.iter().any(|c| {
-                c["category"] == "model" || (c["category"].is_null() && c["configId"] == "model")
-            }) {
-                add(Model, "Choose model", "");
+        match action {
+            SessionAction::Pin => {
+                let pinned = !entry.pinned;
+                self.set_pinned(&key, pinned);
             }
-            add(Browse, "Browse this workspace's sessions", "");
-            if s.wire["info"]["name"] == "kit"
-                || s.wire["capabilities"]["session"]["subagents"].is_object()
-                || !s.state.agents.is_empty()
+            SessionAction::Rename => self.show(Panel::Rename(key), w, cx),
+            SessionAction::Fork => self.fork(&key, w, cx),
+            SessionAction::Archive => self.archive_session(&key, w, cx),
+            SessionAction::Connection => {
+                if self.sessions.get(&key).is_some_and(Session::connected) {
+                    self.close_session(&key)
+                } else {
+                    self.select(&key, w, cx)
+                }
+            }
+        }
+    }
+
+    /// Sessions that need the user, most urgent first, then most recent.
+    pub(super) fn waiting(&self) -> Vec<&Entry> {
+        let mut rows: Vec<_> = self
+            .catalog_rows()
+            .into_iter()
+            .filter(|e| listed(e))
+            .map(|e| (self.activity(e), e))
+            .filter(|(activity, _)| *activity <= Activity::Unread)
+            .collect();
+        rows.sort_by(|(a, x), (b, y)| a.cmp(b).then_with(|| y.sort_time().cmp(x.sort_time())));
+        rows.into_iter().map(|(_, e)| e).collect()
+    }
+
+    fn session_match(&self, entry: &Entry, group: &'static str) -> Match {
+        let mut detail = view::workspace(entry);
+        if !entry.host.is_empty() && local_host(&self.mesh) != Some(entry.host.as_str()) {
+            detail = format!("{detail} · {}", self.machine_label(&entry.host));
+        }
+        Match {
+            action: Command::Select(entry.key.clone()),
+            group,
+            label: self.session_title(entry),
+            detail,
+            hint: if self.active() == Some(&entry.key) {
+                "Open".into()
+            } else {
+                self.session_status(entry).0
+            },
+        }
+    }
+
+    // Commands for the open session, then for the app.
+    fn commands(&self, narrow: bool) -> [Vec<(Command, String)>; 2] {
+        use Command::*;
+        let mut session = Vec::new();
+        let mut add = |action, label: &str| session.push((action, label.to_owned()));
+        if let Some(entry) = self.current() {
+            for (action, label, _) in self.session_actions(entry) {
+                let label = match action {
+                    SessionAction::Pin if entry.pinned => "Unpin session",
+                    SessionAction::Pin => "Pin session to top",
+                    SessionAction::Rename => "Rename session",
+                    SessionAction::Archive => "Archive session",
+                    _ => label,
+                };
+                add(Session(action, None), label);
+            }
+        }
+        if let Some(s) = self.session() {
+            if s.connected() {
+                if s.state.config.iter().any(|c| {
+                    c["category"] == "model"
+                        || (c["category"].is_null() && c["configId"] == "model")
+                }) {
+                    add(Model, "Choose model");
+                }
+                add(Panel(super::Panel::Preferences), "Session preferences");
+                if s.wire["info"]["name"] == "kit"
+                    || s.wire["capabilities"]["session"]["subagents"].is_object()
+                    || !s.state.agents.is_empty()
+                {
+                    add(Roster, "Show or hide agents and tasks");
+                }
+                add(Copy, "Copy the last reply");
+                add(Thoughts, "Expand or fold thoughts");
+                add(Browse, "Browse this workspace’s sessions");
+                if self.online().len() > 1 {
+                    add(Transfer, "New environment");
+                }
+            }
+            if self
+                .current()
+                .is_some_and(|e| !e.host.is_empty() || self.mesh["hosting"].is_string())
             {
-                add(Roster, "Show or hide the agent roster", "⌃R");
+                add(Changes, "Review environment changes");
             }
-            add(Thoughts, "Expand or fold thoughts", "⌃T");
-            add(Copy, "Copy the last reply", "⌃Y");
-            add(Disconnect, "Disconnect", "");
+            if !s.connecting {
+                add(
+                    Session(SessionAction::Connection, None),
+                    if s.connected() {
+                        "Disconnect session"
+                    } else {
+                        "Reconnect session"
+                    },
+                );
+            }
         }
-        if self.sessions.values().any(|s| !s.state.pending.is_empty()) {
-            add(Next, "Next session waiting on you", "⌘J");
-        }
+
+        let mut app = Vec::new();
+        let mut add = |action, label: &str| app.push((action, label.to_owned()));
+        add(Panel(super::Panel::Workspace), "New session…");
+        add(Waiting, "Next session that needs you");
+        add(Step(true), "Next session in the sidebar");
+        add(Step(false), "Previous session in the sidebar");
+        add(Panel(super::Panel::Archive), "Archived sessions");
+        add(Panel(super::Panel::Machines), "Machines");
+        add(Panel(super::Panel::Settings), "Settings");
+        add(Panel(super::Panel::Shortcuts), "Keyboard shortcuts");
         add(
             Sidebar,
             if self.sidebar {
@@ -251,7 +459,6 @@ impl Kernel {
             } else {
                 "Show sidebar"
             },
-            "⌘\\",
         );
         if !narrow {
             add(
@@ -261,7 +468,6 @@ impl Kernel {
                 } else {
                     "Show diffs inline"
                 },
-                "",
             );
         }
         for (mode, label) in [
@@ -270,46 +476,103 @@ impl Kernel {
             (Appearance::Light, "Theme: light"),
         ] {
             if mode != self.catalog.settings.theme {
-                add(Theme(mode), label, "");
+                add(Theme(mode), label);
             }
         }
-        if self.session().is_some_and(Session::connected) && self.online().len() > 1 {
-            add(Transfer, "New environment", "");
-        }
-        if self
-            .current()
-            .is_some_and(|e| !e.host.is_empty() || self.mesh["hosting"].is_string())
-        {
-            add(Changes, "Review environment changes", "");
-        }
-        for entry in entries.into_iter().filter(|e| listed(e)) {
-            if rows.len() == RESULT_LIMIT {
-                break;
-            }
-            let group = view::workspace(entry);
-            let label = view::title(entry);
-            let host = self
-                .hosts
-                .get(&entry.host)
-                .and_then(|v| v["name"].as_str())
-                .unwrap_or(&entry.host);
-            let detail = format!(
-                "{} {} {} {}",
-                group,
-                host,
-                workspace::harness_name(&entry.harness),
-                entry.harness["cwd"].as_str().unwrap_or_default()
+        [session, app]
+    }
+
+    // Results, plus how many matching sessions are not shown.
+    fn palette(&self, narrow: bool, cx: &App) -> (Vec<Match>, usize) {
+        let query = self.search.read(cx).value().trim().to_lowercase();
+        let mut entries = self.catalog_rows();
+        entries.sort_by(|a, b| {
+            listed(b)
+                .cmp(&listed(a))
+                .then_with(|| b.sort_time().cmp(a.sort_time()))
+        });
+        let launch = |entry: &Entry| {
+            (
+                Command::Launch(entry.key.clone()),
+                format!("New session in {}", view::workspace(entry)),
+            )
+        };
+        let bindings = shortcuts::all();
+        let command = |group, (action, label): (Command, String)| Match {
+            hint: shortcuts::keys_in(&bindings, &action),
+            action,
+            group,
+            label,
+            detail: String::new(),
+        };
+        let [session, mut app] = self.commands(narrow);
+        if query.is_empty() {
+            let waiting: Vec<_> = self
+                .waiting()
+                .into_iter()
+                .filter(|e| self.active() != Some(&e.key))
+                .take(RECENT_LIMIT)
+                .collect();
+            // The open session is left out, so Enter goes back to the previous one.
+            let recent: Vec<_> = entries
+                .iter()
+                .filter(|e| listed(e) && self.active() != Some(&e.key))
+                .filter(|e| !waiting.iter().any(|w| w.key == e.key))
+                .take(RECENT_LIMIT)
+                .collect();
+            app.extend(
+                templates(&entries, &self.host)
+                    .into_iter()
+                    .take(WORKSPACE_LIMIT)
+                    .map(launch),
             );
-            if matches_query(&query, &label, &detail) {
-                rows.push(Match {
-                    action: Select(entry.key.clone()),
-                    group,
-                    label,
-                    hint: self.session_hint(entry),
-                });
-            }
+            let rows = waiting
+                .into_iter()
+                .map(|e| self.session_match(e, "Needs you"))
+                .chain(recent.into_iter().map(|e| self.session_match(e, "Recent")))
+                .chain(session.into_iter().map(|c| command("This session", c)))
+                .chain(app.into_iter().map(|c| command("Actions", c)))
+                .collect();
+            return (rows, 0);
         }
-        rows
+        app.extend(templates(&entries, &self.host).into_iter().map(launch));
+        let mut actions: Vec<_> = session
+            .into_iter()
+            .chain(app)
+            .filter_map(|c| Some((score(&query, &c.1, "")?, c)))
+            .collect();
+        // Stable sorts keep recent sessions first among equal matches.
+        actions.sort_by_key(|(score, _)| std::cmp::Reverse(*score));
+        let mut sessions: Vec<_> = entries
+            .into_iter()
+            .filter(|e| listed(e))
+            .filter_map(|e| {
+                let detail = format!(
+                    "{} {} {} {}",
+                    view::workspace(e),
+                    self.machine_label(&e.host),
+                    workspace::harness_name(&e.harness),
+                    e.harness["cwd"].as_str().unwrap_or_default()
+                );
+                Some((score(&query, &self.session_title(e), &detail)?, e))
+            })
+            .collect();
+        sessions.sort_by_key(|(score, _)| std::cmp::Reverse(*score));
+        let hidden = sessions.len().saturating_sub(SESSION_LIMIT);
+        let best = |score: Option<usize>| score.unwrap_or_default();
+        let actions_first =
+            best(actions.first().map(|(s, _)| *s)) > best(sessions.first().map(|(s, _)| *s));
+        let sessions = sessions
+            .into_iter()
+            .take(SESSION_LIMIT)
+            .map(|(_, e)| self.session_match(e, "Sessions"));
+        let actions = actions.into_iter().map(|(_, c)| command("Actions", c));
+        let rows = if actions_first {
+            actions.chain(sessions).collect()
+        } else {
+            sessions.chain(actions).collect()
+        };
+        (rows, hidden)
     }
 
     pub(super) fn palette_key(&mut self, key: &Keystroke, w: &mut Window, cx: &mut Context<Self>) {
@@ -318,9 +581,8 @@ impl Kernel {
         }
         match key.key.as_str() {
             "escape" => self.show(Panel::None, w, cx),
-            "k" if key.modifiers.platform || key.modifiers.control => self.show(Panel::None, w, cx),
             "up" | "down" | "enter" => {
-                let rows = self.palette(w.viewport_size().width < px(1024.), cx);
+                let (rows, _) = self.palette(w.viewport_size().width < px(1024.), cx);
                 let last = rows.len().saturating_sub(1);
                 self.selected = self.selected.min(last);
                 if key.key == "enter" {
@@ -351,7 +613,7 @@ impl Kernel {
         cx: &mut Context<Self>,
     ) -> Div {
         let narrow = width < 1024.;
-        let items = self.palette(narrow, cx);
+        let (items, hidden) = self.palette(narrow, cx);
         self.selected = self.selected.min(items.len().saturating_sub(1));
         let row_height = if narrow || cfg!(mobile) { 44. } else { 34. };
         // One direct child per command, including its optional group caption.
@@ -362,8 +624,11 @@ impl Kernel {
             scroll.scroll_to_item(request.item_index);
         }
         drop(handle);
+        let count = items.len();
         let mut list = col()
             .id("palette-results")
+            .role(Role::ListBox)
+            .aria_label("Results")
             .w_full()
             .min_h_0()
             .overflow_y_scroll()
@@ -374,14 +639,14 @@ impl Kernel {
                     .p(px(14.))
                     .text_color(rgb(DIM))
                     .text_size(px(12.5))
-                    .child("Nothing matches."),
+                    .child("No session or command matches. Archived sessions have their own list."),
             );
         }
         let mut previous = None;
         for (i, item) in items.into_iter().enumerate() {
             let active = i == self.selected;
             let mut group = col().flex_none().w_full();
-            if previous.as_ref() != Some(&item.group) {
+            if previous != Some(item.group) {
                 group = group.child(
                     row()
                         .h(px(33.))
@@ -412,7 +677,28 @@ impl Kernel {
                         .text_size(px(13.))
                         .text_color(rgb(if active { TX } else { MUTED }))
                         .when(active, |s| s.bg(rgb(HOVER)))
+                        .role(Role::ListBoxOption)
+                        .aria_label(
+                            [&item.label, &item.detail, &item.hint]
+                                .into_iter()
+                                .filter(|text| !text.is_empty())
+                                .map(String::as_str)
+                                .collect::<Vec<_>>()
+                                .join(", "),
+                        )
+                        .aria_selected(active)
+                        .aria_position_in_set(i + 1)
+                        .aria_size_of_set(count)
                         .child(div().flex_1().min_w_0().truncate().child(item.label))
+                        .when(!item.detail.is_empty(), |s| {
+                            s.child(
+                                mono()
+                                    .max_w(relative(0.34))
+                                    .truncate()
+                                    .text_color(rgb(DIM))
+                                    .child(item.detail),
+                            )
+                        })
                         .child(
                             mono()
                                 .flex_none()
@@ -429,6 +715,23 @@ impl Kernel {
                             app.execute(item.action.clone(), w, cx)
                         })),
                 ),
+            );
+        }
+        if hidden > 0 {
+            list = list.child(
+                div()
+                    .flex_none()
+                    .p(px(14.))
+                    .text_size(px(12.5))
+                    .text_color(rgb(MUTED))
+                    .child(format!(
+                        "{hidden} more {} Keep typing to narrow the list.",
+                        if hidden == 1 {
+                            "session matches."
+                        } else {
+                            "sessions match."
+                        }
+                    )),
             );
         }
         let pane = dialog(width, height)
@@ -476,7 +779,11 @@ impl Kernel {
                             .font_family(MONO)
                             .text_size(px(10.5))
                             .text_color(rgb(DIM))
-                            .child("↑↓ to move · ↵ to run · esc to close"),
+                            .child(format!(
+                                "↑↓ to move · {} to open · {} to close",
+                                shortcuts::format("enter"),
+                                shortcuts::format("escape")
+                            )),
                     )
                 },
             );
@@ -487,10 +794,37 @@ impl Kernel {
             )
             .child(pane)
     }
+    /// Run a shortcut or menu command. Asking for an open panel again closes it.
+    pub(super) fn run(&mut self, command: Command, w: &mut Window, cx: &mut Context<Self>) {
+        let close = match &command {
+            Command::Panel(panel @ (Panel::Search | Panel::Settings | Panel::Shortcuts)) => {
+                self.panel == *panel
+            }
+            Command::Roster => self.panel == Panel::Dock,
+            _ => false,
+        };
+        if close {
+            self.show(Panel::None, w, cx);
+        } else {
+            self.execute(command, w, cx);
+        }
+    }
     pub(super) fn execute(&mut self, command: Command, w: &mut Window, cx: &mut Context<Self>) {
         if let Command::Select(key) = command {
-            self.choose_result(&key, w, cx);
+            self.select(&key, w, cx);
             return;
+        }
+        // These leave whatever is open alone.
+        match command {
+            Command::Sidebar => return self.toggle(w, cx),
+            Command::Hide => return cx.hide(),
+            Command::HideOthers => return cx.hide_other_apps(),
+            Command::ShowAll => return cx.unhide_other_apps(),
+            Command::Minimize => return w.minimize_window(),
+            Command::Zoom => return w.zoom_window(),
+            Command::FullScreen => return w.toggle_fullscreen(),
+            Command::CloseWindow | Command::Quit => return cx.quit(),
+            _ => {}
         }
         if self.panel != Panel::None {
             self.show(Panel::None, w, cx);
@@ -503,30 +837,34 @@ impl Kernel {
                 }
             }
             Command::Theme(mode) => self.set_theme(mode, w, cx),
-            Command::Sidebar => self.toggle(w, cx),
+            Command::Session(action, key) => self.run_session(action, key, w, cx),
             Command::Diffs => {
                 self.catalog.settings.inline = !self.catalog.settings.inline;
                 self.dirty = true;
                 self.sync(w, cx);
             }
-            Command::Next => {
-                let rows = self.catalog.visible();
-                let start = rows
+            Command::Waiting => {
+                let rows = self.waiting();
+                let next = rows
                     .iter()
                     .position(|e| self.active() == Some(&e.key))
-                    .map_or(0, |i| i + 1);
+                    .map_or(0, |i| (i + 1) % rows.len());
                 if let Some(key) = rows
-                    .iter()
-                    .cycle()
-                    .skip(start)
-                    .take(rows.len())
-                    .find(|e| {
-                        self.sessions
-                            .get(&e.key)
-                            .is_some_and(|s| !s.state.pending.is_empty())
-                    })
+                    .get(next)
+                    .filter(|e| self.active() != Some(&e.key))
                     .map(|e| e.key.clone())
                 {
+                    self.select(&key, w, cx);
+                }
+            }
+            Command::Step(forward) => {
+                let keys = self.sidebar_order();
+                if let Some(key) = step(&keys, self.active(), forward).map(str::to_owned) {
+                    self.select(&key, w, cx);
+                }
+            }
+            Command::Jump(index) => {
+                if let Some(key) = self.sidebar_order().get(index).cloned() {
                     self.select(&key, w, cx);
                 }
             }
@@ -549,11 +887,6 @@ impl Kernel {
                     v.editor.update(cx, |e, cx| e.choose_model(w, cx));
                 }
             }
-            Command::Disconnect => {
-                if let Some(k) = self.catalog.active.clone() {
-                    self.close_session(&k)
-                }
-            }
             Command::Changes => self.open_environment(w, cx),
             Command::Transfer => {
                 self.show(Panel::Workspace, w, cx);
@@ -562,7 +895,16 @@ impl Kernel {
                 }
             }
             Command::Browse => self.browse_sessions(w, cx),
-            Command::Select(_) => unreachable!(),
+            Command::Select(_)
+            | Command::Sidebar
+            | Command::Hide
+            | Command::HideOthers
+            | Command::ShowAll
+            | Command::Minimize
+            | Command::Zoom
+            | Command::FullScreen
+            | Command::CloseWindow
+            | Command::Quit => unreachable!("handled above"),
         }
         cx.notify();
     }
@@ -576,18 +918,64 @@ impl Kernel {
 }
 #[cfg(test)]
 mod tests {
-    use super::matches_query;
+    use super::{score, step};
+
     #[test]
     fn finds_terms_across_workspace_and_title() {
-        assert!(matches_query(
-            "kernel fix",
-            "Fix picker",
-            "/projects/Kernel"
-        ));
-        assert!(!matches_query(
-            "kernel agents",
-            "Fix picker",
-            "/projects/Kernel"
-        ));
+        assert!(score("kernel fix", "Fix picker", "/projects/Kernel").is_some());
+        assert!(score("kernel agents", "Fix picker", "/projects/Kernel").is_none());
+        assert_eq!(score("  ", "Anything", ""), Some(0));
+    }
+
+    #[test]
+    fn partial_titles_rank_above_incidental_matches() {
+        let rank = |query: &str| {
+            let mut rows = [
+                ("Prefix cleanup", "/work/api"),
+                ("Tidy the build", "/work/fixtures"),
+                ("Please fix the picker", "/work/api"),
+                ("Fix the model picker", "/work/api"),
+            ]
+            .into_iter()
+            .filter_map(|(label, detail)| Some((score(query, label, detail)?, label)))
+            .collect::<Vec<_>>();
+            rows.sort_by_key(|(score, _)| std::cmp::Reverse(*score));
+            rows.into_iter().map(|(_, label)| label).collect::<Vec<_>>()
+        };
+        assert_eq!(
+            rank("fix"),
+            [
+                "Fix the model picker",
+                "Please fix the picker",
+                "Prefix cleanup",
+                "Tidy the build"
+            ]
+        );
+        assert_eq!(rank("fix pick")[0], "Fix the model picker");
+        assert_eq!(rank("ftmp"), ["Fix the model picker"]);
+        assert_eq!(rank("fixmod"), ["Fix the model picker"]);
+        // Letters scattered inside words are not a match.
+        assert!(rank("xmk").is_empty());
+    }
+
+    #[test]
+    fn search_handles_unicode_and_hostile_repetition() {
+        assert!(score("été", "Plan d’été", "").is_some());
+        let label = "a ".repeat(200);
+        assert!(score(&"a".repeat(60), &label, "").is_some());
+        assert!(score(&"ab".repeat(60), &label, "").is_none());
+    }
+
+    #[test]
+    fn stepping_wraps_and_enters_from_either_end() {
+        let keys = ["a", "b", "c"].map(String::from);
+        assert_eq!(step(&keys, Some("a"), true), Some("b"));
+        assert_eq!(step(&keys, Some("c"), true), Some("a"));
+        assert_eq!(step(&keys, Some("a"), false), Some("c"));
+        assert_eq!(step(&keys, None, true), Some("a"));
+        assert_eq!(step(&keys, None, false), Some("c"));
+        assert_eq!(step(&keys[..1], Some("a"), true), None);
+        assert_eq!(step(&[], None, true), None);
+        assert_eq!(step(&[], None, false), None);
     }
 }

@@ -272,6 +272,9 @@ impl Kernel {
             return;
         }
         let resume = entry.session_id.is_some();
+        if self.held.as_deref() != Some(key) {
+            self.held = (self.activity(entry) <= sidebar::Activity::Unread).then(|| key.into());
+        }
         self.restore_key = None;
         self.host = entry.host.clone();
         self.cancel_preview(w, cx);
@@ -634,6 +637,10 @@ impl Kernel {
         blocks: Vec<Value>,
         cx: &mut Context<Self>,
     ) {
+        // A working session must be able to reach you, which archived ones cannot.
+        if self.catalog.get(key).is_some_and(|e| e.archived) {
+            self.set_archived(key, false);
+        }
         if !self.dock_submit(key, &text, &blocks, cx) {
             self.submit_prompt(key, text, blocks, false, cx);
         }

@@ -37,6 +37,7 @@ pub(super) fn svg(name: &str) -> Option<&'static [u8]> {
         "fork" => glyph!(
             r#"<circle cx="4.5" cy="4" r="1.5"/><circle cx="11.5" cy="4" r="1.5"/><circle cx="8" cy="12.5" r="1.5"/><path d="M4.5 5.5V7c0 1 .8 1.5 1.5 1.5h4c.7 0 1.5-.5 1.5-1.5V5.5M8 8.5V11"/>"#
         ),
+        "pin" => glyph!(r#"<path d="M5 2h6M6 2v5l-2.5 3h9L10 7V2M8 10v4.5"/>"#),
         "archive" => glyph!(r#"<path d="M2 2.5h12v3H2zM3 5.5V13h10V5.5M6.5 8h3"/>"#),
         "trash" => glyph!(r#"<path d="M3 4.5h10M6 4.5V3h4v1.5M4.5 4.5 5 13h6l.5-8.5"/>"#),
         "x" => glyph!(r#"<path d="m4 4 8 8M12 4l-8 8"/>"#),
