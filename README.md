@@ -1,6 +1,6 @@
 # Kernel
 
-A desktop and mobile ACP client with first-class support for Kit.
+Kernel is a Rust and GPUI client for ACP on desktop and iOS. It supports Kit extensions.
 Kernel provides the window; your harness owns models, credentials, tools, execution, and conversation history. There is no built-in agent runtime.
 
 Kernel negotiates **ACP v2 or v1** over stdio. It offers v2 first, including support for optional Kit extensions. Available commands, attachment types, steering, configuration and session actions depend on the connected harness.
@@ -11,49 +11,49 @@ Compatible desktop updates reuse the same session host for your user account. Af
 
 ## Run locally
 
-### Native GPUI client
-
-Use Bun, Rust and Xcode on macOS. The native client is under development; some features described below are available only in the Tauri client.
+Install Rust with [rustup](https://rustup.rs/) and configure an ACP harness on the computer that will run your sessions. On macOS, install Xcode. Run the desktop app from the repository root:
 
 ```sh
-bun run native:build  # Build target/native/Kernel.app without installing it
-bun run native        # Build and open the app
+cargo run -p kernel
 ```
 
-`bun run install:macos` builds and installs the signed app at `/Applications/Kernel.app`. The native and Tauri clients share the same application identity and session hosts. Quit the running client before switching. Local builds can use `APPLE_SIGNING_IDENTITY=-` for ad hoc signing; installation requires the Kernel signing identity.
+### macOS app bundle
+
+```sh
+scripts/native-macos.sh build    # Build target/native/Kernel.app
+scripts/native-macos.sh run      # Build and open the app
+scripts/native-macos.sh install  # Install in /Applications/Kernel.app
+```
+
+Local builds can use `APPLE_SIGNING_IDENTITY=-` for ad hoc signing. Installation requires the Kernel signing identity.
+
+### iOS
 
 For iOS on Apple silicon, boot an iPhone simulator in Xcode, then run:
 
 ```sh
 rustup target add aarch64-apple-ios-sim
-bun run native:ios  # Append the simulator UDID if several are booted
+bash crates/kernel/ios/run.sh  # Append the simulator UDID if several are booted
 ```
 
 For a physical iPhone, install XcodeGen (`brew install xcodegen`), sign in to Xcode and enable Developer Mode on the paired phone. This command allows Xcode to update provisioning profiles and installs and launches the native app on the specified device:
 
 ```sh
 rustup target add aarch64-apple-ios
-APPLE_DEVELOPMENT_TEAM=YOUR_TEAM_ID bun run native:ios:device YOUR_DEVICE_UDID
+APPLE_DEVELOPMENT_TEAM=YOUR_TEAM_ID bash crates/kernel/ios/run.sh --device YOUR_DEVICE_UDID
 ```
 
-### Tauri client
+[Pair the phone with a computer](#connect-machines-over-tailscale) to use its harnesses.
 
-Requires Bun, Rust, the [Tauri prerequisites](https://v2.tauri.app/start/prerequisites/), and at least one configured harness.
+## Start a session
 
-```sh
-bun install
-bun run tauri dev
-```
-
-On macOS, use `bun run install:macos` to build and install the signed app in `/Applications`. It moves the build into place without keeping a second app bundle. Restart Kernel when ready to use the new build.
-
-Choose a workspace, select a harness and start a session. Sign in with the harness CLI first. Kernel checks executable availability without starting agents. **Manage harnesses** changes which choices appear; **Refresh** rescans after installation. Available choices come first. The defaults are:
+Sign in with the harness CLI first. Choose a workspace, select a harness and choose **Start session**. Use **Manage harnesses** to change which choices appear. Examples:
 
 | Harness | Required commands |
 | --- | --- |
 | Kit | `kit` |
-| Claude Code | `claude` and `claude-agent-acp` (`npm install -g @agentclientprotocol/claude-agent-acp`) |
-| Codex | `codex` and `codex-acp` (`npm install -g @agentclientprotocol/codex-acp`) |
+| Claude Code | `claude` and `claude-agent-acp` |
+| Codex | `codex` and `codex-acp` |
 | Antigravity | `agy` or `antigravity` with the `acp` subcommand |
 
 Kernel looks on `PATH` and in common CLI install directories. For other locations or launch flags, choose **Other ACP harness** and enter the executable and arguments as a JSON array (for example `["acp"]`). Commands run directly in the workspace. Shell quoting, pipes and `~` expansion do not apply.
@@ -68,10 +68,10 @@ Connect both devices to the same tailnet. Allow TCP `47631` to each host over Ta
 ### QR code or invitation
 
 1. Install [Tailscale](https://tailscale.com/download) and connect both devices to the same tailnet. Kernel detects the active Tailscale IPv4 address. If it can’t identify one, **Machines** offers a download link and automatically checks again. Local desktop sessions do not require Tailscale.
-2. On the first computer choose **All machines → Host this computer → Start hosting and show QR code**. Allow incoming TCP on port `47631` over Tailscale. The QR is a single-use invitation, valid for two minutes. Closing it cancels the invitation. Use **Show pairing QR code** to invite another device.
-3. In Kernel on the other device, choose **Scan QR code** and allow camera access. You can also choose an image of the code, or use **Copy invitation** on the host and paste it into Machines on the other computer. The QR contains a temporary pairing token, not the mesh key. To share a second computer, join it first, then choose **Host this computer** on that computer.
-4. After scanning, enter an optional machine name (up to 64 characters) or leave it blank to use its Tailscale IP. Choose **Rename** under **All machines** to change it for everyone.
-5. **All machines** combines the existing Kernel session history of every hosting computer. Only remote rows show the machine name. Filter by computer, or choose **Run on** when starting a session. Host names, activity and session listings refresh every three seconds. Opening a shared resumable session attaches to the existing harness and replays up to the latest 16 MiB or 30,000 events. The last viewer disconnecting closes that process. A lost connection has a two-minute grace period.
+2. On the first computer choose **All machines → Host this computer → Start hosting and show QR code**. Allow incoming TCP on port `47631` over Tailscale. The QR is a single-use invitation, valid for two minutes. Closing it cancels the invitation. Use **Pair with QR code** to invite another device.
+3. On iOS, choose **Scan QR code** and allow camera access, or choose a QR image. On desktop, use **Copy invitation** on the host, then **Paste invitation → Review invitation** on the other computer.
+4. Check the host name and choose **Pair device**. To share a second computer, join it first, then choose **Host this computer** there.
+5. Open **All machines** to browse sessions across hosts. Select a session to attach to its harness and replay recent activity.
 
 Pair once. Kernel saves membership and discovered hosts in the system credential store. On launch it restores your mesh and, if enabled, resumes hosting as soon as Tailscale is available. **Leave mesh** stops hosting and forgets membership on that device. A suspended phone reconnects when iOS lets Kernel run again.
 
@@ -91,7 +91,7 @@ Each host persists its name and shared session catalog in its application data d
 
 ## Workspace environments
 
-Use **+** beside a project to open a blank session. Choose **Run on** in the composer before the first prompt. Staying on the original machine uses the existing folder. Choosing another host prepares an independent working directory there when you send. Both hosts must be online for preparation and the selected harness must be installed and signed in on the destination. The session stays on that machine. Reopening the session from another device attaches to it; if the host is offline, reconnect it to continue.
+To work on another computer, choose **New environment** and select the destination. Kernel copies the workspace and starts a new session there. The original session stays on its machine. Both hosts must be online during the transfer, and the selected harness must be installed and signed in on the destination. Reopening a session from another device attaches to it on its host.
 
 - **Git checkouts:** Kernel transfers the current commit and its history, the staged index, unstaged edits and non-ignored untracked files. No push, stash or user commit is needed. A private repository cache on the destination reduces repeat transfers. Use a checkout with an initial commit and complete history. Other branches, remotes, submodule contents, LFS storage, ignored dependencies and machine-local settings aren't provisioned. Install dependencies on the destination as needed.
 - **Other folders:** Kernel snapshots the whole directory, including hidden files. Repeat transfers reuse matching blocks from the previous snapshot. Links that escape the folder and special files are unsupported. Choose a project directory that contains only material intended for the destination.
@@ -100,51 +100,30 @@ Each checkout persists under `~/Kernel Environments/` with room for sibling work
 
 Upgrading stops Kernel’s old private sync service on each updated host. Existing copies under `~/Kernel Workspaces/` are left in place. Check them for changes before retiring them.
 
-### Mobile development
+## Working in a session
 
-Install the [Tauri mobile prerequisites](https://v2.tauri.app/start/prerequisites/) and run `bun install`. For iOS, use Xcode, CocoaPods and the Rust target for your device or simulator, then `bun tauri ios dev`. Set `APPLE_DEVELOPMENT_TEAM` for physical devices. For Android, configure the SDK and NDK, run `bun tauri android init` once, then `bun tauri android dev`. Mobile builds are clients only: they never launch local agent processes. Use **Browse** for folders on the selected machine and **+** for supported media on the phone.
+- Send a prompt to see streamed Markdown, tool calls and their results. Respond to questions and permission requests in the session. Cancel an active turn to stop it.
+- Attach images or audio if the harness supports them. Each prompt accepts up to eight attachments, at most 10 MiB each and 20 MiB total.
+- Switch sessions in the sidebar while work continues. Available actions such as resume, fork and rename depend on the harness.
 
-## Features
+Kernel saves session metadata, including harness arguments. Keep credentials in the harness’s credential store rather than in launch arguments.
 
-- **Turns:** streaming Markdown, foldable reasoning (Ctrl+T), turn duration markers, notices, compaction blocks, cancel (Esc or Ctrl+C), and a storage-degraded warning.
-- **Steering:** while a turn runs, Enter sends text or attachments via `session/prompt` with `delivery: "steer"`. Pending steers appear in the dock. For older agents using `session/inject`, F2 focuses the dock, Enter edits supported text steers, and Backspace or Delete removes one.
-- **Tool activity:** a tool table per turn with diff, output, source, and input views, nested compose calls as timed lanes, agent-owned terminals, detaching a compose call (⌘B), and background programs in the dock with stop (Ctrl+K on the selected row).
-- **Questions and permissions:** form elicitation with Kit's "Other" answers and required-answer rules, plus permission gates answered with the agent's options or Y / A / N.
-- **Subagents:** a roster (Ctrl+R; Ctrl+G to focus) built from `subagent_update` and Kit's runtime events, and a read-only transcript per child with text steering when the child allows it. Reconnected children may have partial history.
-- **Sessions:** workspace catalog of sessions started in Kernel, resume with replay, fork, archive, and rename through `kit sessions rename`. Archiving hides a conversation across devices connected to the same host without disconnecting it. Archive and restore changes sync when devices reconnect. Open **Archived** to search, unarchive, or permanently delete a session through its harness. Archiving the active session opens a blank session in the same workspace. The workspace **+** reuses that blank and restores its unsent text until you submit a prompt. Blank sessions and subagents stay out of the sidebar. Clicking the session ID copies it, or copies the resume command for Kit. If deletion is unsupported, **Forget in Kernel** only removes the local reference.
-- **Composer:** Enter sends and Shift+Enter adds a line. Pickers for `select` config options (Kit: Model, grouped and filterable, and Reasoning effort), with Tab to save the choice to `~/.kit/config.toml`. The model-switch confirmation offers Continue, Compact, or Cancel. Also a context ring, cost, turn timer, `@` file mentions, command completion, and per-workspace prompt history.
-- **Local commands:** `/new`, `/resume`, `/sessions`, `/close`, `/model`, `/effort`, `/agents`, `/usage`, and `/login` are handled by the client, using the TUI's exact-token rule. Agent commands such as `/compact` stay prompts.
-- **Attachments:** images and audio (PNG, JPEG, GIF, WebP, WAV, MP3; at most 8, 10 MiB each, 20 MiB total) via +, paste, or drag-and-drop, when the agent declares them. Other files go as `resource_link` blocks, unread by the client.
-- **Assistant images:** Markdown images preview automatically from local paths and HTTP(S) URLs, without a permission prompt, as they do in the TUI.
-- **Concurrent sessions:** every open session is its own agent process and keeps running when another is on screen; switching is instant and nothing is disconnected. The sidebar's **Active** list gathers sessions that are working, waiting on you, or finished unseen, across workspaces, and ⌘J jumps to the next one waiting. Resumable idle sessions beyond the twelve most recent are disconnected and resume when opened. Events from all sessions reach the UI in one batch per 16 ms.
-- **Notifications:** when a session finishes, fails, asks a question, or needs approval, Kernel posts a system notification if it is in the background, or a toast if another session is on screen. The dock badge counts sessions waiting on you. Turn them off under Settings.
-- **Navigation:** ⌘K opens a palette over every session and action, ⌘\ hides the sidebar, and the + beside a workspace starts a session there without the connect form. Runs of more than four finished tool calls fold to one line, permission gates stay pinned above the composer, unsent drafts are kept per session, and typing anywhere lands in the prompt.
-- **Settings** (sidebar footer): theme (System / Dark / Light) and diff placement (Inspector, or Inline under the tool row). Windows narrower than 1024px always show diffs inline. Enable **Collapse activity** (off by default) to show the latest tool or thought between agent messages in one row. Expand it to see the original groups.
+## Rust workspace
 
-Session references save client metadata (including workspace, harness, arguments, session ID, title and supported catalog actions). Do not put credentials in arguments; use the harness's credential storage.
-
-Not included: voice, in-picker provider sign-in, URL elicitation, remote transports, and client-hosted filesystem or terminal execution. Unsupported client methods receive a protocol error.
-
-## Architecture
-
-- `src-tauri/src/acp.rs`: ACP JSON-RPC stdio transport and child-process lifecycle, with an allowlist of agent methods and a fixed set of `kit` CLI shapes for features that have no ACP surface. The v1 adapter in `acp/v1.rs` translates session, permission, configuration and turn events to the shared model. No model/provider calls. Frames and stderr diagnostics are bounded; setup has a timeout. Disconnect/application exit terminates the child (and its process group on Unix).
-- `src/lib/kernel.ts` and `src/hooks/useKernel.ts`: session features and actions for the UI. The store subscribes before session creation/loading so early updates are retained.
-- `src/lib/acp.ts`: shared session types, the pure session reducer, and session-reference storage. `src/lib/agents.ts`, `forms.ts`, and `commands.ts` hold the roster, form, and local-command logic.
-- `src/components/`: the timeline, composer, dock, roster, forms, and dialogs.
+- `crates/kernel/src/` contains the GPUI app, including the workspace picker, editor, timeline and machine controls. The crate also contains the iOS launcher (`ios/`), packaging files (`packaging/`) and native benchmarks (`bench/`).
+- `crates/kernel-core/src/lib.rs` is the shared library entry point. `acp.rs` handles harness processes and ACP over stdio, `acp/v1.rs` adapts v1 to the shared model, `host.rs` manages detached sessions and `mesh/` connects machines.
+- `assets/icons/` contains the app icons.
 
 ## Checks
 
 ```sh
-bun test
-bun run build
-cargo test --manifest-path src-tauri/Cargo.toml --lib
-cargo check --manifest-path src-tauri/Cargo.toml
+cargo test --workspace --locked
 ```
 
 Optional live Kit smoke check (temporary workspace; creates, forks, renames, and deletes empty sessions; no model prompt):
 
 ```sh
-cargo test --manifest-path src-tauri/Cargo.toml --lib real_kit_v2_new_resume_list_steer_smoke -- --ignored
+cargo test -p kernel-core --locked --lib real_kit_v2_new_resume_list_steer_smoke -- --ignored
 ```
 
 The protocol tests use scripted ACP peers, without model/API calls. For manual verification: start Kit, send a prompt, inspect streamed tool activity, approve/deny a permission when requested, cancel a turn, disconnect, and resume a recent session. Repeat with another ACP harness to check interoperability.

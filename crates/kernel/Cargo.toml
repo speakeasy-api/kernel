@@ -1,0 +1,31 @@
+[package]
+name = "kernel"
+version.workspace = true
+edition = "2024"
+publish.workspace = true
+
+[dependencies]
+kernel-core = { path = "../kernel-core" }
+base64.workspace = true
+async-channel = "2"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+rusqlite = { version = "0.37", features = ["bundled"] }
+qrcode.workspace = true
+gpui-kit = "=1.1.0"
+libc.workspace = true
+pulldown-cmark = "0.13"
+serde.workspace = true
+serde_json.workspace = true
+two-face = { version = "0.5.2", default-features = false, features = ["syntect-fancy"] }
+tokio.workspace = true
+uuid.workspace = true
+
+[target.'cfg(target_os = "ios")'.dependencies]
+gpui_platform = "=0.3.0"
+gpui_platform_ios = { version = "=0.3.0", features = ["runtime_shaders"] }
+
+[target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
+tempfile.workspace = true
+
+[build-dependencies]
+cc = "1"
