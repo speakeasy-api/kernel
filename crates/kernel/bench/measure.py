@@ -3,6 +3,7 @@
 Run optimized builds on the same display. Leave the windows visible. CPU is
 percent of one core. Energy is the process counter, not wall power. Frame and
 input samples are application callbacks, not physical display presentations.
+The window does not take the keyboard, so work can go on in other apps.
 """
 import argparse
 import ctypes as c
@@ -152,16 +153,50 @@ def run(command):
     return result
 
 
+def waits(command, rounds):
+    """Block: work and layout until an action is drawn. After: the longest gap
+    between the frames that follow. Stretches: every frame for a few seconds."""
+    actions, stretches, results = {}, {}, {}
+    for i in range(rounds):
+        print(f'GPUI {i + 1}/{rounds}', flush=True)
+        text = subprocess.check_output(command, text=True, timeout=300)
+        report = json.loads(text.split('WAITS ', 1)[1])
+        for into, part in [(actions, 'actions'), (stretches, 'stretches'), (results, 'results')]:
+            for name, samples in report[part].items():
+                into.setdefault(name, []).extend(samples)
+    print(f'{"ms":<38}{"n":>5}{"block p50":>11}{"worst":>8}{"after":>8}')
+    for name, samples in actions.items():
+        block = [s['handle'] + s['draw'] for s in samples]
+        after = max(s['after'] for s in samples)
+        print(f'{name:<38}{len(block):>5}{statistics.median(block):>11.1f}{max(block):>8.1f}{after:>8.1f}')
+    print(f'{"":<38}{"n":>5}{"p50":>11}{"worst":>8}')
+    for name, samples in results.items():
+        print(f'{name:<38}{len(samples):>5}{statistics.median(samples):>11.1f}{max(samples):>8.1f}')
+    print(f'{"":<38}{"n":>5}{"frame p50":>11}{"p99":>8}{"worst":>8}{"CPU%":>8}')
+    for name, samples in stretches.items():
+        frames = sorted(f for s in samples for f in s['frames'])
+        cpu = 100 * sum(s['cpu'] for s in samples) / sum(s['seconds'] for s in samples)
+        p99 = frames[math.ceil(len(frames) * 0.99) - 1]
+        print(f'{name:<38}{len(frames):>5}{statistics.median(frames):>11.2f}{p99:>8.2f}{frames[-1]:>8.2f}{cpu:>8.0f}')
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--runs', type=int, default=3)
     parser.add_argument('--soak', action='store_true', help='Stream fifteen consecutive 4 s turns')
+    parser.add_argument('--long', action='store_true', help='Use a conversation of 10,000 turns')
+    parser.add_argument('--waits', action='store_true',
+                        help='Time opening, switching, the palette, find, the sidebar and Changes')
     args = parser.parse_args()
     if args.runs < 1:
         parser.error('Need at least one run')
     command = [TARGET / 'release/kernel', '--bench']
+    if args.waits:
+        return waits(command + ['--waits'], args.runs)
     if args.soak:
         command.append('--soak')
+    if args.long:
+        command.append('--replay')
     output = TARGET / ('soak.json' if args.soak else 'metrics.json')
     runs = []
     for i in range(args.runs):

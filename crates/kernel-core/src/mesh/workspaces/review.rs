@@ -799,6 +799,40 @@ mod tests {
         assert_eq!(text(&one, "patch").len(), PATCH_LIMIT);
     }
 
+    /// cargo test --release -p kernel-core time_400 -- --ignored --nocapture
+    #[test]
+    #[ignore = "a measurement, not a check"]
+    fn time_400_changed_files() {
+        let (_fixture, dir) = repository();
+        let lines = |file: usize, word: &str| -> String {
+            (0..120)
+                .map(|line| format!("line {line} of file {file} {word}\n"))
+                .collect()
+        };
+        for file in 0..2000 {
+            let folder = dir.join(format!("src/part_{}", file % 40));
+            fs::create_dir_all(&folder).unwrap();
+            fs::write(folder.join(format!("{file}.rs")), lines(file, "old")).unwrap();
+        }
+        run(&dir, &["add", "."]);
+        run(&dir, &["commit", "-qm", "initial"]);
+        for file in 0..300 {
+            let path = dir.join(format!("src/part_{}/{file}.rs", file % 40));
+            fs::write(path, lines(file, "new")).unwrap();
+        }
+        for file in 0..100 {
+            fs::write(dir.join(format!("new_{file}.rs")), lines(file, "added")).unwrap();
+        }
+        for _ in 0..7 {
+            let start = std::time::Instant::now();
+            let result = review(&dir, None).unwrap();
+            let took = start.elapsed();
+            assert_eq!(result["changes"].as_array().unwrap().len(), 400);
+            let bytes = result.to_string().len();
+            println!("{:.0} ms, {} KiB", took.as_secs_f64() * 1000., bytes / 1024);
+        }
+    }
+
     #[test]
     fn plain_folders_new_repositories_and_subfolders_can_be_reviewed() {
         let plain = tempfile::tempdir().unwrap();

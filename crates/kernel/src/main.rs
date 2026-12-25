@@ -152,10 +152,9 @@ fn storage_root() -> Result<PathBuf, String> {
     if demo::active() {
         return demo::storage();
     }
-    // The timeline replay shows no saved data. The new-session form would
-    // otherwise list the user's profiles.
-    static REPLAY: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::args().any(|a| a == "--replay"));
+    // Benchmarks and the timeline replay show no saved data. The composer and
+    // the new-session form would otherwise read the user's profiles.
+    static REPLAY: std::sync::LazyLock<bool> = std::sync::LazyLock::new(bench::requested);
     if *REPLAY {
         return Ok(std::env::temp_dir().join(format!("kernel-replay-{}", std::process::id())));
     }
@@ -320,8 +319,7 @@ struct Kernel {
 }
 impl Kernel {
     fn new(w: &mut Window, cx: &mut Context<Self>) -> Self {
-        let benchmarking = std::env::args().any(|x| matches!(x.as_str(), "--bench" | "--replay"));
-        Self::build(benchmarking, w, cx)
+        Self::build(bench::requested(), w, cx)
     }
     // Benchmarks and tests use no saved state and start no service.
     fn build(benchmarking: bool, w: &mut Window, cx: &mut Context<Self>) -> Self {
@@ -804,6 +802,8 @@ fn main() {
     application
         .with_assets(gpui_kit::assets::AllAssets)
         .run(|cx| {
+            // These leave the keyboard with the app that has it.
+            let background = demo::background() || bench::measuring();
             cx.text_system()
                 .add_fonts(vec![
                     // GPUI Kit probes desktop families at startup. On iOS, bundle
@@ -846,14 +846,18 @@ fn main() {
                 WindowOptions::default(),
                 #[cfg(not(target_os = "ios"))]
                 WindowOptions {
-                    kind: if std::env::args().any(|a| a == "--bench") {
+                    kind: if bench::measuring() {
                         WindowKind::PopUp
                     } else {
                         WindowKind::Normal
                     },
+                    // Windows without the keyboard get 30 frames a second otherwise.
+                    inactive_frame_interval: WindowOptions::default()
+                        .inactive_frame_interval
+                        .filter(|_| !bench::measuring()),
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
                     show: !demo::offscreen(),
-                    focus: !demo::background(),
+                    focus: !background,
                     window_min_size: Some(demo::window_size().unwrap_or(size(px(680.), px(600.)))),
                     titlebar: Some(TitlebarOptions {
                         title: Some("Kernel".into()),
@@ -879,7 +883,7 @@ fn main() {
                 }
             })
             .detach();
-            if !demo::background() {
+            if !background {
                 cx.activate(true);
             }
         });

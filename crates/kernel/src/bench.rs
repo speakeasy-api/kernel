@@ -3,6 +3,8 @@
 use super::*;
 use serde::{Deserialize, Serialize};
 
+mod waits;
+
 #[derive(Deserialize)]
 struct Message {
     prompt: String,
@@ -28,14 +30,26 @@ struct Run {
     chunks: usize,
     total: usize,
 }
+pub fn requested() -> bool {
+    std::env::args().any(|arg| matches!(arg.as_str(), "--bench" | "--replay"))
+}
+/// Whether this run times the interface, in a window that nobody uses.
+pub fn measuring() -> bool {
+    std::env::args().any(|arg| arg == "--bench")
+}
 fn ms(d: Duration) -> f64 {
     d.as_secs_f64() * 1000.
 }
 pub fn start(app: Entity<Kernel>, window: &mut Window, cx: &mut App) {
-    let replay = std::env::args().any(|arg| arg == "--replay");
+    if std::env::args().any(|arg| arg == "--waits") {
+        return waits::start(app, window, cx);
+    }
+    let long = std::env::args().any(|arg| arg == "--replay");
+    // With both flags, the benchmark runs in the long conversation.
+    let replay = long && !measuring();
     let start = Instant::now();
     let sample: Message = serde_json::from_str(include_str!("../bench/turn.json")).unwrap();
-    let count = if replay || cfg!(target_os = "ios") {
+    let count = if long || cfg!(target_os = "ios") {
         10_000
     } else {
         1_000

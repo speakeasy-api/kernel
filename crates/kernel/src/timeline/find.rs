@@ -345,6 +345,16 @@ impl Timeline {
         }
     }
 
+    /// Whether the matches still answer an earlier query.
+    pub fn searching(&self) -> bool {
+        let find = self.find.as_ref();
+        find.is_some_and(|find| find.task.is_some() || find.counted != find.query)
+    }
+
+    pub fn found_any(&self) -> bool {
+        self.find.as_ref().is_some_and(|f| f.results.total > 0)
+    }
+
     /// Whether the keyboard is in the search field, which then handles Esc.
     pub fn finding(&self, window: &Window, cx: &App) -> bool {
         self.find

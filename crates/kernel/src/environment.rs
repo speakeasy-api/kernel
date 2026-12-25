@@ -193,6 +193,17 @@ impl Kernel {
             && !self.dock_child_active()
     }
 
+    /// Whether the open review still waits for its files.
+    pub(super) fn reviewing_changes(&self) -> bool {
+        self.environment.request.is_some()
+    }
+
+    /// The file at the top of the open review.
+    pub(super) fn change_in_view(&self) -> Option<usize> {
+        let top = self.environment.list.logical_scroll_top().item_ix;
+        self.environment.review.as_ref()?.file_at(top)
+    }
+
     /// Whether that review leaves room for the conversation.
     pub(super) fn docks_review(&self, w: &Window) -> bool {
         self.reviewing() && cfg!(desktop) && w.viewport_size().width >= px(BESIDE)

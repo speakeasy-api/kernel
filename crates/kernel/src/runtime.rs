@@ -79,8 +79,7 @@ impl Runtime {
             rx,
         )
     }
-    /// Hands every request to the test instead of a service.
-    #[cfg(test)]
+    /// Hands every request to a test or benchmark instead of a service.
     pub fn fake() -> (Self, mpsc::UnboundedReceiver<Job>) {
         let (tx, jobs) = mpsc::unbounded_channel();
         (Self { tx, worker: None }, jobs)

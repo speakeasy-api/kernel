@@ -1224,7 +1224,7 @@ fn script(id: &str) -> Vec<Value> {
 }
 
 /// What a review of an invented workspace finds.
-fn changes(scene: &str, args: &Value) -> Value {
+pub(super) fn changes(scene: &str, args: &Value) -> Value {
     if scene == "changes-folder" {
         return json!({"git":false});
     }
