@@ -420,3 +420,56 @@ fn retries_are_independent_and_bounded() {
         vec![first]
     );
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn selected_file_crosses_mesh_and_reaches_harness_as_an_ordinary_link() {
+    let (sender, _events) = node(&Uuid::new_v4().to_string());
+    let (host, mut calls) = node("100.64.0.2");
+    connect(&sender, &host).await;
+    wait_for(&sender, &host, 1).await;
+    let sessions = sessions::Sessions::start(|_| {});
+    sessions.attach_host(host.clone());
+    let mut launch = test_launch();
+    let tmp = tempfile::tempdir().unwrap();
+    let session = Uuid::new_v4().to_string();
+    launch["cwd"] = json!(tmp.path());
+    launch["args"][1] = json!(launch["args"][1]
+        .as_str()
+        .unwrap()
+        .replace("same", &session)
+        .replace(
+            "while read line; do echo",
+            "while read -r line; do printf '%s' \"$line\" > request; echo"
+        ));
+    sessions
+        .dispatch(sender.id.clone(), "acp_connect", launch)
+        .await
+        .unwrap();
+    let args = json!({"connectionId":"A","method":"session/prompt","params":{"sessionId":session,"prompt":[{"type":"resource_link","name":"demo.txt","data":"YWJj"}]}});
+    assert!(crate::has_uploads(&args));
+    let send = sender.call(host.id.clone(), "acp_request_with_files".into(), args);
+    let receive = async {
+        let (from, Body::Call { id, command, args }) = calls.recv().await.unwrap() else {
+            panic!()
+        };
+        let result = sessions.dispatch(from.clone(), &command, args).await;
+        host.send(from, Body::Reply { id, result }).await.unwrap();
+    };
+    let (result, _) = timeout(Duration::from_secs(10), async {
+        tokio::join!(send, receive)
+    })
+    .await
+    .unwrap();
+    result.unwrap();
+    let request: Value =
+        serde_json::from_slice(&std::fs::read(tmp.path().join("request")).unwrap()).unwrap();
+    let file = &request["params"]["prompt"][0];
+    assert_eq!(file["type"], "resource_link");
+    assert!(file.get("data").is_none());
+    let uri = file["uri"].as_str().unwrap();
+    let path = uri.strip_prefix("file://").unwrap().replace("%20", " ");
+    assert_eq!(std::fs::read(path).unwrap(), b"abc");
+    attachments::remove(&crate::data_dir().unwrap(), &session).unwrap();
+    sessions.shutdown().await;
+}

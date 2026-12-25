@@ -96,6 +96,8 @@ impl Kernel {
         key: &str,
         text: &str,
         blocks: &[Value],
+        uploads: &[(usize, std::path::PathBuf)],
+        w: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if self.preparation.is_some() || self.active() != Some(key) {
@@ -124,12 +126,49 @@ impl Kernel {
             text: text.into(),
             blocks: blocks.to_vec(),
         });
+        if uploads.is_empty() {
+            self.start_transfer(cx);
+            return;
+        }
+        let uploads = uploads.to_vec();
+        let blocks = std::mem::take(&mut self.preparation.as_mut().unwrap().blocks);
+        self.workspace
+            .update(cx, |p, _| p.progress = "Reading attachments…".into());
+        cx.spawn_in(w, async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { editor::load_uploads(blocks, uploads) })
+                .await;
+            let _ = this.update_in(cx, |app, w, cx| {
+                let Some(job) = app.preparation.as_mut().filter(|p| p.id == id) else {
+                    return;
+                };
+                match result {
+                    Ok(blocks) => {
+                        job.blocks = blocks;
+                        app.start_transfer(cx);
+                    }
+                    Err(e) => {
+                        app.preparation = None;
+                        app.error = Some(e);
+                    }
+                }
+                app.sync(w, cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn start_transfer(&self, cx: &mut Context<Self>) {
+        let job = self.preparation.as_ref().unwrap();
+        let entry = self.catalog.get(&job.source).unwrap();
         self.workspace.update(cx, |p, cx| {
             p.prepare_prompt(
-                id,
+                job.id,
                 entry.host.clone(),
                 entry.harness.clone(),
-                destination,
+                job.destination.clone(),
                 cx,
             )
         });

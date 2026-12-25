@@ -24,7 +24,11 @@ impl Kernel {
                     session.destination = (host != &entry.host).then(|| host.clone());
                 }
             }
-            EditorEvent::Prepare { text, blocks } => self.prepare_prompt(key, text, blocks, cx),
+            EditorEvent::Prepare {
+                text,
+                blocks,
+                uploads,
+            } => self.prepare_prompt(key, text, blocks, uploads, w, cx),
             EditorEvent::CancelPreparation => {
                 self.cancel_preparation(cx);
                 self.sync(w, cx);

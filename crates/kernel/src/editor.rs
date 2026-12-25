@@ -26,6 +26,7 @@ pub(super) enum EditorEvent {
     Execution(String),
     CancelPreparation,
     Prepare {
+        uploads: Vec<(usize, PathBuf)>,
         text: String,
         blocks: Vec<Value>,
     },
@@ -127,18 +128,7 @@ pub(super) fn accepts(wire: &Value, kind: &str) -> bool {
         })
 }
 
-pub(super) fn file_uri(path: &str) -> String {
-    use std::fmt::Write;
-    let mut uri = String::from("file://");
-    for b in path.bytes() {
-        if b.is_ascii_alphanumeric() || b"/-_.~!()*'".contains(&b) {
-            uri.push(b as char);
-        } else {
-            write!(uri, "%{b:02X}").unwrap();
-        }
-    }
-    uri
-}
+pub(super) use kernel_core::file_uri;
 
 #[derive(Clone)]
 struct Attachment {
@@ -189,9 +179,25 @@ impl Attachment {
             "image/png" | "image/jpeg" | "image/gif" | "image/webp" if images => mime,
             "audio/wav" | "audio/x-wav" if audio => "audio/wav",
             "audio/mpeg" | "audio/mp3" if audio => "audio/mpeg",
+            "application/octet-stream" => {
+                return Self::upload(Uuid::new_v4().to_string(), name, bytes);
+            }
             _ => return Err(format!("Unsupported attachment: {name}")),
         };
         Self::media(Uuid::new_v4().to_string(), name, mime, bytes, false)
+    }
+
+    fn upload(key: String, name: String, bytes: &[u8]) -> Result<Self, String> {
+        if bytes.len() > MAX_FILE {
+            return Err("Files larger than 10 MiB cannot be attached.".into());
+        }
+        let block = json!({"type":"resource_link", "name":name, "data":STANDARD.encode(bytes)});
+        Ok(Self {
+            key,
+            name,
+            size: bytes.len(),
+            block,
+        })
     }
 
     fn read(path: PathBuf, image: bool, audio: bool, remote: bool) -> Result<Self, String> {
@@ -216,11 +222,7 @@ impl Attachment {
             "webp" if image => "image/webp",
             "mp3" if audio => "audio/mpeg",
             "wav" if audio => "audio/wav",
-            _ if remote => {
-                return Err(format!(
-                    "Cannot link a local file on another machine: {name}"
-                ));
-            }
+            _ if remote => "application/octet-stream",
             _ => {
                 let block = json!({"type":"resource_link", "uri":file_uri(&key), "name":name});
                 return Ok(Self {
@@ -231,12 +233,55 @@ impl Attachment {
                 });
             }
         };
+        if !path.is_file() {
+            return Err(format!("Cannot read {name}: select a regular file."));
+        }
         let mut bytes = Vec::new();
         std::fs::File::open(path)
             .and_then(|file| file.take(MAX_FILE as u64 + 1).read_to_end(&mut bytes))
             .map_err(|e| format!("Cannot read {name}: {e}"))?;
+        if mime == "application/octet-stream" {
+            return Self::upload(key, name, &bytes);
+        }
         Self::media(key, name, mime, &bytes, !remote)
     }
+}
+
+// Only paths from the local picker/drop handler can authorize a read. A
+// restored link has a URI key, and @mentions are never in this list.
+fn external_files(files: &[Attachment], cwd: &str, offset: usize) -> Vec<(usize, PathBuf)> {
+    files
+        .iter()
+        .enumerate()
+        .filter_map(|(i, file)| {
+            let path = PathBuf::from(&file.key);
+            (file.block["type"] == "resource_link"
+                && path.is_absolute()
+                && file.block["uri"] == file_uri(&file.key)
+                && !path.starts_with(cwd))
+            .then_some((offset + i, path))
+        })
+        .collect()
+}
+
+pub(super) fn load_uploads(
+    mut blocks: Vec<Value>,
+    uploads: Vec<(usize, PathBuf)>,
+) -> Result<Vec<Value>, String> {
+    for (index, path) in uploads {
+        blocks[index] = Attachment::read(path, false, false, true)?.block;
+    }
+    let total: usize = blocks.iter().map(|b| decoded_size(&b["data"])).sum();
+    if total > MAX_TOTAL {
+        return Err("Attachments can total at most 20 MiB.".into());
+    }
+    Ok(blocks)
+}
+
+fn decoded_size(data: &Value) -> usize {
+    let data = string(data);
+    let padding = data.len() - data.trim_end_matches('=').len();
+    (data.len() / 4 * 3).saturating_sub(padding)
 }
 
 fn blocks(text: &str, cwd: &str, mentions: &[String], files: Vec<Attachment>) -> Vec<Value> {
@@ -285,9 +330,7 @@ fn unpack_prompt(text: &str, cwd: &str, blocks: Vec<Value>) -> (Vec<String>, Vec
             continue;
         }
         // STANDARD uses four characters per three bytes, with trailing padding.
-        let data = string(&block["data"]);
-        let padding = data.len() - data.trim_end_matches('=').len();
-        let size = (data.len() / 4 * 3).saturating_sub(padding);
+        let size = decoded_size(&block["data"]);
         let index = files.len() + 1;
         let label = if !name.is_empty() {
             name.to_owned()
@@ -1454,7 +1497,16 @@ impl Editor {
                 },
             );
             if preparing {
-                EditorEvent::Prepare { text, blocks }
+                let uploads = external_files(
+                    &self.attachments,
+                    string(&self.wire["harness"]["cwd"]),
+                    blocks.len() - self.attachments.len(),
+                );
+                EditorEvent::Prepare {
+                    text,
+                    blocks,
+                    uploads,
+                }
             } else {
                 EditorEvent::Send {
                     text,
@@ -1834,18 +1886,13 @@ impl Editor {
             .w_full()
             .mt(px(if narrow { 4. } else { 8. }))
             .gap(px(2.))
-            .when(
-                !MOBILE
-                    || (cfg!(target_os = "ios")
-                        && (accepts(&self.wire, "image") || accepts(&self.wire, "audio"))),
-                |s| {
-                    s.child(
-                        tool("attach")
-                            .child(icon("plus", 16., MUTED))
-                            .on_click(cx.listener(|this, _, _, cx| this.picker(cx))),
-                    )
-                },
-            )
+            .when(!MOBILE || cfg!(target_os = "ios"), |s| {
+                s.child(
+                    tool("attach")
+                        .child(icon("plus", 16., MUTED))
+                        .on_click(cx.listener(|this, _, _, cx| this.picker(cx))),
+                )
+            })
             .when(!self.execution.hosts.is_empty(), |bar| {
                 let show_label = width > px(410.);
                 let label = self.execution.label().to_owned();
@@ -2276,8 +2323,8 @@ impl Render for Editor {
 #[cfg(test)]
 mod tests {
     use super::{
-        Attachment, Menu, accepts, blocks, choices, label, matches_harness, merge_history,
-        profile_value, trigger, unpack_prompt, web_history_key,
+        Attachment, Menu, accepts, blocks, choices, external_files, label, load_uploads,
+        matches_harness, merge_history, profile_value, trigger, unpack_prompt, web_history_key,
     };
     use serde_json::json;
 
@@ -2404,6 +2451,49 @@ mod tests {
         assert_eq!(profile_value(&config, &opts), Some(&json!("large")));
         opts[0]["value"] = json!("removed");
         assert!(profile_value(&config, &opts).is_none());
+    }
+
+    #[test]
+    fn only_explicit_external_paths_upload_and_retry_without_disk_access() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cwd = tmp.path().join("repo");
+        let cwd = cwd.to_str().unwrap();
+        let external = tmp.path().join("failure.log");
+        std::fs::write(&external, b"abc").unwrap();
+        let files = vec![
+            Attachment::read(external.clone(), false, false, false).unwrap(),
+            Attachment::read(tmp.path().join("repo/src.rs"), false, false, false).unwrap(),
+        ];
+        let uploads = external_files(&files, cwd, 2);
+        assert_eq!(uploads, vec![(2, external.clone())]);
+        let original = blocks("@file", cwd, &["file".into()], files);
+        let (_, restored) = unpack_prompt("@file", cwd, original.clone());
+        assert!(external_files(&restored, cwd, 2).is_empty());
+        let sent = load_uploads(original.clone(), uploads).unwrap();
+        assert_eq!(sent[3], original[3]);
+        assert_eq!(
+            sent[2],
+            Attachment::read(external.clone(), false, false, true)
+                .unwrap()
+                .block
+        );
+        assert_eq!(
+            sent[2],
+            Attachment::import(
+                "failure.log".into(),
+                "application/octet-stream",
+                b"abc",
+                false,
+                false
+            )
+            .unwrap()
+            .block
+        );
+        assert_eq!(sent[2]["data"], "YWJj");
+        assert!(sent[2].get("uri").is_none());
+        std::fs::remove_file(external).unwrap();
+        let (mentions, files) = unpack_prompt("@file", cwd, sent.clone());
+        assert_eq!(blocks("@file", cwd, &mentions, files), sent);
     }
 
     #[test]

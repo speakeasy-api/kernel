@@ -60,6 +60,10 @@ static NSData *ConvertHEIC(NSData *data) {
     }
     if (self.total + data.length > TotalLimit) return @"Attachments can total at most 20 MiB.";
     self.total += data.length;
+    if ([type isEqual:UTTypeData]) {
+        [self.files addObject:@{ @"name": name, @"mime": @"application/octet-stream", @"bytes": data }];
+        return nil;
+    }
     NSString *mime = type.preferredMIMEType;
     if ([type isEqual:UTTypeWAV]) mime = @"audio/wav";
     if ([type isEqual:UTTypeMP3]) mime = @"audio/mpeg";
@@ -72,8 +76,12 @@ static NSData *ConvertHEIC(NSData *data) {
 
 - (NSString *)read:(NSURL *)url name:(NSString *)name type:(UTType *)type {
     if (!url) return ReadError;
-    if (!type) type = [UTType typeWithFilenameExtension:url.pathExtension];
-    if (![self.types containsObject:type]) return @"Unsupported attachment type.";
+    if (!type) {
+        NSNumber *regular;
+        if (![url getResourceValue:&regular forKey:NSURLIsRegularFileKey error:nil] || !regular.boolValue) return ReadError;
+        UTType *inferred = [UTType typeWithFilenameExtension:url.pathExtension];
+        type = inferred && [self.types containsObject:inferred] ? inferred : UTTypeData;
+    }
     NSNumber *size;
     if (![url getResourceValue:&size forKey:NSURLFileSizeKey error:nil]) return ReadError;
     if (size.unsignedLongLongValue > FileLimit) return SizeError;
@@ -204,7 +212,7 @@ static NSData *ConvertHEIC(NSData *data) {
     }
     [sheet addAction:[UIAlertAction actionWithTitle:@"Files" style:UIAlertActionStyleDefault handler:^(__unused UIAlertAction *action) {
         UIDocumentPickerViewController *picker = [[UIDocumentPickerViewController alloc]
-            initForOpeningContentTypes:self.types asCopy:YES];
+            initForOpeningContentTypes:@[UTTypeData] asCopy:YES];
         picker.allowsMultipleSelection = self.limit > 1;
         picker.delegate = self;
         [self present:picker];
@@ -227,7 +235,6 @@ static NSData *ConvertHEIC(NSData *data) {
 
 void KernelAttach(UIViewController *presenter, BOOL images, BOOL audio, NSInteger limit, KernelFinish finish) {
     if (limit <= 0) return finish(CountError, nil, nil);
-    if (!images && !audio) return finish(nil, nil, nil);
     KernelMedia *media = [KernelMedia new];
     media.presenter = presenter;
     media.limit = MIN(8, limit);

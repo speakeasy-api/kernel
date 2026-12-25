@@ -18,6 +18,29 @@ use serde::{de::DeserializeOwned, Serialize};
 use serde_json::Value;
 use std::sync::Arc;
 
+pub fn file_uri(path: &str) -> String {
+    use std::fmt::Write;
+    let mut uri = String::from("file://");
+    for b in path.bytes() {
+        if b.is_ascii_alphanumeric() || b"/-_.~!()*'".contains(&b) {
+            uri.push(b as char);
+        } else {
+            write!(uri, "%{b:02X}").unwrap();
+        }
+    }
+    uri
+}
+
+fn has_uploads(args: &Value) -> bool {
+    ["prompt", "content"].iter().any(|field| {
+        args["params"][*field].as_array().is_some_and(|blocks| {
+            blocks
+                .iter()
+                .any(|b| b["type"] == "resource_link" && b["data"].is_string())
+        })
+    })
+}
+
 /// Run before starting the UI or its runtime: child modes own their runtime.
 #[cfg(desktop)]
 pub fn bootstrap() -> bool {
@@ -121,6 +144,13 @@ impl Service {
     pub async fn call(&self, host: &str, command: &str, mut args: Value) -> Result<Value, String> {
         let app = &self.app;
         let client = app.client.as_ref();
+        // A separate command makes older hosts reject the request instead of
+        // passing raw attachment bytes or an incomplete link to the harness.
+        let command = if command == "acp_request" && has_uploads(&args) {
+            "acp_request_with_files"
+        } else {
+            command
+        };
         // A remote invocation must never fall through to local control commands.
         if !host.is_empty() {
             return mesh::mesh_call(client, host.into(), command.into(), args).await;

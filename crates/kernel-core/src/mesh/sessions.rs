@@ -379,7 +379,31 @@ impl Sessions {
         )
     }
 
-    pub async fn dispatch(&self, client: String, command: &str, mut args: Value) -> Response {
+    pub async fn dispatch(&self, client: String, command: &str, args: Value) -> Response {
+        // Stage before forwarding to a possibly older, already running keeper.
+        // Only ordinary ACP links ever enter the keeper or its replay buffer.
+        if command == "acp_request_with_files" {
+            let args =
+                tokio::task::spawn_blocking(move || attachments::stage(&crate::data_dir()?, args))
+                    .await
+                    .map_err(|e| e.to_string())??;
+            return self.dispatch_session(client, "acp_request", args).await;
+        }
+        let deleted = if command == "acp_delete_session" && args.get("connectionId").is_none() {
+            args["sessionId"].as_str().map(str::to_owned)
+        } else {
+            None
+        };
+        let reply = self.dispatch_session(client, command, args).await?;
+        if let Some(id) = deleted {
+            tokio::task::spawn_blocking(move || attachments::remove(&crate::data_dir()?, &id))
+                .await
+                .map_err(|e| e.to_string())??;
+        }
+        Ok(reply)
+    }
+
+    async fn dispatch_session(&self, client: String, command: &str, mut args: Value) -> Response {
         if client != LOCAL
             && (matches!(command, "acp_management_reply" | "acp_management_notify")
                 || (command == "acp_connect" && !args["management"].is_null()))

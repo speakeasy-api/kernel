@@ -13,6 +13,8 @@ mod recovery;
 pub(crate) use recovery::supervise;
 mod pair;
 use membership::Membership;
+#[cfg(desktop)]
+mod attachments;
 #[cfg(all(desktop, unix))]
 pub(crate) mod keeper;
 #[cfg(desktop)]
@@ -184,7 +186,7 @@ impl Node {
             | "workspace_progress"
             | "workspace_cancel"
             | "workspace_export_info" => 12,
-            "acp_request" => 3600,
+            "acp_request" | "acp_request_with_files" => 3600,
             _ => 360,
         };
         let body = Body::Call {
