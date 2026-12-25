@@ -20,6 +20,7 @@ mod attention;
 mod audio;
 mod branches;
 mod connection;
+mod dialog;
 mod dock;
 mod environment;
 mod execution;
@@ -214,6 +215,7 @@ enum Panel {
 struct Kernel {
     // Holds focus for dialogs without a text field, so Escape reaches them.
     root: FocusHandle,
+    dialog: dialog::Focus,
     palette_scroll: UniformListScrollHandle,
     deleting: HashSet<String>,
     attention: attention::Attention,
@@ -300,6 +302,7 @@ impl Kernel {
         shortcuts::init(cx.weak_entity(), w.window_handle(), cx);
         let mut app = Self {
             root: cx.focus_handle(),
+            dialog: dialog::Focus::new(cx),
             palette_scroll: UniformListScrollHandle::new(),
             deleting: HashSet::new(),
             attention: Default::default(),
@@ -360,6 +363,14 @@ impl Kernel {
                 &error,
             );
         }
+        // The focused control can disappear with a step or a list row. Without
+        // this, Tab and Escape would act on the page behind the dialog.
+        cx.on_focus_lost(w, |app, w, cx| {
+            if app.dialog_open() {
+                w.focus(&app.dialog.handle, cx);
+            }
+        })
+        .detach();
         app.management.enabled = cfg!(desktop) && app.catalog.management_enabled;
         if !benchmarking {
             app.sidebar = cfg!(desktop) && !app.catalog.settings.sidebar_hidden;

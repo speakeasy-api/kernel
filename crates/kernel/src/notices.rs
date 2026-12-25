@@ -325,7 +325,7 @@ impl RenderOnce for Details {
                 .child(
                     row()
                         .ml(px(-8.))
-                        .text_size(px(12.))
+                        .text_size(scaled(12.))
                         .child(
                             ui::button("toggle-details", label, ui::Kind::Quiet)
                                 .aria_expanded(expanded)
@@ -383,8 +383,8 @@ impl RenderOnce for Details {
                             .bg(rgb(BG))
                             .text_color(rgb(MUTED))
                             .font_family(MONO)
-                            .text_size(px(11.))
-                            .line_height(px(17.))
+                            .text_size(scaled(11.))
+                            .line_height(scaled(17.))
                             .child(SelectableText::new("text", self.raw).in_paint_order()),
                     )
                 })
@@ -604,8 +604,8 @@ pub(super) fn card(id: impl Into<ElementId>) -> Stateful<Div> {
         .max_w(px(560.))
         .bg(rgb(PANEL))
         .text_color(rgb(TX))
-        .text_size(px(if cfg!(mobile) { 14. } else { 13. }))
-        .line_height(px(if cfg!(mobile) { 21. } else { 19. }))
+        .text_size(scaled(if cfg!(mobile) { 14. } else { 13. }))
+        .line_height(scaled(if cfg!(mobile) { 21. } else { 19. }))
         .border_1()
         .border_color(rgb(EDGE))
         .shadow_md()

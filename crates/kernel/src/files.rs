@@ -296,7 +296,6 @@ impl Kernel {
             ..Default::default()
         };
         self.show(Panel::File, w, cx);
-        w.blur(cx);
         let image = kind(&path) == "image";
         let command = if image {
             "acp_read_media"

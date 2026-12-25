@@ -93,8 +93,8 @@ impl Kernel {
             .py(px(10.))
             .border_t_1()
             .border_color(rgb(LINE))
-            .text_size(px(if cfg!(mobile) { 14. } else { 13. }))
-            .line_height(px(if cfg!(mobile) { 21. } else { 19. }));
+            .text_size(scaled(if cfg!(mobile) { 14. } else { 13. }))
+            .line_height(scaled(if cfg!(mobile) { 21. } else { 19. }));
         let content = row()
             .id("connection-status")
             .role(Role::Status)
@@ -235,7 +235,7 @@ impl Kernel {
             .child(
                 div()
                     .text_center()
-                    .line_height(px(19.))
+                    .line_height(scaled(19.))
                     .text_color(rgb(MUTED))
                     .child(text),
             )

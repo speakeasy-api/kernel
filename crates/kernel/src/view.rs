@@ -55,6 +55,33 @@ fn progress(since: Instant, duration: f32, w: &mut Window) -> f32 {
     1. - (1. - t).powi(3)
 }
 impl Kernel {
+    /// Whether a dialog covers the page. Workspace is a page of its own.
+    pub(super) fn dialog_open(&self) -> bool {
+        !matches!(self.panel, Panel::None | Panel::Workspace)
+            && !self.dock_child_active()
+            && !(cfg!(mobile) && self.sidebar && matches!(self.panel, Panel::Rename(_)))
+    }
+    fn dialog_title(&self) -> SharedString {
+        match self.panel {
+            Panel::Archive => "Archived sessions",
+            Panel::Rename(_) => "Rename session",
+            Panel::Delete(_) => "Delete archived session?",
+            Panel::RemoveWorkspace { .. } => "Remove workspace from sidebar?",
+            Panel::Dock => "Agents and tasks",
+            Panel::Environment => "Environment changes",
+            Panel::Preferences => "Session preferences",
+            Panel::Settings => "Settings",
+            Panel::Shortcuts => "Keyboard shortcuts",
+            Panel::Machines => "Machines",
+            Panel::Search => "Search sessions and commands",
+            Panel::File => "File preview",
+            Panel::Configuration => "Configuration",
+            Panel::Report(ref title, _) => return title.clone().into(),
+            Panel::Model(..) => "Switch model?",
+            _ => "Session actions",
+        }
+        .into()
+    }
     pub(super) fn show(&mut self, panel: Panel, w: &mut Window, cx: &mut Context<Self>) {
         if self.panel == Panel::File && panel != Panel::File {
             self.close_file(cx);
@@ -75,16 +102,20 @@ impl Kernel {
         if self.panel == Panel::Configuration {
             self.preferences.sheet = Default::default();
         }
+        let covered = self.dialog_open();
         self.panel = panel;
+        if self.dialog_open() && !covered {
+            self.dialog.remember(w, cx);
+        }
         self.selected = 0;
         self.palette_scroll.scroll_to_item(0, ScrollStrategy::Top);
         self.modal_start = Instant::now();
         match self.panel {
             Panel::None => {
-                if cfg!(desktop) {
-                    self.focus(w, cx)
-                } else {
+                if cfg!(mobile) {
                     w.blur(cx)
+                } else if !self.dialog.restore(&self.root, w, cx) {
+                    self.focus(w, cx)
                 }
             }
             Panel::Search | Panel::Rename(_) | Panel::Archive => {
@@ -111,10 +142,11 @@ impl Kernel {
                 });
             }
             Panel::Machines => {
-                w.focus(&self.root, cx);
+                w.focus(&self.dialog.handle, cx);
                 self.refresh_mesh();
             }
             Panel::Workspace => {
+                self.dialog.forget();
                 self.cancel_preparation(cx);
                 if self.online().is_empty() {
                     self.show(Panel::Machines, w, cx);
@@ -125,7 +157,14 @@ impl Kernel {
                 }
                 self.prepare_workspace(w, cx);
             }
-            _ => w.focus(&self.root, cx),
+            _ => {
+                let target = if self.dialog_open() {
+                    &self.dialog.handle
+                } else {
+                    &self.root
+                };
+                w.focus(target, cx)
+            }
         }
         cx.notify();
     }
@@ -858,24 +897,24 @@ impl Render for Kernel {
         if let Some(toasts) = self.toasts(cx) {
             layout = layout.child(toasts);
         }
-        if !matches!(self.panel, Panel::None | Panel::Workspace)
-            && !self.dock_child_active()
-            && !(cfg!(mobile) && self.sidebar && matches!(self.panel, Panel::Rename(_)))
-        {
-            layout = layout.child(self.overlay(
+        if self.dialog_open() {
+            let overlay = self.overlay(
                 available,
                 f32::from(size.height - insets.top - insets.bottom),
                 w,
                 cx,
-            ));
-            notice_right = 0.;
-        }
-        let notice_left = if cfg!(mobile) || !matches!(self.panel, Panel::None | Panel::Workspace) {
-            0.
+            );
+            // Notices and pairing requests stay reachable from the dialog.
+            let layer = div()
+                .absolute()
+                .inset_0()
+                .child(overlay)
+                .children(self.notices_view(0., 0., cx));
+            layout = layout.child(self.dialog.layer(self.dialog_title(), layer));
         } else {
-            width
-        };
-        layout = layout.children(self.notices_view(notice_left, notice_right, cx));
+            let left = if cfg!(mobile) { 0. } else { width };
+            layout = layout.children(self.notices_view(left, notice_right, cx));
+        }
         div()
             .size_full()
             .pt(insets.top)
@@ -945,20 +984,7 @@ impl Kernel {
             .w(px(width.min(590.)))
             .max_h(px(height))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
-        let heading = match self.panel {
-            Panel::Archive => "Archived sessions",
-            Panel::Rename(_) => "Rename session",
-            Panel::Delete(_) => "Delete archived session?",
-            Panel::RemoveWorkspace { .. } => "Remove workspace from sidebar?",
-            Panel::Dock => "Agents and tasks",
-            Panel::Environment => "Environment changes",
-            Panel::Preferences => "Session preferences",
-            Panel::Settings => "Settings",
-            Panel::Shortcuts => "Keyboard shortcuts",
-            Panel::Report(ref title, _) => title,
-            Panel::Model(..) => "Switch model?",
-            _ => "Session actions",
-        };
+        let heading = self.dialog_title();
         if !matches!(
             self.panel,
             Panel::Machines | Panel::Workspace | Panel::Environment
@@ -971,7 +997,7 @@ impl Kernel {
                     .px(px(14.))
                     .border_b_1()
                     .border_color(rgb(LINE))
-                    .child(div().flex_1().truncate().child(heading.to_owned()))
+                    .child(div().flex_1().truncate().child(heading))
                     .child(dialog_close(cx)),
             );
         }
