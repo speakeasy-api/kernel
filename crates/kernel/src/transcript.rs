@@ -109,6 +109,10 @@ pub struct Tool {
     /// Files in the changes that the agent sent.
     pub(super) edits: Vec<String>,
     pub(super) fallback: bool,
+    /// Only the end of a long terminal output is kept.
+    pub(super) cut: bool,
+    // The start of a character whose other bytes come in the next chunk.
+    pub(super) partial: Vec<u8>,
     /// The turn ended without a final report from this tool.
     pub(super) settled: bool,
     // Reading these takes a search through the reports, and every turn that ends
@@ -129,6 +133,32 @@ impl Tool {
     /// Whether the agent can still be running this.
     pub(super) fn active(&self) -> bool {
         self.unfinished() && !self.settled
+    }
+
+    /// Whether the output is writing, for people to read as Markdown. ACP sends
+    /// that and the output of a program in the same kind of block, so only what
+    /// is known to be written by a model or as documentation counts.
+    pub(super) fn prose(&self) -> bool {
+        if self.category != "tool_call" {
+            return self.category != "terminal";
+        }
+        let meta = &self.metadata["_meta"];
+        if let Some(tool) = meta["claudeCode"]["toolName"].as_str() {
+            return matches!(
+                tool,
+                "Agent" | "Task" | "WebFetch" | "ExitPlanMode" | "ReportFindings"
+            );
+        }
+        // Kit names the tools that its own script runs.
+        if meta["kit/parentToolCallId"].is_string() {
+            let name = self.metadata["name"].as_str();
+            return matches!(name, Some("subagent" | "prompt" | "docs"));
+        }
+        // Codex reviews a request in lines of "Risk: high", not in Markdown.
+        matches!(
+            self.metadata["kind"].as_str(),
+            Some("think" | "switch_mode")
+        ) && !self.id.starts_with("guardian_assessment:")
     }
 
     pub(super) fn parent(&self) -> Option<&str> {
@@ -285,6 +315,31 @@ fn append_content(
         }
         _ if !kind.is_empty() => text.push_str(&format!("[{kind}]")),
         _ => (),
+    }
+}
+
+/// The blocks of a tool's complete output. They are separate texts, so the end
+/// of one never runs into the next.
+fn append_blocks(blocks: &Value, gap: &str, row: &mut Tool) {
+    let Some(items) = blocks.as_array() else {
+        return append_content(blocks, &mut row.body, &mut row.media, Some(&mut row.diff));
+    };
+    let words = |v: &Value| {
+        let v = if v["type"] == "content" {
+            &v["content"]
+        } else {
+            v
+        };
+        v["text"].as_str().is_some_and(|text| !text.is_empty())
+    };
+    let mut after = false;
+    for item in items {
+        let text = words(item);
+        if text && after && !row.body.ends_with('\n') {
+            row.body.push_str(gap);
+        }
+        append_content(item, &mut row.body, &mut row.media, Some(&mut row.diff));
+        after = text;
     }
 }
 
@@ -1325,9 +1380,16 @@ impl Transcript {
         match category {
             "terminal" => {
                 if kind == "terminal_output_chunk" {
-                    row.body.push_str(&decode_output(&u["data"]));
+                    print(&mut row.body, &mut row.partial, &decode_output(&u["data"]));
                 } else if let Some(output) = u.get("output") {
-                    row.body = decode_output(&output["data"]);
+                    row.body.clear();
+                    row.partial.clear();
+                    row.cut = false;
+                    print(
+                        &mut row.body,
+                        &mut row.partial,
+                        &decode_output(&output["data"]),
+                    );
                 }
                 if let Some(exit) = u.get("exitStatus") {
                     row.status = if exit.is_null() {
@@ -1340,8 +1402,12 @@ impl Transcript {
                     .into();
                 }
                 if row.body.len() > 256 * 1024 {
-                    let cut = row.body.ceil_char_boundary(row.body.len() - 256 * 1024);
+                    let mut cut = row.body.ceil_char_boundary(row.body.len() - 256 * 1024);
+                    // Start with a whole line where one is near.
+                    let line = row.body[cut..].bytes().take(4096).position(|b| b == b'\n');
+                    cut += line.map_or(0, |at| at + 1);
                     row.body.drain(..cut);
+                    row.cut = true;
                 }
             }
             "notice" => {
@@ -1394,7 +1460,12 @@ impl Transcript {
                     edited(blocks, &mut row.edits);
                     let located = locate(blocks, &row.metadata["locations"]);
                     let blocks = located.as_ref().unwrap_or(blocks);
-                    append_content(blocks, &mut row.body, &mut row.media, Some(&mut row.diff));
+                    let gap = match (category, row.prose()) {
+                        ("tool_call", true) => "\n\n",
+                        ("tool_call", false) => "\n",
+                        _ => "",
+                    };
+                    append_blocks(blocks, gap, row);
                     row.fallback = false;
                 }
                 if (row.body.is_empty() && row.diff.is_empty()) || row.fallback {
@@ -1439,7 +1510,7 @@ impl Transcript {
 }
 
 // ACP terminal bytes are base64, unlike ordinary text content blocks.
-fn decode_output(data: &Value) -> String {
+fn decode_output(data: &Value) -> Vec<u8> {
     let mut bytes = Vec::new();
     let mut bits = 0;
     let mut buffer = 0u16;
@@ -1451,7 +1522,7 @@ fn decode_output(data: &Value) -> String {
             b'+' => 62,
             b'/' => 63,
             b'=' => break,
-            _ => return String::new(),
+            _ => return Vec::new(),
         };
         buffer = (buffer << 6) | u16::from(value);
         bits += 6;
@@ -1460,7 +1531,33 @@ fn decode_output(data: &Value) -> String {
             bytes.push((buffer >> bits) as u8);
         }
     }
-    String::from_utf8_lossy(&bytes).into_owned()
+    bytes
+}
+
+/// Add bytes to a terminal's text. A chunk can end inside a character, and a
+/// terminal ends lines with a carriage return that the command never wrote.
+fn print(body: &mut String, partial: &mut Vec<u8>, bytes: &[u8]) {
+    let start = body.len() - usize::from(body.ends_with('\r'));
+    partial.extend_from_slice(bytes);
+    let mut rest = Vec::new();
+    let mut chunks = partial.utf8_chunks().peekable();
+    while let Some(chunk) = chunks.next() {
+        body.push_str(chunk.valid());
+        let bad = chunk.invalid();
+        let unfinished = chunks.peek().is_none()
+            && std::str::from_utf8(bad).is_err_and(|e| e.error_len().is_none());
+        if unfinished {
+            rest = bad.to_vec();
+        } else if !bad.is_empty() {
+            body.push(char::REPLACEMENT_CHARACTER);
+        }
+    }
+    *partial = rest;
+    if body[start..].contains("\r\n") {
+        let lines = body[start..].replace("\r\n", "\n");
+        body.truncate(start);
+        body.push_str(&lines);
+    }
 }
 #[cfg(test)]
 mod tests {
@@ -1932,6 +2029,63 @@ mod tests {
         t.event(&update("root",json!({"sessionUpdate":"state_update","state":"idle","stopReason":"error","error":{"message":"gone"}})));
         assert_eq!(t.error.as_deref(), Some("gone"));
         assert!(!t.running);
+    }
+
+    #[test]
+    fn terminal_output_survives_any_split() {
+        let source = "naïve ✓\r\nsecond\r\n 50%\r100%\r\n日本 💡";
+        for size in 1..source.len() {
+            let (mut body, mut partial) = (String::new(), Vec::new());
+            for bytes in source.as_bytes().chunks(size) {
+                print(&mut body, &mut partial, bytes);
+            }
+            assert_eq!(body, source.replace("\r\n", "\n"), "{size}");
+            assert!(partial.is_empty());
+        }
+        let (mut body, mut partial) = (String::new(), Vec::new());
+        print(&mut body, &mut partial, b"a\xffb\xe2\x9c");
+        print(&mut body, &mut partial, b"c");
+        assert_eq!(body, "a\u{fffd}b\u{fffd}c");
+    }
+
+    #[test]
+    fn only_known_writing_is_prose_and_blocks_stay_apart() {
+        let mut t = session();
+        let mut tool = |id: &str, extra: Value| {
+            let mut u = json!({"sessionUpdate":"tool_call", "toolCallId":id, "title":id,
+                "content":[{"type":"content", "content":{"type":"text", "text":"a\n  b"}},
+                    {"type":"content", "content":{"type":"text", "text":"c"}}]});
+            for (key, value) in extra.as_object().unwrap() {
+                u[key] = value.clone();
+            }
+            t.event(&update("root", u));
+            let tool = t.turns[0].tools.last().unwrap();
+            (tool.prose(), tool.body.clone())
+        };
+        let claude =
+            |name: &str, kind: &str| json!({"kind":kind, "_meta":{"claudeCode":{"toolName":name}}});
+        let kit =
+            |name: &str| json!({"kind":"other", "name":name, "_meta":{"kit/parentToolCallId":"p"}});
+        for (id, extra) in [
+            ("grep", claude("Grep", "search")),
+            ("mcp", claude("mcp__db__query", "other")),
+            ("think", claude("TodoWrite", "think")),
+            ("search", json!({"kind":"search"})),
+            ("fetch", json!({"kind":"fetch"})),
+            ("unknown", json!({})),
+            ("shell", kit("shell")),
+            ("guardian_assessment:1", json!({"kind":"think"})),
+        ] {
+            assert_eq!(tool(id, extra), (false, "a\n  b\nc".into()), "{id}");
+        }
+        for (id, extra) in [
+            ("agent", claude("Agent", "think")),
+            ("page", claude("WebFetch", "fetch")),
+            ("child", kit("subagent")),
+            ("plan", json!({"kind":"switch_mode"})),
+        ] {
+            assert_eq!(tool(id, extra), (true, "a\n  b\n\nc".into()), "{id}");
+        }
     }
 
     #[test]

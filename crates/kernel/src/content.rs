@@ -14,6 +14,7 @@ use pulldown_cmark::{CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
 use regex::Regex;
 use std::{collections::HashMap, ops::Range, sync::Arc};
 
+pub(super) mod output;
 pub(super) mod syntax;
 
 pub(super) type Highlights = Vec<(Range<usize>, HighlightStyle)>;
@@ -773,7 +774,7 @@ impl RenderOnce for FileChip {
             "pdf" => RED,
             _ => {
                 if is_light() {
-                    0x6a4bb5
+                    0x6243ad
                 } else {
                     0xb9a9ec
                 }
@@ -1148,32 +1149,80 @@ impl Preview {
     }
 }
 
-// Mount previews only while their row is visible. The enclosing turn is not
-// mounted yet during list measurement, so include its identity in every key.
+/// A command and what it printed.
+pub(super) struct Console {
+    pub command: SharedString,
+    pub output: SharedString,
+    /// How it ended, unless it went well.
+    pub state: Option<SharedString>,
+    /// The start of the output was dropped.
+    pub cut: bool,
+}
+
+#[derive(Clone, Copy)]
+enum Flow<'a> {
+    Written(Option<&'a Marks>),
+    Exact(output::Exact),
+}
+
 pub(super) fn render_acp(
     key: String,
     text: &str,
     media: &[Media],
-    terminal: impl Fn(&str) -> Option<SharedString>,
+    terminal: impl Fn(&str) -> Option<Console>,
     marks: Option<&Marks>,
     window: &mut Window,
     cx: &mut Context<Timeline>,
 ) -> AnyElement {
+    render_content(key, text, media, terminal, Flow::Written(marks), window, cx)
+}
+
+/// What a tool printed, with every line and space as it was.
+pub(super) fn render_output(
+    key: String,
+    text: &SharedString,
+    media: &[Media],
+    terminal: impl Fn(&str) -> Option<Console>,
+    how: output::Exact,
+    window: &mut Window,
+    cx: &mut Context<Timeline>,
+) -> AnyElement {
     if media.is_empty() {
+        return output::view(key, text.clone(), how, window, cx);
+    }
+    render_content(key, text, media, terminal, Flow::Exact(how), window, cx)
+}
+
+// Mount previews only while their row is visible. The enclosing turn is not
+// mounted yet during list measurement, so include its identity in every key.
+fn render_content(
+    key: String,
+    text: &str,
+    media: &[Media],
+    terminal: impl Fn(&str) -> Option<Console>,
+    flow: Flow,
+    window: &mut Window,
+    cx: &mut Context<Timeline>,
+) -> AnyElement {
+    let piece = |key: String, doc, text: &str, window: &mut Window, cx: &mut Context<Timeline>| {
+        match flow {
+            Flow::Written(marks) => {
+                let marks = marks.map(|m| m.document(doc));
+                render_marked(key, text, marks.as_ref(), window, cx)
+            }
+            Flow::Exact(how) => output::view(key, text.to_owned().into(), how, window, cx),
+        }
+    };
+    if media.is_empty()
+        && let Flow::Written(marks) = flow
+    {
         return render_marked(key, text, marks, window, cx);
     }
     let mut view = col().id(key.clone()).gap(px(10.875)).w_full().min_w_0();
     let mut offset = 0;
     for (i, item) in media.iter().enumerate() {
         if let Some(before) = text.get(offset..item.range.start).filter(|s| !s.is_empty()) {
-            let marks = marks.map(|m| m.document(i));
-            view = view.child(render_marked(
-                format!("{key}-text-{i}"),
-                before,
-                marks.as_ref(),
-                window,
-                cx,
-            ));
+            view = view.child(piece(format!("{key}-text-{i}"), i, before, window, cx));
         }
         offset = item.range.end;
         let label = item.label.clone();
@@ -1245,35 +1294,52 @@ pub(super) fn render_acp(
                 )
             }
             MediaKind::Terminal(name) => {
-                let output =
-                    terminal(name).unwrap_or_else(|| "Terminal output is not available.".into());
+                let quiet = |text: SharedString| mono().text_color(rgb(MUTED)).child(text);
+                let Some(console) = terminal(name) else {
+                    view = view.child(quiet("Terminal output is not available.".into()));
+                    continue;
+                };
+                let how = match flow {
+                    Flow::Exact(how) => output::Exact {
+                        console: true,
+                        wrap: false,
+                        ..how
+                    },
+                    Flow::Written(_) => output::Exact {
+                        console: true,
+                        wrap: false,
+                        height: px(320.),
+                    },
+                };
+                let command: SharedString = format!("$ {}", console.command).into();
+                let printed = (!console.output.is_empty()).then(|| {
+                    output::view(format!("{key}-output-{i}"), console.output, how, window, cx)
+                });
                 view.child(
                     col()
                         .id(id)
-                        .bg(rgb(PANEL))
-                        .p(px(8.))
-                        .child(mono().text_color(rgb(MUTED)).child(label))
+                        .min_w_0()
+                        .gap(px(4.))
+                        .when(matches!(flow, Flow::Written(_)), |s| {
+                            s.bg(rgb(PANEL)).p(px(8.))
+                        })
                         .child(
                             mono()
-                                .id("output")
-                                .max_h(px(320.))
-                                .overflow_scroll()
-                                .whitespace_nowrap()
-                                .child(SelectableText::new("terminal", output).in_paint_order()),
-                        ),
+                                .text_color(rgb(MUTED))
+                                .font_features(FontFeatures::disable_ligatures())
+                                .child(SelectableText::new("command", command).in_paint_order()),
+                        )
+                        .when(console.cut, |s| {
+                            s.child(quiet("Only the end of a long output is kept.".into()))
+                        })
+                        .children(printed)
+                        .children(console.state.map(quiet)),
                 )
             }
         };
     }
     if let Some(rest) = text.get(offset..).filter(|s| !s.is_empty()) {
-        let marks = marks.map(|m| m.document(media.len()));
-        view = view.child(render_marked(
-            format!("{key}-end"),
-            rest,
-            marks.as_ref(),
-            window,
-            cx,
-        ));
+        view = view.child(piece(format!("{key}-end"), media.len(), rest, window, cx));
     }
     view.into_any_element()
 }

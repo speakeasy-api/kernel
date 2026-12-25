@@ -2,7 +2,7 @@
 //! overscan. A row's identity is its stable turn index, not its revision.
 use super::*;
 use crate::transcript::{Media, Tool, Turn};
-use content::CopyButton;
+use content::{Console, CopyButton, output};
 use find::Place;
 use gpui_kit::base::SelectableText;
 
@@ -10,6 +10,9 @@ mod find;
 
 /// Shared with the composer, so both columns line up.
 const COLUMN: f32 = 780.;
+
+/// Lines of a failed call that show before it is opened.
+const EXCERPT: usize = 5;
 
 pub(super) enum TimelineEvent {
     /// The inspector opened or closed. True returns typing to the composer.
@@ -38,6 +41,17 @@ struct Activity {
     stats: (usize, usize),
     raw_input: Value,
     raw_output: Value,
+    // What the row shows of its output. Worked out once per change, not per
+    // frame.
+    exact: bool,
+    pretty: Option<SharedString>,
+    raw: SharedString,
+    raw_json: bool,
+    cut: bool,
+    exit: Option<SharedString>,
+    // Worked out when first drawn: opening a conversation must not read the
+    // output of every failed call in it.
+    excerpt: std::cell::OnceCell<SharedString>,
     parent: Option<String>,
     retry: Option<(String, u64)>,
     retry_deadline: Option<Instant>,
@@ -199,6 +213,7 @@ impl Activity {
         };
         self.title.clone_from(&tool.title);
         self.session_id.clone_from(&tool.session_id);
+        let mut changed = self.status != tool.status;
         self.status.clone_from(&tool.status);
         self.settled = tool.settled;
         if self.category == "thought" {
@@ -224,9 +239,22 @@ impl Activity {
         } else {
             &tool.body
         };
-        if self.body.as_ref() != body {
+        self.exact = !tool.prose();
+        let body = if self.exact && tool.category == "tool_call" && tool.media.is_empty() {
+            output::unwrap_fence(body).unwrap_or(body)
+        } else {
+            body
+        };
+        // The terminal behind a call can change without the call.
+        if changed || !tool.media.is_empty() || !self.media.is_empty() {
+            self.excerpt.take();
+        }
+        changed = self.body.as_ref() != body;
+        if changed {
             self.body = body.to_owned().into();
         }
+        self.cut = tool.cut;
+        self.exit = exit_note(&tool.metadata["exitStatus"]);
         self.media.clone_from(&tool.media);
         if self.diff.as_ref() != tool.diff {
             self.diff = tool.diff.clone().into();
@@ -245,8 +273,52 @@ impl Activity {
         }
         if self.raw_output != tool.metadata["rawOutput"] {
             self.raw_output.clone_from(&tool.metadata["rawOutput"]);
+            changed = true;
+        }
+        if changed {
+            self.excerpt.take();
+            self.outline();
         }
         self.approved = tool.auto_approved;
+    }
+
+    /// Decide what the raw result adds to the output. Harnesses often send the
+    /// same text in both places.
+    fn outline(&mut self) {
+        (self.pretty, self.raw, self.raw_json) = (None, "".into(), false);
+        let value = &self.raw_output;
+        if value.is_null() {
+            return;
+        }
+        if let Some(text) = raw_text(value) {
+            // Blocks can be joined with other blank lines there.
+            if !text.split_whitespace().eq(self.body.split_whitespace()) {
+                self.raw = text.into();
+            }
+            return;
+        }
+        // The harness wrote this value on one line. Its own spacing is lost.
+        if structured(&self.body).as_ref() == Some(value) {
+            self.pretty = Some(pretty(value).into());
+            return;
+        }
+        let only_exit = value
+            .as_object()
+            .is_some_and(|o| o.len() == 1 && o.contains_key("exit_code"));
+        if !only_exit || self.body.is_empty() {
+            (self.raw, self.raw_json) = (pretty(value).into(), true);
+        }
+    }
+
+    /// The terminal that is all of this output, if there is one.
+    fn console(&self) -> Option<&str> {
+        match self.media.as_slice() {
+            [one] if one.range == (0..self.body.len()) => match &one.kind {
+                transcript::MediaKind::Terminal(id) => Some(id.as_str()),
+                _ => None,
+            },
+            _ => None,
+        }
     }
 
     fn preview_title(&self) -> String {
@@ -348,7 +420,7 @@ impl Activity {
         if !self.diff.is_empty() {
             tabs.push("Diff");
         }
-        if !self.body.is_empty() || !self.raw_output.is_null() {
+        if !self.body.is_empty() || !self.raw.is_empty() {
             tabs.push("Output");
         }
         if self.raw_input["script"].is_string() {
@@ -406,34 +478,26 @@ impl Activity {
                     })),
             );
         }
-        let mut rich = false;
-        let mut body = match tab {
+        let height = px(if timeline.inline { 396. } else { 720. });
+        let how = output::Exact {
+            console: self.kind == "run",
+            wrap: matches!(self.kind.as_str(), "tool" | "fetch" | "think" | "mode"),
+            height,
+        };
+        let console = self
+            .console()
+            .and_then(|id| timeline.console(&self.session_id, id));
+        let body: SharedString = match tab {
             "Diff" => self.diff.clone(),
             "Input" => pretty(&self.raw_input).into(),
             "Source" => pretty(&self.raw_input["script"]).into(),
-            _ => {
-                let json = structured(&self.body);
-                rich = json.is_none() && self.category != "terminal";
-                json.as_ref()
-                    .map(|v| pretty(v).into())
-                    .unwrap_or_else(|| self.body.clone())
-            }
+            _ if self.body.is_empty() => self.raw.clone(),
+            _ => self.body.clone(),
         };
-        let mut extra = None;
-        if tab == "Output" && !self.raw_output.is_null() {
-            let raw = pretty(&self.raw_output);
-            let raw = structured(&raw).map(|v| pretty(&v)).unwrap_or(raw);
-            if body.is_empty() {
-                body = raw.into();
-                rich = false;
-            } else if body.as_ref() != raw {
-                extra = Some(raw);
-            }
-        }
-        let copy = if let Some(raw) = &extra {
-            format!("{body}\n\n{raw}").into()
-        } else {
-            body.clone()
+        // The button copies what the tool wrote, not how it is drawn.
+        let copy = match &console {
+            Some(console) if tab == "Output" => console.output.clone(),
+            _ => body.clone(),
         };
         detail = detail.child(bar.child(div().flex_1()).child(CopyButton::icon(
             "copy",
@@ -441,52 +505,70 @@ impl Activity {
             copy,
         )));
         let key = format!("detail-{turn}-{i}-{tab}");
-        if rich && !body.starts_with("diff --git ") && !body.starts_with("@@ ") {
-            detail = detail.child(content::render_acp(
-                key,
-                &body,
-                &self.media,
-                |id| timeline.terminal(&self.session_id, id),
-                None,
-                window,
-                cx,
-            ));
-        } else if tab == "Input"
-            || tab == "Source"
-            || (tab == "Output" && structured(&body).is_some())
-        {
-            let lang = if tab == "Source" { "runlet" } else { "json" };
-            detail = detail.child(content::render(key, &fenced(lang, &body), window, cx));
+        let structure = match tab {
+            "Source" => Some(("runlet", &body)),
+            "Input" => Some(("json", &body)),
+            "Diff" => None,
+            _ if self.body.is_empty() => self.raw_json.then_some(("json", &body)),
+            _ => self.pretty.as_ref().map(|text| ("json", text)),
+        };
+        let terminal = |id: &str| timeline.console(&self.session_id, id);
+        detail = detail.child(if let Some((lang, text)) = structure {
+            content::render(key, &fenced(lang, text), window, cx)
+        } else if tab == "Diff" || body.starts_with("diff --git ") || body.starts_with("@@ ") {
+            diff::view(key, &body, height, window, cx).into_any_element()
+        } else if self.body.is_empty() {
+            output::view(key, body, how, window, cx)
+        } else if self.exact {
+            content::render_output(key, &body, &self.media, terminal, how, window, cx)
         } else {
-            let height = px(if timeline.inline { 396. } else { 720. });
-            detail = if tab == "Diff" || body.starts_with("diff --git ") || body.starts_with("@@ ")
-            {
-                detail.child(diff::view(key, &body, height, window, cx))
-            } else {
-                detail.child(
-                    div()
-                        .id(key)
-                        .w_full()
-                        .max_h(height)
-                        .overflow_scroll()
-                        .font_family(MONO)
-                        .text_size(scaled(12.))
-                        .line_height(scaled(19.))
-                        .whitespace_nowrap()
-                        .child(SelectableText::new("body", body).in_paint_order()),
-                )
-            };
+            content::render_acp(key, &body, &self.media, terminal, None, window, cx)
+        });
+        // Nothing to add, or the terminal already shows the text of its result.
+        if tab != "Output"
+            || self.body.is_empty()
+            || self.raw.is_empty()
+            || (console.is_some() && !self.raw_json)
+        {
+            return detail;
         }
-        if let Some(raw) = extra {
-            detail = detail.child(content::render(
-                format!("raw-{turn}-{i}"),
-                &fenced("json", &raw),
-                window,
-                cx,
-            ));
-        }
-        detail
+        let key = format!("raw-{turn}-{i}");
+        detail.child(if self.raw_json {
+            content::render(key, &fenced("json", &self.raw), window, cx)
+        } else {
+            output::view(key, self.raw.clone(), how, window, cx)
+        })
     }
+}
+
+/// A raw result that is only text, however the harness wrapped it.
+fn raw_text(value: &Value) -> Option<String> {
+    match value {
+        Value::String(text) => Some(text.clone()),
+        Value::Object(fields) => {
+            let text = fields.get("text")?.as_str()?;
+            let plain = fields
+                .iter()
+                .all(|(key, v)| key == "text" || (key == "type" && v == "text"));
+            plain.then(|| text.to_owned())
+        }
+        Value::Array(items) if !items.is_empty() => {
+            // A list of strings is data. Blocks of text say that they are text.
+            let block = |v: &Value| v.is_object().then(|| raw_text(v)).flatten();
+            let texts = items.iter().map(block).collect::<Option<Vec<_>>>()?;
+            Some(texts.join("\n"))
+        }
+        _ => None,
+    }
+}
+
+/// How a command ended, unless it went well.
+fn exit_note(status: &Value) -> Option<SharedString> {
+    if let Some(signal) = status["signal"].as_str() {
+        return Some(format!("Ended by signal {signal}").into());
+    }
+    let code = status["exitCode"].as_i64().filter(|code| *code != 0)?;
+    Some(format!("Exit code {code}").into())
 }
 
 const NO_RESULT: &str =
@@ -598,6 +680,51 @@ impl Message {
                 previous.ended.get_or_insert(now);
             }
         }
+    }
+
+    /// The last lines of a failed call, which usually say why.
+    fn excerpt(&self, i: usize) -> &SharedString {
+        let tool = &self.tools[i];
+        tool.excerpt.get_or_init(|| self.why(tool).into())
+    }
+
+    fn why(&self, tool: &Activity) -> String {
+        if tool.category != "tool_call" || !tool.failed() {
+            return String::new();
+        }
+        let terminal = tool.media.iter().rev().find_map(|media| match &media.kind {
+            transcript::MediaKind::Terminal(id) => self
+                .terminals
+                .iter()
+                .find(|t| t.id == *id && t.session_id == tool.session_id),
+            _ => None,
+        });
+        let mut text = match terminal {
+            Some(terminal) => output::tail(&terminal.body, EXCERPT),
+            None if tool.media.is_empty() => output::tail(&tool.body, EXCERPT),
+            None => String::new(),
+        };
+        if text.is_empty() && !tool.raw_json {
+            text = output::tail(&tool.raw, EXCERPT);
+        }
+        if text.is_empty()
+            && let Some(note) = terminal.and_then(|t| t.exit.as_ref())
+        {
+            text = note.to_string();
+        }
+        text
+    }
+
+    /// The failure that a folded group shows: its last one, unless the same
+    /// call has gone well since.
+    fn exposed(&self, start: usize, end: usize) -> Option<usize> {
+        let tools = &self.tools;
+        let calls = || (start..end).filter(move |&i| tools[i].parent.is_none());
+        let last = calls().rfind(|&i| !self.excerpt(i).is_empty())?;
+        let fixed = calls().any(|i| {
+            i > last && tools[i].title == tools[last].title && tools[i].state() == Some("Done")
+        });
+        (!fixed).then_some(last)
     }
 
     /// The text after the last activity is the answer. Earlier replies narrate.
@@ -840,7 +967,7 @@ impl Timeline {
         cx.notify();
     }
 
-    fn terminal(&self, session: &str, id: &str) -> Option<SharedString> {
+    fn console(&self, session: &str, id: &str) -> Option<Console> {
         self.turns
             .iter()
             .rev()
@@ -850,9 +977,14 @@ impl Timeline {
                     && t.id == id
                     && (session.is_empty() || session == t.session_id)
             })
-            .map(|t| {
-                let state = t.state().unwrap_or_default();
-                format!("$ {}\n{}\n{state}", t.title, t.body).into()
+            .map(|t| Console {
+                command: t.title.clone().into(),
+                output: t.body.clone(),
+                state: t.exit.clone().or_else(|| {
+                    let state = t.state().filter(|state| *state != "Done")?;
+                    Some(state.into())
+                }),
+                cut: t.cut,
             })
     }
 
@@ -1166,6 +1298,30 @@ impl Timeline {
                 .into_any_element()
         };
         panel = panel.child(line);
+        let excerpt = self.turns[index].excerpt(i).clone();
+        // A failure says why before anyone asks. The full output replaces this.
+        if !excerpt.is_empty() && !(open && self.inline) {
+            panel = panel.child(
+                div()
+                    .id("why")
+                    .w_full()
+                    .min_w_0()
+                    .border_l_2()
+                    .border_color(rgb(RED))
+                    .pl(px(if compact(window) { 12. } else { 72. }))
+                    .pr(px(12.))
+                    .pb(px(6.))
+                    .overflow_x_scroll()
+                    .restrict_scroll_to_axis()
+                    .whitespace_nowrap()
+                    .font_family(MONO)
+                    .font_features(FontFeatures::disable_ligatures())
+                    .text_size(scaled(12.))
+                    .line_height(scaled(19.))
+                    .text_color(rgb(MUTED))
+                    .child(SelectableText::new("excerpt", excerpt).in_paint_order()),
+            );
+        }
         if open && tool.category == "thought" {
             panel = panel.child(
                 col()
@@ -1175,7 +1331,7 @@ impl Timeline {
                         format!("thought-{index}-{i}"),
                         &tool.body,
                         &tool.media,
-                        |id| self.terminal(&tool.session_id, id),
+                        |id| self.console(&tool.session_id, id),
                         None,
                         window,
                         cx,
@@ -1216,10 +1372,12 @@ impl Timeline {
     ) -> (ui::Control, bool) {
         let tools = &self.turns[index].tools[start..end];
         let first = &tools[0];
+        // The failure under a folded group opens in place.
+        let exposed = self.turns[index].exposed(start, end);
         let selected = self.inline
-            && self
-                .selected
-                .is_some_and(|(t, i)| t == index && (start..end).contains(&i));
+            && self.selected.is_some_and(|(t, i)| {
+                t == index && (start..end).contains(&i) && exposed != Some(i)
+            });
         let open = if context {
             first.context_open.unwrap_or(false)
                 || selected
@@ -1470,6 +1628,9 @@ impl Timeline {
                 let (header, open) = self.activity_group(index, i, context_end, true, window, cx);
                 section = section.child(header);
                 if !open {
+                    if let Some(j) = self.turns[index].exposed(i, context_end) {
+                        section = section.child(self.activity_line(index, j, window, cx));
+                    }
                     group = group.child(section);
                     i = context_end;
                     continue;
@@ -1490,6 +1651,12 @@ impl Timeline {
                 let run_end = (i..context_end)
                     .find(|&j| tools[j].category != "tool_call")
                     .unwrap_or(context_end);
+                // A group of one would only be another click before its output.
+                if run_end - i == 1 {
+                    entries = entries.child(self.activity_line(index, i, window, cx));
+                    i = run_end;
+                    continue;
+                }
                 let (header, open) = self.activity_group(index, i, run_end, false, window, cx);
                 let mut run = col().id(("run", i)).child(header);
                 if open {
@@ -1499,6 +1666,8 @@ impl Timeline {
                     {
                         run = run.child(self.activity_line(index, j, window, cx));
                     }
+                } else if let Some(j) = self.turns[index].exposed(i, run_end) {
+                    run = run.child(self.activity_line(index, j, window, cx));
                 }
                 entries = entries.child(run);
                 i = run_end;
@@ -2073,7 +2242,7 @@ impl Timeline {
                 format!("prompt-{index}"),
                 &message.prompt,
                 &message.prompt_media,
-                |id| self.terminal("", id),
+                |id| self.console("", id),
                 self.marks(index, Place::Prompt, cx).as_ref(),
                 window,
                 cx,
@@ -2127,7 +2296,7 @@ impl Timeline {
                             format!("reply-{index}-{i}"),
                             reply,
                             media,
-                            |id| self.terminal("", id),
+                            |id| self.console("", id),
                             self.marks(index, Place::Reply(i), cx).as_ref(),
                             window,
                             cx,
@@ -2617,6 +2786,115 @@ mod tests {
         let calls: Vec<_> = calls.iter().collect();
         assert_eq!(run_title(&calls), "cargo test · cargo fmt");
         assert_eq!(run_title(&[&call(" ")]), "read", "never blank");
+    }
+
+    fn message(updates: impl IntoIterator<Item = Value>) -> Message {
+        let mut transcript = Transcript::default();
+        transcript.connected(&json!({"sessionId":"root"}));
+        for update in updates {
+            transcript.event(&json!({"kind":"update","data":{"sessionId":"root","update":update}}));
+        }
+        let mut message = Message::default();
+        message.sync(&transcript.turns[0], Some("root"));
+        message
+    }
+
+    fn call(id: &str, kind: &str, status: &str, text: &str, raw: Value) -> Value {
+        json!({"sessionUpdate":"tool_call", "toolCallId":id, "title":id, "kind":kind,
+            "status":status, "rawOutput":raw,
+            "content":[{"type":"content", "content":{"type":"text", "text":text}}]})
+    }
+
+    #[::core::prelude::v1::test]
+    fn output_is_exact_and_is_not_repeated() {
+        let grep = "src/a.rs:4:  fn a()\nsrc/b.rs:9:\tfn b()";
+        let show = |text: &str, raw: Value| {
+            let message = message([call("grep", "search", "completed", text, raw)]);
+            let tool = message.tools.into_iter().next().unwrap();
+            assert!(tool.exact);
+            (
+                tool.body.to_string(),
+                tool.raw.to_string(),
+                tool.pretty.is_some(),
+            )
+        };
+        let once = (grep.to_owned(), String::new(), false);
+        assert_eq!(show(grep, json!(null)), once);
+        assert_eq!(show(grep, json!(grep)), once);
+        assert_eq!(show(grep, json!({"text":grep})), once);
+        assert_eq!(show(grep, json!([{"type":"text", "text":grep}])), once);
+        assert_eq!(show(grep, json!({"exit_code":0})), once);
+        assert_eq!(show(&format!("```\n{grep}\n```"), json!(grep)), once);
+        assert_eq!(show(grep, json!("other")).1, "other");
+        assert!(show(grep, json!({"count":2})).1.contains("\"count\": 2"));
+        // The harness wrote a value as text, so its layout means nothing.
+        let value = r#"{"b":1,"a":["x"]}"#;
+        let parsed = serde_json::from_str(value).unwrap();
+        assert_eq!(show(value, parsed), (value.into(), String::new(), true));
+        // JSON that a tool printed keeps the spacing it was printed with.
+        assert_eq!(
+            show(value, json!(null)),
+            (value.into(), String::new(), false)
+        );
+        assert_eq!(raw_text(&json!(["a", "b"])), None);
+    }
+
+    #[::core::prelude::v1::test]
+    fn a_failed_call_says_why_until_it_goes_well() {
+        // "error: no such file\n", in base64 as terminals send it.
+        let failure = "ZXJyb3I6IG5vIHN1Y2ggZmlsZQo=";
+        let shell = |status: &str| {
+            json!({"sessionUpdate":"tool_call", "toolCallId":"sh", "title":"make", "kind":"execute",
+                "status":status, "content":[{"type":"terminal", "terminalId":"t"}]})
+        };
+        let mut updates = vec![
+            shell("failed"),
+            json!({"sessionUpdate":"terminal_update", "terminalId":"t", "command":"make",
+                "output":{"data":failure}, "exitStatus":{"exitCode":2}}),
+            call("read", "read", "completed", "quiet", json!(null)),
+        ];
+        let failed = message(updates.clone());
+        assert_eq!(failed.excerpt(0).as_ref(), "error: no such file");
+        assert_eq!(failed.excerpt(1).as_ref(), "");
+        assert_eq!(failed.tools[0].console(), Some("t"));
+        assert_eq!(failed.terminals[0].exit.as_deref(), Some("Exit code 2"));
+        assert_eq!(failed.exposed(0, 2), Some(0));
+        assert_eq!(failed.exposed(1, 2), None);
+
+        let mut again = call("make", "execute", "completed", "built", json!(null));
+        updates.push(again.clone());
+        assert_eq!(message(updates.clone()).exposed(0, 3), None, "fixed since");
+        again["status"] = "failed".into();
+        *updates.last_mut().unwrap() = again;
+        assert_eq!(message(updates).exposed(0, 3), Some(2), "the last one");
+        // Without output the exit code is all there is.
+        let silent = message([
+            shell("failed"),
+            json!({"sessionUpdate":"terminal_update", "terminalId":"t", "command":"false",
+                "exitStatus":{"exitCode":1}}),
+        ]);
+        assert_eq!(silent.excerpt(0).as_ref(), "Exit code 1");
+        // It was read already when the call or its terminal reports more.
+        let steps = [
+            (call("sh", "execute", "running", "one", json!(null)), ""),
+            (call("sh", "execute", "failed", "one", json!(null)), "one"),
+            (call("sh", "execute", "failed", "two", json!(null)), "two"),
+            (shell("failed"), ""),
+            (
+                json!({"sessionUpdate":"terminal_update", "terminalId":"t", "command":"make",
+                    "output":{"data":failure}}),
+                "error: no such file",
+            ),
+            (shell("completed"), ""),
+        ];
+        let mut transcript = Transcript::default();
+        transcript.connected(&json!({"sessionId":"root"}));
+        let mut message = Message::default();
+        for (update, why) in steps {
+            transcript.event(&json!({"kind":"update","data":{"sessionId":"root","update":update}}));
+            message.sync(&transcript.turns[0], Some("root"));
+            assert_eq!(message.excerpt(0).as_ref(), why);
+        }
     }
 
     #[::core::prelude::v1::test]
