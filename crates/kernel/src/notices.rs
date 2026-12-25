@@ -228,12 +228,17 @@ impl Notices {
         });
     }
 
-    /// Newest first: window-wide notices and those of the open session.
-    fn visible<'a>(&'a self, active: Option<&'a str>) -> impl Iterator<Item = &'a Notice> {
-        self.items
+    /// Window-wide notices and those of the open session. Errors come first, so
+    /// a passing note never covers one, then the newest.
+    fn visible(&self, active: Option<&str>) -> Vec<&Notice> {
+        let mut shown: Vec<_> = self
+            .items
             .iter()
             .rev()
-            .filter(move |n| n.scope.is_none() || n.scope.as_deref() == active)
+            .filter(|n| n.scope.is_none() || n.scope.as_deref() == active)
+            .collect();
+        shown.sort_by_key(|n| n.severity != Severity::Error);
+        shown
     }
 
     /// The session got past its problems, or a new attempt replaces them.
@@ -477,7 +482,7 @@ impl Kernel {
     }
 
     pub(super) fn has_notices(&self) -> bool {
-        self.notices.visible(self.active()).next().is_some()
+        !self.notices.visible(self.active()).is_empty()
     }
 
     /// Notices float over the start of the conversation, so they never move the
@@ -491,20 +496,21 @@ impl Kernel {
         let request = self
             .machines
             .update(cx, |machines, cx| machines.approval(cx));
-        let total = self.notices.visible(self.active()).count();
+        let shown = self.notices.visible(self.active());
+        let total = shown.len();
         if request.is_none() && total == 0 {
             return None;
         }
         let mut stack = col()
             .absolute()
-            .top(px(60.))
+            .top(px(if self.panel == Panel::None { 60. } else { 10. }))
             .left(px(left))
             .right(px(right))
             .items_center()
             .gap(px(8.))
             .px(px(12.))
             .children(request);
-        for notice in self.notices.visible(self.active()).take(SHOWN) {
+        for notice in shown.into_iter().take(SHOWN) {
             let id = notice.id;
             let (mark, color) = notice.severity.mark();
             let text = &notice.explained.text;
@@ -583,7 +589,7 @@ impl Kernel {
                     .py(px(3.))
                     .bg(rgb(PANEL))
                     .text_color(rgb(MUTED))
-                    .child(format!("{} earlier. Dismiss one to see it.", total - SHOWN)),
+                    .child(format!("{} more. Dismiss one to see it.", total - SHOWN)),
             );
         }
         Some(stack.into_any_element())
@@ -621,6 +627,7 @@ mod tests {
     }
     fn texts(n: &Notices, active: Option<&str>) -> Vec<String> {
         n.visible(active)
+            .into_iter()
             .map(|n| n.explained.text.clone())
             .collect()
     }
@@ -648,7 +655,7 @@ mod tests {
         assert!(texts(&n, Some("b")).is_empty());
         let later = now + Duration::from_secs(60);
         assert!(!n.tick(later, Some("b"), |_| true));
-        assert_eq!(texts(&n, Some("a")), ["a note", "a failed"]);
+        assert_eq!(texts(&n, Some("a")), ["a failed", "a note"]);
         assert!(n.tick(later + Duration::from_secs(7), Some("a"), |_| true));
         assert_eq!(texts(&n, Some("a")), ["a failed"]);
         n.push(Severity::Info, Some("a"), said("sent as new"), now);

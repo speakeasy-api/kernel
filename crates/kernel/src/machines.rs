@@ -1419,7 +1419,7 @@ impl Machines {
         let mut actions = row().justify_end().flex_wrap().gap(px(8.));
         for (id, label, allow, kind) in [
             ("decline", "Decline", false, ui::Kind::Secondary),
-            ("allow", "Allow and host", true, ui::Kind::Primary),
+            ("allow", "Allow and host", true, ui::Kind::Secondary),
         ] {
             let request = r.id.clone();
             actions =
@@ -1484,7 +1484,8 @@ impl Render for Machines {
             );
         } else {
             if !matches!(self.page, Page::List | Page::Host) {
-                let label = if matches!(self.page, Page::Invite { .. }) {
+                let label = if matches!(&self.page, Page::Invite { issued, .. } if issued.elapsed() < INVITATION)
+                {
                     "Hide code"
                 } else {
                     "Back"

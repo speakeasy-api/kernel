@@ -26,16 +26,14 @@ fn outage(entry: &Entry, offline: Option<&str>, error: Option<&str>) -> Outage {
     let ended = started && offline.is_none() && (gone || resume == Some(false));
     let note = match (started, offline.is_some(), resume) {
         (false, true, _) => "No conversation has started. Anything you typed is kept.",
-        (false, false, _) => {
-            "No conversation has started. Anything you typed is kept. Try again when it is fixed."
-        }
+        (false, false, _) => "No conversation has started. Anything you typed is kept.",
         _ if ended => "It can’t be resumed. Messages shown here stay until you close Kernel.",
         (true, true, Some(false)) => "Kernel can’t reach it until the machine is back.",
         (true, true, _) => {
             "Your history is saved on that machine. Kernel reconnects when it is back."
         }
-        (true, false, Some(true)) => "Your history is saved by the agent. Reconnect to continue.",
-        (true, false, _) => "Reconnect to load its saved history and continue.",
+        (true, false, Some(true)) => "Your history is saved by the agent.",
+        (true, false, _) => "Reconnecting loads the history the agent has saved.",
     };
     Outage {
         title: offline.map_or_else(
@@ -180,7 +178,7 @@ impl Kernel {
                             .when_some(outage.error, |el, error| {
                                 el.child(notices::Problem::new("outage-reason", &error))
                             })
-                            .child(div().text_color(rgb(MUTED)).child(outage.note)),
+                            .child(div().pl(px(22.)).text_color(rgb(MUTED)).child(outage.note)),
                     )
                     .child(actions),
             )
@@ -205,7 +203,7 @@ impl Kernel {
             .map_or(Duration::ZERO, |t| t.elapsed());
         let slow = elapsed >= SLOW;
         let text = if slow {
-            "The agent is taking longer than usual to answer. Kernel keeps trying while you work in another session, and stops after about a minute."
+            "The agent is taking longer than usual to answer. You can work in another session while Kernel waits."
         } else {
             "Loading its history from the agent."
         };
