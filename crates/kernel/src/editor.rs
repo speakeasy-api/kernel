@@ -1227,6 +1227,9 @@ impl Editor {
             let end = draft.len();
             s.set_selected_range(end..end, cx);
             s.replace(format!("{gap}{text}"), w, cx);
+            // The move scrolls to where the draft ended. The next layout knows
+            // the new height, and stops at the last line.
+            s.set_scroll_y_f64(f64::from(f32::MIN), cx);
         });
         self.focus(w, cx);
     }
@@ -4137,6 +4140,20 @@ mod tests {
         let both = "a.rs, line 1:\nWhy?\n\nb.rs, line 2:\n";
         assert_eq!(text(&editor, cx), both);
         editor.read_with(cx, |ed, _| assert!(ed.history.is_empty()));
+    }
+
+    #[gpui_kit::test]
+    fn a_long_quote_leaves_the_cursor_in_view(cx: &mut TestAppContext) {
+        let (editor, cx) = composer(cx);
+        let quote = "a line of the quote\n".repeat(60);
+        editor.update_in(cx, |ed, w, cx| ed.quote(&quote, w, cx));
+        cx.run_until_parked();
+        let scrolled = editor.read_with(cx, |ed, cx| ed.input.read(cx).scroll_offset().y);
+        assert!(scrolled < px(0.), "still at the first line");
+        // Typing at the cursor has nowhere further to go.
+        cx.simulate_input("W");
+        let typed = editor.read_with(cx, |ed, cx| ed.input.read(cx).scroll_offset().y);
+        assert_eq!(scrolled, typed);
     }
 
     #[gpui_kit::test]
