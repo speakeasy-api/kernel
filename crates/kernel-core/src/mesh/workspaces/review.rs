@@ -334,7 +334,8 @@ fn status_lines(
             untracked.push(path.strip_prefix(prefix).unwrap_or(path).to_owned());
         }
         paths.push(path.to_owned());
-        if state.starts_with(['R', 'C']) {
+        // In the index or, for a file added with `add -N`, in the folder.
+        if state.contains(['R', 'C']) {
             let from = fields.next().unwrap_or_default();
             lines.push(format!("{state}{from} -> {path}"));
             paths.push(from.to_owned());
@@ -831,6 +832,21 @@ mod tests {
             let bytes = result.to_string().len();
             println!("{:.0} ms, {} KiB", took.as_secs_f64() * 1000., bytes / 1024);
         }
+    }
+
+    #[test]
+    fn a_rename_that_is_not_staged_keeps_both_paths() {
+        let (_fixture, dir) = repository();
+        let body: String = (0..30).map(|n| format!("{n}\n")).collect();
+        fs::write(dir.join("source.txt"), body).unwrap();
+        run(&dir, &["add", "."]);
+        run(&dir, &["commit", "-qm", "initial"]);
+        fs::rename(dir.join("source.txt"), dir.join("target.txt")).unwrap();
+        run(&dir, &["add", "-N", "target.txt"]);
+        let begun = start(&dir, &Job::default()).unwrap();
+        let mut dirty: Vec<_> = begun["dirty"].as_object().unwrap().keys().collect();
+        dirty.sort();
+        assert_eq!(dirty, ["source.txt", "target.txt"]);
     }
 
     #[test]
