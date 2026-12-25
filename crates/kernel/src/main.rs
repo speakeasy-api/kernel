@@ -76,7 +76,7 @@ fn col() -> Div {
     div().flex().flex_col()
 }
 fn mono() -> Div {
-    div().font_family(MONO).text_size(px(11.))
+    div().font_family(MONO).text_size(scaled(11.))
 }
 fn approval_bolt(applied: bool) -> Svg {
     svg().size(px(if applied {13.} else {16.})).flex_none().text_color(rgb(AMBER))

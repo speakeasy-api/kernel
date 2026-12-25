@@ -1323,8 +1323,8 @@ impl Kernel {
                             .px(px(14.))
                             .py(px(4.))
                             .font_family(SANS)
-                            .text_size(px(12.5))
-                            .line_height(px(17.5))
+                            .text_size(scaled(12.5))
+                            .line_height(scaled(17.5))
                             .border_t_1()
                             .border_l_1()
                             .border_r_1()
@@ -1408,8 +1408,8 @@ impl Kernel {
                 div()
                     .truncate()
                     .text_color(rgb(TX))
-                    .text_size(px(13.))
-                    .line_height(px(18.))
+                    .text_size(scaled(13.))
+                    .line_height(scaled(18.))
                     .child(name),
             );
             for (text, color) in [
@@ -1421,7 +1421,7 @@ impl Kernel {
                     details = details.child(
                         mono()
                             .truncate()
-                            .line_height(px(16.5))
+                            .line_height(scaled(16.5))
                             .text_color(rgb(color))
                             .child(text),
                     );
@@ -1461,7 +1461,7 @@ impl Kernel {
         let mut panel = col()
             .flex_1()
             .min_h_0()
-            .text_size(px(13.))
+            .text_size(scaled(13.))
             .p(px(12.))
             .gap(px(8.));
         let Some(v) = self.dock.inspector.as_ref().filter(|v| v.key == key) else {
@@ -1564,7 +1564,7 @@ impl Kernel {
                         div()
                             .flex_1()
                             .min_w_0()
-                            .child(Textarea::new(&v.input).text_size(px(14.))),
+                            .child(Textarea::new(&v.input).text_size(scaled(14.))),
                     )
                     .child(
                         action(label)

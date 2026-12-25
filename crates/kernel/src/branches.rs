@@ -587,7 +587,7 @@ impl Kernel {
             .gap(px(8.))
             .px(px(12.))
             .py(px(5.))
-            .text_size(px(12.))
+            .text_size(scaled(12.))
             .text_color(rgb(MUTED));
         if self
             .branches
@@ -639,7 +639,7 @@ impl Kernel {
                     .id((name, turn))
                     .size(px(28.))
                     .justify_center()
-                    .text_size(px(19.))
+                    .text_size(scaled(19.))
                     .child(label);
                 if let Some(target) = index.and_then(|i| point.versions.get(i)) {
                     let key = target.to_string();

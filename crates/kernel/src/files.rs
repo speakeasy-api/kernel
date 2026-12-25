@@ -187,9 +187,9 @@ impl Source {
         row()
             .id(("source-line", i))
             .h(px(22.))
-            .line_height(px(22.))
+            .line_height(scaled(22.))
             .font_family(MONO)
-            .text_size(px(13.))
+            .text_size(scaled(13.))
             .whitespace_nowrap()
             .when(marked, |row| row.bg(rgb(GREEN).opacity(0.1)))
             .child(
@@ -471,8 +471,8 @@ impl Kernel {
                 .when(cfg!(mobile), |s| s.min_h(px(ui::TOUCH)))
                 .px(px(if narrow { 8. } else { 12. }))
                 .py(px(if narrow { 8. } else { 6. }))
-                .text_size(px(13.))
-                .line_height(px(18.2))
+                .text_size(scaled(13.))
+                .line_height(scaled(18.2))
                 .text_color(rgb(MUTED))
                 .border_1()
                 .border_color(rgb(EDGE))
@@ -565,7 +565,7 @@ impl Kernel {
             .when(narrow, |el| el.flex_wrap())
             .child(
                 mono()
-                    .text_size(px(14.))
+                    .text_size(scaled(14.))
                     .min_w_0()
                     .truncate()
                     .when_else(narrow, |s| s.w_full().flex_none(), |s| s.flex_1())
@@ -660,7 +660,7 @@ impl Kernel {
                             .max_w(px(720.))
                             .px(px(20.))
                             .py(px((width * 0.04).clamp(18., 48.)))
-                            .text_size(px(16.))
+                            .text_size(scaled(16.))
                             .child(body),
                     ),
             );

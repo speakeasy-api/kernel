@@ -182,7 +182,7 @@ pub(super) fn segment(
         .toggled(selected)
         .flex_1()
         .justify_center()
-        .text_size(px(12.))
+        .text_size(scaled(12.))
         .min_h(px(if cfg!(mobile) { TOUCH } else { 29. }))
         .when_else(
             selected,

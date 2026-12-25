@@ -783,7 +783,7 @@ impl Kernel {
             .gap(px(6.))
             .px(px(12.))
             .py(px(4.))
-            .text_size(px(12.));
+            .text_size(scaled(12.));
         if self.preferences.changing.contains_key(key) {
             return Some(rail.child("Updating settings…").into_any_element());
         }
@@ -995,7 +995,7 @@ impl Kernel {
             .min_h_0()
             .overflow_y_scroll()
             .gap(px(9.))
-            .text_size(px(13.));
+            .text_size(scaled(13.));
         let Some(s) = self.session().filter(|s| s.connected() || s.connecting) else {
             return body
                 .child("Connect to a session to change its settings.")

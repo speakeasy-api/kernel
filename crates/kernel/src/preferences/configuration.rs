@@ -124,7 +124,7 @@ impl Kernel {
                             .when_some(item["description"].as_str(), |el, d| {
                                 el.child(
                                     div()
-                                        .text_size(px(11.))
+                                        .text_size(scaled(11.))
                                         .text_color(rgb(MUTED))
                                         .child(d.to_owned()),
                                 )
@@ -173,7 +173,7 @@ impl Kernel {
             .pt(px(6.))
             .pb(px(12.))
             .font_family(MONO)
-            .text_size(px(13.))
+            .text_size(scaled(13.))
             .child(
                 trigger("configuration-heading")
                     .pr_0()
@@ -376,8 +376,8 @@ impl Kernel {
         let mut form = col()
             .p(px(20.))
             .gap(px(10.))
-            .text_size(px(14.))
-            .child(div().text_size(px(18.)).child("Save as profile"));
+            .text_size(scaled(14.))
+            .child(div().text_size(scaled(18.)).child("Save as profile"));
         if let Some(s) = self.session() {
             form = form.child(workspace::harness_name(&s.wire["harness"]).to_owned());
             for o in pickers(&s.state.config) {

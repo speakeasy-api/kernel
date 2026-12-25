@@ -119,8 +119,8 @@ impl Table {
         let mut table = col()
             .w_full()
             .min_w(scaled(columns.iter().map(|c| c.minimum).sum::<f32>()))
-            .text_size(px(13.5))
-            .line_height(px(21.));
+            .text_size(scaled(13.5))
+            .line_height(scaled(21.));
         for (r, cells) in self.rows.iter().enumerate() {
             let mut tr = div()
                 .id(("row", r))
@@ -590,7 +590,7 @@ impl RenderOnce for FileChip {
         row()
             .gap(px(5.8))
             .flex_none()
-            .line_height(px(20.))
+            .line_height(scaled(20.))
             .child(
                 row()
                     .id("open-file")
@@ -598,7 +598,7 @@ impl RenderOnce for FileChip {
                     .pl(px(3.))
                     .pr(px(5.))
                     .h(px(21.))
-                    .text_size(px(14.5))
+                    .text_size(scaled(14.5))
                     .font_weight(FontWeight::MEDIUM)
                     .border_1()
                     .rounded(px(4.))
@@ -624,7 +624,7 @@ impl RenderOnce for FileChip {
             .child(
                 mono()
                     .id("copy-path")
-                    .text_size(px(11.6))
+                    .text_size(scaled(11.6))
                     .text_color(rgb(MUTED))
                     .cursor_pointer()
                     .hover(|s| s.text_color(rgb(TX)))
@@ -684,7 +684,7 @@ impl RenderOnce for InlineProse {
             .with_inline_code_style(
                 StyleRefinement::default()
                     .font_family(MONO)
-                    .text_size(px(12.47))
+                    .text_size(scaled(12.47))
                     .p_0(),
             );
         let owner = self.links.owner.clone();
@@ -1027,8 +1027,8 @@ pub(super) fn render(
                     };
                     el.font_weight(FontWeight::BOLD)
                         .text_color(rgb(TX))
-                        .text_size(px(size))
-                        .line_height(px(size * 1.45))
+                        .text_size(scaled(size))
+                        .line_height(scaled(size * 1.45))
                         .when(i > 0, |s| s.mt(px(5.)))
                 })
                 .when(*quote, |el| {
@@ -1062,7 +1062,7 @@ pub(super) fn render(
                             .border_color(rgb(LINE))
                             .child(
                                 mono()
-                                    .text_size(px(10.5))
+                                    .text_size(scaled(10.5))
                                     .text_color(rgb(DIM))
                                     .child(code.0.clone()),
                             )
@@ -1075,8 +1075,8 @@ pub(super) fn render(
                             .id("source")
                             .overflow_x_scroll()
                             .font_family(MONO)
-                            .text_size(px(12.5))
-                            .line_height(px(21.25))
+                            .text_size(scaled(12.5))
+                            .line_height(scaled(21.25))
                             .whitespace_nowrap()
                             .py(px(12.))
                             .px(px(14.))

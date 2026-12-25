@@ -1522,7 +1522,7 @@ fn field(input: &Entity<InputState>) -> Div {
                 .h(px(16.))
                 .appearance(false)
                 .font_family(MONO)
-                .text_size(px(13.)),
+                .text_size(scaled(13.)),
         )
 }
 
@@ -1582,7 +1582,7 @@ fn choice(
         .child(ui::radio_mark(selected))
         .child(name)
         .when_some(detail, |s, detail| {
-            s.child(note(detail).text_size(px(11.)).text_color(rgb(MUTED)))
+            s.child(note(detail).text_size(scaled(11.)).text_color(rgb(MUTED)))
         })
         .hover(|b| b.bg(rgb(HOVER)))
         .on_click(cx.listener(move |this, _, _, cx| {
@@ -1598,13 +1598,13 @@ fn problem(text: String, refused: bool) -> Stateful<Div> {
         .aria_label(text.clone())
         .flex_1()
         .min_w(px(220.))
-        .line_height(px(18.))
+        .line_height(scaled(18.))
         .text_color(rgb(if refused { RED } else { MUTED }))
         .child(text)
 }
 fn caption(text: &'static str) -> Div {
     sidebar::heading(&text.to_uppercase())
-        .line_height(px(16.))
+        .line_height(scaled(16.))
         .text_color(rgb(DIM))
 }
 fn note(text: impl Into<SharedString>) -> Div {
@@ -1742,17 +1742,17 @@ impl Workspace {
                             .child(
                                 div()
                                     .truncate()
-                                    .text_size(px(15.))
-                                    .line_height(px(24.))
+                                    .text_size(scaled(15.))
+                                    .line_height(scaled(24.))
                                     .font_weight(FontWeight::MEDIUM)
                                     .child(p.name.clone()),
                             )
-                            .child(div().truncate().line_height(px(20.)).child(summary))
+                            .child(div().truncate().line_height(scaled(20.)).child(summary))
                             .child(
                                 note(meta)
                                     .truncate()
-                                    .text_size(px(11.))
-                                    .line_height(px(14.)),
+                                    .text_size(scaled(11.))
+                                    .line_height(scaled(14.)),
                             ),
                     )
                     .hover(|s| s.bg(rgb(HOVER)))
@@ -1777,7 +1777,7 @@ impl Workspace {
                             manage
                                 .when(width <= 540., |el| el.px(px(5.)))
                                 .min_h(px(if cfg!(mobile) { 44. } else { 26.5 }))
-                                .text_size(px(12.))
+                                .text_size(scaled(12.))
                                 .text_color(rgb(MUTED)),
                         )
                         .children(self.rail_arrows(cx)),
@@ -1856,8 +1856,8 @@ impl Workspace {
                     .flex_1()
                     .min_w_0()
                     .py(px(if cfg!(mobile) { 12. } else { 7. }))
-                    .text_size(px(12.))
-                    .line_height(px(18.))
+                    .text_size(scaled(12.))
+                    .line_height(scaled(18.))
                     .text_color(rgb(TX))
                     .child(command.to_owned()),
             )
@@ -1875,7 +1875,7 @@ impl Workspace {
                 .label(format!("Copy command: {command}"))
                 .border_0()
                 .bg(rgb(PANEL))
-                .text_size(px(12.))
+                .text_size(scaled(12.))
                 .text_color(rgb(MUTED)),
             )
     }
@@ -1896,7 +1896,7 @@ impl Workspace {
                 this.watch_folder(cx);
             },
         )
-        .text_size(px(12.))
+        .text_size(scaled(12.))
     }
 
     fn remote_windows(&self, cx: &App) -> bool {
@@ -1930,7 +1930,7 @@ impl Workspace {
                             preset.name
                         ))
                         .font_family(SANS)
-                        .text_size(px(12.5)),
+                        .text_size(scaled(12.5)),
                     )
                     .child(self.command("copy-sign-in", command, cx))
             });
@@ -1974,7 +1974,7 @@ impl Workspace {
                         move |_, _, cx| cx.open_url(&url)
                     })
                     .border_0()
-                    .text_size(px(12.))
+                    .text_size(scaled(12.))
                     .text_color(rgb(MUTED)),
                 )
             },
@@ -2012,8 +2012,8 @@ impl Workspace {
                 el.child(
                     div()
                         .mb(px(14.))
-                        .text_size(px(14.))
-                        .line_height(px(21.))
+                        .text_size(scaled(14.))
+                        .line_height(scaled(21.))
                         .text_color(rgb(MUTED))
                         .child(text),
                 )
@@ -2062,9 +2062,9 @@ impl Workspace {
                                 })
                             })
                             .font_family(MONO)
-                            .text_size(px(11.5))
+                            .text_size(scaled(11.5))
                             .min_h(px(if cfg!(mobile) { 44. } else { 22. }))
-                            .line_height(px(14.))
+                            .line_height(scaled(14.))
                             .text_color(rgb(MUTED))
                             .when(self.cwd.read(cx).value().as_str() == path, |b| {
                                 b.border_color(rgb(MUTED)).text_color(rgb(TX))
@@ -2089,7 +2089,7 @@ impl Workspace {
                         })
                         .when(width <= 540., |el| el.px(px(5.)))
                         .min_h(px(small))
-                        .text_size(px(12.))
+                        .text_size(scaled(12.))
                         .text_color(rgb(MUTED)),
                     ),
             );
@@ -2227,8 +2227,8 @@ impl Workspace {
                                     .bordered(false)
                                     .p_0()
                                     .font_family(MONO)
-                                    .text_size(px(13.))
-                                    .line_height(px(16.))
+                                    .text_size(scaled(13.))
+                                    .line_height(scaled(16.))
                                     .when(cfg!(desktop), |el| el.h(self.extra_height)),
                             ),
                         )
@@ -2312,7 +2312,7 @@ impl Workspace {
                     .justify_between()
                     .gap_x(px(12.))
                     .child(div().font_weight(FontWeight::MEDIUM).child(p.name.clone()))
-                    .child(note(detail).text_size(px(12.))),
+                    .child(note(detail).text_size(scaled(12.))),
             )
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.toggle(i, cx);
@@ -2403,7 +2403,7 @@ impl Workspace {
                         this.focus(w, cx);
                     },
                 )
-                .text_size(px(12.)),
+                .text_size(scaled(12.)),
             )
             .when(profiles, |el| {
                 el.child(
@@ -2413,7 +2413,7 @@ impl Workspace {
                             this.focus(w, cx);
                         }
                     })
-                    .text_size(px(12.)),
+                    .text_size(scaled(12.)),
                 )
             });
         col()
@@ -2422,7 +2422,12 @@ impl Workspace {
             .max_h_full()
             .overflow_hidden()
             .child(toolbar)
-            .child(note(description).text_size(px(12.)).px(px(14.)).pb(px(12.)))
+            .child(
+                note(description)
+                    .text_size(scaled(12.))
+                    .px(px(14.))
+                    .pb(px(12.)),
+            )
             .when(!self.error.is_empty(), |el| {
                 el.child(
                     div()
@@ -2538,8 +2543,8 @@ impl Workspace {
                     .overflow_y_scroll()
                     .px(px(14.))
                     .pb(px(12.))
-                    .text_size(px(12.))
-                    .line_height(px(18.))
+                    .text_size(scaled(12.))
+                    .line_height(scaled(18.))
                     .text_color(rgb(MUTED))
                     .child(path.to_owned()),
             )
@@ -2725,7 +2730,7 @@ impl Workspace {
                 palette::dialog(width, height)
                     .id("browse-sessions")
                     .capture_key_down(cx.listener(Self::session_key))
-                    .text_size(px(13.))
+                    .text_size(scaled(13.))
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .child(
                         row()
@@ -2739,7 +2744,7 @@ impl Workspace {
                                     .bordered(false)
                                     .focus_bordered(false)
                                     .font_family(MONO)
-                                    .text_size(px(12.5))
+                                    .text_size(scaled(12.5))
                                     .px(px(14.)),
                             ),
                     )
@@ -2792,7 +2797,7 @@ impl Render for Workspace {
                 })
                 .child(
                     div()
-                        .text_size(px(if mobile { 21. } else { 24. }))
+                        .text_size(scaled(if mobile { 21. } else { 24. }))
                         .font_weight(FontWeight::MEDIUM)
                         .child("Start a session"),
                 )
@@ -2804,7 +2809,7 @@ impl Render for Workspace {
                         .border_0()
                         .px_0()
                         .font_family(MONO)
-                        .text_size(px(11.))
+                        .text_size(scaled(11.))
                         .text_color(rgb(DIM))
                         .gap(px(10.))
                         .child("esc")
@@ -2878,7 +2883,7 @@ impl Render for Workspace {
                             } else if let Some(summary) =
                                 summary.filter(|_| !self.profiles.is_empty())
                             {
-                                el.child(note(summary).text_size(px(11.)))
+                                el.child(note(summary).text_size(scaled(11.)))
                             } else {
                                 el
                             }
@@ -2920,7 +2925,7 @@ impl Render for Workspace {
                     .items_center()
                     .overflow_y_scroll()
                     .px(px(if mobile { 16. } else { 32. }))
-                    .text_size(px(13.))
+                    .text_size(scaled(13.))
                     .child(form),
             );
             let (dialog, shade) = match self.page {
@@ -2949,7 +2954,7 @@ impl Render for Workspace {
                             .bg(rgb(PANEL))
                             .border_1()
                             .border_color(rgb(EDGE))
-                            .text_size(px(14.))
+                            .text_size(scaled(14.))
                             .text_color(rgb(TX))
                             .occlude(),
                     ),
@@ -3007,7 +3012,7 @@ impl Render for Workspace {
             .bg(rgb(PANEL))
             .border_1()
             .border_color(rgb(EDGE))
-            .text_size(px(13.))
+            .text_size(scaled(13.))
             .text_color(rgb(TX))
             .child(header)
             .child(

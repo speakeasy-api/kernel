@@ -361,8 +361,8 @@ const ON_OFF: [(&str, bool); 2] = [("On", true), ("Off", false)];
 
 pub(super) fn caption(label: &str) -> Div {
     row()
-        .text_size(px(10.5))
-        .line_height(px(14.7))
+        .text_size(scaled(10.5))
+        .line_height(scaled(14.7))
         .text_color(rgb(DIM))
         .font_weight(FontWeight::MEDIUM)
         .children(
@@ -381,8 +381,8 @@ fn section() -> Div {
 }
 fn hint(text: impl Into<SharedString>) -> Div {
     div()
-        .text_size(px(12.5))
-        .line_height(px(20.))
+        .text_size(scaled(12.5))
+        .line_height(scaled(20.))
         .text_color(rgb(DIM))
         .child(text.into())
 }

@@ -303,8 +303,8 @@ impl Kernel {
                                     div()
                                         .line_clamp(2)
                                         .text_ellipsis()
-                                        .text_size(px(12.5))
-                                        .line_height(px(19.))
+                                        .text_size(scaled(12.5))
+                                        .line_height(scaled(19.))
                                         .max_h(px(38.))
                                         .text_color(rgb(MUTED))
                                         .child(

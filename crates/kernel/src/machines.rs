@@ -693,8 +693,8 @@ impl Machines {
                             .child(
                                 note(detail)
                                     .truncate()
-                                    .text_size(px(12.))
-                                    .line_height(px(18.)),
+                                    .text_size(scaled(12.))
+                                    .line_height(scaled(18.)),
                             ),
                     )
                     .when(selected, |el| el.child(icon("check", 16., TX))),
@@ -800,7 +800,7 @@ impl Machines {
                     .when(!online.is_empty(), |el| {
                         el.border_t_1().border_color(rgb(LINE))
                     })
-                    .text_size(px(12.))
+                    .text_size(scaled(12.))
                     .text_color(rgb(MUTED))
                     .cursor_pointer()
                     .hover(|el| el.text_color(rgb(TX)))
@@ -849,7 +849,7 @@ impl Machines {
                     .child(
                         mono()
                             .truncate()
-                            .line_height(px(17.))
+                            .line_height(scaled(17.))
                             .text_color(rgb(MUTED))
                             .child(format!("{} · {}", peer.os, peer.ip)),
                     ),
@@ -859,7 +859,7 @@ impl Machines {
                 el.child(
                     row()
                         .gap(px(4.))
-                        .text_size(px(12.))
+                        .text_size(scaled(12.))
                         .text_color(rgb(MUTED))
                         .child("Connect")
                         .child(icon("chevron", 13., MUTED)),
@@ -980,7 +980,7 @@ impl Machines {
                                 .gap(px(12.))
                                 .child(
                                     mono()
-                                        .text_size(px(13.))
+                                        .text_size(scaled(13.))
                                         .text_color(rgb(MUTED))
                                         .child(format!("{}", i + 1)),
                                 )
@@ -1314,8 +1314,8 @@ impl Render for Machines {
         header = header.child(
             div()
                 .flex_1()
-                .text_size(px(21.))
-                .line_height(px(32.))
+                .text_size(scaled(21.))
+                .line_height(scaled(32.))
                 .font_weight(FontWeight::MEDIUM)
                 .child(title),
         );
@@ -1354,8 +1354,8 @@ impl Render for Machines {
                         row()
                             .gap(px(8.))
                             .mb(px(4.))
-                            .line_height(px(18.))
-                            .text_size(px(12.))
+                            .line_height(scaled(18.))
+                            .text_size(scaled(12.))
                             .text_color(rgb(MUTED))
                             .child(div().size(px(6.)).bg(rgb(GREEN)))
                             .child("Tailscale")
@@ -1393,8 +1393,8 @@ impl Render for Machines {
             .overflow_y_scroll()
             .bg(rgb(if setup { BG } else { PANEL }))
             .text_color(rgb(TX))
-            .text_size(px(if cfg!(mobile) { 14. } else { 13. }))
-            .line_height(px(if cfg!(mobile) { 21. } else { 19. }))
+            .text_size(scaled(if cfg!(mobile) { 14. } else { 13. }))
+            .line_height(scaled(if cfg!(mobile) { 21. } else { 19. }))
             .child(
                 col()
                     .when_else(

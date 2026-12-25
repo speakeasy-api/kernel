@@ -369,8 +369,8 @@ impl Activity {
                     .max_h(px(if timeline.inline { 396. } else { 720. }))
                     .overflow_scroll()
                     .font_family(MONO)
-                    .text_size(px(12.))
-                    .line_height(px(19.))
+                    .text_size(scaled(12.))
+                    .line_height(scaled(19.))
                     .whitespace_nowrap()
                     .child(
                         SelectableText::new("body", body)
@@ -733,7 +733,7 @@ impl Timeline {
                 .border_color(rgb(if open { AMBER } else { EDGE }))
                 .min_h(px(if compact(window) { 44. } else { 26. }))
                 .font_family(MONO)
-                .text_size(px(12.5))
+                .text_size(scaled(12.5))
                 .text_color(rgb(if open { TX } else { MUTED }))
                 .child(
                     div()
@@ -765,7 +765,7 @@ impl Timeline {
                 .px(px(14.))
                 .py(px(8.))
                 .gap(px(5.))
-                .text_size(px(13.))
+                .text_size(scaled(13.))
                 .text_color(rgb(if tool.failed() { RED } else { MUTED }))
                 .cursor_pointer()
                 .child(if open { "▼" } else { "▶" })
@@ -779,7 +779,7 @@ impl Timeline {
                 .w_full()
                 .gap(px(5.))
                 .min_h(px(if compact(window) { 44. } else { 22. }))
-                .text_size(px(13.5))
+                .text_size(scaled(13.5))
                 .text_color(rgb(DIM))
                 .cursor_pointer()
                 .child(mono().child(if open { "−" } else { "+" }))
@@ -903,7 +903,12 @@ impl Timeline {
             };
             (live || duration >= Duration::from_millis(500)).then(|| elapsed_label(duration))
         });
-        let small = || mono().flex_none().text_size(px(11.5)).text_color(rgb(DIM));
+        let small = || {
+            mono()
+                .flex_none()
+                .text_size(scaled(11.5))
+                .text_color(rgb(DIM))
+        };
         let when = message_time(first.arrival);
         let header = row()
             .id("fold")
@@ -915,14 +920,14 @@ impl Timeline {
             .w_full()
             .cursor_pointer()
             .font_family(MONO)
-            .text_size(px(12.5))
+            .text_size(scaled(12.5))
             .text_color(rgb(if live { TX } else { MUTED }))
             .hover(|s| s.text_color(rgb(TX)))
             .when_else(
                 context,
                 |row| {
                     row.h(px(26.))
-                        .line_height(px(26.))
+                        .line_height(scaled(26.))
                         .gap(px(12.))
                         .child(activity_stack(live, self.reduced_motion))
                         .child(
@@ -932,7 +937,7 @@ impl Timeline {
                                 .truncate()
                                 .when(latest.category == "thought", |s| {
                                     s.font_family(SANS)
-                                        .text_size(px(13.5))
+                                        .text_size(scaled(13.5))
                                         .text_color(rgb(MUTED))
                                 })
                                 .child(title.clone()),
@@ -951,7 +956,7 @@ impl Timeline {
                                 .flex_1()
                                 .min_w_0()
                                 .truncate()
-                                .text_size(px(11.5))
+                                .text_size(scaled(11.5))
                                 .text_color(rgb(DIM))
                                 .child(title.clone()),
                         )
@@ -1009,8 +1014,8 @@ impl Timeline {
         let mut group = col()
             .w_full()
             .gap(px(14.))
-            .text_size(px(12.))
-            .line_height(px(19.));
+            .text_size(scaled(12.))
+            .line_height(scaled(19.));
         let mut i = start;
         while i < end {
             if tools[i].retry.is_some() {
@@ -1416,8 +1421,8 @@ impl Timeline {
             panel = panel.child(
                 div()
                     .text_color(rgb(MUTED))
-                    .text_size(px(12.5))
-                    .line_height(px(20.))
+                    .text_size(scaled(12.5))
+                    .line_height(scaled(20.))
                     .child("Select a tool call to see its diff, input, and output."),
             );
         }
@@ -1443,7 +1448,7 @@ impl Timeline {
                     .mt(px(4.))
                     .gap(px(10.))
                     .text_color(rgb(MUTED))
-                    .text_size(px(13.))
+                    .text_size(scaled(13.))
                     .child(spinner())
                     .child(if self.compacting {
                         "Compacting context"
@@ -1582,7 +1587,7 @@ impl Timeline {
                 .border_1()
                 .border_color(rgb(EDGE))
                 .bg(rgb(PANEL))
-                .line_height(px(if narrow { 24. } else { 23.2 }))
+                .line_height(scaled(if narrow { 24. } else { 23.2 }))
                 .px(px(14.))
                 .py(px(9.));
             if !message.prompt_media.is_empty() || message.prompt.contains("data:image/") {
@@ -1748,7 +1753,7 @@ fn message_time(at: Option<Instant>) -> SharedString {
 fn message_actions(actions: Div, narrow: bool) -> Div {
     actions
         .font_family(MONO)
-        .text_size(px(10.5))
+        .text_size(scaled(10.5))
         .text_color(rgb(DIM))
         .gap(px(6.))
         .h(px(if narrow { 40. } else { 22. }))
@@ -1759,7 +1764,7 @@ fn message_actions(actions: Div, narrow: bool) -> Div {
 
 fn turn_marker(text: String, failed: bool) -> Div {
     row()
-        .line_height(px(14.))
+        .line_height(scaled(14.))
         .gap(px(12.))
         .child(
             mono()
@@ -1772,7 +1777,7 @@ fn turn_marker(text: String, failed: bool) -> Div {
 fn inspector_tab(label: &'static str, active: bool) -> ui::Control {
     ui::control(label, Role::Tab, label)
         .aria_selected(active)
-        .text_size(px(13.))
+        .text_size(scaled(13.))
         .pb(px(14.))
         .text_color(rgb(DIM))
         .when(active, |tab| {
@@ -1857,7 +1862,7 @@ fn action(label: &'static str) -> ui::Control {
     ui::control(label, Role::Button, label)
         .when(cfg!(mobile), |s| s.min_h(px(ui::TOUCH)))
         .font_family(MONO)
-        .text_size(px(11.))
+        .text_size(scaled(11.))
         .px(px(6.))
         .py(px(4.))
         .text_color(rgb(MUTED))
@@ -1910,8 +1915,8 @@ impl Render for Inspector {
             .update(cx, |timeline, cx| timeline.inspector(w, cx))
             .size_full()
             .border_l_1()
-            .text_size(px(14.))
-            .line_height(px(22.5))
+            .text_size(scaled(14.))
+            .line_height(scaled(22.5))
     }
 }
 impl Render for Timeline {
@@ -1939,8 +1944,8 @@ impl Render for Timeline {
             .min_h_0()
             .text_color(rgb(TX))
             .font_family(SANS)
-            .text_size(px(14.))
-            .line_height(px(22.5))
+            .text_size(scaled(14.))
+            .line_height(scaled(22.5))
             .child(self.thread(window, cx))
     }
 }
@@ -1958,8 +1963,8 @@ impl Timeline {
             .overflow_hidden()
             .font_family(SANS)
             .text_color(rgb(TX))
-            .text_size(px(if narrow { 15. } else { 14.5 }))
-            .line_height(px(if narrow { 25.5 } else { 24.65 }));
+            .text_size(scaled(if narrow { 15. } else { 14.5 }))
+            .line_height(scaled(if narrow { 25.5 } else { 24.65 }));
         if self.turns.is_empty() {
             let frame = frame.px(edge(window)).items_center();
             let content = col().w_full().max_w(px(780.));
@@ -1978,10 +1983,10 @@ impl Timeline {
                 .gap(px(6.));
             if self.truncated {
                 let heading = div()
-                    .text_size(px(22.))
+                    .text_size(scaled(22.))
                     .font_weight(FontWeight::MEDIUM)
                     .child("Session history unavailable");
-                let hint = div().text_color(rgb(MUTED)).text_size(px(12.5))
+                let hint = div().text_color(rgb(MUTED)).text_size(scaled(12.5))
                     .child("Earlier messages weren’t included when this session opened. You can continue here.");
                 return frame.child(content.child(heading).child(hint));
             }
@@ -1998,15 +2003,15 @@ impl Timeline {
                 ));
             }
             return frame.child(content
-                .child(div().text_size(px(22.)).font_weight(FontWeight::MEDIUM)
+                .child(div().text_size(scaled(22.)).font_weight(FontWeight::MEDIUM)
                     .child(if child { "No activity yet" } else { "What are we working on?" }))
-                .child(div().text_size(px(12.5)).text_color(rgb(MUTED)).child(if child {
+                .child(div().text_size(scaled(12.5)).text_color(rgb(MUTED)).child(if child {
                     "This agent's history appears here as it runs.".to_owned()
                 } else {
                     format!("Tool calls, diffs, and permission requests show up here as {} works.", self.agent)
                 }))
                 .when(!child, |frame| frame.child(row().mt(px(16.)).gap(px(20.)).flex_wrap()
-                    .children(tips.into_iter().map(|tip| mono().text_size(px(11.5)).text_color(rgb(DIM)).child(tip))))));
+                    .children(tips.into_iter().map(|tip| mono().text_size(scaled(11.5)).text_color(rgb(DIM)).child(tip))))));
         }
         frame
             .child(

@@ -181,8 +181,8 @@ impl Editor {
                     } else {
                         25.
                     }))
-                    .text_size(px(12.))
-                    .line_height(px(15.))
+                    .text_size(scaled(12.))
+                    .line_height(scaled(15.))
                     .font_family(SANS)
                     .text_color(rgb(color))
                     .when(active, |s| s.bg(rgb(HOVER)))
@@ -220,7 +220,7 @@ impl Editor {
                     div()
                         .id("tab-status")
                         .mt(px(5.))
-                        .text_size(px(11.))
+                        .text_size(scaled(11.))
                         .text_color(rgb(MUTED))
                         .child(msg)
                         .when(matches!(self.model_picker.harnesses, Some(Err(_))), |s| {
@@ -277,8 +277,8 @@ impl Editor {
                         .gap(px(2.))
                         .child(
                             mono()
-                                .text_size(px(12.5))
-                                .line_height(px(15.))
+                                .text_size(scaled(12.5))
+                                .line_height(scaled(15.))
                                 .truncate()
                                 .text_color(rgb(if active || item.current { TX } else { MUTED }))
                                 .child(item.title.clone()),
@@ -286,8 +286,8 @@ impl Editor {
                         .when(!item.detail.is_empty(), |s| {
                             s.child(
                                 div()
-                                    .text_size(px(11.5))
-                                    .line_height(px(16.))
+                                    .text_size(scaled(11.5))
+                                    .line_height(scaled(16.))
                                     .text_color(rgb(DIM))
                                     .child(item.detail.clone()),
                             )
@@ -296,8 +296,8 @@ impl Editor {
                 .child(
                     mono()
                         .w(px(14.))
-                        .text_size(px(12.5))
-                        .line_height(px(15.))
+                        .text_size(scaled(12.5))
+                        .line_height(scaled(15.))
                         .text_color(rgb(TX))
                         .child(if item.current { "✓" } else { "" }),
                 )
@@ -320,7 +320,7 @@ impl Editor {
                                 .pt(px(12.))
                                 .pb(px(6.))
                                 .px(px(14.))
-                                .line_height(px(16.))
+                                .line_height(scaled(16.))
                                 .text_color(rgb(DIM)),
                         )
                     })
@@ -359,7 +359,7 @@ impl Editor {
                     .bordered(false)
                     .focus_bordered(false)
                     .font_family(MONO)
-                    .text_size(px(12.5))
+                    .text_size(scaled(12.5))
                     .px(px(14.)),
             );
         let results = col()
@@ -376,7 +376,7 @@ impl Editor {
                         .border_t_1()
                         .border_color(rgb(LINE))
                         .font_family(MONO)
-                        .text_size(px(11.5))
+                        .text_size(scaled(11.5))
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.model_picker.save = !this.model_picker.save;
                             cx.notify();

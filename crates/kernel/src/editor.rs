@@ -2236,8 +2236,8 @@ impl Editor {
                 let color = if full { AMBER } else { TX };
                 let note = |text: String| {
                     div()
-                        .text_size(px(12.5))
-                        .line_height(px(18.))
+                        .text_size(scaled(12.5))
+                        .line_height(scaled(18.))
                         .text_color(rgb(MUTED))
                         .child(text)
                 };
@@ -2366,7 +2366,7 @@ impl Editor {
                                 "ctrl-z"
                             }))
                             .font_family(MONO)
-                            .text_size(px(11.))
+                            .text_size(scaled(11.))
                             .min_h(px(if touch_targets(w) { 44. } else { 24. }))
                             .px(px(8.))
                             .on_click(cx.listener(|this, _, w, cx| {
@@ -2413,12 +2413,12 @@ impl Editor {
                         mono()
                             .max_w(px(165.))
                             .truncate()
-                            .line_height(px(15.))
+                            .line_height(scaled(15.))
                             .child(file.name.clone()),
                     )
                     .child(
                         mono()
-                            .line_height(px(14.))
+                            .line_height(scaled(14.))
                             .text_color(rgb(MUTED))
                             .child(file.detail()),
                     );
@@ -2596,7 +2596,7 @@ impl Editor {
                         Input::new(&self.filter)
                             .appearance(false)
                             .bordered(false)
-                            .text_size(px(14.)),
+                            .text_size(scaled(14.)),
                     )
                 })
                 .when_some(manage, |s, action| {
@@ -2642,7 +2642,7 @@ impl Editor {
                                 .hover(|s| s.bg(rgb(HOVER)))
                                 .child(
                                     mono()
-                                        .text_size(px(12.5))
+                                        .text_size(scaled(12.5))
                                         .min_w_0()
                                         .truncate()
                                         .text_color(rgb(TX))
@@ -2652,7 +2652,7 @@ impl Editor {
                                     div()
                                         .flex_1()
                                         .min_w_0()
-                                        .text_size(px(12.))
+                                        .text_size(scaled(12.))
                                         .truncate()
                                         .when(!suggestions, |s| s.text_right())
                                         .text_color(rgb(if suggestions { DIM } else { MUTED }))
@@ -2779,7 +2779,7 @@ impl Editor {
                 ))
                 .child(
                     mono()
-                        .when(narrow, |s| s.text_size(px(12.)))
+                        .when(narrow, |s| s.text_size(scaled(12.)))
                         .text_color(rgb(TX))
                         .min_w_0()
                         .truncate()
@@ -2893,7 +2893,7 @@ impl Editor {
                         .px(meter_padding)
                         .gap(px(6.))
                         .font_family(MONO)
-                        .text_size(px(11.5))
+                        .text_size(scaled(11.5))
                         .text_color(rgb(AMBER))
                         .hover(|s| s.bg(rgb(HOVER)))
                         .tooltip(tip("Tool requests are approved without asking you"))
@@ -3050,8 +3050,8 @@ impl Render for Editor {
             .bordered(false)
             .p_0()
             .font_family(SANS)
-            .text_size(px(if MOBILE { 16. } else { 14.5 }))
-            .line_height(px(23.))
+            .text_size(scaled(if MOBILE { 16. } else { 14.5 }))
+            .line_height(scaled(23.))
             .text_color(rgb(TX))
             .on_paste(move |item, _, cx| {
                 entity

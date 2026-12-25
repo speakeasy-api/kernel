@@ -529,7 +529,7 @@ fn actions() -> Div {
 }
 fn hint(label: impl Into<SharedString>) -> Div {
     div()
-        .text_size(px(12.))
+        .text_size(scaled(12.))
         .text_color(rgb(MUTED))
         .child(label.into())
 }
@@ -576,7 +576,7 @@ impl Questions {
         let mut gate = col()
             .gap(px(10.))
             .child(mono().text_color(rgb(AMBER)).child(title))
-            .child(mono().text_size(px(13.)).child(target.to_owned()))
+            .child(mono().text_size(scaled(13.)).child(target.to_owned()))
             .child(
                 controls.child(
                     button("dismiss-permission", "Dismiss", false)
@@ -659,7 +659,7 @@ impl Questions {
         let mut options = Vec::new();
         let mut form = col().flex_none().pb(px(12.)).child(
             div()
-                .text_size(px(14.))
+                .text_size(scaled(14.))
                 .child(self.data["message"].as_str().unwrap_or_default().to_owned()),
         );
         let mut error = None;
@@ -676,16 +676,16 @@ impl Questions {
                 .child(
                     mono()
                         .mt(px(12.))
-                        .text_size(px(15.))
-                        .line_height(px(21.75))
+                        .text_size(scaled(15.))
+                        .line_height(scaled(21.75))
                         .child(title),
                 )
                 .when_some(field.schema["description"].as_str(), |s, d| {
                     s.child(
                         hint(d.to_owned())
                             .mt(px(3.))
-                            .text_size(px(13.))
-                            .line_height(px(19.5)),
+                            .text_size(scaled(13.))
+                            .line_height(scaled(19.5)),
                     )
                 })
                 .when(multi, |s| s.child(hint("Select all that apply.")));
@@ -740,7 +740,10 @@ impl Questions {
                                 .child(choice.label.clone())
                                 .when_some(choice.description.clone(), |s, d| {
                                     s.child(
-                                        hint(d).mt(px(3.)).text_size(px(13.)).line_height(px(19.5)),
+                                        hint(d)
+                                            .mt(px(3.))
+                                            .text_size(scaled(13.))
+                                            .line_height(scaled(19.5)),
                                     )
                                 }),
                         )
@@ -759,7 +762,7 @@ impl Questions {
                             Textarea::new(text)
                                 .appearance(false)
                                 .bordered(false)
-                                .text_size(px(13.)),
+                                .text_size(scaled(13.)),
                         )
                         .into_any_element(),
                 );
@@ -780,7 +783,7 @@ impl Questions {
                                 Input::new(input)
                                     .appearance(false)
                                     .bordered(false)
-                                    .text_size(px(13.)),
+                                    .text_size(scaled(13.)),
                             ),
                         )
                         .when(field.other.is_some(), |s| {
@@ -885,8 +888,8 @@ impl Render for Questions {
             .items_center()
             .px(editor::composer_edge(w))
             .pb(px(8.))
-            .text_size(px(13.))
-            .line_height(px(20.))
+            .text_size(scaled(13.))
+            .line_height(scaled(20.))
             .text_color(rgb(TX))
             .child(col().w_full().max_w(px(780.)).child(body))
     }

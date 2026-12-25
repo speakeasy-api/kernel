@@ -264,7 +264,7 @@ impl RenderOnce for Button {
             .when_some(time, |row, time| {
                 row.child(
                     mono()
-                        .text_size(px(11.))
+                        .text_size(scaled(11.))
                         .text_color(rgb(color()))
                         .child(time),
                 )

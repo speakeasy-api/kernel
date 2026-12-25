@@ -78,7 +78,7 @@ fn tracked(text: &str, spacing: f32) -> Div {
 
 pub(super) fn heading(text: &str) -> Div {
     tracked(text, 10.5 * 0.14)
-        .text_size(px(10.5))
+        .text_size(scaled(10.5))
         .font_weight(FontWeight::MEDIUM)
 }
 
@@ -439,8 +439,8 @@ impl Kernel {
                         .min_w_0()
                         .flex_1()
                         .p(px(8.))
-                        .text_size(px(12.))
-                        .line_height(px(16.8))
+                        .text_size(scaled(12.))
+                        .line_height(scaled(16.8))
                         .text_color(rgb(MUTED))
                         .child(device),
                 );
@@ -486,7 +486,7 @@ impl Kernel {
                         Input::new(&self.search)
                             .appearance(false)
                             .bordered(false)
-                            .text_size(px(15.)),
+                            .text_size(scaled(15.)),
                     ),
                 )
                 .on_mouse_down_out(cx.listener(|app, _, w, cx| app.show(Panel::None, w, cx)))
@@ -511,7 +511,7 @@ impl Kernel {
                 .flex_none()
                 .size(px(ui::TOUCH))
                 .justify_center()
-                .text_size(px(20.))
+                .text_size(scaled(20.))
                 .text_color(rgb(MUTED))
                 .child("⋯")
                 .on_click(cx.listener(move |_, _, _, cx| {
@@ -609,7 +609,7 @@ impl Kernel {
             .px(px(16.))
             .when(cfg!(mobile) && !search, |el| el.pr(px(4.)))
             .gap(px(10.))
-            .text_size(px(if cfg!(mobile) { 15. } else { 13. }))
+            .text_size(scaled(if cfg!(mobile) { 15. } else { 13. }))
             .text_color(rgb(if active { TX } else { MUTED }))
             .when(active, |s| {
                 s.bg(rgb(HOVER)).font_weight(FontWeight::MEDIUM).when(
@@ -659,7 +659,7 @@ impl Kernel {
             .when(!label.is_empty(), |s| {
                 s.child(
                     mono()
-                        .when(cfg!(mobile), |el| el.text_size(px(12.)))
+                        .when(cfg!(mobile), |el| el.text_size(scaled(12.)))
                         .max_w(relative(0.34))
                         .truncate()
                         .text_color(rgb(DIM))
@@ -669,7 +669,7 @@ impl Kernel {
             .when(!status.is_empty(), |s| {
                 s.child(
                     mono()
-                        .when(cfg!(mobile), |el| el.text_size(px(12.)))
+                        .when(cfg!(mobile), |el| el.text_size(scaled(12.)))
                         .flex_none()
                         .text_color(rgb(color))
                         .child(status),
@@ -1201,7 +1201,7 @@ impl Kernel {
                             })
                             .child(
                                 div()
-                                    .text_size(px(if cfg!(mobile) { 20. } else { 16. }))
+                                    .text_size(scaled(if cfg!(mobile) { 20. } else { 16. }))
                                     .flex_1()
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .child(if cfg!(mobile) {
@@ -1226,7 +1226,7 @@ impl Kernel {
                         .px(px(14.))
                         .h(px(44.))
                         .gap(px(10.))
-                        .text_size(px(13.))
+                        .text_size(scaled(13.))
                         .flex_none()
                         .border_1()
                         .border_color(rgb(EDGE))
@@ -1258,7 +1258,7 @@ impl Kernel {
                                             &Command::Panel(Panel::Workspace),
                                         )))
                                     })
-                                    .text_size(px(13.))
+                                    .text_size(scaled(13.))
                                     .font_weight(FontWeight::NORMAL)
                                     .h(px(if cfg!(mobile) { 44. } else { 40. }))
                                     .px(px(10.))
@@ -1316,7 +1316,7 @@ impl Kernel {
                                     .px(px(6.))
                                     .mr(px(-6.))
                                     .font_family(MONO)
-                                    .text_size(px(11.))
+                                    .text_size(scaled(11.))
                                     .text_color(rgb(DIM))
                                     .hover(|s| s.text_color(rgb(TX)))
                                     .child("Settings")

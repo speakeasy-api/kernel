@@ -651,7 +651,7 @@ impl Kernel {
                 div()
                     .p(px(14.))
                     .text_color(rgb(DIM))
-                    .text_size(px(12.5))
+                    .text_size(scaled(12.5))
                     .child("No session or command matches. Archived sessions have their own list."),
             );
         }
@@ -667,7 +667,7 @@ impl Kernel {
                         .px(px(14.))
                         .overflow_hidden()
                         .font_weight(FontWeight::MEDIUM)
-                        .text_size(px(10.5))
+                        .text_size(scaled(10.5))
                         .text_color(rgb(DIM))
                         .children(
                             item.group
@@ -687,7 +687,7 @@ impl Kernel {
                         .px(px(14.))
                         .gap(px(16.))
                         .cursor_pointer()
-                        .text_size(px(13.))
+                        .text_size(scaled(13.))
                         .text_color(rgb(if active { TX } else { MUTED }))
                         .when(active, |s| s.bg(rgb(HOVER)))
                         .role(Role::ListBoxOption)
@@ -735,7 +735,7 @@ impl Kernel {
                 div()
                     .flex_none()
                     .p(px(14.))
-                    .text_size(px(12.5))
+                    .text_size(scaled(12.5))
                     .text_color(rgb(MUTED))
                     .child(format!(
                         "{hidden} more {} Keep typing to narrow the list.",
@@ -762,7 +762,7 @@ impl Kernel {
                             .bordered(false)
                             .focus_bordered(false)
                             .font_family(MONO)
-                            .text_size(px(12.5))
+                            .text_size(scaled(12.5))
                             .px(px(14.)),
                     ),
             )
@@ -790,7 +790,7 @@ impl Kernel {
                             .border_t_1()
                             .border_color(rgb(LINE))
                             .font_family(MONO)
-                            .text_size(px(10.5))
+                            .text_size(scaled(10.5))
                             .text_color(rgb(DIM))
                             .child(format!(
                                 "↑↓ to move · {} to open · {} to close",

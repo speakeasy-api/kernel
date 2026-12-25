@@ -428,7 +428,7 @@ impl Kernel {
             .max_w_full()
             .truncate()
             .font_weight(FontWeight::MEDIUM)
-            .text_size(px(14.))
+            .text_size(scaled(14.))
             .when(!narrow, |el| el.flex_none())
             .child(self.session_title(entry))
             .when_some(session.views.as_ref(), |label, views| {
@@ -561,7 +561,7 @@ impl Kernel {
                 .h(px(26.))
                 .px(px(6.))
                 .font_family(MONO)
-                .text_size(px(11.))
+                .text_size(scaled(11.))
                 .text_color(rgb(DIM))
                 .hover(|s| s.text_color(rgb(TX)))
                 .child("Disconnect")
@@ -689,7 +689,7 @@ impl Kernel {
                 .justify_center()
                 .px(px(28.))
                 .gap(px(16.))
-                .child(div().text_size(px(22.)).child(if joined {
+                .child(div().text_size(scaled(22.)).child(if joined {
                     "No machines online"
                 } else {
                     "Connect a computer"
@@ -699,7 +699,7 @@ impl Kernel {
                         .max_w(px(320.))
                         .text_center()
                         .text_color(rgb(MUTED))
-                        .line_height(px(22.))
+                        .line_height(scaled(22.))
                         .child(instruction),
                 )
                 .child(
@@ -892,7 +892,7 @@ impl Render for Kernel {
             .bg(rgb(BG))
             .font_family(SANS)
             .text_color(rgb(TX))
-            .text_size(px(if cfg!(mobile) { 15. } else { 13. }))
+            .text_size(scaled(if cfg!(mobile) { 15. } else { 13. }))
             .when(
                 cfg!(mobile)
                     && !self.sidebar
