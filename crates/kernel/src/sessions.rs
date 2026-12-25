@@ -133,6 +133,9 @@ impl Redirect {
     }
 }
 
+/// How long Stop waits for an agent to give back the messages that it has not read.
+const CANCEL_DELAY: Duration = Duration::from_millis(500);
+
 impl Kernel {
     // A second desktop must use its own viewer identity, never start a second
     // harness for a process that the other desktop is already running.
@@ -1032,32 +1035,41 @@ impl Kernel {
         if session.state.running {
             session.stopping = Some(Instant::now());
         }
+        session.cancelling = true;
         session.halted = true;
         session.redirect = None;
+        let stopping = session.stopping;
         // Withdraw first. An agent could otherwise start on a waiting message
-        // as soon as its turn is cancelled.
-        self.hold_all_then(
-            key,
-            |app, key| {
-                let Some(session) = app.sessions.get(key) else {
-                    return;
-                };
-                app.rpc(
-                    key,
-                    "acp_cancel",
-                    json!({"sessionId":session.wire["sessionId"]}),
-                    |app, key, r, _, cx| {
-                        if let Err(e) = r {
-                            app.sessions.get_mut(&key).unwrap().stopping = None;
-                            app.fail(Some(&key), "Could not stop this turn.", &e);
-                            cx.notify();
-                        }
-                    },
-                );
-            },
-            cx,
-        );
+        // as soon as its turn is cancelled. One that is slow to answer must not
+        // keep working because of that.
+        self.hold_all_then(key, move |app, key| app.send_cancel(key, stopping), cx);
+        if self.sessions[key].cancelling {
+            let key = key.to_owned();
+            cx.spawn(async move |app, cx| {
+                cx.background_executor().timer(CANCEL_DELAY).await;
+                let _ = app.update(cx, |app, _| app.send_cancel(&key, stopping));
+            })
+            .detach();
+        }
         cx.notify();
+    }
+
+    /// Once for each Stop, and never for a turn that began after it.
+    fn send_cancel(&mut self, key: &str, stopping: Option<Instant>) {
+        let Some(session) = self.sessions.get_mut(key) else {
+            return;
+        };
+        if session.stopping != stopping || !std::mem::take(&mut session.cancelling) {
+            return;
+        }
+        let args = json!({"sessionId":session.wire["sessionId"]});
+        self.rpc(key, "acp_cancel", args, |app, key, r, _, cx| {
+            if let Err(e) = r {
+                app.sessions.get_mut(&key).unwrap().stopping = None;
+                app.fail(Some(&key), "Could not stop this turn.", &e);
+                cx.notify();
+            }
+        });
     }
     pub(super) fn answer(&mut self, answer: &Answer, _cx: &mut Context<Self>) {
         let Some((key, event)) = &self.question else {

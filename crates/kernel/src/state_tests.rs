@@ -230,7 +230,7 @@ fn stop_takes_back_messages_the_agent_has_not_read(cx: &mut TestAppContext) {
         app.cancel(&key, cx);
         let mut withdrawals = Vec::new();
         for (name, _, done) in calls(&mut jobs) {
-            assert_eq!(name, "kernel/withdraw_steer", "the stop waits for these");
+            assert_eq!(name, "kernel/withdraw_steer", "the stop follows these");
             withdrawals.push(done);
         }
         for done in withdrawals {
@@ -247,6 +247,44 @@ fn stop_takes_back_messages_the_agent_has_not_read(cx: &mut TestAppContext) {
         assert_eq!(kept, ["one", "two"]);
         assert!(take(&mut jobs, "session/prompt").is_empty());
     });
+}
+
+#[gpui_kit::test]
+fn stop_does_not_wait_for_an_agent_that_keeps_its_messages(cx: &mut TestAppContext) {
+    let (app, cx) = open(cx);
+    let (key, mut jobs, steer, withdrawal) = app.update_in(cx, |app, w, cx| {
+        let mut jobs = serve(app);
+        let key = open_session(app, "a", w, cx);
+        kit(app, &key);
+        work_on(app, &key);
+        say(app, &key, "unread", cx);
+        let (_, steer) = take(&mut jobs, "kernel/steer").remove(0);
+        app.cancel(&key, cx);
+        let (_, withdrawal) = take(&mut jobs, "kernel/withdraw_steer").remove(0);
+        (key, jobs, steer, withdrawal)
+    });
+    cx.executor().advance_clock(Duration::from_millis(600));
+    cx.run_until_parked();
+    app.update_in(cx, |app, w, cx| {
+        assert_eq!(take(&mut jobs, "acp_cancel").len(), 1);
+        // The message comes back late, and stays with the user.
+        withdrawal(app, Ok(json!({})), w, cx);
+        steer(app, Err("Agent error: {\"code\":-32800}".into()), w, cx);
+        idle(app, "a", "cancelled", w, cx);
+        assert_eq!(held(app, &key), ["unread"]);
+        assert!(calls(&mut jobs).is_empty(), "nothing is sent twice");
+
+        // A turn that starts within the delay is not the one to stop.
+        work_on(app, &key);
+        say(app, &key, "another", cx);
+        app.cancel(&key, cx);
+        idle(app, "a", "cancelled", w, cx);
+        work_on(app, &key);
+        calls(&mut jobs);
+    });
+    cx.executor().advance_clock(Duration::from_millis(600));
+    cx.run_until_parked();
+    assert!(take(&mut jobs, "acp_cancel").is_empty());
 }
 
 #[gpui_kit::test]

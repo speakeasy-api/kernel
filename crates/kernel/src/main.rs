@@ -195,6 +195,8 @@ struct Session {
     flagged: bool,
     // The user asked the running turn to stop.
     stopping: Option<Instant>,
+    // The agent has not been told to stop yet.
+    cancelling: bool,
     // The user stopped this session. Only the user starts it again.
     halted: bool,
     // The user is ending the agent process.
