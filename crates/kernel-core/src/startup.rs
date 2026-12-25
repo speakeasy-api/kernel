@@ -2,6 +2,10 @@ use crate::mesh;
 
 #[cfg(desktop)]
 pub(crate) fn data_dir() -> Result<std::path::PathBuf, String> {
+    // Tests must never stage files or read rules next to an installed copy.
+    if cfg!(test) {
+        return Ok(std::env::temp_dir().join(format!("kernel-core-test-{}", std::process::id())));
+    }
     #[cfg(target_os = "macos")]
     let root = std::env::home_dir().map(|p| p.join("Library/Application Support"));
     #[cfg(target_os = "windows")]

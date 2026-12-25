@@ -145,6 +145,13 @@ fn storage_root() -> Result<PathBuf, String> {
     if demo::active() {
         return demo::storage();
     }
+    // The timeline replay shows no saved data. The new-session form would
+    // otherwise list the user's profiles.
+    static REPLAY: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| std::env::args().any(|a| a == "--replay"));
+    if *REPLAY {
+        return Ok(std::env::temp_dir().join(format!("kernel-replay-{}", std::process::id())));
+    }
     let home = std::env::home_dir().ok_or("Missing home directory")?;
     let base = if cfg!(target_vendor = "apple") {
         home.join("Library/Application Support")
@@ -685,6 +692,8 @@ fn main() {
                         WindowKind::Normal
                     },
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    show: !demo::offscreen(),
+                    focus: !demo::background(),
                     window_min_size: Some(demo::window_size().unwrap_or(size(px(680.), px(600.)))),
                     titlebar: Some(TitlebarOptions {
                         title: Some("Kernel".into()),

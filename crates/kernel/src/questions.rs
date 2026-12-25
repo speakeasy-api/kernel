@@ -877,7 +877,7 @@ impl Questions {
     }
     /// Move through turning on automatic approval. Each step has to settle, so a
     /// double click cannot confirm.
-    fn review_force(
+    pub(super) fn review_force(
         &mut self,
         expanded: bool,
         scope: Option<&'static str>,

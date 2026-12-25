@@ -491,7 +491,7 @@ impl Machines {
                     qr: Rc::new(qr),
                     copied: false,
                     // The host starts its clock while this call is in flight.
-                    issued: self.started,
+                    issued: self.started - demo::invitation_age(),
                 };
             }
             Hide => {}

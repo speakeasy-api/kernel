@@ -105,7 +105,19 @@ mod gpui_backend {
 
 #[cfg(not(target_vendor = "apple"))]
 use gpui_backend as platform;
-pub(super) use platform::{badge, request, send, take};
+pub(super) use platform::{badge, take};
+
+// Demo scenes show in-app alerts only.
+pub(super) fn request() {
+    if !crate::demo::active() {
+        platform::request()
+    }
+}
+pub(super) fn send(title: &str, body: &str, target: &Target, cx: &App) {
+    if !crate::demo::active() {
+        platform::send(title, body, target, cx)
+    }
+}
 
 /// Call once, before opening a window.
 pub(crate) fn init(cx: &mut App) {

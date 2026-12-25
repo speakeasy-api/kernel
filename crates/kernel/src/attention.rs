@@ -165,7 +165,7 @@ fn notice<'a>(
 
 impl Kernel {
     pub(super) fn notification_setting(&mut self, _cx: &mut Context<Self>) {
-        if self.catalog.settings.notifications && !demo::active() {
+        if self.catalog.settings.notifications {
             self.attention.requested = true;
             native::request();
         }

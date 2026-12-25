@@ -4,6 +4,10 @@ version.workspace = true
 edition = "2024"
 publish.workspace = true
 
+[features]
+# Adds `--demo <scene> --shot <file.png>`, which renders without the screen.
+shot = ["gpui-kit/test-support"]
+
 [dependencies]
 kernel-core = { path = "../kernel-core" }
 base64.workspace = true

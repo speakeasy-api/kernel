@@ -61,7 +61,22 @@ const SCENES: &[(&str, &str)] = &[
     ("connecting", "Session still connecting"),
     ("disconnected", "Session whose harness process exited"),
     ("remote", "Session on another machine"),
-    ("force", "Force approval active"),
+    ("offline", "Session on a machine that is offline"),
+    ("force", "Force approval on for this session"),
+    (
+        "force-timed",
+        "Force approval on for the machine until a set time",
+    ),
+    ("permission-edit", "Permission request that changes files"),
+    ("permission-armed", "“Always allow” waiting for Enter"),
+    ("permission-force", "Force approve asking for confirmation"),
+    ("permission-several", "Several requests waiting"),
+    ("paused", "Messages kept unsent, waiting for you"),
+    ("notices", "Error, warning and note, one with an action"),
+    ("undo", "Archived session with an undo"),
+    ("confirm-archive", "Archive a working session"),
+    ("confirm-close", "Close a working session"),
+    ("confirm-quit", "Quit with work that would be lost"),
     ("toasts", "Notification toasts from other sessions"),
     ("palette", "Search palette before typing"),
     ("search", "Search palette with ranked results"),
@@ -69,6 +84,7 @@ const SCENES: &[(&str, &str)] = &[
     ("settings", "Settings"),
     ("machines", "Paired and discovered machines"),
     ("pairing", "Pairing invitation with QR code"),
+    ("pairing-expired", "Pairing invitation that ran out of time"),
     ("pairing-request", "Incoming pairing request"),
     ("archive", "Archived sessions"),
     ("archived", "Archived session open under its Restore banner"),
@@ -87,6 +103,9 @@ struct Options {
     #[cfg_attr(target_os = "ios", allow(dead_code))]
     size: Option<(f32, f32)>,
     background: bool,
+    text: &'static str,
+    /// Render to this file without showing a window, then quit.
+    shot: Option<PathBuf>,
     keys: Vec<Keystroke>,
 }
 
@@ -125,6 +144,27 @@ fn parse(args: &[String]) -> Result<Option<Options>, String> {
                 .ok_or_else(|| format!("Invalid size “{text}”. Use WIDTHxHEIGHT."))
         })
         .transpose()?;
+    let text = match value("--text") {
+        None => "default",
+        Some("small") => "small",
+        Some("large") => "large",
+        Some("larger") => "larger",
+        Some(other) => {
+            return Err(format!(
+                "Unknown text size “{other}”. Use small, large or larger."
+            ));
+        }
+    };
+    let shot = value("--shot").map(PathBuf::from);
+    if shot.is_some() && !cfg!(feature = "shot") {
+        return Err("Build with --features shot to use --shot.".into());
+    }
+    if shot
+        .as_ref()
+        .is_some_and(|p| p.extension() != Some("png".as_ref()))
+    {
+        return Err("--shot needs a path that ends in .png.".into());
+    }
     let keys = value("--keys")
         .unwrap_or_default()
         .split_whitespace()
@@ -136,6 +176,8 @@ fn parse(args: &[String]) -> Result<Option<Options>, String> {
         theme,
         size,
         background: args.iter().any(|a| a == "--background"),
+        text,
+        shot,
         keys,
     }))
 }
@@ -168,7 +210,16 @@ pub(super) fn folder(path: &str) -> Option<std::io::Result<()>> {
 }
 /// Launch without taking keyboard focus from the frontmost app.
 pub(super) fn background() -> bool {
-    options().is_some_and(|o| o.background)
+    options().is_some_and(|o| o.background || o.shot.is_some())
+}
+#[cfg(not(target_os = "ios"))]
+pub(super) fn offscreen() -> bool {
+    options().is_some_and(|o| o.shot.is_some())
+}
+/// How long ago an invitation appears to have been made.
+pub(super) fn invitation_age() -> Duration {
+    let old = options().is_some_and(|o| o.scene == "pairing-expired");
+    Duration::from_secs(if old { 150 } else { 0 })
 }
 #[cfg(not(target_os = "ios"))]
 pub(super) fn window_size() -> Option<Size<Pixels>> {
@@ -197,7 +248,7 @@ pub(super) fn init() -> bool {
         }
     };
     let root = std::env::temp_dir().join(format!("kernel-demo-{}", std::process::id()));
-    if let Err(error) = World::new(options.scene).seed(&root, options.theme) {
+    if let Err(error) = World::new(options.scene).seed(&root, options.theme, options.text) {
         eprintln!("Could not prepare demo storage: {error}");
         std::process::exit(1);
     }
@@ -271,7 +322,7 @@ impl World {
                 "kit":KIT, "claude":"/opt/homebrew/bin/claude", "claude-agent-acp":CLAUDE,
                 "codex":"/opt/homebrew/bin/codex", "codex-acp":CODEX, "gemini":"/opt/homebrew/bin/gemini"
             }),
-            approvals: json!({"global":false, "harnesses":[], "sessions":[]}),
+            approvals: json!({"global":false, "until":null, "harnesses":[], "sessions":[]}),
         };
         if let "first-run" | "setup" | "setup-adapter" | "sign-in" | "unpaired" = scene {
             world.mesh = json!({"mobile":cfg!(mobile), "joined":false, "network":null, "local":null,
@@ -505,7 +556,9 @@ impl World {
             "working" | "compact" => Some("steer"),
             "send-blocked" => Some("contrast"),
             "agents" => Some("roster"),
-            "permission" => Some("permission"),
+            "permission" | "permission-several" => Some("permission"),
+            "offline" => Some("offline"),
+            "confirm-archive" | "confirm-close" => Some("steer"),
             "question" => Some("question"),
             "failed" => Some("failed"),
             "disconnected" => Some("exited"),
@@ -516,6 +569,10 @@ impl World {
         if scene == "force" {
             world.approvals["sessions"] = json!(["forced"]);
         }
+        if scene == "force-timed" {
+            world.approvals["global"] = json!(true);
+            world.approvals["until"] = json!(unix_ms(-2700) / 1000);
+        }
         if scene == "settings" {
             world.approvals["harnesses"] =
                 json!([json!([CODEX, Vec::<String>::new()]).to_string()]);
@@ -523,10 +580,10 @@ impl World {
         world
     }
 
-    fn seed(&self, root: &std::path::Path, theme: &str) -> Result<(), String> {
+    fn seed(&self, root: &std::path::Path, theme: &str, text: &str) -> Result<(), String> {
         std::fs::create_dir_all(root).map_err(|e| e.to_string())?;
         let catalog = json!({
-            "settings":{"theme":theme}, "sessions":self.sessions, "active":self.active,
+            "settings":{"theme":theme, "textSize":text}, "sessions":self.sessions, "active":self.active,
             "history":{FERRY:["Run the refund tests again", "Summarise the open questions"]}
         });
         std::fs::write(root.join("gpui-sessions.json"), catalog.to_string())
@@ -1120,18 +1177,19 @@ impl Demo {
                 })
                 .collect(),
             "acp_connect" => return self.connect(host, alias, args),
+            "acp_states" => json!({}),
             "acp_disconnect" => {
                 self.connections.lock().unwrap().remove(alias);
                 Value::Null
             }
             "acp_approvals" => self.approvals(alias),
             "acp_set_approval" => {
-                self.approve(alias, &args["scope"], &args["harnessKey"], args["enabled"] == true);
+                self.approve(alias, &args["scope"], &args["harnessKey"], args["enabled"] == true, args["minutes"].as_i64());
                 Value::Null
             }
             "acp_permission" | "acp_elicitation" => {
                 if args["forceScope"].is_string() {
-                    self.approve(alias, &args["forceScope"], &Value::Null, true);
+                    self.approve(alias, &args["forceScope"], &Value::Null, true, None);
                 }
                 let option = args["optionId"].as_str().unwrap_or_default();
                 let accepted = matches!(option, "once" | "always") || args["response"]["action"] == "accept";
@@ -1185,7 +1243,10 @@ impl Demo {
         match saved {
             Some("logs") => return None,
             Some("broken") => {
-                return Some(Err("Agent authentication is required".into()));
+                return Some(Err(format!(
+                    "{}\nAgent error: {{\"code\":-32000,\"message\":\"Authentication required\"}}",
+                    kernel_core::auth::REQUIRED
+                )));
             }
             _ => {}
         }
@@ -1234,10 +1295,22 @@ impl Demo {
                 .as_array()
                 .is_some_and(|s| s.iter().any(|id| *id == c.session))
         });
-        json!({"global":rules["global"], "harnesses":rules["harnesses"], "session":session, "seen":true})
+        let mut state = json!({"global":rules["global"], "harnesses":rules["harnesses"],
+            "session":session, "seen":true, "timed":true});
+        if rules["until"].is_number() {
+            state["globalUntil"] = rules["until"].clone();
+        }
+        state
     }
 
-    fn approve(&mut self, alias: &str, scope: &Value, key: &Value, enabled: bool) {
+    fn approve(
+        &mut self,
+        alias: &str,
+        scope: &Value,
+        key: &Value,
+        enabled: bool,
+        minutes: Option<i64>,
+    ) {
         let rule = {
             let connections = self.connections.lock().unwrap();
             let current = connections.get(alias);
@@ -1250,6 +1323,7 @@ impl Demo {
         let list = match scope.as_str() {
             Some("global") => {
                 self.world.approvals["global"] = json!(enabled);
+                self.world.approvals["until"] = json!(minutes.map(|m| unix_ms(-60 * m) / 1000));
                 None
             }
             Some("session") => self.world.approvals["sessions"].as_array_mut(),
@@ -1356,21 +1430,68 @@ pub(super) fn start(app: Entity<Kernel>, w: &mut Window, cx: &mut App) {
             })
         });
         // Real key events, so focus rings and shortcuts behave as they do for a user.
-        for key in keys(options) {
+        let keys = keys(options);
+        if !keys.is_empty() {
+            // Requests ignore keys pressed as soon as they appear.
+            cx.background_executor()
+                .timer(Duration::from_millis(800))
+                .await;
+        }
+        for key in keys {
             cx.background_executor()
                 .timer(Duration::from_millis(60))
                 .await;
             let _ = cx.update(|w, cx| w.dispatch_keystroke(key, cx));
         }
         println!("READY");
+        #[cfg(feature = "shot")]
+        if let Some(path) = &options.shot {
+            cx.background_executor().timer(SETTLE).await;
+            let saved = cx.update(|w, cx| {
+                w.refresh();
+                w.draw(cx).clear(cx);
+                w.render_to_image().and_then(|i| Ok(i.save(path)?))
+            });
+            match saved {
+                Ok(Ok(())) => println!("SAVED"),
+                Ok(Err(error)) | Err(error) => eprintln!("Could not save the image: {error}"),
+            }
+            let _ = cx.update(|_, cx| cx.quit());
+        }
     })
     .detach();
+    // A window that is hidden, or behind a locked screen, gets no frames.
+    #[cfg(feature = "shot")]
+    if options.shot.is_some() {
+        w.spawn(cx, async move |cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(12))
+                    .await;
+                let open = cx.update(|w, cx| {
+                    if w.simulate_next_frame(cx) > 0 {
+                        w.refresh();
+                    }
+                    w.draw(cx).clear(cx);
+                });
+                if open.is_err() {
+                    return;
+                }
+            }
+        })
+        .detach();
+    }
 }
+
+/// Time for dialogs, layout and syntax highlighting to finish.
+#[cfg(feature = "shot")]
+const SETTLE: Duration = Duration::from_millis(1500);
 
 fn keys(options: &Options) -> Vec<Keystroke> {
     let preset = match options.scene {
         "search" => "t i c k e t",
         "blocked" => workspace::START,
+        "permission-armed" => "a",
         "focus-form" => "tab tab tab tab tab tab tab tab tab",
         "focus-sidebar" => "tab tab tab tab tab",
         _ => "",
@@ -1435,6 +1556,16 @@ fn attach(
             ed.restore_prompt(text.into(), blocks, w, cx);
         });
     }
+}
+
+/// A request from the session on screen, or from one behind it.
+fn request(app: &mut Kernel, key: &str, data: Value, w: &mut Window, cx: &mut Context<Kernel>) {
+    let mut data = data;
+    data["sessionId"] = json!(key);
+    data["options"] = json!([{"optionId":"once", "name":"Allow once", "kind":"allow_once"},
+        {"optionId":"always", "name":"Always allow this", "kind":"allow_always"},
+        {"optionId":"reject", "name":"Reject", "kind":"reject_once"}]);
+    live(app, key, "permission", data, w, cx);
 }
 
 fn stage(app: &mut Kernel, scene: &str, w: &mut Window, cx: &mut Context<Kernel>) {
@@ -1608,6 +1739,77 @@ fn stage(app: &mut Kernel, scene: &str, w: &mut Window, cx: &mut Context<Kernel>
             let request = json!({"id":"demo-request", "name":"Workshop PC", "ip":"100.64.10.7"});
             app.events("mesh-request", request, w, cx);
         }
+        "pairing-expired" => {
+            app.show(Panel::Machines, w, cx);
+            app.machines.update(cx, |m, cx| m.invite(cx));
+        }
+        "permission-edit" => request(
+            app,
+            "refunds",
+            json!({"requestId":"permission-3", "title":"Update the wording support staff see",
+                "toolCall":{"toolCallId":"edit-guide", "kind":"edit", "title":"Edit 2 files",
+                    "locations":[{"path":"docs/refunds.md"}, {"path":"src/routes/refunds.rs"}],
+                    "content":[
+                        {"type":"diff", "path":"docs/refunds.md", "oldText":"Used return tickets cannot be refunded.\n",
+                            "newText":"Refund each leg that is unused and has not departed.\n"},
+                        {"type":"diff", "path":"src/routes/refunds.rs", "oldText":POLICY_OLD, "newText":POLICY_NEW}]}}),
+            w,
+            cx,
+        ),
+        "permission-several" => {
+            for (id, command) in [
+                ("permission-4", "psql ferry_dev -c 'analyze sailings'"),
+                ("permission-5", "git commit -am 'Backfill departure ports'"),
+            ] {
+                let data = json!({"requestId":id, "title":"Run a command", "subject":{"type":"command", "command":command}});
+                request(app, "permission", data, w, cx);
+            }
+        }
+        "permission-armed" | "permission-force" => {
+            let data = json!({"requestId":"permission-6", "title":"Run a command",
+                "subject":{"type":"command", "command":"cargo test --workspace", "cwd":FERRY}});
+            request(app, "refunds", data, w, cx);
+            app.sync(w, cx);
+            // Bring the keyboard to the request. "a" is pressed later.
+            let force = scene == "permission-force";
+            app.questions.update(cx, |q, cx| {
+                q.review_force(force, force.then_some("session"), w, cx)
+            });
+        }
+        "paused" => {
+            let messages = [
+                "Also update the refund guide for support staff",
+                "Then check whether the island pass needs the same change. It has no legs, so the per-leg rule may not apply, and I want to know before Friday.",
+            ];
+            app.unsent.hold(
+                "refunds",
+                messages.map(|text| (text.to_owned(), vec![json!({"type":"text", "text":text})])),
+            );
+        }
+        "notices" => {
+            app.fail(
+                None,
+                "Could not rename this session.",
+                "Agent error: {\"code\":-32603,\"message\":\"Internal error\",\"data\":\"database is locked\"}",
+            );
+            app.warn(None, "This link can’t be opened. Its address is not valid.");
+            app.inform(None, "Studio is online again.");
+            app.unsent_notice(&[("steer".into(), 2)]);
+        }
+        "undo" => app.archive_session("contrast", w, cx),
+        "confirm-archive" => app.archive_session("steer", w, cx),
+        "confirm-close" => app.close_session("steer", w, cx),
+        "confirm-quit" => {
+            // As if the saved sessions could not be read, so nothing is kept.
+            app.can_save = false;
+            draft(app, "Add a test for island passes", w, cx);
+            let text = "Also update the refund guide";
+            app.unsent.hold(
+                "refunds",
+                [(text.to_owned(), vec![json!({"type":"text", "text":text})])],
+            );
+            app.may_quit(w, cx);
+        }
         "archive" => app.show(Panel::Archive, w, cx),
         "delete" => app.show(Panel::Delete("old-stripe".into()), w, cx),
         "rename" => app.show(Panel::Rename("refunds".into()), w, cx),
@@ -1662,7 +1864,7 @@ mod tests {
         for (scene, _) in SCENES {
             let world = World::new(scene);
             let root = std::env::temp_dir().join(format!("kernel-demo-test-{}", Uuid::new_v4()));
-            world.seed(&root, "dark").unwrap();
+            world.seed(&root, "dark", "larger").unwrap();
             let catalog = Catalog::load(root.clone()).unwrap();
             assert_eq!(catalog.sessions.len(), world.sessions.len(), "{scene}");
             assert_eq!(catalog.active.as_deref(), world.active, "{scene}");
