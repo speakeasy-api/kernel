@@ -933,6 +933,7 @@ impl Kernel {
             Panel::Archive => "Archived · Select to restore",
             Panel::Rename(_) => "Rename session",
             Panel::Delete(_) => "Delete archived session?",
+            Panel::RemoveWorkspace { .. } => "Remove workspace from sidebar?",
             Panel::Dock => "Agents and tasks",
             Panel::Environment => "Environment changes",
             Panel::Preferences => "Session preferences",
@@ -1029,6 +1030,28 @@ impl Kernel {
                         a.show(Panel::None, w, cx)
                     },
                 )))
+            }
+            Panel::RemoveWorkspace { id, name } => {
+                let id = id.clone();
+                pane = pane
+                    .child(content.child(format!(
+                        "Removing “{name}” keeps its files and sessions intact. You can restore it from Hidden workspaces."
+                    )))
+                    .child(
+                        row()
+                            .justify_end()
+                            .child(button("cancel-remove-workspace", "Cancel").on_click(
+                                cx.listener(|app, _, w, cx| app.show(Panel::None, w, cx)),
+                            ))
+                            .child(button("confirm-remove-workspace", "Remove").on_click(
+                                cx.listener(move |app, _, w, cx| {
+                                    app.catalog.settings.hidden_workspaces.insert(id.clone());
+                                    app.show_hidden_workspaces = false;
+                                    app.dirty = true;
+                                    app.show(Panel::None, w, cx);
+                                }),
+                            )),
+                    );
             }
             Panel::Delete(key) => {
                 let key = key.clone();

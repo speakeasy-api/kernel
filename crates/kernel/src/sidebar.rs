@@ -845,7 +845,10 @@ impl Kernel {
                 let host = entry.host.clone();
                 let name = workspace(entry);
                 let cwd = checkout(entry).1.to_owned();
-                let remove_id = id.clone();
+                let remove = Panel::RemoveWorkspace {
+                    id: id.clone(),
+                    name: name.clone(),
+                };
                 let action = |action: &'static str, label: String| {
                     row()
                         .id(action)
@@ -906,15 +909,9 @@ impl Kernel {
                                 icon("x", 14., DIM)
                                     .group_hover("remove-workspace", |s| s.text_color(rgb(TX))),
                             )
-                            .on_click(cx.listener(move |app, _, _, cx| {
+                            .on_click(cx.listener(move |app, _, w, cx| {
                                 cx.stop_propagation();
-                                app.catalog
-                                    .settings
-                                    .hidden_workspaces
-                                    .insert(remove_id.clone());
-                                app.show_hidden_workspaces = false;
-                                app.dirty = true;
-                                cx.notify();
+                                app.show(remove.clone(), w, cx);
                             })),
                     )
                     .child(

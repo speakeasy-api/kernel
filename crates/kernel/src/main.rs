@@ -179,6 +179,10 @@ enum Panel {
     Settings,
     Rename(String),
     Delete(String),
+    RemoveWorkspace {
+        id: String,
+        name: String,
+    },
     Dock,
     File,
     Environment,
