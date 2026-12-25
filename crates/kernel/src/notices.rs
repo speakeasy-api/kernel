@@ -536,6 +536,7 @@ impl Kernel {
         }
     }
 
+    #[cfg(test)]
     pub(super) fn has_notices(&self) -> bool {
         !self.notices.visible(self.active()).is_empty() || self.stopping().next().is_some()
     }
@@ -547,7 +548,7 @@ impl Kernel {
         left: f32,
         right: f32,
         cx: &mut Context<Self>,
-    ) -> Option<AnyElement> {
+    ) -> Option<Div> {
         let request = self
             .machines
             .update(cx, |machines, cx| machines.approval(cx));
@@ -671,8 +672,31 @@ impl Kernel {
                     .child(format!("{} more. Dismiss one to see it.", total - SHOWN)),
             );
         }
-        Some(stack.into_any_element())
+        Some(stack)
     }
+
+    /// Notices and session alerts share the top of the conversation. Alerts sit
+    /// beside the notices where both fit, and below them otherwise.
+    pub(super) fn alerts(&self, width: f32, top: f32, cx: &mut Context<Self>) -> Vec<Div> {
+        let notices = self.notices_view(0., 0., cx).map(|el| el.top(px(top)));
+        let Some(toasts) = self.toasts(cx) else {
+            return notices.into_iter().collect();
+        };
+        let gutter = attention::TOASTS + 16.;
+        let place = |toasts: Div| toasts.absolute().top(px(top)).right(px(16.));
+        match notices {
+            None => vec![place(toasts)],
+            Some(notices) if beside(width, gutter) => {
+                vec![notices.right(px(gutter)), place(toasts)]
+            }
+            Some(notices) => vec![notices.child(toasts)],
+        }
+    }
+}
+
+/// Whether a readable notice still fits next to the alerts.
+fn beside(width: f32, gutter: f32) -> bool {
+    width - gutter >= 340.
 }
 
 /// The shared frame of notices and pairing requests.
@@ -696,6 +720,13 @@ pub(super) fn card(id: impl Into<ElementId>) -> Stateful<Div> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[::core::prelude::v1::test]
+    fn alerts_sit_beside_notices_only_where_both_fit() {
+        assert!(beside(656., 316.));
+        assert!(!beside(655., 316.));
+        assert!(!beside(390., 336.));
+    }
 
     fn said(text: &str) -> Explained {
         Explained {

@@ -536,6 +536,8 @@ struct Transfer {
 }
 
 enum Request {
+    Approvals,
+    ApprovalOff,
     Discover,
     Browse,
     Sessions(Value),
@@ -550,6 +552,10 @@ enum Request {
 
 pub(super) struct Workspace {
     host: String,
+    /// What copy calls that machine.
+    pub(super) machine: String,
+    // The machine's approval rules, which also cover a session that starts here.
+    approvals: Value,
     hosts: Vec<String>,
     template: Value,
     cwd: Entity<InputState>,
@@ -681,6 +687,8 @@ impl Workspace {
             });
         Self {
             host: String::new(),
+            machine: String::new(),
+            approvals: Value::Null,
             hosts: vec![],
             template: Value::Null,
             cwd,
@@ -761,6 +769,7 @@ impl Workspace {
         self.listed = Value::Null;
         self.folder = Value::Null;
         self.paths = Value::Null;
+        self.approvals = Value::Null;
         self.copied.clear();
         self.refused = false;
         self.folder_problem = None;
@@ -775,8 +784,52 @@ impl Workspace {
         if self.hosts.contains(&self.host) {
             self.discover(cx);
             self.watch_folder(cx);
+            self.refresh_approvals(cx);
         }
         cx.notify();
+    }
+
+    /// Called while the form is on screen, because another device can change the
+    /// rules and a temporary one ends by itself.
+    pub(super) fn refresh_approvals(&mut self, cx: &mut Context<Self>) {
+        if self.page != Page::Form
+            || !self.hosts.contains(&self.host)
+            || self
+                .pending
+                .values()
+                .any(|r| matches!(r, Request::Approvals | Request::ApprovalOff))
+        {
+            return;
+        }
+        let host = self.host.clone();
+        self.call(host, "acp_approvals", json!({}), Request::Approvals, cx);
+    }
+
+    fn approval_banner(&self, cx: &Context<Self>) -> Option<Stateful<Div>> {
+        let harness = self.harness(cx).unwrap_or_default();
+        let (scope, text) = settings::approval_notice(&self.approvals, &harness, &self.machine)?;
+        let mut args = json!({"scope":scope,"enabled":false});
+        if scope == "harness" {
+            args["harnessKey"] = json!(json!([harness["executable"], harness["args"]]).to_string());
+        }
+        Some(
+            settings::approval_banner(
+                text,
+                cx.listener(move |this, _, _, cx| {
+                    // A poll already on its way would show the old rules again.
+                    this.pending.retain(|_, r| !matches!(r, Request::Approvals));
+                    let host = this.host.clone();
+                    this.call(
+                        host,
+                        "acp_set_approval",
+                        args.clone(),
+                        Request::ApprovalOff,
+                        cx,
+                    );
+                }),
+            )
+            .border_1(),
+        )
     }
 
     fn reset(&mut self, w: &mut Window, cx: &mut Context<Self>) {
@@ -1390,6 +1443,22 @@ impl Workspace {
             return;
         }
         let request = match request {
+            Request::Approvals => {
+                // Starting a session does not depend on this, so a machine that
+                // cannot answer is not an error here.
+                let approvals = result.unwrap_or_default();
+                if self.approvals != approvals {
+                    self.approvals = approvals;
+                    cx.notify();
+                }
+                return;
+            }
+            Request::ApprovalOff => {
+                self.error = result.err().unwrap_or_default();
+                self.refresh_approvals(cx);
+                cx.notify();
+                return;
+            }
             Request::Launch(harness) => {
                 let path = harness["cwd"].as_str().unwrap_or_default();
                 let result = result
@@ -1488,7 +1557,11 @@ impl Workspace {
                     self.finish(job.session_host, harness, None, "New session".into(), cx);
                 }
             }
-            Request::Progress | Request::Launch(_) | Request::Folder(_) => (),
+            Request::Approvals
+            | Request::ApprovalOff
+            | Request::Progress
+            | Request::Launch(_)
+            | Request::Folder(_) => (),
         }
         Ok(())
     }
@@ -2871,6 +2944,7 @@ impl Render for Workspace {
                 .gap(px(if mobile { 18. } else { 28. }))
                 .pb(px(if mobile { 16. } else { 48. }))
                 .child(heading)
+                .children(self.approval_banner(cx))
                 .child(self.form(width, cx))
                 .child(
                     row()

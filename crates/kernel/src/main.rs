@@ -452,6 +452,11 @@ impl Kernel {
                             let starting = app.tick <= 12
                                 && app.restore_key.is_some()
                                 && app.session().is_none();
+                            if app.tick % 8 == 0
+                                && (app.panel == Panel::Workspace || app.session().is_none())
+                            {
+                                app.workspace.update(cx, |p, cx| p.refresh_approvals(cx));
+                            }
                             if app.tick % 8 == 0 || (starting && app.tick % 2 == 0) {
                                 app.refresh_mesh()
                             }
@@ -597,10 +602,11 @@ impl Kernel {
                 && let Some(event) = state.pending.first()
             {
                 question = Some((key, event.clone()));
-                if self.question != question {
-                    self.questions
-                        .update(cx, |q, cx| q.show(event, &session.wire, w, cx));
-                }
+                let fresh = self.question != question;
+                let machine = self.machine_name(&session.route);
+                self.questions.update(cx, |q, cx| {
+                    q.show(event, &session.wire, state, &machine, fresh, w, cx)
+                });
             }
         }
         self.question = question;

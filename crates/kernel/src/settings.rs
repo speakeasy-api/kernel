@@ -1,4 +1,5 @@
 use super::*;
+use questions::button as choice;
 use std::cell::Cell;
 
 #[derive(Clone, Copy, Default, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -320,16 +321,9 @@ impl Kernel {
             ));
             body = body.child(section().child(management).child(help.mt(px(8.))));
         }
-        let label = if self.host.is_empty() {
-            "this computer"
-        } else {
-            self.hosts
-                .get(&self.host)
-                .and_then(|info| info["name"].as_str())
-                .unwrap_or(&self.host)
-        };
+        let machine = self.machine_name(&self.host);
         let warning = hint(format!(
-            "Approve requests without asking, including destructive commands. Applies to all current and future sessions on {label}."
+            "Approve requests on {machine} without asking you, including commands that delete or publish."
         ));
         let approvals = section()
             .child(caption("Force approve all"))
@@ -338,8 +332,37 @@ impl Kernel {
                 kernel: cx.entity(),
                 host: self.approval_host().to_owned(),
                 epoch: self.network_epoch,
+                machine,
             });
         body.child(approvals).child(section().child(motion))
+    }
+
+    /// How copy refers to the machine behind a route.
+    pub(super) fn machine_name(&self, route: &str) -> String {
+        if cfg!(desktop) && (route.is_empty() || local_host(&self.mesh) == Some(route)) {
+            return "this computer".into();
+        }
+        self.hosts
+            .get(route)
+            .and_then(|info| info["name"].as_str())
+            .unwrap_or(route)
+            .to_owned()
+    }
+
+    /// Shown above the conversation for as long as Kernel approves its requests.
+    pub(super) fn approval_strip(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let key = self.active()?.to_owned();
+        let session = self.session().filter(|s| s.connected())?;
+        let machine = self.machine_name(&session.route);
+        let (scope, text) =
+            approval_notice(&session.state.approvals, &session.wire["harness"], &machine)?;
+        Some(
+            approval_banner(
+                text,
+                cx.listener(move |app, _, _, cx| app.disable_force(&key, scope, cx)),
+            )
+            .into_any_element(),
+        )
     }
 
     // A local viewer can be attached through the other desktop's mesh host.
@@ -355,6 +378,52 @@ impl Kernel {
         }
         &self.host
     }
+}
+
+/// The widest rule that approves this harness's requests, and how to say so.
+pub(super) fn approval_notice(
+    approvals: &Value,
+    harness: &Value,
+    machine: &str,
+) -> Option<(&'static str, String)> {
+    let scope = dock::force(approvals, harness)?;
+    let subject = match scope {
+        "global" => format!("Approving every request on {machine} without asking"),
+        "harness" => format!(
+            "Approving every {} request on {machine} without asking",
+            workspace::harness_name(harness)
+        ),
+        _ => "Approving every request in this session without asking".into(),
+    };
+    let until = approvals["globalUntil"]
+        .as_u64()
+        .filter(|_| scope == "global");
+    let text = match until {
+        Some(until) => format!("{subject} until {}", clock(until)),
+        None => subject,
+    };
+    Some((scope, text))
+}
+
+pub(super) fn approval_banner(
+    text: String,
+    turn_off: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> Stateful<Div> {
+    row()
+        .id("approval-strip")
+        .role(Role::Status)
+        .aria_label(text.clone())
+        .flex_none()
+        .gap(px(8.))
+        .px(px(16.))
+        .py(px(if cfg!(mobile) { 0. } else { 3. }))
+        .bg(rgb(AMBER).opacity(0.1))
+        .border_b_1()
+        .border_color(rgb(AMBER))
+        .text_size(scaled(12.))
+        .child(approval_bolt(true))
+        .child(div().flex_1().min_w_0().text_color(rgb(TX)).child(text))
+        .child(choice("approval-strip-off", "Turn off", false).on_click(turn_off))
 }
 
 const ON_OFF: [(&str, bool); 2] = [("On", true), ("Off", false)];
@@ -417,15 +486,38 @@ fn segmented<T: Copy + PartialEq + 'static, const N: usize>(
 }
 
 #[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct Rules {
     global: bool,
     harnesses: Vec<String>,
+    // The host enforces time limits. Older hosts would ignore one.
+    #[serde(default)]
+    timed: bool,
+    #[serde(default)]
+    global_until: Option<u64>,
+}
+impl Rules {
+    /// Durations this host can honour. `None` stays on until turned off.
+    fn grants(&self) -> &'static [(&'static str, Option<u64>)] {
+        const ALL: [(&str, Option<u64>); 2] = [
+            ("Turn on for 1 hour", Some(60)),
+            ("Turn on until I turn it off", None),
+        ];
+        if self.timed { &ALL } else { &ALL[1..] }
+    }
+}
+fn clock(unix: u64) -> String {
+    chrono::DateTime::from_timestamp(unix as i64, 0)
+        .map(|t| t.with_timezone(&chrono::Local).format("%H:%M").to_string())
+        .unwrap_or_default()
 }
 #[derive(Default)]
 struct RuleState {
     rules: Option<Rules>,
     busy: bool,
     error: Option<String>,
+    // Set while the user reviews what turning on All sessions means.
+    confirm: Option<questions::Guard>,
 }
 
 fn rule_name(key: &str) -> String {
@@ -443,10 +535,28 @@ struct ApprovalSettings {
     kernel: Entity<Kernel>,
     host: String,
     epoch: u64,
+    machine: String,
 }
 impl ApprovalSettings {
     fn load(app: &Kernel, host: &str, state: WeakEntity<RuleState>) {
+        let route = host.to_owned();
         app.call(host, "acp_approvals", json!({}), move |_, result, _, cx| {
+            // Ask the host again when a temporary grant should have ended.
+            if let Some(until) = result.as_ref().ok().and_then(|v| v["globalUntil"].as_u64()) {
+                let left = until.saturating_sub(chrono::Utc::now().timestamp().max(0) as u64);
+                let state = state.clone();
+                cx.spawn(async move |app, cx| {
+                    cx.background_executor()
+                        .timer(Duration::from_secs(left.max(5) + 1))
+                        .await;
+                    let _ = app.update(cx, |app, _| {
+                        if state.upgrade().is_some() {
+                            Self::load(app, &route, state);
+                        }
+                    });
+                })
+                .detach();
+            }
             let _ = state.update(cx, |state, cx| {
                 state.busy = false;
                 state.rules = result.ok().and_then(|v| serde_json::from_value(v).ok());
@@ -469,6 +579,7 @@ impl ApprovalSettings {
         state.update(cx, |s, cx| {
             s.busy = true;
             s.error = None;
+            s.confirm = None;
             cx.notify();
         });
         let host = self.host.clone();
@@ -502,11 +613,10 @@ impl RenderOnce for ApprovalSettings {
             RuleState::default()
         });
         let current = state.read(cx);
+        let machine = &self.machine;
         let mut body = col().gap(px(8.)).mt(px(8.));
         if let Some(rules) = &current.rules {
-            let button = |index: usize, label: String, args: Value| {
-                let state = state.clone();
-                let panel = self.clone();
+            let rule = |index: usize, label: String| {
                 ui::control(("approval-rule", index), Role::Button, label)
                     .w_full()
                     .min_h(px(44.))
@@ -518,27 +628,100 @@ impl RenderOnce for ApprovalSettings {
                     .justify_between()
                     .hover(|s| s.text_color(rgb(TX)).border_color(rgb(DIM)))
                     .blocked(current.busy.then_some("Updating approvals."))
-                    .on_click(move |_, _, cx| panel.change(&state, args.clone(), cx))
             };
-            body = body.child(
-                button(
-                    0,
-                    "Force approve all sessions".into(),
-                    json!({"scope":"global","enabled":!rules.global}),
-                )
-                .toggled(rules.global)
-                .when(rules.global, |b| {
-                    let mut wash = rgb(AMBER);
-                    wash.a = 0.1;
-                    b.text_color(rgb(AMBER)).border_color(rgb(AMBER)).bg(wash)
-                })
-                .child("All sessions")
-                .child(
-                    div()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .child(if rules.global { "On" } else { "Off" }),
-                ),
-            );
+            let button = |index: usize, label: String, args: Value| {
+                let state = state.clone();
+                let panel = self.clone();
+                rule(index, label).on_click(move |_, _, cx| panel.change(&state, args.clone(), cx))
+            };
+            if let Some(guard) = current.confirm.filter(|_| !rules.global) {
+                let mut buttons = row().flex_wrap().gap(px(8.)).child(
+                    choice("approve-all-cancel", "Cancel", false).on_click({
+                        let state = state.clone();
+                        move |_, _, cx| {
+                            state.update(cx, |s, cx| {
+                                s.confirm = None;
+                                cx.notify();
+                            })
+                        }
+                    }),
+                );
+                for (index, (label, minutes)) in rules.grants().iter().enumerate() {
+                    let mut args = json!({"scope":"global","enabled":true});
+                    if let Some(minutes) = minutes {
+                        args["minutes"] = json!(minutes);
+                    }
+                    let state = state.clone();
+                    let panel = self.clone();
+                    buttons = buttons.child(
+                        choice(("approve-all-confirm", index), *label, false)
+                            .border_color(rgb(AMBER))
+                            .on_click(move |_, _, cx| {
+                                if guard.open(Instant::now()) {
+                                    panel.change(&state, args.clone(), cx)
+                                }
+                            }),
+                    );
+                }
+                body = body.child(
+                    col()
+                        .id("approve-all-review")
+                        .role(Role::Group)
+                        .aria_label(format!("Approve everything on {machine}?"))
+                        .gap(px(8.))
+                        .p(px(12.))
+                        .border_1()
+                        .border_color(rgb(AMBER))
+                        .bg(rgb(AMBER).opacity(0.05))
+                        .child(
+                            div()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(format!("Approve everything on {machine}?")),
+                        )
+                        .child(
+                            hint(format!(
+                                "Every agent in every current and future session on {machine} can run commands, change files and delete data without asking you. This includes sessions started from your other devices."
+                            ))
+                            .text_color(rgb(TX)),
+                        )
+                        .child(buttons),
+                );
+            } else {
+                let state = state.clone();
+                let status = match rules.global_until {
+                    _ if !rules.global => "Off".to_owned(),
+                    Some(until) => format!("On until {} · Turn off", clock(until)),
+                    None => "On · Turn off".into(),
+                };
+                let on = rules.global;
+                let label = format!("Force approve all sessions on {machine}: {status}");
+                let toggle = if on {
+                    button(0, label, json!({"scope":"global","enabled":false}))
+                } else {
+                    rule(0, label).on_click(move |_, _, cx| {
+                        state.update(cx, |s, cx| {
+                            s.confirm = Some(questions::Guard::new(Instant::now()));
+                            cx.notify();
+                        })
+                    })
+                };
+                body = body.child(
+                    toggle
+                        .toggled(on)
+                        .when(rules.global, |b| {
+                            b.text_color(rgb(AMBER))
+                                .border_color(rgb(AMBER))
+                                .bg(rgb(AMBER).opacity(0.1))
+                        })
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .child(format!("All sessions on {machine}")),
+                        )
+                        .child(div().font_weight(FontWeight::SEMIBOLD).child(status)),
+                );
+            }
             if !rules.harnesses.is_empty() {
                 body = body.child(hint(if rules.global {
                     "These rules stay on if you turn off All sessions."
@@ -550,7 +733,7 @@ impl RenderOnce for ApprovalSettings {
                 body = body.child(
                     button(
                         index + 1,
-                        format!("Remove approval rule for {}", rule_name(key)),
+                        format!("Stop approving all {} sessions", rule_name(key)),
                         json!({"scope":"harness","harnessKey":key,"enabled":false}),
                     )
                     .child(div().flex_1().min_w_0().child(rule_name(key)))
@@ -565,9 +748,10 @@ impl RenderOnce for ApprovalSettings {
 }
 #[cfg(test)]
 mod tests {
+    use super::approval_notice;
     use super::{
         AMBER, Appearance, BG, DIM, GREEN, HOVER, LIGHT, MUTED, Motion, ON_AMBER, PANEL, RED,
-        Settings, TX, TextSize, json, rgb, rule_name,
+        Rules, Settings, TX, TextSize, json, rgb, rule_name,
     };
     use gpui_kit::Rgba;
     fn luminance(color: Rgba) -> f32 {
@@ -613,6 +797,35 @@ mod tests {
             assert!(contrast(rgb(BG), rgb(AMBER)) >= 4.5);
         }
         LIGHT.set(false);
+    }
+    #[test]
+    fn notice_names_the_scope_machine_and_end() {
+        let kit = json!({"executable":"/bin/kit","args":["acp"]});
+        let mut approvals =
+            json!({"global":true,"globalUntil":0,"harnesses":["[\"/bin/kit\",[\"acp\"]]"]});
+        // The new-session form may not have a harness yet.
+        let (scope, text) = approval_notice(&approvals, &json!(null), "Studio").unwrap();
+        assert_eq!(scope, "global");
+        assert!(text.starts_with("Approving every request on Studio without asking until "));
+        approvals["global"] = json!(false);
+        assert_eq!(
+            approval_notice(&approvals, &kit, "Studio"),
+            Some((
+                "harness",
+                "Approving every Kit request on Studio without asking".into()
+            ))
+        );
+        assert_eq!(approval_notice(&approvals, &json!(null), "Studio"), None);
+        assert_eq!(approval_notice(&json!(null), &kit, "Studio"), None);
+    }
+    #[test]
+    fn time_limits_are_offered_only_by_hosts_that_enforce_them() {
+        let rules = |v| serde_json::from_value::<Rules>(v).unwrap();
+        let old = rules(json!({"global":false,"harnesses":[]}));
+        assert_eq!(old.grants(), [("Turn on until I turn it off", None)]);
+        let new = rules(json!({"global":true,"harnesses":[],"timed":true,"globalUntil":1}));
+        assert_eq!(new.grants()[0].1, Some(60));
+        assert_eq!(new.global_until, Some(1));
     }
     #[test]
     fn rule_labels_match_known_harnesses_and_keep_invalid_rules_removable() {

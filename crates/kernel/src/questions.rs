@@ -274,24 +274,316 @@ fn shortcut(options: &[Value], index: usize) -> Option<&'static str> {
     }
 }
 
-fn target(data: &Value) -> &str {
+/// How long a new prompt must be on screen before it accepts a decision.
+const SETTLE: Duration = Duration::from_millis(600);
+
+/// Rejects decisions that were already in flight when a prompt appeared.
+#[derive(Clone, Copy)]
+pub(super) struct Guard(Instant);
+
+impl Guard {
+    pub(super) fn new(now: Instant) -> Self {
+        Self(now + SETTLE)
+    }
+    pub(super) fn open(&self, now: Instant) -> bool {
+        now >= self.0
+    }
+    /// True when the key may decide. Any other typing, and any key pressed too
+    /// soon, shows that the keys are not meant for the prompt. Wait again.
+    fn key(&mut self, decisive: bool, now: Instant) -> bool {
+        let accept = decisive && self.open(now);
+        if !accept {
+            *self = Self::new(now);
+        }
+        accept
+    }
+}
+
+#[derive(Debug, PartialEq)]
+enum Press {
+    /// Answer with an option, or cancel.
+    Decide(Option<usize>),
+    /// Hold a lasting grant until Enter confirms it.
+    Arm(usize),
+    Disarm,
+}
+
+/// What a key means to a permission prompt. A lasting grant takes two keys.
+fn press(options: &[Value], armed: Option<usize>, key: &str) -> Option<Press> {
+    match key {
+        "escape" if armed.is_some() => Some(Press::Disarm),
+        "escape" => Some(Press::Decide(None)),
+        "enter" => armed.map(|i| Press::Decide(Some(i))),
+        _ => (0..options.len())
+            .find(|&i| shortcut(options, i) == Some(key))
+            .map(|i| {
+                if persistent(&options[i]) {
+                    Press::Arm(i)
+                } else {
+                    Press::Decide(Some(i))
+                }
+            }),
+    }
+}
+
+fn command_text(value: &Value) -> Option<String> {
+    let text = match value {
+        Value::String(s) => s.clone(),
+        // An argument list. Quote whatever would read as more than one word.
+        Value::Array(args) => args
+            .iter()
+            .map(|arg| {
+                let arg = arg.as_str()?;
+                Some(
+                    if arg.is_empty() || arg.contains(|c: char| c.is_whitespace() || c == '"') {
+                        json!(arg).to_string()
+                    } else {
+                        arg.to_owned()
+                    },
+                )
+            })
+            .collect::<Option<Vec<_>>>()?
+            .join(" "),
+        _ => return None,
+    };
+    (!text.trim().is_empty()).then_some(text)
+}
+
+fn tool(data: &Value) -> &Value {
+    data["subject"].get("toolCall").unwrap_or(&data["toolCall"])
+}
+
+const COMMANDS: [&str; 3] = ["command", "CommandLine", "script"];
+const FOLDERS: [&str; 5] = [
+    "cwd",
+    "workdir",
+    "working_directory",
+    "workingDirectory",
+    "Cwd",
+];
+
+pub(super) fn target(data: &Value) -> String {
+    details(data, &Value::Null, "", "").target
+}
+
+/// Show characters that can hide or reorder text, such as bidirectional
+/// overrides, as escapes. What the user reads must be what will run.
+fn visible(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        match c {
+            '\n' => out.push(c),
+            '\t' => out.push_str("    "),
+            '\u{ad}'
+            | '\u{61c}'
+            | '\u{180e}'
+            | '\u{200b}'..='\u{200f}'
+            | '\u{2028}'..='\u{202e}'
+            | '\u{2060}'..='\u{206f}'
+            | '\u{3164}'
+            | '\u{feff}'
+            | '\u{e0000}'..='\u{e007f}' => out.extend(c.escape_unicode()),
+            c if c.is_control() => out.extend(c.escape_unicode()),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// The start of a long text, and what was left out.
+fn excerpt(text: &str, all: bool) -> (&str, Option<String>) {
+    const LINES: usize = 200;
+    const BYTES: usize = 12_000;
+    if all {
+        return (text, None);
+    }
+    let mut end = text
+        .match_indices('\n')
+        .nth(LINES - 1)
+        .map_or(text.len(), |(i, _)| i);
+    if end > BYTES {
+        end = text.floor_char_boundary(BYTES);
+    }
+    if end == text.len() {
+        return (text, None);
+    }
+    let lines = text.lines().count();
+    let note = if lines > LINES {
+        format!("Showing {} of {lines} lines.", text[..end].lines().count())
+    } else {
+        format!(
+            "Showing {} of {} characters.",
+            text[..end].chars().count(),
+            text.chars().count()
+        )
+    };
+    (&text[..end], Some(note))
+}
+
+/// What a permission request says will happen.
+#[derive(Default, PartialEq, Debug)]
+struct Details {
+    action: &'static str,
+    target: String,
+    facts: Vec<(&'static str, String)>,
+    diff: String,
+    note: String,
+    /// Tool input that is not already shown in full above, and its field names.
+    input: String,
+    fields: String,
+}
+
+/// `earlier` and `edits` come from the tool call the request refers to. Agents
+/// may send only its ID with the request.
+fn details(data: &Value, earlier: &Value, edits: &str, cwd: &str) -> Details {
     let subject = &data["subject"];
-    let tool = subject.get("toolCall").unwrap_or(&data["toolCall"]);
-    let input = &tool["rawInput"];
-    [
-        &subject["command"],
-        &input["command"],
-        &input["CommandLine"],
-        &input["script"],
+    let tool = tool(data);
+    let field = |key: &str| {
+        let own = &tool[key];
+        if own.is_null() { &earlier[key] } else { own }
+    };
+    let input = field("rawInput");
+    let commands = std::iter::once(&subject["command"]).chain(COMMANDS.map(|key| &input[key]));
+    let command = commands.clone().find_map(command_text);
+    let kind = field("kind").as_str().unwrap_or_default();
+    let action = match kind {
+        _ if command.is_some() => "run a command",
+        "execute" => "run a command",
+        "edit" => "change files",
+        "delete" => "delete files",
+        "move" => "move files",
+        "read" => "read files",
+        "search" => "search",
+        "fetch" => "access the network",
+        _ => "use a tool",
+    };
+    let title = [
         &tool["title"],
+        &data["title"],
+        &earlier["title"],
         &tool["locations"][0]["path"],
         &tool["toolCallId"],
-        &data["title"],
     ]
     .into_iter()
     .filter_map(Value::as_str)
     .find(|s| !s.trim().is_empty())
-    .unwrap_or("Requested action")
+    .unwrap_or("Requested action");
+    let target = command.clone().unwrap_or_else(|| title.to_owned());
+
+    let mut facts = vec![];
+    let folder = std::iter::once(&subject["cwd"])
+        .chain(FOLDERS.map(|key| &input[key]))
+        .filter_map(Value::as_str)
+        .find(|s| !s.is_empty());
+    if let Some(folder) = folder {
+        facts.push(("Folder", folder.to_owned()));
+    } else if !cwd.is_empty() {
+        // The agent did not say. Do not present the session folder as certain.
+        facts.push(("Session folder", cwd.to_owned()));
+    }
+    let mut files: Vec<_> = items(field("locations"))
+        .iter()
+        .filter_map(|l| l["path"].as_str())
+        .filter(|path| *path != target)
+        .collect();
+    files.dedup();
+    if !files.is_empty() {
+        facts.push(("Files", files.join("\n")));
+    }
+    if let Some(title) = data["title"]
+        .as_str()
+        .filter(|s| !s.trim().is_empty() && *s != target)
+    {
+        facts.push(("Description", title.to_owned()));
+    }
+
+    let (note, mut diff) = transcript::project(&tool["content"]);
+    if diff.is_empty() {
+        diff = edits.to_owned();
+    }
+    let mut rest = input.clone();
+    if let Some(fields) = rest.as_object_mut() {
+        fields.retain(|key, value| {
+            // An unusual value, such as an object, is not on screen yet. Keep it.
+            let shown = command.is_some()
+                && COMMANDS.contains(&key.as_str())
+                && command_text(value) == command
+                || folder.is_some() && FOLDERS.contains(&key.as_str()) && value.as_str() == folder;
+            !shown && !value.is_null()
+        });
+    }
+    let fields = rest
+        .as_object()
+        .map(|o| o.keys().cloned().collect::<Vec<_>>().join(", "))
+        .unwrap_or_default();
+    let input = match &rest {
+        Value::Null => String::new(),
+        Value::Object(o) if o.is_empty() => String::new(),
+        Value::String(s) if *s == target => String::new(),
+        Value::String(s) => s.clone(),
+        v => serde_json::to_string_pretty(v).unwrap_or_default(),
+    };
+    Details {
+        action,
+        target,
+        facts,
+        diff,
+        note,
+        input,
+        fields,
+    }
+}
+
+fn persistent(option: &Value) -> bool {
+    option["kind"]
+        .as_str()
+        .is_some_and(|k| k.ends_with("_always"))
+}
+
+/// The option to emphasise. A lasting grant never qualifies.
+fn primary(options: &[Value]) -> Option<usize> {
+    force_option(options)
+}
+
+/// One-time choices first, whatever order the harness used.
+fn ordered(options: &[Value]) -> Vec<usize> {
+    let mut order: Vec<_> = (0..options.len()).collect();
+    order.sort_by_key(|&i| match options[i]["kind"].as_str() {
+        Some("allow_once") => 0,
+        Some("reject_once") => 1,
+        Some("allow_always") => 3,
+        Some("reject_always") => 4,
+        _ => 2,
+    });
+    order
+}
+
+/// Kernel cannot see what a lasting option covers unless the harness says so.
+fn always_note(options: &[Value], harness: &str) -> Option<String> {
+    let lasting: Vec<_> = options.iter().filter(|o| persistent(o)).collect();
+    if lasting.is_empty() {
+        return None;
+    }
+    let name = |o: &Value| {
+        let label = o["name"].as_str().or_else(|| o["optionId"].as_str());
+        format!("“{}”", visible(label.unwrap_or_default()))
+    };
+    let mut parts = vec![];
+    let mut unknown = vec![];
+    for option in lasting {
+        match option["description"].as_str().filter(|d| !d.is_empty()) {
+            Some(d) => parts.push(format!("{}: {}", name(option), visible(d))),
+            None => unknown.push(name(option)),
+        }
+    }
+    if !unknown.is_empty() {
+        let verb = if unknown.len() == 1 { "is" } else { "are" };
+        parts.push(format!(
+            "{} {verb} remembered by {harness}, which decides what else it covers.",
+            unknown.join(" and ")
+        ));
+    }
+    Some(parts.join(" "))
 }
 
 pub(super) struct Questions {
@@ -301,8 +593,20 @@ pub(super) struct Questions {
     data: Value,
     source: String,
     harness: Option<String>,
+    machine: String,
+    waiting: usize,
     can_force: bool,
+    details: Details,
+    earlier: (Value, String),
+    guard: Guard,
+    armed: Option<usize>,
+    // An answer is on its way. Another click must not send a second one.
+    sent: bool,
+    below: bool,
+    show_all: bool,
+    show_input: bool,
     expanded: bool,
+    force: Option<&'static str>,
     fields: Vec<Field>,
     step: usize,
     attempted: bool,
@@ -311,7 +615,14 @@ pub(super) struct Questions {
 }
 
 impl Questions {
-    pub(super) fn new(_: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub(super) fn new(w: &mut Window, cx: &mut Context<Self>) -> Self {
+        // The click that brings Kernel to the front must not also decide.
+        cx.observe_window_activation(w, |this, w, cx| {
+            if w.is_window_active() {
+                this.settle(cx);
+            }
+        })
+        .detach();
         Self {
             focus: cx.focus_handle(),
             scroll: ScrollHandle::new(),
@@ -319,8 +630,19 @@ impl Questions {
             data: Value::Null,
             source: String::new(),
             harness: None,
+            machine: String::new(),
+            waiting: 0,
             can_force: false,
+            details: Details::default(),
+            earlier: Default::default(),
+            guard: Guard::new(Instant::now()),
+            armed: None,
+            sent: false,
+            below: false,
+            show_all: false,
+            show_input: false,
             expanded: false,
+            force: None,
             fields: vec![],
             step: 0,
             attempted: false,
@@ -328,15 +650,33 @@ impl Questions {
             input: None,
         }
     }
+    fn settle(&mut self, cx: &mut Context<Self>) {
+        self.guard = Guard::new(Instant::now());
+        self.armed = None;
+        self.refresh_when_open(cx);
+    }
+    fn refresh_when_open(&self, cx: &mut Context<Self>) {
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(SETTLE).await;
+            let _ = this.update(cx, |_, cx| cx.notify());
+        })
+        .detach();
+    }
+    /// Called on every sync. `fresh` means the prompt was not on screen before.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn show(
         &mut self,
         event: &Value,
         wire: &Value,
+        state: &Transcript,
+        machine: &str,
+        fresh: bool,
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let data = &event["data"];
-        self.harness = [
+        let harness = [
             &wire["harnessName"],
             &wire["info"]["title"],
             &wire["info"]["name"],
@@ -345,18 +685,66 @@ impl Questions {
         .filter_map(Value::as_str)
         .find(|s| !s.is_empty())
         .map(String::from);
-        self.can_force = wire["approvals"] != false && wire["supportsForce"] != false;
-        if self.data == *data {
+        let can_force = wire["approvals"] != false && wire["supportsForce"] != false;
+        let session = data["sessionId"].as_str().unwrap_or_default();
+        let source = if session.is_empty() || wire["sessionId"] == session {
+            String::new()
+        } else {
+            // Prefer the name the parent gave the subagent to its raw ID.
+            let name = state.agents.get(session).and_then(|a| a["name"].as_str());
+            name.filter(|n| !n.trim().is_empty())
+                .unwrap_or(session)
+                .to_owned()
+        };
+        let waiting = state.pending.len();
+        if (&harness, can_force, &source, waiting, machine)
+            != (
+                &self.harness,
+                self.can_force,
+                &self.source,
+                self.waiting,
+                self.machine.as_str(),
+            )
+        {
+            self.harness = harness;
+            self.can_force = can_force;
+            self.source = source;
+            self.waiting = waiting;
+            self.machine = machine.to_owned();
+            cx.notify();
+        }
+        let replaced = self.data != *data;
+        let permission = event["kind"] == "permission";
+        if permission {
+            let call = state.tool(
+                session,
+                tool(data)["toolCallId"].as_str().unwrap_or_default(),
+            );
+            let (meta, diff) = call.map_or((&Value::Null, ""), |t| (&t.metadata, t.diff.as_str()));
+            if replaced || self.earlier.0 != *meta || self.earlier.1 != diff {
+                let cwd = wire["harness"]["cwd"].as_str().unwrap_or_default();
+                let details = details(data, meta, diff, cwd);
+                self.earlier = (meta.clone(), diff.to_owned());
+                if self.details != details {
+                    self.details = details;
+                    self.settle(cx);
+                }
+            }
+        }
+        if fresh || replaced {
+            self.sent = false;
+            self.settle(cx);
+        }
+        if !replaced {
             return;
         }
-        self.permission = event["kind"] == "permission";
+        self.permission = permission;
         self.data = data.clone();
-        self.source = data["sessionId"]
-            .as_str()
-            .filter(|id| wire["sessionId"] != *id)
-            .map(|id| format!(" — {id}"))
-            .unwrap_or_default();
+        self.show_all = false;
         self.expanded = false;
+        self.force = None;
+        // With nothing else to judge by, the input is the request.
+        self.show_input = self.details.action == "use a tool" && self.details.diff.is_empty();
         self.fields = fields(&data["requestedSchema"]);
         let focus = w.focused(cx).is_none() || self.focus.contains_focused(w, cx);
         self.move_to(0, focus, w, cx);
@@ -429,16 +817,21 @@ impl Questions {
             }
             return;
         }
-        self.focus.focus(w, cx);
         f.select(index);
-        if f.kind == Kind::Single
-            && let Some(input) = &self.input
-        {
+        let single = f.kind == Kind::Single;
+        // Keep focus on a choice reached with the keyboard.
+        if self.typing(w, cx) || !self.focus.contains_focused(w, cx) {
+            self.focus.focus(w, cx);
+        }
+        if single && let Some(input) = &self.input {
             input.update(cx, |s, cx| s.set_value("", w, cx));
         }
         cx.notify();
     }
-    fn permission(&self, index: Option<usize>, scope: Option<&str>, cx: &mut Context<Self>) {
+    fn permission(&mut self, index: Option<usize>, scope: Option<&str>, cx: &mut Context<Self>) {
+        if self.sent || !self.guard.open(Instant::now()) {
+            return;
+        }
         let options = items(&self.data["options"]);
         let mut args = json!({
             "requestId": self.data["requestId"],
@@ -450,16 +843,91 @@ impl Questions {
             }
             args["forceScope"] = json!(scope);
         }
+        self.sent = true;
         cx.emit(Answer {
             command: "acp_permission".into(),
             args,
         });
+        cx.notify();
     }
-    fn answer(&self, response: Value, cx: &mut Context<Self>) {
+    fn answer(&mut self, response: Value, cx: &mut Context<Self>) {
+        if self.sent || !self.guard.open(Instant::now()) {
+            return;
+        }
+        self.sent = true;
         cx.emit(Answer {
             command: "acp_elicitation".into(),
             args: json!({"requestId":self.data["requestId"],"response":response}),
         });
+        cx.notify();
+    }
+    /// Move through turning on automatic approval. Each step has to settle, so a
+    /// double click cannot confirm.
+    fn review_force(
+        &mut self,
+        expanded: bool,
+        scope: Option<&'static str>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.expanded = expanded;
+        self.force = scope;
+        self.focus.focus(w, cx);
+        self.settle(cx);
+    }
+    fn permission_key(&mut self, e: &KeyDownEvent, w: &mut Window, cx: &mut Context<Self>) {
+        let key = e.keystroke.key.as_str();
+        if ui::activates(&e.keystroke, w) {
+            return;
+        }
+        cx.stop_propagation();
+        let page = self.scroll.bounds().size.height * 0.8;
+        let scroll = match key {
+            "up" => px(-40.),
+            "down" => px(40.),
+            "pageup" => -page,
+            "pagedown" => page,
+            _ => px(0.),
+        };
+        if scroll != px(0.) {
+            let mut offset = self.scroll.offset();
+            offset.y = (offset.y - scroll).clamp(-self.scroll.max_offset().y, px(0.));
+            self.scroll.set_offset(offset);
+            cx.notify();
+            return;
+        }
+        if self.expanded {
+            if key == "escape" && !e.is_held {
+                self.review_force(self.force.is_some(), None, w, cx);
+            }
+            return;
+        }
+        let options = items(&self.data["options"]);
+        let press = press(options, self.armed, key).filter(|_| !e.is_held);
+        if press == Some(Press::Disarm) {
+            return self.settle(cx);
+        }
+        // Arrow and function keys are not typing.
+        if press.is_none() && key.chars().count() != 1 && !matches!(key, "space" | "escape") {
+            return;
+        }
+        if self.guard.key(press.is_some(), Instant::now()) {
+            match press {
+                Some(Press::Decide(option)) => self.permission(option, None, cx),
+                Some(Press::Arm(option)) => {
+                    // Enter must confirm this option, not press a focused button.
+                    self.focus.focus(w, cx);
+                    self.settle(cx);
+                    self.armed = Some(option);
+                }
+                _ => {}
+            }
+        } else {
+            if press.is_none() && !e.is_held {
+                self.armed = None;
+            }
+            self.refresh_when_open(cx);
+        }
     }
     fn advance(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         let mut content = json!({});
@@ -479,28 +947,32 @@ impl Questions {
             self.answer(json!({"action":"accept","content":content}), cx)
         }
     }
+    fn typing(&self, w: &Window, cx: &App) -> bool {
+        let input = self.input.as_ref().map(|i| i.focus_handle(cx));
+        let text = self.text.as_ref().map(|t| t.focus_handle(cx));
+        input
+            .into_iter()
+            .chain(text)
+            .any(|f| f.contains_focused(w, cx))
+    }
     fn key(&mut self, e: &KeyDownEvent, w: &mut Window, cx: &mut Context<Self>) {
         let k = &e.keystroke;
         if k.modifiers.platform || k.modifiers.control || k.modifiers.alt || k.key == "tab" {
             return;
         }
+        if self.permission {
+            return self.permission_key(e, w, cx);
+        }
         if k.key == "escape" {
-            if self.permission {
-                self.permission(None, None, cx)
-            } else {
+            if !e.is_held {
                 self.answer(json!({"action":"cancel"}), cx)
             }
-        } else if !self.focus.is_focused(w) {
+        } else if ui::activates(k, w) || self.typing(w, cx) {
             return;
-        } else if !e.is_held {
-            if self.permission {
-                let options = items(&self.data["options"]);
-                if let Some(i) =
-                    (0..options.len()).find(|&i| shortcut(options, i) == Some(k.key.as_str()))
-                {
-                    self.permission(Some(i), None, cx);
-                }
-            } else if k.key == "enter" {
+        } else if ui::arrow(k).is_some() {
+            return;
+        } else if !e.is_held && self.guard.open(Instant::now()) {
+            if k.key == "enter" {
                 self.advance(w, cx);
             } else if let Ok(i @ 1..=9) = k.key.parse::<usize>()
                 && self.step < self.fields.len()
@@ -516,7 +988,11 @@ impl Questions {
         cx.stop_propagation();
     }
 }
-fn button(id: impl Into<ElementId>, label: impl Into<SharedString>, primary: bool) -> ui::Control {
+pub(super) fn button(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    primary: bool,
+) -> ui::Control {
     let kind = if primary {
         ui::Kind::Primary
     } else {
@@ -542,86 +1018,346 @@ fn keycap(index: usize) -> Div {
 }
 
 impl Questions {
-    fn gate(&self, cx: &mut Context<Self>) -> Div {
-        let options = items(&self.data["options"]);
-        let primary = options
-            .iter()
-            .position(|o| o["kind"].as_str().is_some_and(|s| s.starts_with("allow")));
-        let target = target(&self.data);
-        let mut title = format!("Permission{}", self.source);
-        if let Some(t) = self.data["title"]
-            .as_str()
-            .filter(|s| *s != target && !s.is_empty())
-        {
-            title.push_str(" — ");
-            title.push_str(t);
+    /// A labelled block of request text. Says so when part of it is left out.
+    fn block(&self, label: &'static str, text: &str, diff: bool, cx: &mut Context<Self>) -> Div {
+        let text = visible(text);
+        let (shown, note) = excerpt(&text, self.show_all);
+        let mut lines = mono()
+            .text_size(scaled(if diff { 12. } else { 13. }))
+            .line_height(scaled(19.))
+            .p(px(10.))
+            .bg(rgb(BG))
+            .border_1()
+            .border_color(rgb(EDGE));
+        if diff {
+            // Group runs so that a long change stays a handful of elements.
+            let mut runs: Vec<(char, String)> = vec![];
+            for line in shown.lines() {
+                let sign = line.chars().next().filter(|c| "+-".contains(*c));
+                let sign = sign.unwrap_or(' ');
+                match runs.last_mut() {
+                    Some((last, run)) if *last == sign => {
+                        run.push('\n');
+                        run.push_str(line);
+                    }
+                    _ => runs.push((sign, line.to_owned())),
+                }
+            }
+            lines = lines.children(runs.into_iter().map(|(sign, run)| {
+                div()
+                    .text_color(rgb(match sign {
+                        '+' => GREEN,
+                        '-' => RED,
+                        _ => MUTED,
+                    }))
+                    .child(run)
+            }));
+        } else {
+            lines = lines.child(shown.to_owned());
         }
+        col()
+            .gap(px(4.))
+            .when(!label.is_empty(), |s| s.child(hint(label)))
+            .child(lines)
+            .when_some(note, |s, note| {
+                s.child(
+                    row()
+                        .flex_wrap()
+                        .gap(px(8.))
+                        .child(hint(note).text_color(rgb(AMBER)))
+                        .child(button("show-all", "Show all", false).on_click(cx.listener(
+                            |this, _, w, cx| {
+                                this.show_all = true;
+                                this.focus.focus(w, cx);
+                                cx.notify();
+                            },
+                        ))),
+                )
+            })
+    }
+    fn agent(&self) -> &str {
+        self.harness.as_deref().unwrap_or("The agent")
+    }
+    fn request(&self, cx: &mut Context<Self>) -> Div {
+        let d = &self.details;
+        let mut facts = d.facts.clone();
+        facts.push(("Computer", self.machine.clone()));
+        if !self.source.is_empty() {
+            facts.push((
+                "Asked by",
+                format!("{}, a subagent of {}", self.source, self.agent()),
+            ));
+        }
+        let facts = facts.into_iter().map(|(label, value)| {
+            div()
+                .flex()
+                .items_start()
+                .gap(px(10.))
+                .child(hint(label).flex_none().w(scaled(104.)))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_size(scaled(12.5))
+                        .child(visible(&value)),
+                )
+        });
+        let toggle = |open: bool| if open { "▾" } else { "▸" };
+        col()
+            .gap(px(10.))
+            .child(self.block("", &d.target, false, cx))
+            .child(col().gap(px(3.)).children(facts))
+            .when(!d.note.trim().is_empty(), |s| {
+                s.child(self.block("Details", d.note.trim(), false, cx))
+            })
+            .when(!d.diff.is_empty(), |s| {
+                s.child(self.block("Changes", &d.diff, true, cx))
+            })
+            .when(!d.input.is_empty(), |s| {
+                let label = if d.fields.is_empty() {
+                    "Tool input".to_owned()
+                } else {
+                    format!("Tool input: {}", visible(&d.fields))
+                };
+                s.child(
+                    ui::control("input-toggle", Role::Button, label.clone())
+                        .aria_expanded(self.show_input)
+                        .when(cfg!(mobile), |s| s.min_h(px(ui::TOUCH)))
+                        .text_size(scaled(12.))
+                        .text_color(rgb(MUTED))
+                        .hover(|s| s.text_color(rgb(TX)))
+                        .child(format!("{} {label}", toggle(self.show_input)))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.show_input = !this.show_input;
+                            cx.notify();
+                        })),
+                )
+                .when(self.show_input, |s| {
+                    s.child(self.block("", &d.input, false, cx))
+                })
+            })
+    }
+    /// The decisions. This stays in view while the request above it scrolls.
+    fn decisions(&self, w: &Window, cx: &mut Context<Self>) -> Div {
+        let options = items(&self.data["options"]);
+        let ready = !self.sent && self.guard.open(Instant::now());
+        // Shortcuts work only while the prompt has keyboard focus.
+        let keys = cfg!(desktop) && self.focus.contains_focused(w, cx);
+        let keycap = |key: &str| mono().child(shortcuts::format(key));
+        let primary = primary(options);
+        let wait = (!ready).then_some(if self.sent {
+            "Sending…"
+        } else {
+            "One moment…"
+        });
         let mut controls = actions();
-        for (i, option) in options.iter().enumerate() {
+        for i in ordered(options) {
+            let option = &options[i];
             let Some(id) = option["optionId"].as_str() else {
                 continue;
             };
-            let label = option["name"].as_str().unwrap_or(id);
+            let label = visible(option["name"].as_str().unwrap_or(id));
+            let key = shortcut(options, i).filter(|_| keys);
             controls = controls.child(
-                button(("permission", i), label.to_owned(), Some(i) == primary)
-                    .when_some(shortcut(options, i), |b, key| {
-                        let dim = if Some(i) == primary { BG } else { DIM };
-                        b.child(mono().text_color(rgb(dim)).child(key.to_uppercase()))
+                button(("permission", i), label, Some(i) == primary)
+                    .when(self.armed == Some(i), |b| b.border_color(rgb(AMBER)))
+                    .blocked(wait)
+                    .when_some(key, |b, key| {
+                        b.shortcut(shortcuts::format(key)).child(keycap(key))
                     })
                     .on_click(
                         cx.listener(move |this, _, _, cx| this.permission(Some(i), None, cx)),
                     ),
             );
         }
-        let mut gate = col()
-            .gap(px(10.))
-            .child(mono().text_color(rgb(AMBER)).child(title))
-            .child(mono().text_size(scaled(13.)).child(target.to_owned()))
-            .child(
-                controls.child(
-                    button("dismiss-permission", "Dismiss", false)
-                        .on_click(cx.listener(|this, _, _, cx| this.permission(None, None, cx))),
-                ),
-            );
-        if self.can_force
-            && let Some(index) = force_option(options)
-        {
-            gate = gate.child(
-                row()
-                    .id("force-toggle")
-                    .cursor_pointer()
+        controls = controls.child(
+            button("cancel-permission", "Cancel request", false)
+                .blocked(wait)
+                .when(keys, |b| {
+                    b.shortcut(shortcuts::format("escape"))
+                        .child(keycap("escape"))
+                })
+                .on_click(cx.listener(|this, _, _, cx| this.permission(None, None, cx))),
+        );
+        let force = force_option(options).filter(|_| self.can_force);
+        col()
+            .gap(px(8.))
+            .child(controls)
+            .when_some(self.armed.and_then(|i| options.get(i)), |s, option| {
+                let name = option["name"].as_str().or(option["optionId"].as_str());
+                let text = format!(
+                    "Press {} to confirm “{}”. {} goes back.",
+                    shortcuts::format("enter"),
+                    visible(name.unwrap_or_default()),
+                    shortcuts::format("escape"),
+                );
+                s.child(
+                    hint(text.clone())
+                        .id("confirm-lasting")
+                        .role(Role::Status)
+                        .aria_label(text)
+                        .text_color(rgb(AMBER)),
+                )
+            })
+            .when_some(always_note(options, self.agent()), |s, note| {
+                s.child(hint(note))
+            })
+            .child(hint(format!(
+                "Cancelling sends no decision. Nothing is approved and {} chooses what to do next.",
+                self.agent()
+            )))
+            .when(force.is_some(), |s| {
+                s.child(
+                    ui::control(
+                        "force-toggle",
+                        Role::Button,
+                        "Force approve all, opens options",
+                    )
+                    .aria_expanded(false)
+                    .when(cfg!(mobile), |s| s.min_h(px(ui::TOUCH)))
+                    .text_size(scaled(12.))
                     .text_color(rgb(MUTED))
                     .hover(|s| s.text_color(rgb(TX)))
-                    .child(if self.expanded {
-                        "▾ Force approve all"
-                    } else {
-                        "▸ Force approve all"
-                    })
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.expanded = !this.expanded;
-                        cx.notify();
-                    })),
-            );
-            if self.expanded {
-                let mut scopes = actions().child(
-                    button("force-session", "This session", false).on_click(cx.listener(
-                        move |this, _, _, cx| this.permission(Some(index), Some("session"), cx),
-                    )),
-                );
-                if let Some(name) = &self.harness {
-                    scopes = scopes.child(
-                        button("force-harness", format!("All {name} sessions"), false).on_click(
-                            cx.listener(move |this, _, _, cx| {
-                                this.permission(Some(index), Some("harness"), cx)
+                    .child("▸ Force approve all…")
+                    .on_click(cx.listener(|this, _, w, cx| this.review_force(true, None, w, cx))),
+                )
+            })
+    }
+    /// Replaces the decisions, so none of them can be hit by mistake. First pick
+    /// a scope, then confirm what it means.
+    fn force_review(&self, index: usize, cx: &mut Context<Self>) -> Div {
+        let machine = &self.machine;
+        let ready = !self.sent && self.guard.open(Instant::now());
+        let title = |text: String| div().font_weight(FontWeight::SEMIBOLD).child(text);
+        let back = button("force-back", "Back", false).on_click(
+            cx.listener(|this, _, w, cx| this.review_force(this.force.is_some(), None, w, cx)),
+        );
+        let Some(scope) = self.force else {
+            return col()
+                .gap(px(8.))
+                .child(title("Approve without asking for…".into()))
+                .child(
+                    actions()
+                        .child(back)
+                        .child(button("force-session", "This session", false).on_click(
+                            cx.listener(|this, _, w, cx| {
+                                this.review_force(true, Some("session"), w, cx)
                             }),
-                        ),
-                    );
-                }
-                gate=gate.child(hint("Kernel will approve this request and future permission requests without asking, including destructive commands. This stays on when you resume the session.").text_color(rgb(AMBER))).child(scopes)
-                    .when_some(self.harness.as_ref(),|g,name|g.child(hint(format!("The {name} rule applies across projects until you turn it off."))));
-            }
-        }
-        gate
+                        ))
+                        .when_some(self.harness.as_ref(), |s, name| {
+                            s.child(
+                                button("force-harness", format!("All {name} sessions"), false)
+                                    .on_click(cx.listener(|this, _, w, cx| {
+                                        this.review_force(true, Some("harness"), w, cx)
+                                    })),
+                            )
+                        }),
+                );
+        };
+        let (question, reach) = if scope == "harness" {
+            (
+                format!("Approve every {} request on {machine}?", self.agent()),
+                format!(
+                    "This covers every current and future {} session on {machine}, in all projects.",
+                    self.agent()
+                ),
+            )
+        } else {
+            (
+                format!("Approve every request in this session on {machine}?"),
+                "This includes its subagents and stays on when you resume the session.".into(),
+            )
+        };
+        col()
+            .gap(px(8.))
+            .child(title(question))
+            .child(
+                hint(format!(
+                    "Kernel will approve this request and all later ones without asking you, including commands that delete or publish. {reach} It stays on until you turn it off."
+                ))
+                .text_color(rgb(TX)),
+            )
+            .child(
+                actions().child(back).child(
+                    button("force-confirm", "Turn on and approve", false)
+                        .border_color(rgb(AMBER))
+                        .disabled(!ready)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.permission(Some(index), Some(scope), cx)
+                        })),
+                ),
+            )
+    }
+    fn gate(&self, w: &Window, cx: &mut Context<Self>) -> Stateful<Div> {
+        let force =
+            force_option(items(&self.data["options"])).filter(|_| self.expanded && self.can_force);
+        let who = if self.source.is_empty() {
+            self.agent()
+        } else {
+            &self.source
+        };
+        let heading = format!("{} wants to {}", visible(who), self.details.action);
+        let request = self.data["requestId"].as_str().unwrap_or_default();
+        // Keyed by request: a press that starts on one prompt cannot finish as a
+        // click on the next.
+        col()
+            .id(ElementId::Name(format!("permission-{request}").into()))
+            .role(Role::Group)
+            .aria_label(format!("Permission needed. {heading}"))
+            .max_h(w.viewport_size().height * if cfg!(mobile) { 0.62 } else { 0.56 })
+            .bg(rgb(PANEL))
+            .border_1()
+            .border_color(rgb(AMBER))
+            .child(
+                row()
+                    .flex_none()
+                    .justify_between()
+                    .gap(px(12.))
+                    .px(px(12.))
+                    .pt(px(10.))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(heading),
+                    )
+                    .when(self.waiting > 1, |s| s.child(self.queue())),
+            )
+            .child(
+                col()
+                    .id("permission-body")
+                    .min_h_0()
+                    .flex_shrink(1.)
+                    .overflow_y_scroll()
+                    .track_scroll(&self.scroll)
+                    .p(px(12.))
+                    .child(self.request(cx).flex_none()),
+            )
+            .child(
+                col()
+                    .flex_none()
+                    .gap(px(8.))
+                    .p(px(12.))
+                    .border_t_1()
+                    .border_color(rgb(EDGE))
+                    .when(self.below, |s| {
+                        s.child(
+                            hint("↓ More below. Scroll to read the full request.")
+                                .text_color(rgb(AMBER)),
+                        )
+                    })
+                    .child(match force {
+                        Some(index) => self.force_review(index, cx),
+                        None => self.decisions(w, cx),
+                    }),
+            )
+    }
+    /// Later requests appear once this one is answered.
+    fn queue(&self) -> Div {
+        mono()
+            .flex_none()
+            .text_color(rgb(MUTED))
+            .child(format!("1 of {} waiting", self.waiting))
     }
     fn form(&self, w: &Window, cx: &mut Context<Self>) -> Div {
         let count = self.fields.len();
@@ -636,15 +1372,23 @@ impl Questions {
                 row()
                     .justify_between()
                     .child(
-                        sidebar::heading(&format!("Question{}", self.source).to_uppercase())
-                            .min_w_0()
-                            .text_color(rgb(AMBER)),
+                        sidebar::heading(
+                            &if self.source.is_empty() {
+                                "Question".to_owned()
+                            } else {
+                                format!("Question — {}", self.source)
+                            }
+                            .to_uppercase(),
+                        )
+                        .min_w_0()
+                        .text_color(rgb(AMBER)),
                     )
+                    .when(self.waiting > 1, |r| r.child(self.queue()))
                     .when(count > 1, |r| {
                         r.child(
                             mono()
                                 .text_color(rgb(MUTED))
-                                .child(format!("{} / {count}", self.step + 1)),
+                                .child(format!("Step {} of {count}", self.step + 1)),
                         )
                     }),
             )
@@ -691,24 +1435,31 @@ impl Questions {
                 .when(multi, |s| s.child(hint("Select all that apply.")));
             for (i, choice) in field.choices.iter().enumerate() {
                 let selected = field.selected(&choice.value);
-                let mark = div()
-                    .flex_none()
-                    .size(px(14.))
-                    .rounded(px(if multi { 3. } else { 7. }))
-                    .border_1()
-                    .border_color(rgb(if selected { AMBER } else { DIM }))
-                    .p(px(2.))
-                    .when(selected, |s| {
-                        s.child(
-                            div()
-                                .size_full()
-                                .rounded(px(if multi { 1. } else { 5. }))
-                                .bg(rgb(AMBER)),
-                        )
-                    });
-                options.push(
+                let role = if multi {
+                    Role::CheckBox
+                } else {
+                    Role::RadioButton
+                };
+                let mark = if multi {
                     row()
-                        .id(("choice", i))
+                        .flex_none()
+                        .size(px(14.))
+                        .justify_center()
+                        .border_1()
+                        .border_color(rgb(if selected { AMBER } else { MUTED }))
+                        .when(selected, |s| {
+                            s.bg(rgb(AMBER)).child(icon("check", 12., ON_AMBER))
+                        })
+                } else {
+                    ui::radio_mark(selected)
+                };
+                options.push(
+                    ui::control(("choice", i), role, choice.label.clone())
+                        .toggled(selected)
+                        .aria_position_in_set(i + 1)
+                        .aria_size_of_set(field.choices.len())
+                        .when_some(choice.description.clone(), |s, d| s.aria_description(d))
+                        .when(cfg!(mobile), |s| s.min_h(px(ui::TOUCH)))
                         .flex_none()
                         .border_x_1()
                         .border_t_1()
@@ -719,7 +1470,6 @@ impl Questions {
                         .when(i + 1 == field.choices.len() && self.input.is_none(), |s| {
                             s.border_b_1()
                         })
-                        .cursor_pointer()
                         .hover(|s| s.bg(rgb(HOVER)))
                         .when(selected, |s| {
                             s.bg(rgb(AMBER).opacity(0.05)).text_color(rgb(AMBER)).child(
@@ -802,7 +1552,11 @@ impl Questions {
         };
         let dismiss = button("dismiss-question", "Dismiss", false)
             .when(!narrow, |s| {
-                s.child(mono().text_color(rgb(MUTED)).child("Esc"))
+                s.child(
+                    mono()
+                        .text_color(rgb(MUTED))
+                        .child(shortcuts::format("escape")),
+                )
             })
             .on_click(cx.listener(|this, _, _, cx| this.answer(json!({"action":"cancel"}), cx)));
         let decline = button("decline", "Decline", false)
@@ -823,7 +1577,9 @@ impl Questions {
         .border_color(rgb(AMBER))
         .font_weight(FontWeight::MEDIUM)
         .text_color(rgb(ON_AMBER))
-        .when(!narrow, |s| s.child(mono().child("↵")))
+        .when(!narrow, |s| {
+            s.child(mono().child(shortcuts::format("enter")))
+        })
         .on_click(cx.listener(|this, _, w, cx| this.advance(w, cx)));
         let footer = col()
             .flex_none()
@@ -849,7 +1605,15 @@ impl Questions {
             .child(header)
             .child(
                 col()
-                    .id(("question-body", self.step))
+                    .id(ui::radios(("question-body", self.step)))
+                    .when_some(self.fields.get(self.step), |s, f| {
+                        let label = f.schema["title"].as_str().unwrap_or(&f.name);
+                        s.role(match f.kind {
+                            Kind::Single | Kind::Boolean => Role::RadioGroup,
+                            _ => Role::Group,
+                        })
+                        .aria_label(label.to_owned())
+                    })
                     .min_h_0()
                     .flex_grow(1.)
                     .overflow_y_scroll()
@@ -865,16 +1629,15 @@ impl Questions {
 impl Render for Questions {
     fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let body = if self.permission {
-            col()
-                .id("permission-body")
-                .max_h(w.viewport_size().height * if cfg!(mobile) { 0.45 } else { 0.48 })
-                .overflow_y_scroll()
-                .track_scroll(&self.scroll)
-                .bg(rgb(PANEL))
-                .border_1()
-                .border_color(rgb(EDGE))
-                .child(self.gate(cx).flex_none().p(px(12.)))
-                .into_any_element()
+            // Whether text is cut off is known only after layout.
+            cx.on_next_frame(w, |this, _, cx| {
+                let below = this.scroll.max_offset().y + this.scroll.offset().y > px(2.);
+                if this.below != below {
+                    this.below = below;
+                    cx.notify();
+                }
+            });
+            self.gate(w, cx).into_any_element()
         } else {
             self.form(w, cx).into_any_element()
         };
@@ -897,7 +1660,110 @@ impl Render for Questions {
 
 #[cfg(test)]
 mod tests {
-    use super::{fields, force_option, json};
+    use super::{
+        Guard, Instant, Press, SETTLE, Value, always_note, details, excerpt, fields, force_option,
+        json, ordered, press, primary, target, visible,
+    };
+    #[test]
+    fn decisions_in_flight_do_not_reach_a_new_prompt() {
+        let start = Instant::now();
+        let mut guard = Guard::new(start);
+        assert!(!guard.open(start));
+        // An early key is ignored and restarts the wait.
+        let early = start + SETTLE / 2;
+        assert!(!guard.key(true, early));
+        assert!(!guard.open(start + SETTLE));
+        assert!(guard.open(early + SETTLE));
+        // Typing into an armed prompt closes it again, so words never decide.
+        let mut now = early + SETTLE;
+        for (key, decisive) in [('m', false), ('a', true), ('y', true)] {
+            assert!(!guard.key(decisive, now), "{key}");
+            now += SETTLE / 4;
+        }
+        assert!(guard.key(true, now + SETTLE));
+    }
+    #[test]
+    fn a_lasting_grant_takes_a_second_key() {
+        let options = [
+            json!({"kind":"allow_always","optionId":"a"}),
+            json!({"kind":"allow_once","optionId":"o"}),
+            json!({"kind":"reject_once","optionId":"r"}),
+        ];
+        assert_eq!(press(&options, None, "a"), Some(Press::Arm(0)));
+        assert_eq!(press(&options, Some(0), "a"), Some(Press::Arm(0)));
+        assert_eq!(
+            press(&options, Some(0), "enter"),
+            Some(Press::Decide(Some(0)))
+        );
+        assert_eq!(press(&options, Some(0), "escape"), Some(Press::Disarm));
+        assert_eq!(press(&options, None, "enter"), None);
+        assert_eq!(press(&options, None, "y"), Some(Press::Decide(Some(1))));
+        assert_eq!(press(&options, None, "n"), Some(Press::Decide(Some(2))));
+        assert_eq!(press(&options, None, "escape"), Some(Press::Decide(None)));
+        assert_eq!(press(&options, Some(0), "x"), None);
+    }
+    #[test]
+    fn lasting_grants_are_never_emphasised_and_are_explained() {
+        let options = [
+            json!({"kind":"allow_always","optionId":"a","name":"Always allow"}),
+            json!({"kind":"allow_once","optionId":"o","name":"Allow"}),
+            json!({"kind":"reject_once","optionId":"r","name":"Deny"}),
+        ];
+        assert_eq!(primary(&options), Some(1));
+        assert_eq!(ordered(&options), [1, 2, 0]);
+        assert_eq!(primary(&options[..1]), None);
+        let note = always_note(&options, "Kit").unwrap();
+        assert!(note.contains("“Always allow” is remembered by Kit"));
+        assert_eq!(always_note(&options[1..], "Kit"), None);
+        let known = json!({"kind":"allow_always","optionId":"a","description":"git status only"});
+        assert_eq!(
+            always_note(&[known], "Kit").unwrap(),
+            "“a”: git status only"
+        );
+    }
+    #[test]
+    fn details_say_what_where_and_what_else() {
+        let data = json!({"title":"Clean up","toolCall":{"toolCallId":"t"}});
+        let earlier = json!({"rawInput":{"command":["bash","-lc","rm -rf x"],"workdir":"/tmp","sandbox":"off"},"locations":[{"path":"/tmp/x"}]});
+        let d = details(&data, &earlier, "", "/work");
+        assert_eq!(d.action, "run a command");
+        assert_eq!(d.target, "bash -lc \"rm -rf x\"");
+        assert_eq!(
+            d.facts,
+            [
+                ("Folder", "/tmp".to_owned()),
+                ("Files", "/tmp/x".into()),
+                ("Description", "Clean up".into())
+            ]
+        );
+        assert_eq!(d.fields, "sandbox");
+        assert!(d.input.contains("off"));
+        // The request's own command wins, and a different one stays visible.
+        let data = json!({"subject":{"type":"command","command":"ls","toolCall":{"rawInput":{"command":"rm x"}}}});
+        let d = details(&data, &Value::Null, "", "/work");
+        assert_eq!((d.target.as_str(), d.fields.as_str()), ("ls", "command"));
+        assert_eq!(d.facts, [("Session folder", "/work".to_owned())]);
+        let data = json!({"toolCall":{"kind":"edit","title":"Edit a","content":[{"type":"diff","path":"a","oldText":"x","newText":"y"}]}});
+        let d = details(&data, &Value::Null, "", "");
+        assert_eq!((d.action, d.diff.as_str()), ("change files", "a\n-x\n+y\n"));
+        assert_eq!(target(&json!({})), "Requested action");
+        let odd = json!({"toolCall":{"rawInput":{"command":{"rm":"x"},"cwd":7}}});
+        assert_eq!(details(&odd, &Value::Null, "", "").fields, "command, cwd");
+    }
+    #[test]
+    fn hidden_text_is_shown_or_announced() {
+        assert_eq!(visible("a\u{202e}b\r\tc\n"), "a\\u{202e}b\\u{d}    c\n");
+        assert_eq!(excerpt("short", false), ("short", None));
+        let long = format!("{}rm -rf /", "\n".repeat(400));
+        let (shown, note) = excerpt(&long, false);
+        assert!(!shown.contains("rm"));
+        assert_eq!(note.unwrap(), "Showing 199 of 401 lines.");
+        assert_eq!(excerpt(&long, true), (long.as_str(), None));
+        let wide = "é".repeat(9000);
+        let (shown, note) = excerpt(&wide, false);
+        assert_eq!(shown.chars().count(), 6000);
+        assert_eq!(note.unwrap(), "Showing 6000 of 9000 characters.");
+    }
     #[test]
     fn custom_answer_replaces_single_and_honors_order() {
         let mut questions = fields(

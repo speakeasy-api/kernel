@@ -782,6 +782,10 @@ impl Kernel {
             return;
         };
         let request = event["data"]["requestId"].clone();
+        // The prompt can change between the click and this call.
+        if answer.args["requestId"] != request {
+            return;
+        }
         self.rpc(
             key,
             &answer.command,

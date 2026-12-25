@@ -27,6 +27,64 @@ struct Toast {
     title: String,
     text: String,
     expires: Option<Instant>,
+    /// The request to resolve. These toasts stay until it is.
+    request: Option<Value>,
+    waiting: usize,
+}
+
+// Requests beyond this many are counted, and the sidebar lists them all.
+const REQUESTS: usize = 2;
+const OUTCOMES: usize = 2;
+pub(super) const TOASTS: f32 = if cfg!(mobile) { 320. } else { 300. };
+
+impl Toast {
+    fn rank(&self) -> u8 {
+        match self.label {
+            _ if self.request.is_some() => 2,
+            "Finished" => 0,
+            _ => 1,
+        }
+    }
+
+    /// Follow the session's first unresolved request. False when none is left.
+    fn follow(&mut self, pending: &[Value]) -> bool {
+        let Some(event) = pending.first() else {
+            return false;
+        };
+        self.waiting = pending.len();
+        if self.request.as_ref() != Some(&event["data"]["requestId"])
+            && let Some((label, text)) = request_notice(event)
+        {
+            self.label = label;
+            self.text = preview(&text);
+            self.request = Some(event["data"]["requestId"].clone());
+        }
+        true
+    }
+}
+
+/// Each session holds at most one request and one outcome. Requests are never
+/// dropped to make room. The oldest, least important outcome goes first.
+fn admit(toasts: &mut VecDeque<Toast>, toast: Toast) {
+    let same = |t: &Toast| {
+        t.request.is_some() == toast.request.is_some()
+            && t.target.key == toast.target.key
+            && t.target.host == toast.target.host
+    };
+    if let Some(i) = toasts.iter().position(same) {
+        toasts[i] = toast;
+        return;
+    }
+    toasts.push_back(toast);
+    while toasts.iter().filter(|t| t.request.is_none()).count() > OUTCOMES {
+        let (i, _) = toasts
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| t.request.is_none())
+            .min_by_key(|(_, t)| t.rank())
+            .unwrap();
+        toasts.remove(i);
+    }
 }
 
 #[derive(Default)]
@@ -48,6 +106,18 @@ fn preview(text: &str) -> String {
     }
 }
 
+fn request_notice(event: &Value) -> Option<(&'static str, String)> {
+    let d = &event["data"];
+    match event["kind"].as_str()? {
+        "permission" if d["requestId"].is_string() => Some(("Approve", questions::target(d))),
+        "elicitation" if d["requestId"].is_string() => Some((
+            "Answer",
+            d["message"].as_str().unwrap_or_default().to_owned(),
+        )),
+        _ => None,
+    }
+}
+
 fn notice<'a>(
     event: &'a Value,
     s: &'a Session,
@@ -56,18 +126,6 @@ fn notice<'a>(
     let d = &event["data"];
     let u = &d["update"];
     match event["kind"].as_str()? {
-        "permission" if d["requestId"].is_string() => {
-            let command = &d["subject"];
-            let text = command["command"]
-                .as_str()
-                .filter(|v| command["type"] == "command" && !v.is_empty())
-                .or_else(|| d["title"].as_str().filter(|v| !v.is_empty()))
-                .unwrap_or("Requested action");
-            Some(("Needs approval", text))
-        }
-        "elicitation" if d["requestId"].is_string() => {
-            Some(("Has a question", d["message"].as_str().unwrap_or_default()))
-        }
         "exit" => Some((
             "Stopped",
             d["message"].as_str().unwrap_or("The agent stopped."),
@@ -125,19 +183,30 @@ impl Kernel {
             self.attention.running.insert(alias.to_owned());
         }
         let stopped = !s.state.running && self.attention.running.remove(alias);
-        let Some((label, text)) = notice(event, s, stopped) else {
+        let request = request_notice(event);
+        let needs_you = request.is_some();
+        let pending = s.state.pending.clone();
+        let Some((label, text)) =
+            request.or_else(|| notice(event, s, stopped).map(|(label, text)| (label, text.into())))
+        else {
             return;
         };
         let Some(e) = self.catalog.get(key).filter(|e| !e.archived) else {
             return;
         };
         // Backend errors can be raw protocol text.
-        let explained = matches!(label, "Stopped" | "Failed").then(|| notices::explain(text).text);
-        let text = explained.as_deref().unwrap_or(text);
+        let text = if matches!(label, "Stopped" | "Failed") {
+            notices::explain(&text).text
+        } else {
+            text
+        };
         // The connection bar explains a stopped session that is already open.
         let viewed = self.active() == Some(key);
         let focused = w.is_window_active();
-        if (focused && viewed) || (!focused && !self.catalog.settings.notifications) {
+        let notify = !focused && self.catalog.settings.notifications;
+        // A request keeps its toast even if it arrives in the background or in the
+        // open session. The toast is hidden while its session is on screen.
+        if !notify && !needs_you && (viewed || !focused) {
             return;
         }
         let title = if e.title.trim().is_empty() {
@@ -154,27 +223,33 @@ impl Kernel {
             network: e.network.clone(),
             key: key.to_owned(),
         };
-        let text = preview(text);
-        if !focused {
+        let text = preview(&text);
+        if notify {
             if !self.attention.requested {
                 self.notification_setting(cx);
             }
             native::send(&format!("{label} · {title}"), &text, &target, cx);
-            return;
+            if !needs_you {
+                return;
+            }
         }
         let a = &mut self.attention;
-        if a.toasts.len() == 4 {
-            a.toasts.pop_front();
-        }
         a.next += 1;
-        a.toasts.push_back(Toast {
+        let mut toast = Toast {
             id: a.next,
             target,
             label,
             title,
             text,
-            expires: Some(Instant::now() + Duration::from_secs(8)),
-        });
+            expires: (!needs_you).then(|| Instant::now() + Duration::from_secs(8)),
+            request: needs_you.then(|| event["data"]["requestId"].clone()),
+            waiting: 1,
+        };
+        if needs_you {
+            // Name the request that opening the session will show first.
+            toast.follow(&pending);
+        }
+        admit(&mut a.toasts, toast);
         cx.notify();
     }
 
@@ -245,15 +320,26 @@ impl Kernel {
             }
         }
         let now = Instant::now();
-        let n = a.toasts.len();
-        a.toasts.retain(|t| {
-            t.expires.is_none_or(|time| time > now)
+        let state = |a: &Attention| -> Vec<_> {
+            a.toasts
+                .iter()
+                .map(|t| (t.request.clone(), t.waiting))
+                .collect()
+        };
+        let before = state(a);
+        a.toasts.retain_mut(|t| {
+            let pending = self
+                .sessions
+                .get(&t.target.key)
+                .map_or(&[][..], |s| s.state.pending.as_slice());
+            (t.request.is_none() || t.follow(pending))
+                && t.expires.is_none_or(|time| time > now)
                 && self
                     .catalog
                     .get(&t.target.key)
                     .is_some_and(|e| !e.archived && t.target.matches(e))
         });
-        if n != a.toasts.len() {
+        if before != state(a) {
             cx.notify();
         }
         let count = self
@@ -273,25 +359,31 @@ impl Kernel {
         }
     }
 
-    pub(super) fn toasts(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        if self.attention.toasts.is_empty() {
+    /// `alerts` places these beside or below the notices.
+    pub(super) fn toasts(&self, cx: &mut Context<Self>) -> Option<Div> {
+        let toasts: Vec<_> = self
+            .attention
+            .toasts
+            .iter()
+            .filter(|t| t.request.is_none() || self.active() != Some(&t.target.key))
+            .collect();
+        if toasts.is_empty() {
             return None;
         }
-        let mut stack = col()
-            .absolute()
-            // Notices own the top of a narrow window.
-            .when_else(
-                cfg!(mobile) && !self.has_notices(),
-                |el| el.top(px(60.)),
-                |el| el.bottom(px(if cfg!(mobile) { 120. } else { 16. })),
-            )
-            .right(px(16.))
-            .w(px(if cfg!(mobile) { 320. } else { 300. }))
-            .max_w(relative(0.92))
-            .gap(px(8.));
-        for t in &self.attention.toasts {
+        let (mut toasts, outcomes): (Vec<_>, Vec<_>) =
+            toasts.into_iter().partition(|t| t.request.is_some());
+        let hidden = toasts.len().saturating_sub(REQUESTS);
+        toasts.truncate(REQUESTS);
+        toasts.extend(outcomes);
+        let mut stack = col().w(px(TOASTS)).max_w(relative(0.92)).gap(px(8.));
+        for t in toasts {
             let id = t.id;
             let target = t.target.clone();
+            let label = if t.waiting > 1 && t.request.is_some() {
+                format!("{} · {} waiting", t.label, t.waiting)
+            } else {
+                t.label.to_owned()
+            };
             let color = match t.label {
                 "Finished" => GREEN,
                 "Stopped" | "Failed" => RED,
@@ -307,42 +399,51 @@ impl Kernel {
                     .border_color(rgb(if color == AMBER { AMBER } else { EDGE }))
                     .shadow_md()
                     .on_hover(cx.listener(move |app, hovered: &bool, _, _| {
-                        if let Some(t) = app.attention.toasts.iter_mut().find(|t| t.id == id) {
+                        if let Some(t) = app
+                            .attention
+                            .toasts
+                            .iter_mut()
+                            .find(|t| t.id == id && t.request.is_none())
+                        {
                             t.expires =
                                 (!*hovered).then(|| Instant::now() + Duration::from_secs(8));
                         }
                     }))
                     .child(
-                        col()
-                            .id("open")
-                            .w_full()
-                            .min_w_0()
-                            .cursor_pointer()
-                            .py(px(10.))
-                            .pl(px(14.))
-                            .pr(px(if cfg!(mobile) { 48. } else { 34. }))
-                            .gap(px(2.))
-                            .hover(|el| el.bg(rgb(HOVER)))
-                            .child(mono().text_color(rgb(color)).child(t.label))
-                            .child(div().truncate().text_color(rgb(TX)).child(t.title.clone()))
-                            .when(!t.text.is_empty(), |el| {
-                                el.child(
-                                    div()
-                                        .line_clamp(2)
-                                        .text_ellipsis()
-                                        .text_size(scaled(12.5))
-                                        .line_height(scaled(19.))
-                                        .max_h(px(38.))
-                                        .text_color(rgb(MUTED))
-                                        .child(
-                                            t.text.split_whitespace().collect::<Vec<_>>().join(" "),
-                                        ),
-                                )
-                            })
-                            .on_click(cx.listener(move |app, _, w, cx| {
-                                app.attention.toasts.retain(|t| t.id != id);
-                                app.open_notice(&target, w, cx);
-                            })),
+                        ui::control(
+                            "open",
+                            Role::Button,
+                            format!("{label}: {}. Open session", t.title),
+                        )
+                        .flex_col()
+                        .items_stretch()
+                        .w_full()
+                        .min_w_0()
+                        .py(px(10.))
+                        .pl(px(14.))
+                        .pr(px(if cfg!(mobile) { 48. } else { 34. }))
+                        .gap(px(2.))
+                        .hover(|el| el.bg(rgb(HOVER)))
+                        .child(mono().text_color(rgb(color)).child(label))
+                        .child(div().truncate().text_color(rgb(TX)).child(t.title.clone()))
+                        .when(!t.text.is_empty(), |el| {
+                            el.child(
+                                div()
+                                    .line_clamp(2)
+                                    .text_ellipsis()
+                                    .text_size(scaled(12.5))
+                                    .line_height(scaled(19.))
+                                    .max_h(scaled(38.))
+                                    .text_color(rgb(MUTED))
+                                    .child(t.text.split_whitespace().collect::<Vec<_>>().join(" ")),
+                            )
+                        })
+                        .on_click(cx.listener(move |app, _, w, cx| {
+                            app.attention
+                                .toasts
+                                .retain(|t| t.id != id || t.request.is_some());
+                            app.open_notice(&target, w, cx);
+                        })),
                     )
                     .child(
                         control("x")
@@ -359,14 +460,87 @@ impl Kernel {
                     ),
             );
         }
-        Some(stack.into_any_element())
+        if hidden > 0 {
+            stack = stack.child(
+                div()
+                    .bg(rgb(PANEL))
+                    .border_1()
+                    .border_color(rgb(AMBER))
+                    .px(px(14.))
+                    .py(px(8.))
+                    .text_size(scaled(12.5))
+                    .child(if hidden == 1 {
+                        "1 more session needs you".to_owned()
+                    } else {
+                        format!("{hidden} more sessions need you")
+                    })
+                    .when(cfg!(desktop), |s| {
+                        let next = shortcuts::keys(&palette::Command::Waiting);
+                        s.child(
+                            mono()
+                                .text_color(rgb(MUTED))
+                                .child(format!("{next} opens the next")),
+                        )
+                    }),
+            );
+        }
+        Some(stack)
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{Entry, Session, Target, notice, preview};
-    use serde_json::json;
+    use super::{Entry, Session, Target, Toast, admit, notice, preview, request_notice};
+    use serde_json::{Value, json};
+    use std::collections::VecDeque;
+
+    fn toast(key: &str, label: &'static str, request: Option<&str>) -> Toast {
+        Toast {
+            id: 0,
+            target: Target {
+                host: String::new(),
+                network: String::new(),
+                key: key.into(),
+            },
+            label,
+            title: key.into(),
+            text: String::new(),
+            expires: None,
+            request: request.map(|id| json!(id)),
+            waiting: 1,
+        }
+    }
+    #[test]
+    fn requests_never_make_room_for_outcomes() {
+        let mut toasts = VecDeque::new();
+        for key in ["a", "b", "c", "d", "e"] {
+            admit(&mut toasts, toast(key, "Approve", Some(key)));
+        }
+        admit(&mut toasts, toast("f", "Failed", None));
+        for key in ["g", "h", "i", "j", "k"] {
+            admit(&mut toasts, toast(key, "Finished", None));
+        }
+        let keys: Vec<_> = toasts.iter().map(|t| t.target.key.as_str()).collect();
+        assert_eq!(keys, ["a", "b", "c", "d", "e", "f", "k"]);
+        // Another request from one session updates its toast.
+        admit(&mut toasts, toast("a", "Answer", Some("a2")));
+        assert_eq!(toasts.len(), 7);
+        assert_eq!(toasts[0].label, "Answer");
+    }
+    #[test]
+    fn request_toast_follows_the_queue_until_it_is_empty() {
+        let event = |kind: &str, id: &str| json!({"kind":kind,"data":{"requestId":id,"title":"Edit","message":"Which?"}});
+        let mut t = toast("a", "Approve", Some("1"));
+        assert!(t.follow(&[event("permission", "1"), event("elicitation", "2")]));
+        assert_eq!((t.label, t.waiting), ("Approve", 2));
+        assert!(t.follow(&[event("elicitation", "2")]));
+        assert_eq!(
+            (t.label, t.text.as_str(), t.waiting),
+            ("Answer", "Which?", 1)
+        );
+        let none: [Value; 0] = [];
+        assert!(!t.follow(&none));
+    }
     #[test]
     fn only_root_turn_transitions_finish() {
         let mut s = Session::default();
@@ -389,10 +563,7 @@ mod tests {
     #[test]
     fn permission_subject_and_unicode_preview() {
         let event = json!({"kind":"permission","data":{"title":"Shell","requestId":"1","subject":{"type":"command","command":"pwd"}}});
-        assert_eq!(
-            notice(&event, &Session::default(), false),
-            Some(("Needs approval", "pwd"))
-        );
+        assert_eq!(request_notice(&event), Some(("Approve", "pwd".into())));
         assert_eq!(preview(&"🍐".repeat(141)), format!("{}…", "🍐".repeat(139)));
     }
     #[test]

@@ -297,7 +297,22 @@ fn file_diff(block: &Value) -> String {
     out
 }
 
+/// Plain text and diffs of ACP content blocks, as the timeline shows them.
+pub(super) fn project(content: &Value) -> (String, String) {
+    let (mut text, mut diff) = (String::new(), String::new());
+    append_content(content, &mut text, &mut Vec::new(), Some(&mut diff));
+    (text, diff)
+}
+
 impl Transcript {
+    /// The latest state of a tool call, which can hold details that its
+    /// permission request leaves out.
+    pub(super) fn tool(&self, session: &str, id: &str) -> Option<&Tool> {
+        let key = (session.to_owned(), "tool_call".to_owned(), id.to_owned());
+        let (turn, tool) = *self.rows.get(&key)?;
+        self.turns.get(turn)?.tools.get(tool)
+    }
+
     pub fn connected(&mut self, wire: &Value) {
         self.root = Some(string(&wire["sessionId"]));
         self.connection = wire["connectionId"].as_str().map(str::to_owned);

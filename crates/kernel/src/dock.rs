@@ -381,7 +381,7 @@ pub(super) fn force(approvals: &Value, harness: &Value) -> Option<&'static str> 
         .as_array()
         .is_some_and(|xs| xs.iter().any(|v| v == &key));
     let session = approvals["session"] == true;
-    if approvals["global"] == true && (approvals["seen"] == true || saved || session) {
+    if approvals["global"] == true {
         Some("global")
     } else if saved {
         Some("harness")
@@ -1760,13 +1760,15 @@ mod tests {
         assert_eq!(super::running(&s).count(), 0);
     }
     #[test]
-    fn approval_scope_uses_saved_harness_key_and_seen() {
+    fn approval_scope_names_the_widest_active_rule() {
         let h = json!({"executable":"kit","args":[]});
         let mut a = json!({"global":true,"harnesses":[]});
-        assert_eq!(force(&a, &h), None);
+        assert_eq!(force(&a, &h), Some("global"));
         a["harnesses"] = json!(["[\"kit\",[]]"]);
         assert_eq!(force(&a, &h), Some("global"));
         a["global"] = json!(false);
         assert_eq!(force(&a, &h), Some("harness"));
+        a["harnesses"] = json!([]);
+        assert_eq!(force(&a, &h), None);
     }
 }

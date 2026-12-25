@@ -218,6 +218,7 @@ impl Kernel {
         self.workspace.update(cx, |p, cx| {
             p.used = used;
             p.epoch = self.network_epoch;
+            p.machine = self.machine_name(&host);
             p.network = network;
             p.recent = recent;
             p.closable = closable;
@@ -810,6 +811,21 @@ impl Render for Kernel {
             progress(self.transition, 0.18, w)
         };
         let launching = self.panel == Panel::Workspace || self.session().is_none();
+        let inspector_width = if !inspector {
+            0.
+        } else if self.sidebar {
+            (available * 0.32).clamp(340., 520.)
+        } else {
+            (available * 0.38).clamp(340., 600.)
+        };
+        // Anchored under the header and approval strip, so neither is covered.
+        let alerts = (!self.dialog_open()).then(|| {
+            let side = if cfg!(mobile) { 0. } else { width };
+            let top = if launching && cfg!(desktop) { 60. } else { 12. };
+            let alerts = self.alerts(available - side - inspector_width, top, cx);
+            let anchor = div().relative().flex_none().w_full().children(alerts);
+            deferred(anchor)
+        });
         let body = col()
             .flex_1()
             .min_w_0()
@@ -834,30 +850,25 @@ impl Render for Kernel {
             .when(!launching && (!self.benchmarking || cfg!(mobile)), |el| {
                 el.child(self.header(width, available < 1024., cx))
             })
+            .when(!launching, |el| el.children(self.approval_strip(cx)))
             .when(self.benchmarking && cfg!(desktop), |el| el.pt(px(52.)))
+            .children(alerts)
             .child(
                 self.main_view(w, cx)
                     .relative()
                     .top(px(7. * (1. - t)))
                     .opacity(t),
             );
-        let mut notice_right = 0.;
         let mut layout = div().relative().flex().size_full().overflow_hidden();
         if cfg!(desktop) && width > 0. {
             layout = layout.child(self.sidebar(width, cx));
         }
         layout = layout.child(body);
         if inspector && let Some(views) = self.session().and_then(|s| s.views.as_ref()) {
-            let panel_width = if self.sidebar {
-                (available * 0.32).clamp(340., 520.)
-            } else {
-                (available * 0.38).clamp(340., 600.)
-            };
-            notice_right = panel_width;
             layout = layout.child(
                 div()
                     .flex_none()
-                    .w(px(panel_width))
+                    .w(px(inspector_width))
                     .h_full()
                     .child(views.inspector.clone()),
             );
@@ -897,9 +908,6 @@ impl Render for Kernel {
                     .on_click(cx.listener(|a, _, w, cx| a.toggle(w, cx))),
             );
         }
-        if let Some(toasts) = self.toasts(cx) {
-            layout = layout.child(toasts);
-        }
         if self.dialog_open() {
             let overlay = self.overlay(
                 available,
@@ -920,15 +928,18 @@ impl Render for Kernel {
             } else {
                 0.
             };
-            let layer = div()
-                .absolute()
-                .inset_0()
-                .child(overlay)
-                .children(self.notices_view(left, 0., cx));
+            let notices = self.notices_view(left, 0., cx);
+            // Alerts wait behind the dialog. A notice would cover them.
+            if notices.is_none() {
+                layout = layout.children(self.toasts(cx).map(|toasts| {
+                    toasts
+                        .absolute()
+                        .top(px(60.))
+                        .right(px(inspector_width + 16.))
+                }));
+            }
+            let layer = div().absolute().inset_0().child(overlay).children(notices);
             layout = layout.child(self.dialog.layer(self.dialog_title(), layer));
-        } else {
-            let left = if cfg!(mobile) { 0. } else { width };
-            layout = layout.children(self.notices_view(left, notice_right, cx));
         }
         div()
             .size_full()
