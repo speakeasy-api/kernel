@@ -339,11 +339,7 @@ impl Kernel {
                 .rsplit_once('/')
                 .map_or("/", |(dir, _)| if dir.is_empty() { "/" } else { dir })
                 .to_owned();
-            let timeline = cx.new(|_| {
-                let mut timeline = Timeline::new();
-                timeline.cwd = cwd.clone();
-                timeline
-            });
+            let timeline = Timeline::for_session(key, &cwd, cx);
             let key = key.to_owned();
             cx.subscribe_in(&timeline, w, move |app, _, event: &TimelineEvent, w, cx| {
                 if let TimelineEvent::Open(target) = event {
@@ -716,6 +712,13 @@ mod tests {
     fn previews_distinguish_sources_and_external_files() {
         assert!(external_only("/dir/export.PDF"));
         assert!(external_only("/dir/media.mP4"));
+        for path in ["/dir/score.WAV", "/dir/recording.mp3"] {
+            assert_eq!(kind(path), "audio");
+            assert!(
+                external_only(path),
+                "The label still opens the original file"
+            );
+        }
         assert!(!external_only("/dir/archive.zip/file.rs"));
         assert!(!external_only("/dir/doc.html"));
         assert_eq!(language("/dir/notes.mkdn"), "markdown");

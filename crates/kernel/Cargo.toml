@@ -10,6 +10,7 @@ base64.workspace = true
 async-channel = "2"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 rusqlite = { version = "0.37", features = ["bundled"] }
+rodio = { version = "0.20.1", default-features = false, features = ["wav", "mp3"] }
 qrcode.workspace = true
 gpui-kit = "=1.1.0"
 libc.workspace = true

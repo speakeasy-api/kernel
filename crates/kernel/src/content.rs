@@ -527,11 +527,17 @@ struct FileChip {
     label: String,
 }
 
-fn file_icon(kind: &str, color: u32) -> Svg {
+pub(super) fn file_icon(kind: &str, color: u32) -> Svg {
     macro_rules! path {
         ($shape:literal) => { concat!(r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round"><path d=""#, $shape, r#""/></svg>"#).as_bytes() };
     }
     let data = match kind {
+        "play" => path!("M6 4l13 8-13 8z"),
+        "pause" => path!("M6 5h3v14H6z M15 5h3v14h-3z"),
+        "loading" => path!("M5 12h1 M12 12h1 M19 12h1"),
+        "music" => path!(
+            "M9 17V5l12-2v12 M9 17a3.5 3 0 1 1-7 0 3.5 3 0 1 1 7 0 M21 15a3.5 3 0 1 1-7 0 3.5 3 0 1 1 7 0 M9 9l12-2"
+        ),
         "html" => path!("M2 4h20v16H2z M2 9h20 M6 6.5h1 M10 6.5h1"),
         "image" => path!("M2 3h20v18H2z M2 17l6-6 5 5 3-3 6 6 M16 8h1"),
         "pdf" => path!("M5 2h9l5 5v15H5z M14 2v6h5 M8 17q7-12 4-8t4 6q-7-2-8 2"),
@@ -601,7 +607,13 @@ impl RenderOnce for FileChip {
                     .text_color(rgb(color))
                     .hover(move |s| s.border_color(rgb(color)))
                     .cursor_pointer()
-                    .child(file_icon(kind, color))
+                    .when(kind == "audio", |row| {
+                        row.child(audio::Button {
+                            owner: owner.clone(),
+                            source: audio::Source::Path(target.clone()),
+                        })
+                    })
+                    .when(kind != "audio", |row| row.child(file_icon(kind, color)))
                     .child(div().max_w(max_label).truncate().child(label))
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(move |_, _, cx| {
@@ -912,7 +924,21 @@ pub(super) fn render_acp(
                     alt: label,
                 })
             }
-            MediaKind::Audio(_) => view.child(
+            MediaKind::Audio(Some(uri)) => view.child(
+                row()
+                    .id(id)
+                    .gap(px(4.))
+                    .child(audio::Button {
+                        owner: cx.weak_entity(),
+                        source: audio::Source::Inline(uri.clone()),
+                    })
+                    .child(
+                        mono()
+                            .text_color(rgb(MUTED))
+                            .child(format!("Audio · {label}")),
+                    ),
+            ),
+            MediaKind::Audio(None) => view.child(
                 mono()
                     .text_color(rgb(MUTED))
                     .child(format!("Audio · {label}")),

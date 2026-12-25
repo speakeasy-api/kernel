@@ -56,6 +56,7 @@ pub(super) fn kind(path: &str) -> &'static str {
         Some("png" | "jpg" | "jpeg" | "gif" | "webp" | "svg") => "image",
         Some("htm" | "html") => "html",
         Some("pdf") => "pdf",
+        Some("wav" | "mp3") => "audio",
         _ => "file",
     }
 }

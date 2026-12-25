@@ -299,7 +299,7 @@ impl Kernel {
             }
         })
         .detach();
-        let timeline = cx.new(|_| Timeline::new());
+        let timeline = Timeline::for_session(key, "", cx);
         let source = key.to_owned();
         cx.subscribe_in(&timeline, w, move |app, _, event: &TimelineEvent, w, cx| {
             if !matches!(event, TimelineEvent::Rewind(_) | TimelineEvent::Send(_)) {

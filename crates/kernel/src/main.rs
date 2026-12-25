@@ -16,6 +16,7 @@ mod palette;
 mod settings;
 use settings::{is_light, rgb};
 mod attention;
+mod audio;
 mod branches;
 mod dock;
 mod environment;
@@ -191,6 +192,7 @@ struct Kernel {
     palette_scroll: UniformListScrollHandle,
     deleting: HashSet<String>,
     attention: attention::Attention,
+    audio: Option<audio::Track>,
     dock: dock::Dock,
     files: files::Files,
     environment: environment::Environment,
@@ -271,6 +273,7 @@ impl Kernel {
             palette_scroll: UniformListScrollHandle::new(),
             deleting: HashSet::new(),
             attention: Default::default(),
+            audio: None,
             dock: Default::default(),
             files: Default::default(),
             environment: Default::default(),
@@ -357,6 +360,7 @@ impl Kernel {
                     if this
                         .update_in(cx, |app, w, cx| {
                             app.attention_tick(w, cx);
+                            app.audio_tick(cx);
                             app.flush();
                             app.tick += 1;
                             // Discover an already-running desktop viewer promptly;
@@ -434,7 +438,7 @@ impl Kernel {
                 ed.seed_history(&self.catalog.history);
                 ed.set_draft(entry.draft.clone(), w, cx)
             });
-            let timeline = cx.new(|_| Timeline::new());
+            let timeline = Timeline::for_session(key, "", cx);
             let id = key.to_owned();
             cx.subscribe_in(&editor, w, move |app, _, event: &EditorEvent, w, cx| {
                 app.edit(&id, event, w, cx)

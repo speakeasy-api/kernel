@@ -522,6 +522,7 @@ impl Message {
 }
 
 pub(super) struct Timeline {
+    pub(super) audio: Option<(WeakEntity<Kernel>, String)>,
     pub(super) list: ListState,
     turns: Vec<Message>,
     unread: bool,
@@ -552,10 +553,21 @@ pub(super) struct Timeline {
 impl EventEmitter<TimelineEvent> for Timeline {}
 
 impl Timeline {
+    pub(super) fn for_session(key: &str, cwd: &str, cx: &mut Context<Kernel>) -> Entity<Self> {
+        let owner = cx.weak_entity();
+        cx.new(|_| {
+            let mut view = Self::new();
+            view.audio = Some((owner, key.to_owned()));
+            view.cwd = cwd.to_owned();
+            view
+        })
+    }
+
     pub(super) fn new() -> Self {
         let list = ListState::new(0, ListAlignment::Top, px(400.));
         list.set_follow_mode(FollowMode::Tail);
         Self {
+            audio: None,
             list,
             turns: Vec::new(),
             unread: false,

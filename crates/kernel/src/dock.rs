@@ -879,14 +879,10 @@ impl Kernel {
         if editable && cfg!(desktop) {
             input.update(cx, |s, cx| s.focus(w, cx));
         }
-        let timeline = cx.new(|_| {
-            let mut timeline = Timeline::new();
-            timeline.cwd = self.sessions[&key].wire["harness"]["cwd"]
-                .as_str()
-                .unwrap_or_default()
-                .to_owned();
-            timeline
-        });
+        let cwd = self.sessions[&key].wire["harness"]["cwd"]
+            .as_str()
+            .unwrap_or_default();
+        let timeline = Timeline::for_session(&key, cwd, cx);
         cx.subscribe_in(&timeline, w, |app, _, event: &TimelineEvent, w, cx| {
             let Some(view) = app.dock.inspector.as_ref() else {
                 return;

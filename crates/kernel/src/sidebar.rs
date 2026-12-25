@@ -592,6 +592,10 @@ impl Kernel {
                         .child(label),
                 )
             })
+            .when(
+                self.audio.as_ref().is_some_and(|t| t.playing_in(&key)),
+                |row| row.child(content::file_icon("music", audio::color())),
+            )
             .when(self.panel == Panel::Archive && search, |row| {
                 let id = key.clone();
                 row.child(
