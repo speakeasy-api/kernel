@@ -91,6 +91,7 @@ pub async fn dispatch(state: &acp::Backend, command: &str, args: Value) -> Resul
                 args.take("requestId")?,
                 args.optional("optionId")?,
                 args.optional("forceScope")?,
+                args.optional("forceMinutes")?,
             )
             .await?
         }

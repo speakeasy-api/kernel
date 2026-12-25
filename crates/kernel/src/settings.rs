@@ -399,14 +399,24 @@ pub(super) fn approval_notice(
         ),
         _ => "Approving every request in this session without asking".into(),
     };
-    let until = approvals["globalUntil"]
-        .as_u64()
-        .filter(|_| scope == "global");
-    let text = match until {
+    let text = match approval_end(approvals, harness, scope) {
         Some(until) => format!("{subject} until {}", clock(until)),
         None => subject,
     };
     Some((scope, text))
+}
+
+/// When the rule for this scope ends by itself, in Unix seconds.
+pub(super) fn approval_end(approvals: &Value, harness: &Value, scope: &str) -> Option<u64> {
+    match scope {
+        "global" => &approvals["globalUntil"],
+        "session" => &approvals["sessionUntil"],
+        _ => {
+            let key = json!([harness["executable"], harness["args"]]).to_string();
+            &approvals["harnessesUntil"][key]
+        }
+    }
+    .as_u64()
 }
 
 pub(super) fn approval_banner(
@@ -499,8 +509,14 @@ struct Rules {
     timed: bool,
     #[serde(default)]
     global_until: Option<u64>,
+    #[serde(default)]
+    harnesses_until: HashMap<String, u64>,
 }
 impl Rules {
+    fn next_end(&self) -> Option<u64> {
+        let ends = self.harnesses_until.values().copied();
+        ends.chain(self.global_until).min()
+    }
     /// Durations this host can honour. `None` stays on until turned off.
     fn grants(&self) -> &'static [(&'static str, Option<u64>)] {
         const ALL: [(&str, Option<u64>); 2] = [
@@ -510,7 +526,7 @@ impl Rules {
         if self.timed { &ALL } else { &ALL[1..] }
     }
 }
-fn clock(unix: u64) -> String {
+pub(super) fn clock(unix: u64) -> String {
     chrono::DateTime::from_timestamp(unix as i64, 0)
         .map(|t| t.with_timezone(&chrono::Local).format("%H:%M").to_string())
         .unwrap_or_default()
@@ -545,8 +561,9 @@ impl ApprovalSettings {
     fn load(app: &Kernel, host: &str, state: WeakEntity<RuleState>) {
         let route = host.to_owned();
         app.call(host, "acp_approvals", json!({}), move |_, result, _, cx| {
+            let rules: Option<Rules> = result.ok().and_then(|v| serde_json::from_value(v).ok());
             // Ask the host again when a temporary grant should have ended.
-            if let Some(until) = result.as_ref().ok().and_then(|v| v["globalUntil"].as_u64()) {
+            if let Some(until) = rules.as_ref().and_then(Rules::next_end) {
                 let left = until.saturating_sub(chrono::Utc::now().timestamp().max(0) as u64);
                 let state = state.clone();
                 cx.spawn(async move |app, cx| {
@@ -563,7 +580,7 @@ impl ApprovalSettings {
             }
             let _ = state.update(cx, |state, cx| {
                 state.busy = false;
-                state.rules = result.ok().and_then(|v| serde_json::from_value(v).ok());
+                state.rules = rules;
                 if state.rules.is_none() {
                     state.error = Some("Cannot load approvals from this machine.".into());
                 }
@@ -734,14 +751,22 @@ impl RenderOnce for ApprovalSettings {
                 }));
             }
             for (index, key) in rules.harnesses.iter().enumerate() {
+                let name = rule_name(key);
+                let (end, off) = match rules.harnesses_until.get(key) {
+                    Some(until) => {
+                        let end = format!(", on until {}", clock(*until));
+                        (end, format!("On until {} · Turn off", clock(*until)))
+                    }
+                    None => (String::new(), "Turn off".to_owned()),
+                };
                 body = body.child(
                     button(
                         index + 1,
-                        format!("Turn off force approve for all {} sessions", rule_name(key)),
+                        format!("Turn off force approve for all {name} sessions{end}"),
                         json!({"scope":"harness","harnessKey":key,"enabled":false}),
                     )
-                    .child(div().flex_1().min_w_0().child(rule_name(key)))
-                    .child("Turn off"),
+                    .child(div().flex_1().min_w_0().child(name))
+                    .child(off),
                 );
             }
         }
@@ -831,6 +856,12 @@ mod tests {
             ))
         );
         assert_eq!(approval_notice(&approvals, &json!(null), "Studio"), None);
+        approvals["harnessesUntil"] = json!({"[\"/bin/kit\",[\"acp\"]]":60});
+        let (_, text) = approval_notice(&approvals, &kit, "Studio").unwrap();
+        assert!(text.contains(" without asking until "));
+        let session = json!({"session":true,"sessionUntil":60});
+        let (scope, text) = approval_notice(&session, &kit, "Studio").unwrap();
+        assert!(scope == "session" && text.contains(" until "));
         assert_eq!(approval_notice(&json!(null), &kit, "Studio"), None);
     }
     #[test]

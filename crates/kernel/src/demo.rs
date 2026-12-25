@@ -94,6 +94,11 @@ const SCENES: &[(&str, &str)] = &[
     ("permission-armed", "“Always allow” asking for confirmation"),
     ("permission-force", "Force approve asking for confirmation"),
     ("permission-several", "Several requests waiting"),
+    ("permission-more", "Less common answers to a request"),
+    (
+        "permission-long",
+        "Long command in a deep folder, asked by a subagent",
+    ),
     ("paused", "Messages kept unsent, waiting for you"),
     ("notices", "Error, warning and note, one with an action"),
     ("undo", "Archived session with an undo"),
@@ -151,9 +156,17 @@ struct Options {
 enum Step {
     Key(Keystroke),
     Click(Point<Pixels>),
+    /// Requests ignore keys that come too soon.
+    Wait(u64),
 }
 impl Step {
     fn parse(text: &str) -> Result<Self, String> {
+        if let Some(ms) = text.strip_prefix("wait:") {
+            let ms = ms.parse().ok().filter(|ms| *ms <= 5000);
+            return ms
+                .map(Self::Wait)
+                .ok_or_else(|| format!("Invalid wait “{text}”. Use wait:MILLISECONDS."));
+        }
         let Some(at) = text.strip_prefix("click:") else {
             // Parsed once per process, and the parser wants a static string.
             return Keystroke::parse(text.to_owned().leak())
@@ -168,10 +181,14 @@ impl Step {
     fn play(self, w: &mut Window, cx: &mut App) {
         let position = match self {
             Self::Key(key) => {
-                w.dispatch_keystroke(key, cx);
+                w.dispatch_keystroke(key.clone(), cx);
+                // Buttons act when the key is released.
+                let up = gpui_kit::KeyUpEvent { keystroke: key };
+                w.dispatch_event(PlatformInput::KeyUp(up), cx);
                 return;
             }
             Self::Click(position) => position,
+            Self::Wait(_) => return,
         };
         let (button, modifiers) = (MouseButton::Left, Modifiers::default());
         for event in [
@@ -1377,7 +1394,7 @@ impl Demo {
             }
             "acp_permission" | "acp_elicitation" => {
                 if args["forceScope"].is_string() {
-                    self.approve(alias, &args["forceScope"], &Value::Null, true, None);
+                    self.approve(alias, &args["forceScope"], &Value::Null, true, args["forceMinutes"].as_i64());
                 }
                 let option = args["optionId"].as_str().unwrap_or_default();
                 let accepted = matches!(option, "once" | "always") || args["response"]["action"] == "accept";
@@ -1484,10 +1501,23 @@ impl Demo {
                 .is_some_and(|s| s.iter().any(|id| *id == c.session))
         });
         let mut state = json!({"global":rules["global"], "harnesses":rules["harnesses"],
-            "session":session, "seen":true, "timed":true});
+            "session":session, "seen":true, "timed":true, "timedScopes":true});
         if rules["until"].is_number() {
             state["globalUntil"] = rules["until"].clone();
         }
+        if let Some(c) = connections.get(alias) {
+            state["sessionUntil"] = rules["ends"][&c.session].clone();
+        }
+        state["harnessesUntil"] = rules["harnesses"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|key| {
+                let end = rules["ends"][key.as_str()?].as_u64()?;
+                Some((key.as_str()?.to_owned(), json!(end)))
+            })
+            .collect::<serde_json::Map<_, _>>()
+            .into();
         state
     }
 
@@ -1519,9 +1549,12 @@ impl Demo {
         };
         if let (Some(list), Some(rule)) = (list, rule) {
             list.retain(|v| *v != rule);
+            let end = minutes.map(|m| unix_ms(-60 * m) / 1000);
+            let name = rule.as_str().unwrap_or_default().to_owned();
             if enabled {
                 list.push(rule);
             }
+            self.world.approvals["ends"][name] = json!(end);
         }
         let open: Vec<_> = {
             let connections = self.connections.lock().unwrap();
@@ -1631,8 +1664,9 @@ pub(super) fn start(app: Entity<Kernel>, w: &mut Window, cx: &mut App) {
                 .await;
         }
         for key in keys {
+            let pause = if let Step::Wait(ms) = key { ms } else { 60 };
             cx.background_executor()
-                .timer(Duration::from_millis(60))
+                .timer(Duration::from_millis(pause))
                 .await;
             let _ = cx.update(|w, cx| key.play(w, cx));
         }
@@ -2043,7 +2077,25 @@ fn stage(app: &mut Kernel, scene: &str, w: &mut Window, cx: &mut Context<Kernel>
                 request(app, "permission", data, w, cx);
             }
         }
-        "permission-armed" | "permission-force" => {
+        "permission-long" => {
+            let folder = "/Users/maya/code/clients/harbour-authority/services/ferry-api";
+            let command = "find build -name '*.map' -mtime +30 -print0 | xargs -0 rm -v && \\\n  aws s3 sync build s3://ferry-assets-production --delete --cache-control 'public, max-age=31536000'";
+            let agent = json!({"event":"subagent_state_changed", "id":"publisher", "name":"Publisher",
+                "status":"working", "generation":1});
+            live(app, "refunds", "runtime", agent, w, cx);
+            let data = json!({"requestId":"permission-7", "title":"Publish the new assets",
+                "subject":{"type":"command", "command":command, "cwd":folder}});
+            request(app, "refunds", data, w, cx);
+            // The request comes from the subagent, not from its parent.
+            if let Some(p) = app
+                .sessions
+                .get_mut("refunds")
+                .and_then(|s| s.state.pending.first_mut())
+            {
+                p["data"]["sessionId"] = json!("publisher");
+            }
+        }
+        "permission-armed" | "permission-force" | "permission-more" => {
             let data = json!({"requestId":"permission-6", "title":"Run a command",
                 "subject":{"type":"command", "command":"cargo test --workspace", "cwd":FERRY}});
             request(app, "refunds", data, w, cx);
@@ -2051,7 +2103,8 @@ fn stage(app: &mut Kernel, scene: &str, w: &mut Window, cx: &mut Context<Kernel>
             // Bring the keyboard to the request. "a" is pressed later.
             let force = scene == "permission-force";
             app.questions.update(cx, |q, cx| {
-                q.review_force(force, force.then_some("session"), w, cx)
+                let more = force || scene == "permission-more";
+                q.review_force(more, force.then_some("session"), w, cx)
             });
         }
         "paused" => {
@@ -2124,6 +2177,7 @@ mod tests {
             "--demo launch --size big",
             "--demo launch --keys nope-x",
             "--demo launch --keys click:9",
+            "--demo launch --keys wait:x",
             "--demo launch --shot x.jpg",
         ] {
             assert!(parse(&args(bad)).is_err(), "{bad}");

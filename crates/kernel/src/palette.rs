@@ -29,6 +29,8 @@ pub(super) enum Command {
     Diffs,
     /// The next session that is waiting or has an unread result.
     Waiting,
+    /// The open session's request, or the next one of several.
+    Answer,
     /// Forwards or backwards in sidebar order.
     Step(bool),
     Jump(usize),
@@ -441,6 +443,9 @@ impl Kernel {
                     || !s.state.agents.is_empty()
                 {
                     add(Roster, "Show or hide agents and tasks");
+                }
+                if self.question.is_some() {
+                    add(Answer, "Go to the request");
                 }
                 add(Copy, "Copy the last reply");
                 add(Thoughts, "Expand or fold thoughts");
@@ -963,14 +968,15 @@ impl Kernel {
                     .iter()
                     .position(|e| self.active() == Some(&e.key))
                     .map_or(0, |i| (i + 1) % rows.len());
-                if let Some(key) = rows
-                    .get(next)
-                    .filter(|e| self.active() != Some(&e.key))
-                    .map(|e| e.key.clone())
-                {
-                    self.select(&key, w, cx);
+                if let Some(key) = rows.get(next).map(|e| e.key.clone()) {
+                    if self.active() != Some(&key) {
+                        self.select(&key, w, cx);
+                    }
+                    self.reaching = Some(key);
+                    self.reach_request(w, cx);
                 }
             }
+            Command::Answer => self.go_to_request(w, cx),
             Command::Step(forward) => {
                 let keys = self.sidebar_order();
                 if let Some(key) = step(&keys, self.active(), forward).map(str::to_owned) {

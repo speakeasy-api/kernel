@@ -1312,7 +1312,10 @@ impl Kernel {
                         .into_any_element(),
                 );
             }
-            if !live.agents.is_empty() && !self.has_inspector(w, cx) {
+            // Where a request needs the room, this summary waits until it is answered.
+            let yields =
+                self.question.is_some() && self.dock.roster_key.is_none() && questions::short(w);
+            if !live.agents.is_empty() && !self.has_inspector(w, cx) && !yields {
                 let working = live.agents.values().filter(|a| a.working()).count();
                 let idle = live.agents.len() - working;
                 let summary = format!(

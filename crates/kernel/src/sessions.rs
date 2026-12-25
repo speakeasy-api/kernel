@@ -910,7 +910,7 @@ impl Kernel {
             key,
             &answer.command,
             answer.args.clone(),
-            move |app, key, r, _, _| match r {
+            move |app, key, r, _, cx| match r {
                 Ok(_) => app
                     .sessions
                     .get_mut(&key)
@@ -919,7 +919,8 @@ impl Kernel {
                     .pending
                     .retain(|p| p["data"]["requestId"] != request),
                 Err(e) => {
-                    app.question = None;
+                    app.questions
+                        .update(cx, |q, cx| q.undelivered(&request, cx));
                     app.fail(Some(&key), "Your answer was not delivered.", &e);
                 }
             },

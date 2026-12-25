@@ -369,6 +369,13 @@ impl Kernel {
         }
         // Command shortcuts are actions. See shortcuts.rs.
         let key = &e.keystroke;
+        // A request that has the keyboard scrolls itself.
+        if key.key.starts_with("page")
+            && self.question.is_some()
+            && self.questions.read(cx).focused(w, cx)
+        {
+            return;
+        }
         match key.key.as_str() {
             "g" if key.modifiers.control && self.panel != Panel::Search => {
                 self.run(Command::Roster, w, cx)
@@ -736,7 +743,8 @@ impl Kernel {
                         ))),
                 );
             }
-            body = body.child(v.timeline.clone());
+            // Takes the room that is left, however long the conversation is.
+            body = body.child(col().flex_1().min_h_0().w_full().child(v.timeline.clone()));
             body = body.children(self.connection_bar(cx));
             if self.question.is_some() {
                 body = body.child(self.questions.clone());

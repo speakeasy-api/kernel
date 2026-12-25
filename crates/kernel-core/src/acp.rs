@@ -463,7 +463,8 @@ impl Connection {
         &self,
         request_id: &str,
         option_id: Option<String>,
-        force_scope: Option<&str>,
+        // The scope to approve from now on, and for how many minutes.
+        force: Option<(&str, Option<u64>)>,
     ) -> Result<(), String> {
         let permission = {
             let mut permissions = self.permissions.lock().unwrap();
@@ -476,7 +477,7 @@ impl Connection {
             {
                 return Err("Unknown permission option; nothing was approved".into());
             }
-            if let Some(scope) = force_scope {
+            if let Some((scope, minutes)) = force {
                 if !matches!(scope, "session" | "harness")
                     || option_id.is_none()
                     || option_id != permission.allow_once
@@ -486,7 +487,7 @@ impl Connection {
                 self.approvals
                     .get()
                     .ok_or("No approval policy for this connection")?
-                    .set(scope, true, Some(self), None, None)?;
+                    .set(scope, true, Some(self), None, minutes)?;
             }
             permissions.remove(request_id).unwrap()
         };
@@ -1348,10 +1349,15 @@ pub async fn permission(
     request_id: String,
     option_id: Option<String>,
     force_scope: Option<String>,
+    force_minutes: Option<u64>,
 ) -> Result<(), String> {
     state
         .get(&connection_id)?
-        .permission(&request_id, option_id, force_scope.as_deref())
+        .permission(
+            &request_id,
+            option_id,
+            force_scope.as_deref().map(|scope| (scope, force_minutes)),
+        )
         .await
 }
 
@@ -1964,16 +1970,16 @@ done"#).await;
             .to_owned();
         for (option, scope) in [("always", "session"), ("one", "global")] {
             assert!(c
-                .permission(&id, Some(option.into()), Some(scope))
+                .permission(&id, Some(option.into()), Some((scope, None)))
                 .await
                 .is_err());
         }
         assert!(!rules.should_approve(&c));
-        c.permission(&id, Some("one".into()), Some("session"))
+        c.permission(&id, Some("one".into()), Some(("session", Some(60))))
             .await
             .unwrap();
         assert!(c
-            .permission(&id, Some("one".into()), Some("harness"))
+            .permission(&id, Some("one".into()), Some(("harness", None)))
             .await
             .is_err());
         c.message(ask(2)).await.unwrap();

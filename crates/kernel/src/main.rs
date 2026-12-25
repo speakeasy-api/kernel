@@ -59,7 +59,7 @@ use editor::{Editor, EditorEvent};
 use history::{Catalog, Entry, Outcome};
 use machines::{MachineEvent, Machines};
 use network::local_host;
-use questions::{Answer, Questions};
+use questions::{Answer, Browse, Questions};
 use runtime::{Message, Response, Runtime};
 use timeline::{Timeline, TimelineEvent};
 use transcript::Transcript;
@@ -273,6 +273,11 @@ struct Kernel {
     workspace: Entity<Workspace>,
     questions: Entity<Questions>,
     question: Option<(String, Value)>,
+    /// Where that request was among the waiting ones.
+    question_place: usize,
+    /// A session opened to answer it. Its request takes the keyboard when it is
+    /// there, which can be after connecting.
+    reaching: Option<String>,
     search: Entity<InputState>,
     selected: usize,
     panel: Panel,
@@ -335,6 +340,10 @@ impl Kernel {
             app.answer(answer, cx)
         })
         .detach();
+        cx.subscribe_in(&questions, w, |app, _, step: &Browse, w, cx| {
+            app.browse_requests(step.0, w, cx)
+        })
+        .detach();
         let loaded = if benchmarking {
             Ok(Catalog::default())
         } else {
@@ -376,6 +385,8 @@ impl Kernel {
             workspace,
             questions,
             question: None,
+            question_place: 0,
+            reaching: None,
             search,
             selected: 0,
             panel: Panel::None,
@@ -638,20 +649,83 @@ impl Kernel {
                     .editor
                     .update(cx, |ed, cx| ed.resume_model_picker(query, w, cx));
             }
+            let shown = self.question.as_ref().filter(|(k, _)| *k == key);
+            let place = shown.map_or(0, |_| self.question_place);
+            let place = questions::pick(&state.pending, shown.map(|(_, e)| e), place);
             if session.connected()
-                && let Some(event) = state.pending.first()
+                && let Some(event) = state.pending.get(place)
             {
                 question = Some((key, event.clone()));
+                self.question_place = place;
                 let fresh = self.question != question;
                 let machine = self.machine_name(&session.route);
                 self.questions.update(cx, |q, cx| {
-                    q.show(event, &session.wire, state, &machine, fresh, w, cx)
+                    q.show(event, &session.wire, state, place, &machine, fresh, w, cx)
                 });
             }
         }
+        // The last request went, and the keyboard was on it.
+        let done = self.question.is_some()
+            && question.is_none()
+            && self.panel == Panel::None
+            && self.questions.read(cx).focused(w, cx);
         self.question = question;
+        if done
+            && cfg!(desktop)
+            && let Some(views) = self.session().and_then(|s| s.views.as_ref())
+        {
+            views.editor.clone().update(cx, |ed, cx| ed.resume(w, cx));
+        }
+        self.reach_request(w, cx);
         self.reveal_message(w, cx);
         cx.notify();
+    }
+    /// Show another waiting request of this session. It has to settle like a new one.
+    fn browse_requests(&mut self, by: isize, w: &mut Window, cx: &mut Context<Self>) {
+        let Some((key, _)) = self.question.clone() else {
+            return;
+        };
+        let pending = &self.sessions[&key].state.pending;
+        if pending.len() < 2 {
+            return;
+        }
+        let next = (self.question_place as isize + by).rem_euclid(pending.len() as isize);
+        self.question = Some((key, pending[next as usize].clone()));
+        self.question_place = next as usize;
+        self.sync(w, cx);
+    }
+    /// Take the keyboard to the request, or on to the next one when it is there.
+    fn go_to_request(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if self.question.is_none() {
+            return;
+        }
+        if self.questions.read(cx).focused(w, cx) {
+            self.browse_requests(1, w, cx);
+        } else {
+            self.questions.update(cx, |q, cx| q.take_focus(w, cx));
+        }
+    }
+    /// Finish opening a session that waits for an answer. A draft keeps the
+    /// keyboard, so typing never turns into a decision.
+    fn reach_request(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        let Some(key) = self.reaching.take() else {
+            return;
+        };
+        let Some(session) = self.sessions.get(&key) else {
+            return;
+        };
+        let views = session.views.as_ref();
+        if self.active() != Some(&key)
+            || self.panel != Panel::None
+            || views.is_some_and(|v| v.editor.read(cx).has_input(cx))
+        {
+            return;
+        }
+        if self.question.as_ref().is_some_and(|(k, _)| *k == key) {
+            self.questions.update(cx, |q, cx| q.take_focus(w, cx));
+        } else if session.connecting {
+            self.reaching = Some(key);
+        }
     }
 }
 impl Drop for Kernel {

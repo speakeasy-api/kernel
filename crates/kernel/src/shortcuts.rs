@@ -120,6 +120,12 @@ pub(super) fn all() -> Vec<Shortcut> {
         );
     }
     add(
+        Command::Answer,
+        "Go to the request, then to the next one",
+        SESSION,
+        const { &[primary!("shift-j")] },
+    );
+    add(
         Command::Find,
         "Find in conversation",
         SESSION,
@@ -265,7 +271,7 @@ fn reference() -> Vec<(&'static str, String, String)> {
         ("New line", "shift-enter"),
         ("Recall an earlier prompt", "up"),
         ("Clear the draft", "ctrl-c"),
-        ("Stop the turn, or close what is open", "escape"),
+        ("Close what is open, or stop the turn", "escape"),
         ("Edit the next queued message", "f2"),
         ("Scroll up a page", "pageup"),
         ("Scroll down a page", "pagedown"),
@@ -274,6 +280,23 @@ fn reference() -> Vec<(&'static str, String, String)> {
     ] {
         rows.push(("Conversation", label.into(), format(keys)));
     }
+    // These work only while the request has the keyboard.
+    for (label, keys) in [
+        ("Allow once", "y"),
+        ("Reject", "n"),
+        ("Always allow, then confirm with Enter", "a"),
+        ("Scroll up", "up"),
+        ("Scroll down", "down"),
+        ("Send your answer to a question", "enter"),
+        ("Cancel the request, or dismiss the question", "escape"),
+    ] {
+        rows.push(("Answer a request", label.into(), format(keys)));
+    }
+    rows.push((
+        "Answer a request",
+        "Choose an answer".into(),
+        "1 – 9".into(),
+    ));
     rows.push((
         "New session",
         "Start from any field".into(),
@@ -374,6 +397,7 @@ fn menus() -> Vec<Menu> {
         ]),
         Menu::new("Session").items([
             item("Next That Needs You", Command::Waiting),
+            item("Go to Request", Command::Answer),
             item("Next Session", Command::Step(true)),
             item("Previous Session", Command::Step(false)),
             MenuItem::separator(),

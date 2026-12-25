@@ -1571,4 +1571,109 @@ pub(super) mod tests {
             assert!(!app.has_notices(), "the messages are on screen now");
         });
     }
+
+    fn ask(id: &str) -> Value {
+        json!({"requestId":id, "sessionId":"a", "subject":{"command":"ls"},
+            "options":[{"kind":"allow_once","optionId":"o"},{"kind":"reject_once","optionId":"r"}]})
+    }
+
+    #[gpui_kit::test]
+    fn page_keys_scroll_the_request_that_has_the_keyboard(cx: &mut TestAppContext) {
+        let (app, cx) = open(cx);
+        app.update_in(cx, |app, w, cx| {
+            let a = add(app, "a", true, w, cx);
+            app.select(&a, w, cx);
+            let mut request = ask("1");
+            request["subject"]["command"] = "ls\n".repeat(150).into();
+            event(app, "a", "permission", request, w, cx);
+            app.execute(palette::Command::Answer, w, cx);
+        });
+        cx.run_until_parked();
+        let scrolled = |cx: &mut VisualTestContext| {
+            app.read_with(cx, |app, cx| app.questions.read(cx).scrolled())
+        };
+        assert!(!scrolled(cx));
+        cx.simulate_keystrokes("pagedown");
+        assert!(scrolled(cx));
+        cx.simulate_keystrokes("pageup");
+        assert!(!scrolled(cx));
+    }
+
+    #[gpui_kit::test]
+    fn the_shortcut_reaches_a_request_unless_a_draft_is_there(cx: &mut TestAppContext) {
+        let (app, cx) = open(cx);
+        let on_request = |app: &Kernel, w: &Window, cx: &App| app.questions.read(cx).focused(w, cx);
+        let (a, b) = app.update_in(cx, |app, w, cx| {
+            let a = add(app, "a", true, w, cx);
+            let b = add(app, "b", true, w, cx);
+            app.select(&b, w, cx);
+            event(app, "a", "permission", ask("1"), w, cx);
+            event(app, "a", "permission", ask("2"), w, cx);
+            (a, b)
+        });
+        app.update_in(cx, |app, w, cx| {
+            app.execute(palette::Command::Waiting, w, cx)
+        });
+        cx.run_until_parked();
+        app.update_in(cx, |app, w, cx| {
+            assert_eq!(app.active(), Some(a.as_str()));
+            assert!(on_request(app, w, cx));
+            // From there it goes through the others, and round.
+            let shown =
+                |app: &Kernel| app.question.as_ref().unwrap().1["data"]["requestId"].clone();
+            assert_eq!(shown(app), "1");
+            app.execute(palette::Command::Answer, w, cx);
+            assert_eq!(shown(app), "2");
+            // The one on screen stays when another is answered elsewhere.
+            event(app, "a", "action-resolved", json!({"requestId":"1"}), w, cx);
+            assert_eq!(shown(app), "2");
+            event(app, "a", "permission", ask("3"), w, cx);
+            assert_eq!(shown(app), "2");
+        });
+        app.update_in(cx, |app, w, cx| {
+            app.select(&b, w, cx);
+            let views = app.sessions[&a].views.as_ref().unwrap();
+            let editor = views.editor.clone();
+            editor.update(cx, |ed, cx| ed.set_draft("yes, and".into(), w, cx));
+            app.execute(palette::Command::Waiting, w, cx);
+        });
+        cx.run_until_parked();
+        app.update_in(cx, |app, w, cx| {
+            assert_eq!(app.active(), Some(a.as_str()));
+            assert!(!on_request(app, w, cx), "a draft keeps the keyboard");
+            // Asking for it by name still works.
+            app.execute(palette::Command::Answer, w, cx);
+        });
+        cx.run_until_parked();
+        app.update_in(cx, |app, w, cx| {
+            assert!(on_request(app, w, cx));
+            event(app, "a", "action-resolved", json!({"requestId":"2"}), w, cx);
+            event(app, "a", "action-resolved", json!({"requestId":"3"}), w, cx);
+        });
+        cx.run_until_parked();
+        app.update_in(cx, |app, w, cx| {
+            assert!(app.question.is_none() && !on_request(app, w, cx));
+        });
+    }
+
+    #[gpui_kit::test]
+    fn a_request_never_takes_the_keyboard_from_the_composer(cx: &mut TestAppContext) {
+        let (app, cx) = open(cx);
+        app.update_in(cx, |app, w, cx| {
+            let a = add(app, "a", true, w, cx);
+            app.select(&a, w, cx);
+        });
+        cx.run_until_parked();
+        app.update_in(cx, |app, w, cx| {
+            event(app, "a", "permission", ask("1"), w, cx)
+        });
+        cx.run_until_parked();
+        for key in ["y", "a", "n"] {
+            press(cx, key);
+        }
+        app.update_in(cx, |app, w, cx| {
+            assert!(!app.questions.read(cx).focused(w, cx));
+            assert_eq!(app.sessions.values().next().unwrap().state.pending.len(), 1);
+        });
+    }
 }

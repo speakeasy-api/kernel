@@ -47,6 +47,7 @@ pub(super) fn svg(name: &str) -> Option<&'static [u8]> {
         "stop" => glyph!(r#"<rect x="4.5" y="4.5" width="7" height="7" fill="currentColor"/>"#),
         "check" => glyph!(r#"<path d="m3 8.5 3.5 3.5L13 5"/>"#),
         "chevron" | "chevron-right" => glyph!(r#"<path d="m6 4 4 4-4 4"/>"#),
+        "chevron-left" => glyph!(r#"<path d="m10 4-4 4 4 4"/>"#),
         "copy" => {
             glyph!(r#"<rect x="5.5" y="5.5" width="8" height="8"/><path d="M10.5 5.5v-3h-8v8h3"/>"#)
         }

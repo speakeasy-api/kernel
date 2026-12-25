@@ -8,6 +8,22 @@ pub(super) struct Answer {
 
 impl EventEmitter<Answer> for Questions {}
 
+/// Look at the next waiting request, or the one before it.
+pub(super) struct Browse(pub isize);
+
+impl EventEmitter<Browse> for Questions {}
+
+/// Which waiting request to show. The one on screen stays until it is answered,
+/// whatever happens to the others. Then comes the one that takes its place.
+pub(super) fn pick(pending: &[Value], shown: Option<&Value>, place: usize) -> usize {
+    shown
+        .and_then(|shown| {
+            let id = &shown["data"]["requestId"];
+            pending.iter().position(|p| p["data"]["requestId"] == *id)
+        })
+        .unwrap_or(place.min(pending.len().saturating_sub(1)))
+}
+
 #[derive(PartialEq, Eq)]
 enum Kind {
     Text,
@@ -470,6 +486,10 @@ fn details(data: &Value, earlier: &Value, edits: &str, cwd: &str) -> Details {
     .unwrap_or("Requested action");
     let target = command.clone().unwrap_or_else(|| title.to_owned());
 
+    let (note, mut diff) = transcript::project(&tool["content"]);
+    if diff.is_empty() {
+        diff = edits.to_owned();
+    }
     let mut facts = vec![];
     let folder = std::iter::once(&subject["cwd"])
         .chain(FOLDERS.map(|key| &input[key]))
@@ -484,23 +504,20 @@ fn details(data: &Value, earlier: &Value, edits: &str, cwd: &str) -> Details {
     let mut files: Vec<_> = items(field("locations"))
         .iter()
         .filter_map(|l| l["path"].as_str())
-        .filter(|path| *path != target)
+        // The changes already start with the file they belong to.
+        .filter(|path| *path != target && !diff.lines().any(|line| line == *path))
         .collect();
     files.dedup();
     if !files.is_empty() {
         facts.push(("Files", files.join("\n")));
     }
-    if let Some(title) = data["title"]
-        .as_str()
-        .filter(|s| !s.trim().is_empty() && *s != target)
-    {
+    if let Some(title) = data["title"].as_str().filter(|s| {
+        let s = s.trim();
+        !s.is_empty() && s != target && !s.eq_ignore_ascii_case(action)
+    }) {
         facts.push(("Description", title.to_owned()));
     }
 
-    let (note, mut diff) = transcript::project(&tool["content"]);
-    if diff.is_empty() {
-        diff = edits.to_owned();
-    }
     let mut rest = input.clone();
     if let Some(fields) = rest.as_object_mut() {
         fields.retain(|key, value| {
@@ -534,6 +551,39 @@ fn details(data: &Value, earlier: &Value, edits: &str, cwd: &str) -> Details {
     }
 }
 
+/// Shorten a long path in the middle. The start says which disk or user it is on
+/// and the end names the folder, so both stay.
+fn shorten(path: &str, max: usize) -> String {
+    let sep = if path.contains('/') { '/' } else { '\\' };
+    let parts: Vec<_> = path.trim_end_matches(sep).split(sep).collect();
+    let first = parts.iter().position(|p| !p.is_empty()).unwrap_or(0);
+    if path.chars().count() <= max || parts.len() < first + 3 {
+        return path.to_owned();
+    }
+    let head = parts[..=first].join(&sep.to_string());
+    let mut tail = parts[parts.len() - 1].to_owned();
+    for part in parts[first + 1..parts.len() - 1].iter().rev() {
+        let longer = format!("{part}{sep}{tail}");
+        // Room for the separators and the ellipsis.
+        if head.chars().count() + longer.chars().count() + 3 > max {
+            break;
+        }
+        tail = longer;
+    }
+    format!("{head}{sep}…{sep}{tail}")
+}
+
+/// The longest path shown beside a decision. It wraps on narrow screens.
+const PATH: usize = 48;
+
+fn is_folder(label: &str) -> bool {
+    matches!(label, "Folder" | "Session folder")
+}
+
+fn can_reject(options: &[Value]) -> bool {
+    options.iter().any(|o| o["kind"] == "reject_once")
+}
+
 fn persistent(option: &Value) -> bool {
     option["kind"]
         .as_str()
@@ -545,12 +595,12 @@ fn primary(options: &[Value]) -> Option<usize> {
     force_option(options)
 }
 
-/// One-time choices first, whatever order the harness used.
+/// Refusing comes first, so that is where Tab starts. Lasting choices come last.
 fn ordered(options: &[Value]) -> Vec<usize> {
     let mut order: Vec<_> = (0..options.len()).collect();
     order.sort_by_key(|&i| match options[i]["kind"].as_str() {
-        Some("allow_once") => 0,
-        Some("reject_once") => 1,
+        Some("reject_once") => 0,
+        Some("allow_once") => 1,
         Some("allow_always") => 3,
         Some("reject_always") => 4,
         _ => 2,
@@ -594,14 +644,20 @@ pub(super) struct Questions {
     source: String,
     harness: Option<String>,
     machine: String,
+    // Which of the waiting requests this is, counted from zero.
+    place: usize,
     waiting: usize,
     can_force: bool,
+    // The host can end automatic approval by itself.
+    timed: bool,
+    connection: String,
     details: Details,
     earlier: (Value, String),
     guard: Guard,
     armed: Option<usize>,
-    // An answer is on its way. Another click must not send a second one.
-    sent: bool,
+    // Answers on their way, by connection and request. Looking at another request
+    // and coming back must not allow a second one.
+    sent: HashSet<(String, String)>,
     below: bool,
     show_all: bool,
     show_input: bool,
@@ -631,13 +687,16 @@ impl Questions {
             source: String::new(),
             harness: None,
             machine: String::new(),
+            place: 0,
             waiting: 0,
             can_force: false,
+            timed: false,
+            connection: String::new(),
             details: Details::default(),
             earlier: Default::default(),
             guard: Guard::new(Instant::now()),
             armed: None,
-            sent: false,
+            sent: HashSet::new(),
             below: false,
             show_all: false,
             show_input: false,
@@ -655,6 +714,27 @@ impl Questions {
         self.armed = None;
         self.refresh_when_open(cx);
     }
+    fn ticket(&self) -> (String, String) {
+        let request = self.data["requestId"].as_str().unwrap_or_default();
+        (self.connection.clone(), request.to_owned())
+    }
+    fn sent(&self) -> bool {
+        self.sent.contains(&self.ticket())
+    }
+    /// The answer did not reach the agent, so the user may try again.
+    pub(super) fn undelivered(&mut self, request: &Value, cx: &mut Context<Self>) {
+        self.sent.retain(|(_, id)| request != id.as_str());
+        self.settle(cx);
+    }
+    pub(super) fn focused(&self, w: &Window, cx: &App) -> bool {
+        self.focus.contains_focused(w, cx)
+    }
+    /// Bring the keyboard here. Keys already on their way were meant for wherever
+    /// it was before, so they have to settle first.
+    pub(super) fn take_focus(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.focus.focus(w, cx);
+        self.settle(cx);
+    }
     fn refresh_when_open(&self, cx: &mut Context<Self>) {
         cx.notify();
         cx.spawn(async move |this, cx| {
@@ -670,6 +750,7 @@ impl Questions {
         event: &Value,
         wire: &Value,
         state: &Transcript,
+        place: usize,
         machine: &str,
         fresh: bool,
         w: &mut Window,
@@ -697,17 +778,23 @@ impl Questions {
                 .to_owned()
         };
         let waiting = state.pending.len();
-        if (&harness, can_force, &source, waiting, machine)
+        let timed = state.approvals["timedScopes"] == true;
+        self.connection = wire["connectionId"].as_str().unwrap_or_default().to_owned();
+        if (&harness, can_force, timed, &source, place, waiting, machine)
             != (
                 &self.harness,
                 self.can_force,
+                self.timed,
                 &self.source,
+                self.place,
                 self.waiting,
                 self.machine.as_str(),
             )
         {
             self.harness = harness;
             self.can_force = can_force;
+            self.timed = timed;
+            self.place = place;
             self.source = source;
             self.waiting = waiting;
             self.machine = machine.to_owned();
@@ -732,7 +819,6 @@ impl Questions {
             }
         }
         if fresh || replaced {
-            self.sent = false;
             self.settle(cx);
         }
         if !replaced {
@@ -828,8 +914,14 @@ impl Questions {
         }
         cx.notify();
     }
-    fn permission(&mut self, index: Option<usize>, scope: Option<&str>, cx: &mut Context<Self>) {
-        if self.sent || !self.guard.open(Instant::now()) {
+    /// `force` also approves later requests: in this scope, for this many minutes.
+    fn permission(
+        &mut self,
+        index: Option<usize>,
+        force: Option<(&str, Option<u64>)>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.sent() || !self.guard.open(Instant::now()) {
             return;
         }
         let options = items(&self.data["options"]);
@@ -837,13 +929,20 @@ impl Questions {
             "requestId": self.data["requestId"],
             "optionId": index.map(|i| &options[i]["optionId"]),
         });
-        if let Some(scope) = scope {
+        if let Some((scope, minutes)) = force {
             if !self.can_force || index.is_none() || force_option(options) != index {
                 return;
             }
             args["forceScope"] = json!(scope);
+            if let Some(minutes) = minutes {
+                // An older host would ignore the limit and approve for good.
+                if !self.timed {
+                    return;
+                }
+                args["forceMinutes"] = json!(minutes);
+            }
         }
-        self.sent = true;
+        self.sent.insert(self.ticket());
         cx.emit(Answer {
             command: "acp_permission".into(),
             args,
@@ -856,7 +955,7 @@ impl Questions {
         if !persistent(&items(&self.data["options"])[index]) {
             return self.permission(Some(index), None, cx);
         }
-        if self.sent || !self.guard.open(Instant::now()) {
+        if self.sent() || !self.guard.open(Instant::now()) {
             return;
         }
         // Enter must confirm this option, not press a focused button.
@@ -865,18 +964,18 @@ impl Questions {
         self.armed = Some(index);
     }
     fn answer(&mut self, response: Value, cx: &mut Context<Self>) {
-        if self.sent || !self.guard.open(Instant::now()) {
+        if self.sent() || !self.guard.open(Instant::now()) {
             return;
         }
-        self.sent = true;
+        self.sent.insert(self.ticket());
         cx.emit(Answer {
             command: "acp_elicitation".into(),
             args: json!({"requestId":self.data["requestId"],"response":response}),
         });
         cx.notify();
     }
-    /// Move through turning on automatic approval. Each step has to settle, so a
-    /// double click cannot confirm.
+    /// Move through the less common choices and turning on automatic approval.
+    /// Each step has to settle, so a double click cannot confirm.
     pub(super) fn review_force(
         &mut self,
         expanded: bool,
@@ -889,25 +988,33 @@ impl Questions {
         self.focus.focus(w, cx);
         self.settle(cx);
     }
+    #[cfg(test)]
+    pub(super) fn scrolled(&self) -> bool {
+        self.scroll.offset().y < px(0.)
+    }
+    fn scroll_key(&mut self, key: &str, cx: &mut Context<Self>) -> bool {
+        let page = self.scroll.bounds().size.height * 0.8;
+        let by = match key {
+            // In a question these move between answers.
+            "up" if self.permission => px(-40.),
+            "down" if self.permission => px(40.),
+            "pageup" => -page,
+            "pagedown" => page,
+            _ => return false,
+        };
+        let mut offset = self.scroll.offset();
+        offset.y = (offset.y - by).clamp(-self.scroll.max_offset().y, px(0.));
+        self.scroll.set_offset(offset);
+        cx.notify();
+        true
+    }
     fn permission_key(&mut self, e: &KeyDownEvent, w: &mut Window, cx: &mut Context<Self>) {
         let key = e.keystroke.key.as_str();
         if ui::activates(&e.keystroke, w) {
             return;
         }
         cx.stop_propagation();
-        let page = self.scroll.bounds().size.height * 0.8;
-        let scroll = match key {
-            "up" => px(-40.),
-            "down" => px(40.),
-            "pageup" => -page,
-            "pagedown" => page,
-            _ => px(0.),
-        };
-        if scroll != px(0.) {
-            let mut offset = self.scroll.offset();
-            offset.y = (offset.y - scroll).clamp(-self.scroll.max_offset().y, px(0.));
-            self.scroll.set_offset(offset);
-            cx.notify();
+        if self.scroll_key(key, cx) {
             return;
         }
         if self.expanded {
@@ -972,6 +1079,9 @@ impl Questions {
         if self.permission {
             return self.permission_key(e, w, cx);
         }
+        if self.scroll_key(&k.key, cx) {
+            return cx.stop_propagation();
+        }
         if k.key == "escape" {
             if !e.is_held {
                 self.answer(json!({"action":"cancel"}), cx)
@@ -1012,6 +1122,22 @@ pub(super) fn button(
 fn actions() -> Div {
     row().flex_wrap().gap(px(6.))
 }
+/// A window with little height for its text size. Explanations scroll with the
+/// request there, so that they never push out what the user decides on.
+pub(super) fn short(w: &Window) -> bool {
+    cfg!(mobile) || w.viewport_size().height < scaled(700.).to_pixels(w.rem_size())
+}
+/// How much of the window a request may take. Where little is to spare, what the
+/// agent wants to do matters more than the conversation behind it.
+fn share(w: &Window) -> f32 {
+    if short(w) { 0.68 } else { 0.56 }
+}
+/// Shows that keys now answer the request.
+fn focus_edge(s: Stateful<Div>) -> Stateful<Div> {
+    s.shadow(vec![
+        BoxShadow::new(px(0.), px(0.), rgb(AMBER).into()).spread_radius(px(1.)),
+    ])
+}
 fn hint(label: impl Into<SharedString>) -> Div {
     div()
         .text_size(scaled(12.))
@@ -1028,99 +1154,130 @@ fn keycap(index: usize) -> Div {
 
 impl Questions {
     /// A labelled block of request text. Says so when part of it is left out.
-    fn block(&self, label: &'static str, text: &str, diff: bool, cx: &mut Context<Self>) -> Div {
+    fn block(&self, label: &'static str, text: &str, cx: &mut Context<Self>) -> Div {
         let text = visible(text);
         let (shown, note) = excerpt(&text, self.show_all);
-        let mut lines = mono()
-            .text_size(scaled(if diff { 12. } else { 13. }))
+        let lines = mono()
+            .text_size(scaled(13.))
             .line_height(scaled(19.))
             .p(px(10.))
             .bg(rgb(BG))
             .border_1()
-            .border_color(rgb(EDGE));
-        if diff {
-            // Group runs so that a long change stays a handful of elements.
-            let mut runs: Vec<(char, String)> = vec![];
-            for line in shown.lines() {
-                let sign = line.chars().next().filter(|c| "+-".contains(*c));
-                let sign = sign.unwrap_or(' ');
-                match runs.last_mut() {
-                    Some((last, run)) if *last == sign => {
-                        run.push('\n');
-                        run.push_str(line);
-                    }
-                    _ => runs.push((sign, line.to_owned())),
-                }
-            }
-            lines = lines.children(runs.into_iter().map(|(sign, run)| {
-                div()
-                    .text_color(rgb(match sign {
-                        '+' => GREEN,
-                        '-' => RED,
-                        _ => MUTED,
-                    }))
-                    .child(run)
-            }));
-        } else {
-            lines = lines.child(shown.to_owned());
-        }
+            .border_color(rgb(EDGE))
+            .child(shown.to_owned());
         col()
             .gap(px(4.))
             .when(!label.is_empty(), |s| s.child(hint(label)))
             .child(lines)
-            .when_some(note, |s, note| {
-                s.child(
-                    row()
-                        .flex_wrap()
-                        .gap(px(8.))
-                        .child(hint(note).text_color(rgb(AMBER)))
-                        .child(button("show-all", "Show all", false).on_click(cx.listener(
-                            |this, _, w, cx| {
-                                this.show_all = true;
-                                this.focus.focus(w, cx);
-                                cx.notify();
-                            },
-                        ))),
-                )
-            })
+            .children(note.map(|note| self.left_out(note, cx)))
+    }
+    /// The changes. They scroll with the card, which then knows whether all of
+    /// them were in view. Only a very long diff scrolls inside itself.
+    fn changes(&self, w: &mut Window, cx: &mut Context<Self>) -> Div {
+        const ROWS: usize = 1000;
+        let text = visible(&self.details.diff);
+        let (shown, note) = excerpt(&text, self.show_all);
+        let diff = diff::Diff::parse(shown);
+        let rows = if diff.len() > ROWS {
+            let max = w.viewport_size().height * share(w);
+            diff::view(
+                "request-diff",
+                &SharedString::from(shown.to_owned()),
+                max,
+                w,
+                cx,
+            )
+            .into_any_element()
+        } else {
+            col()
+                .bg(rgb(BG))
+                .children((0..diff.len()).map(|i| diff.row(i)))
+                .into_any_element()
+        };
+        col()
+            .gap(px(4.))
+            .child(div().border_1().border_color(rgb(EDGE)).child(rows))
+            .children(note.map(|note| self.left_out(note, cx)))
+    }
+    fn left_out(&self, note: String, cx: &mut Context<Self>) -> Div {
+        row()
+            .flex_wrap()
+            .gap(px(8.))
+            .child(hint(note).text_color(rgb(AMBER)))
+            .child(
+                button("show-all", "Show all", false).on_click(cx.listener(|this, _, w, cx| {
+                    this.show_all = true;
+                    this.focus.focus(w, cx);
+                    cx.notify();
+                })),
+            )
     }
     fn agent(&self) -> &str {
         self.harness.as_deref().unwrap_or("The agent")
     }
-    fn request(&self, cx: &mut Context<Self>) -> Div {
+    /// Where it will happen. This never scrolls away from the decision.
+    fn place(&self) -> Div {
+        let folder = self.details.facts.iter().find(|f| is_folder(f.0));
+        let folder = folder.map(|(label, path)| (*label, visible(path)));
+        let fact = |label: &'static str, value: String, full: String| {
+            div()
+                .id(label)
+                .role(Role::Label)
+                .aria_label(format!("{label}: {full}"))
+                .flex()
+                .items_start()
+                .min_w_0()
+                .gap(px(6.))
+                .child(hint(label).flex_none())
+                .child(div().min_w_0().text_size(scaled(12.5)).child(value))
+        };
+        div()
+            .flex()
+            .flex_wrap()
+            .gap_x(px(16.))
+            .children(folder.map(|(label, path)| fact(label, shorten(&path, PATH), path)))
+            .child(fact(
+                "Machine",
+                visible(&self.machine),
+                visible(&self.machine),
+            ))
+    }
+    fn request(&self, w: &mut Window, cx: &mut Context<Self>) -> Div {
         let d = &self.details;
-        let mut facts = d.facts.clone();
-        facts.push(("Machine", self.machine.clone()));
-        if !self.source.is_empty() {
-            facts.push((
-                "Asked by",
-                format!("{}, a subagent of {}", self.source, self.agent()),
-            ));
-        }
-        let facts = facts.into_iter().map(|(label, value)| {
+        // The folder is above, but maybe shortened. Files and purpose are here.
+        let facts = d.facts.iter().filter(|(label, value)| {
+            !is_folder(label) || shorten(&visible(value), PATH) != visible(value)
+        });
+        let facts = facts.map(|(label, value)| {
             div()
                 .flex()
                 .items_start()
                 .gap(px(10.))
-                .child(hint(label).flex_none().w(scaled(104.)))
+                .child(hint(*label).flex_none().w(scaled(104.)))
                 .child(
                     div()
                         .flex_1()
                         .min_w_0()
                         .text_size(scaled(12.5))
-                        .child(visible(&value)),
+                        .child(visible(value)),
                 )
         });
+        // A diff says more than a title such as “Edit 2 files”, so it leads.
+        let edits = !d.diff.is_empty();
         let toggle = |open: bool| if open { "▾" } else { "▸" };
         col()
             .gap(px(10.))
-            .child(self.block("", &d.target, false, cx))
+            .child(if edits {
+                self.changes(w, cx)
+            } else {
+                self.block("", &d.target, cx)
+            })
+            .when(edits, |s| {
+                s.child(div().text_size(scaled(12.5)).child(visible(&d.target)))
+            })
             .child(col().gap(px(3.)).children(facts))
             .when(!d.note.trim().is_empty(), |s| {
-                s.child(self.block("Details", d.note.trim(), false, cx))
-            })
-            .when(!d.diff.is_empty(), |s| {
-                s.child(self.block("Changes", &d.diff, true, cx))
+                s.child(self.block("Details", d.note.trim(), cx))
             })
             .when(!d.input.is_empty(), |s| {
                 let label = if d.fields.is_empty() {
@@ -1141,20 +1298,18 @@ impl Questions {
                             cx.notify();
                         })),
                 )
-                .when(self.show_input, |s| {
-                    s.child(self.block("", &d.input, false, cx))
-                })
+                .when(self.show_input, |s| s.child(self.block("", &d.input, cx)))
             })
     }
     /// The decisions. This stays in view while the request above it scrolls.
     fn decisions(&self, w: &Window, cx: &mut Context<Self>) -> Div {
         let options = items(&self.data["options"]);
-        let ready = !self.sent && self.guard.open(Instant::now());
+        let ready = !self.sent() && self.guard.open(Instant::now());
         // Shortcuts work only while the prompt has keyboard focus.
         let keys = cfg!(desktop) && self.focus.contains_focused(w, cx);
         let keycap = |key: &str| mono().child(shortcuts::format(key));
         let primary = primary(options);
-        let wait = (!ready).then_some(if self.sent {
+        let wait = (!ready).then_some(if self.sent() {
             "Sending…"
         } else {
             "One moment…"
@@ -1210,7 +1365,14 @@ impl Questions {
             let Some(id) = option["optionId"].as_str() else {
                 continue;
             };
-            let label = visible(option["name"].as_str().unwrap_or(id));
+            if option["kind"] == "reject_always" {
+                continue;
+            }
+            let mut label = visible(option["name"].as_str().unwrap_or(id));
+            if persistent(option) {
+                // It explains itself and asks again.
+                label.push('…');
+            }
             let key = shortcut(options, i).filter(|_| keys);
             controls = controls.child(
                 button(("permission", i), label, Some(i) == primary)
@@ -1221,117 +1383,165 @@ impl Questions {
                     .on_click(cx.listener(move |this, _, w, cx| this.choose(i, w, cx))),
             );
         }
-        controls = controls.child(
-            button("cancel-permission", "Cancel request", false)
-                .blocked(wait)
-                .when(keys, |b| {
-                    b.shortcut(shortcuts::format("escape"))
-                        .child(keycap("escape"))
-                })
-                .on_click(cx.listener(|this, _, _, cx| this.permission(None, None, cx))),
-        );
-        let force = force_option(options).filter(|_| self.can_force);
+        if !can_reject(options) {
+            controls = controls.child(
+                self.cancel(wait)
+                    .when(keys, |b| {
+                        b.shortcut(shortcuts::format("escape"))
+                            .child(keycap("escape"))
+                    })
+                    .on_click(cx.listener(|this, _, _, cx| this.permission(None, None, cx))),
+            );
+        }
+        let more = can_reject(options)
+            || self.can_force && force_option(options).is_some()
+            || options.iter().any(|o| o["kind"] == "reject_always");
+        controls.when(more, |s| {
+            s.child(
+                ui::button("permission-more", "More…", ui::Kind::Quiet)
+                    .label("More ways to answer")
+                    .aria_expanded(false)
+                    .on_click(cx.listener(|this, _, w, cx| this.review_force(true, None, w, cx))),
+            )
+        })
+    }
+    fn cancel(&self, wait: Option<&'static str>) -> ui::Control {
+        button("cancel-permission", "Cancel request", false)
+            .blocked(wait)
+            .aria_description(format!(
+                "Nothing is approved. {} chooses what to do next.",
+                self.agent()
+            ))
+    }
+    /// The answers that few requests need. Automatic approval starts here.
+    fn more(&self, force: bool, cx: &mut Context<Self>) -> Div {
+        let options = items(&self.data["options"]);
+        let ready = !self.sent() && self.guard.open(Instant::now());
+        let wait = (!ready).then_some("One moment…");
+        let lasting = options.iter().enumerate();
+        let lasting =
+            lasting.filter(|(_, o)| o["kind"] == "reject_always" && o["optionId"].is_string());
         col()
             .gap(px(8.))
-            .child(controls)
-            .when_some(always_note(options, self.agent()), |s, note| {
-                s.child(hint(note))
-            })
+            .child(
+                actions()
+                    .child(button("force-back", "Back", false).on_click(
+                        cx.listener(|this, _, w, cx| this.review_force(false, None, w, cx)),
+                    ))
+                    .children(lasting.map(|(i, option)| {
+                        let name = option["name"].as_str().or(option["optionId"].as_str());
+                        let label = format!("{}…", visible(name.unwrap_or_default()));
+                        button(("permission", i), label, false)
+                            .blocked(wait)
+                            .on_click(cx.listener(move |this, _, w, cx| {
+                                this.expanded = false;
+                                this.choose(i, w, cx)
+                            }))
+                    }))
+                    .child(
+                        self.cancel(wait).on_click(
+                            cx.listener(|this, _, _, cx| this.permission(None, None, cx)),
+                        ),
+                    ),
+            )
             .child(hint(format!(
-                "Cancelling sends no decision. Nothing is approved and {} chooses what to do next.",
+                "Cancelling approves nothing. {} chooses what to do next.",
                 self.agent()
             )))
-            .when(force.is_some(), |s| {
+            .when(force, |s| {
                 s.child(
-                    ui::control(
-                        "force-toggle",
-                        Role::Button,
-                        "Force approve all, opens options",
-                    )
-                    .aria_expanded(false)
-                    .when(cfg!(mobile), |s| s.min_h(px(ui::TOUCH)))
-                    .text_size(scaled(12.))
-                    .text_color(rgb(MUTED))
-                    .hover(|s| s.text_color(rgb(TX)))
-                    .child("▸ Force approve all…")
-                    .on_click(cx.listener(|this, _, w, cx| this.review_force(true, None, w, cx))),
+                    div()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child("Force approve, without asking again"),
                 )
-            })
-    }
-    /// Replaces the decisions, so none of them can be hit by mistake. First pick
-    /// a scope, then confirm what it means.
-    fn force_review(&self, index: usize, cx: &mut Context<Self>) -> Div {
-        let machine = &self.machine;
-        let ready = !self.sent && self.guard.open(Instant::now());
-        let title = |text: String| div().font_weight(FontWeight::SEMIBOLD).child(text);
-        let back = button("force-back", "Back", false).on_click(
-            cx.listener(|this, _, w, cx| this.review_force(this.force.is_some(), None, w, cx)),
-        );
-        let Some(scope) = self.force else {
-            return col()
-                .gap(px(8.))
-                .child(title("Approve without asking for…".into()))
                 .child(
                     actions()
-                        .child(back)
-                        .child(button("force-session", "This session", false).on_click(
+                        .child(button("force-session", "This session…", false).on_click(
                             cx.listener(|this, _, w, cx| {
                                 this.review_force(true, Some("session"), w, cx)
                             }),
                         ))
                         .when_some(self.harness.as_ref(), |s, name| {
                             s.child(
-                                button("force-harness", format!("All {name} sessions"), false)
+                                button("force-harness", format!("All {name} sessions…"), false)
                                     .on_click(cx.listener(|this, _, w, cx| {
                                         this.review_force(true, Some("harness"), w, cx)
                                     })),
                             )
                         }),
-                );
-        };
+                )
+            })
+    }
+    /// Replaces the decisions, so none of them can be hit by mistake. Says what
+    /// automatic approval in this scope means, and for how long.
+    fn force_review(&self, index: usize, scope: &'static str, cx: &mut Context<Self>) -> Div {
+        let machine = &self.machine;
+        let wait = (self.sent() || !self.guard.open(Instant::now())).then_some("One moment…");
         let (question, reach) = if scope == "harness" {
             (
                 format!("Approve every {} request on {machine}?", self.agent()),
                 format!(
-                    "This covers every current and future {} session on {machine}, in all projects.",
+                    "It covers all {} sessions there, now and later, in every project.",
                     self.agent()
                 ),
             )
         } else {
             (
                 format!("Approve every request in this session on {machine}?"),
-                "This includes its subagents and stays on when you resume the session.".into(),
+                "It includes subagents and stays on when you resume the session.".into(),
             )
         };
+        // The limited choice comes first and stands out. Older hosts lack it.
+        let limited = button("force-hour", "Approve for 1 hour", false)
+            .border_color(rgb(AMBER))
+            .blocked(wait)
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.permission(Some(index), Some((scope, Some(60))), cx)
+            }));
+        let lasting =
+            ui::button(
+                "force-confirm",
+                "Approve until I turn it off",
+                if self.timed {
+                    ui::Kind::Quiet
+                } else {
+                    ui::Kind::Secondary
+                },
+            )
+            .blocked(wait)
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.permission(Some(index), Some((scope, None)), cx)
+            }));
         col()
             .gap(px(8.))
-            .child(title(question))
+            .child(div().font_weight(FontWeight::SEMIBOLD).child(question))
             .child(
                 hint(format!(
-                    "Kernel will approve this request and all later ones without asking you, including commands that delete or publish. {reach} It stays on until you turn it off."
+                    "Kernel approves this and later requests without asking, even to delete or publish. {reach}"
                 ))
                 .text_color(rgb(TX)),
             )
             .child(
-                actions().child(back).child(
-                    button("force-confirm", "Turn on and approve", false)
-                        .border_color(rgb(AMBER))
-                        .disabled(!ready)
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.permission(Some(index), Some(scope), cx)
-                        })),
-                ),
+                actions()
+                    .child(button("force-back", "Back", false).on_click(
+                        cx.listener(|this, _, w, cx| this.review_force(true, None, w, cx)),
+                    ))
+                    .when(self.timed, |s| s.child(limited))
+                    .child(lasting),
             )
     }
-    fn gate(&self, w: &Window, cx: &mut Context<Self>) -> Stateful<Div> {
-        let force =
-            force_option(items(&self.data["options"])).filter(|_| self.expanded && self.can_force);
+    fn gate(&self, w: &mut Window, cx: &mut Context<Self>) -> Stateful<Div> {
+        let force = force_option(items(&self.data["options"])).filter(|_| self.can_force);
         let who = if self.source.is_empty() {
-            self.agent()
+            visible(self.agent())
         } else {
-            &self.source
+            format!(
+                "{}, a subagent of {},",
+                visible(&self.source),
+                visible(self.agent())
+            )
         };
-        let heading = format!("{} wants to {}", visible(who), self.details.action);
+        let heading = format!("{who} wants to {}", self.details.action);
         let request = self.data["requestId"].as_str().unwrap_or_default();
         // Keyed by request: a press that starts on one prompt cannot finish as a
         // click on the next.
@@ -1339,10 +1549,12 @@ impl Questions {
             .id(ElementId::Name(format!("permission-{request}").into()))
             .role(Role::Group)
             .aria_label(format!("Permission needed. {heading}"))
-            .max_h(w.viewport_size().height * if cfg!(mobile) { 0.62 } else { 0.56 })
+            .min_h_0()
+            .max_h(w.viewport_size().height * share(w))
             .bg(rgb(PANEL))
             .border_1()
             .border_color(rgb(AMBER))
+            .when(self.focused(w, cx), focus_edge)
             .child(
                 row()
                     .flex_none()
@@ -1356,8 +1568,9 @@ impl Questions {
                             .font_weight(FontWeight::SEMIBOLD)
                             .child(heading),
                     )
-                    .when(self.waiting > 1, |s| s.child(self.queue())),
+                    .when(self.waiting > 1, |s| s.child(self.queue(cx))),
             )
+            .child(self.place().flex_none().px(px(12.)).pt(px(4.)))
             .child(
                 col()
                     .id("permission-body")
@@ -1366,7 +1579,7 @@ impl Questions {
                     .overflow_y_scroll()
                     .track_scroll(&self.scroll)
                     .p(px(12.))
-                    .child(self.request(cx).flex_none()),
+                    .child(self.request(w, cx).flex_none()),
             )
             .child(
                 col()
@@ -1377,26 +1590,44 @@ impl Questions {
                     .border_color(rgb(EDGE))
                     .when(self.below, |s| {
                         s.child(
-                            hint("↓ More below. Scroll to read the full request.")
+                            hint("↓ Not all of it fits. Scroll to read the rest first.")
                                 .text_color(rgb(AMBER)),
                         )
                     })
-                    .child(match force {
-                        Some(index) => self.force_review(index, cx),
-                        None => self.decisions(w, cx),
+                    .child(match (force, self.force) {
+                        _ if !self.expanded => self.decisions(w, cx),
+                        (Some(index), Some(scope)) => self.force_review(index, scope, cx),
+                        _ => self.more(force.is_some(), cx),
                     }),
             )
     }
-    /// Later requests appear once this one is answered.
-    fn queue(&self) -> Div {
-        mono()
+    /// Look at every waiting request before answering any of them.
+    fn queue(&self, cx: &mut Context<Self>) -> Stateful<Div> {
+        let count = format!("{} of {}", self.place + 1, self.waiting);
+        let step = |id: &'static str, icon: &'static str, label: &'static str, by: isize| {
+            ui::icon_button(id, icon, label)
+                .on_click(cx.listener(move |_, _, _, cx| cx.emit(Browse(by))))
+        };
+        row()
+            .id("request-queue")
+            .role(Role::Group)
+            .aria_label(format!("Request {count} waiting"))
             .flex_none()
-            .text_color(rgb(MUTED))
-            .child(format!("1 of {} waiting", self.waiting))
+            .child(step(
+                "request-previous",
+                "chevron-left",
+                "Previous waiting request",
+                -1,
+            ))
+            .child(mono().text_color(rgb(MUTED)).child(count))
+            .child(
+                step("request-next", "chevron-right", "Next waiting request", 1)
+                    .shortcut(shortcuts::keys(&palette::Command::Answer)),
+            )
     }
-    fn form(&self, w: &Window, cx: &mut Context<Self>) -> Div {
+    fn form(&self, w: &Window, cx: &mut Context<Self>) -> Stateful<Div> {
         let count = self.fields.len();
-        let limit = w.viewport_size().height * if cfg!(mobile) { 0.58 } else { 0.56 };
+        let limit = w.viewport_size().height * share(w);
         let narrow = w.viewport_size().width <= px(520.);
         let header = col()
             .flex_none()
@@ -1418,7 +1649,7 @@ impl Questions {
                         .min_w_0()
                         .text_color(rgb(AMBER)),
                     )
-                    .when(self.waiting > 1, |r| r.child(self.queue()))
+                    .when(self.waiting > 1, |r| r.child(self.queue(cx)))
                     .when(count > 1, |r| {
                         r.child(
                             mono()
@@ -1581,11 +1812,18 @@ impl Questions {
                 error = field.content(&mut json!({})).err();
             }
         }
-        let note = match error {
-            Some(err) => hint(err).text_color(rgb(RED)),
-            None => hint("Do not enter passwords, API keys, or other credentials here."),
-        };
+        let agent = self.agent();
+        let error = error.map(|err| hint(err).text_color(rgb(RED)));
+        let warning = error
+            .is_none()
+            .then(|| hint("Do not enter passwords, API keys, or other credentials here."));
+        // ACP keeps these apart. Kit reports both to its model and goes on. Claude
+        // Code goes on without answers after a decline but stops after a cancel.
+        let refusals = hint(format!(
+            "Decline tells {agent} you won’t answer, so it can go on without one. Dismiss gives no reply, and {agent} may stop."
+        ));
         let dismiss = button("dismiss-question", "Dismiss", false)
+            .aria_description(format!("Gives no reply. {agent} may stop."))
             .when(!narrow, |s| {
                 s.child(
                     mono()
@@ -1595,6 +1833,9 @@ impl Questions {
             })
             .on_click(cx.listener(|this, _, _, cx| this.answer(json!({"action":"cancel"}), cx)));
         let decline = button("decline", "Decline", false)
+            .aria_description(format!(
+                "Tells {agent} you won’t answer, so it can go on without one."
+            ))
             .on_click(cx.listener(|this, _, _, cx| this.answer(json!({"action":"decline"}), cx)));
         let back = button("back", "Back", false).on_click(
             cx.listener(|this, _, w, cx| this.move_to(this.step.saturating_sub(1), true, w, cx)),
@@ -1616,6 +1857,14 @@ impl Questions {
             s.child(mono().child(shortcuts::format("enter")))
         })
         .on_click(cx.listener(|this, _, w, cx| this.advance(w, cx)));
+        let short = short(w);
+        let (inside, below) = if short {
+            (Some((warning, refusals)), None)
+        } else {
+            (None, Some((warning, refusals)))
+        };
+        let explain =
+            |s: Div, (warning, refusals): (Option<Div>, Div)| s.children(warning).child(refusals);
         let footer = col()
             .flex_none()
             .border_t_1()
@@ -1623,20 +1872,28 @@ impl Questions {
             .gap(px(8.))
             .px(px(if narrow { 8. } else { 18. }))
             .py(px(if narrow { 8. } else { 12. }))
-            .child(note)
+            .children(error)
+            .when(self.below, |s| {
+                s.child(hint("↓ Scroll for more.").text_color(rgb(AMBER)))
+            })
+            .when_some(below, explain)
             .child(
                 actions()
                     .justify_between()
-                    .child(actions().child(dismiss).child(decline))
+                    .child(actions().child(decline).child(dismiss))
                     .child(actions().when(self.step > 0, |s| s.child(back)).child(next)),
             );
         col()
+            .id("question")
             .w_full()
+            .min_h_0()
             .max_h(limit)
             .when(count > 1, |s| s.h(limit.min(px(480.))))
             .border_1()
             .border_color(rgb(AMBER))
-            .bg(rgb(AMBER).opacity(0.05))
+            // Opaque, or the edge that shows focus would fill the card.
+            .bg(rgb(BG).blend(rgb(AMBER).opacity(0.05)))
+            .when(self.focused(w, cx), focus_edge)
             .child(header)
             .child(
                 col()
@@ -1656,22 +1913,25 @@ impl Questions {
                     .px(px(18.))
                     .pb(px(12.))
                     .child(form)
-                    .children(options),
+                    .children(options)
+                    .when_some(inside, |s, notes| {
+                        s.child(explain(col().flex_none().pt(px(12.)).gap(px(8.)), notes))
+                    }),
             )
             .child(footer)
     }
 }
 impl Render for Questions {
     fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // Whether text is cut off is known only after layout.
+        cx.on_next_frame(w, |this, _, cx| {
+            let below = this.scroll.max_offset().y + this.scroll.offset().y > px(2.);
+            if this.below != below {
+                this.below = below;
+                cx.notify();
+            }
+        });
         let body = if self.permission {
-            // Whether text is cut off is known only after layout.
-            cx.on_next_frame(w, |this, _, cx| {
-                let below = this.scroll.max_offset().y + this.scroll.offset().y > px(2.);
-                if this.below != below {
-                    this.below = below;
-                    cx.notify();
-                }
-            });
             self.gate(w, cx).into_any_element()
         } else {
             self.form(w, cx).into_any_element()
@@ -1682,14 +1942,16 @@ impl Render for Questions {
             .tab_index(0)
             .capture_key_down(cx.listener(Self::key))
             .w_full()
-            .flex_none()
+            // Gives way to the composer and whatever else is open below it.
+            .min_h_0()
+            .flex_shrink(1.)
             .items_center()
             .px(editor::composer_edge(w))
             .pb(px(8.))
             .text_size(scaled(13.))
             .line_height(scaled(20.))
             .text_color(rgb(TX))
-            .child(col().w_full().max_w(px(780.)).child(body))
+            .child(col().w_full().min_h_0().max_w(px(780.)).child(body))
     }
 }
 
@@ -1697,7 +1959,7 @@ impl Render for Questions {
 mod tests {
     use super::{
         Guard, Instant, Press, SETTLE, Value, always_note, details, excerpt, fields, force_option,
-        json, ordered, press, primary, target, visible,
+        json, ordered, pick, press, primary, shorten, target, visible,
     };
     #[test]
     fn decisions_in_flight_do_not_reach_a_new_prompt() {
@@ -1750,19 +2012,19 @@ mod tests {
                 ]});
                 q.guard = Guard(past);
                 q.choose(0, w, cx);
-                assert_eq!((q.armed, q.sent), (Some(0), false));
+                assert_eq!((q.armed, q.sent()), (Some(0), false));
                 // The second half of a double click is ignored.
                 q.permission(Some(0), None, cx);
-                assert!(!q.sent);
+                assert!(!q.sent());
                 q.guard = Guard(past);
                 q.permission(Some(0), None, cx);
-                assert!(q.sent);
+                assert!(q.sent());
                 // A single decision needs one step.
-                q.sent = false;
+                q.sent.clear();
                 q.settle(cx);
                 q.guard = Guard(past);
                 q.choose(1, w, cx);
-                assert_eq!((q.armed, q.sent), (None, true));
+                assert_eq!((q.armed, q.sent()), (None, true));
             })
             .unwrap();
     }
@@ -1774,7 +2036,7 @@ mod tests {
             json!({"kind":"reject_once","optionId":"r","name":"Deny"}),
         ];
         assert_eq!(primary(&options), Some(1));
-        assert_eq!(ordered(&options), [1, 2, 0]);
+        assert_eq!(ordered(&options), [2, 1, 0]);
         assert_eq!(primary(&options[..1]), None);
         let note = always_note(&options, "Kit").unwrap();
         assert!(note.contains("“Always allow” is remembered by Kit"));
@@ -1810,9 +2072,82 @@ mod tests {
         let data = json!({"toolCall":{"kind":"edit","title":"Edit a","content":[{"type":"diff","path":"a","oldText":"x","newText":"y"}]}});
         let d = details(&data, &Value::Null, "", "");
         assert_eq!((d.action, d.diff.as_str()), ("change files", "a\n-x\n+y\n"));
+        // Neither repeats what the heading or the changes already say.
+        let data = json!({"title":"Run a command","subject":{"command":"ls"}});
+        assert!(details(&data, &Value::Null, "", "").facts.is_empty());
+        let data = json!({"toolCall":{"title":"Edit","locations":[{"path":"a"},{"path":"b"}]}});
+        let d = details(&data, &Value::Null, "a\n-x\n+y\n", "");
+        assert_eq!(d.facts, [("Files", "b".to_owned())]);
         assert_eq!(target(&json!({})), "Requested action");
         let odd = json!({"toolCall":{"rawInput":{"command":{"rm":"x"},"cwd":7}}});
         assert_eq!(details(&odd, &Value::Null, "", "").fields, "command, cwd");
+    }
+    #[test]
+    fn a_shortened_path_keeps_the_folder_it_names() {
+        let path = "/Users/maya/code/clients/harbour/services/ferry-api";
+        assert_eq!(shorten(path, 60), path);
+        assert_eq!(shorten(path, 40), "/Users/…/harbour/services/ferry-api");
+        assert_eq!(shorten(path, 5), "/Users/…/ferry-api");
+        assert_eq!(shorten("/a-very-long-name", 5), "/a-very-long-name");
+        assert_eq!(
+            shorten("C:\\work\\clients\\harbour\\ferry-api\\", 24),
+            "C:\\…\\harbour\\ferry-api"
+        );
+    }
+    #[test]
+    fn the_request_on_screen_stays_until_it_is_answered() {
+        let ask = |id: &str| json!({"data":{"requestId":id}});
+        let (a, b, c) = (ask("a"), ask("b"), ask("c"));
+        let all = [a.clone(), b.clone(), c.clone()];
+        assert_eq!(pick(&all, None, 0), 0);
+        assert_eq!(pick(&all, Some(&b), 1), 1);
+        // One before it goes, and it moves up.
+        assert_eq!(pick(&all[1..], Some(&b), 1), 0);
+        // Once it is gone, the next one takes its place, or the last one left.
+        assert_eq!(pick(&[a.clone(), c], Some(&b), 1), 1);
+        assert_eq!(pick(&[a], Some(&b), 1), 0);
+    }
+    #[gpui_kit::test]
+    fn looking_at_another_request_never_allows_a_second_answer(cx: &mut gpui_kit::TestAppContext) {
+        cx.update(gpui_kit::init);
+        let window = cx.add_window(super::Questions::new);
+        window
+            .update(cx, |q, w, cx| {
+                let past = Instant::now().checked_sub(SETTLE).unwrap();
+                let ask = |id: &str| {
+                    json!({"kind":"permission","data":{"requestId":id,"options":[
+                        {"kind":"allow_once","optionId":"o"}]}})
+                };
+                let (a, b) = (ask("a"), ask("b"));
+                let wire = json!({"connectionId":"one"});
+                let mut state = super::Transcript::default();
+                state.pending = vec![a.clone(), b.clone()];
+                let show = |q: &mut super::Questions, i: usize, w: &mut _, cx: &mut _| {
+                    let event = if i == 0 { &a } else { &b };
+                    q.show(event, &wire, &state, i, "Studio", true, w, cx);
+                };
+                show(q, 0, w, cx);
+                // A new request never takes a decision at once.
+                q.permission(Some(0), None, cx);
+                assert!(!q.sent());
+                q.guard = Guard(past);
+                q.permission(Some(0), None, cx);
+                assert!(q.sent());
+                show(q, 1, w, cx);
+                assert!(!q.sent() && !q.guard.open(Instant::now()));
+                show(q, 0, w, cx);
+                assert!(q.sent());
+                q.undelivered(&json!("a"), cx);
+                assert!(!q.sent());
+                // A limit is never sent to a host that would ignore it.
+                q.guard = Guard(past);
+                q.permission(Some(0), Some(("session", Some(60))), cx);
+                assert!(!q.sent());
+                q.timed = true;
+                q.permission(Some(0), Some(("session", Some(60))), cx);
+                assert!(q.sent());
+            })
+            .unwrap();
     }
     #[test]
     fn hidden_text_is_shown_or_announced() {

@@ -108,7 +108,7 @@ Upgrading stops Kernel’s old private sync service on each updated host. Existi
 
 ## Working in a session
 
-- Send a prompt to see streamed Markdown, tool calls and their results. Respond to questions and permission requests in the session. Cancel an active turn to stop it.
+- Send a prompt to see streamed Markdown, tool calls and their results. Respond to questions and permission requests in the session. Press ⇧⌘J (Ctrl+Shift+J on Windows and Linux) to move from the composer to the request, and again to see the next one. Cancel an active turn to stop it.
 - Select **Changes** to review what differs from the last commit in the session’s folder, on any machine and without hosting or pairing. Reviewing only reads: it doesn't touch the repository or its index, or run programs that the repository configures.
 - Search finds sessions, archived ones included, by title and by what was said. Kernel keeps no copy of your conversations. It reads the history that Kit and Claude Code save on each machine, plus any session you have opened since starting Kernel. Search says how many sessions it could not cover.
 - Attach images or audio if the harness supports them. Each prompt accepts up to eight attachments, at most 10 MiB each and 20 MiB total.
@@ -140,6 +140,7 @@ To look at a screen without real sessions, run a demo scene. It shows the real i
 cargo run -p kernel -- --demo list
 cargo run -p kernel -- --demo permission --theme light --size 900x700
 cargo run -p kernel -- --demo launch --keys "tab tab enter"
+cargo run -p kernel -- --demo permission --keys "cmd-shift-j wait:700 n"
 ```
 
 On macOS, save scenes as PNG files in `target/demo`. No window appears, and it works while the screen is locked:

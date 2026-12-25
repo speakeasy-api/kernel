@@ -208,17 +208,23 @@ impl Kernel {
             } else {
                 "This can change when the turn ends."
             };
+            let force = dock::force(&s.state.approvals, &s.wire["harness"]).is_some();
+            let harness = workspace::harness_name(&s.wire["harness"]);
             for (i, o) in controls(&s.state.config).into_iter().enumerate() {
                 let id = text(&o["configId"]).to_owned();
                 let on = o["currentValue"] == true;
                 let boolean = o["type"] == "boolean";
                 let open = self.preferences.sheet.open.as_ref() == Some(&id);
                 let disabled = !enabled(o, s.state.running, locked);
+                let forced = force && !boolean && o["category"] == "mode";
                 let name = match text(&o["category"]) {
-                    "thought_level" if !boolean => "Effort",
-                    "mode" if !boolean => "Mode",
-                    _ => text(&o["name"]),
+                    "thought_level" if !boolean => "Effort".to_owned(),
+                    // Kernel's rule decides now, so this is only the agent's own.
+                    "mode" if forced => format!("{harness}’s own mode"),
+                    "mode" if !boolean => "Mode".to_owned(),
+                    _ => text(&o["name"]).to_owned(),
                 };
+                let name = name.as_str();
                 let mut row = if boolean {
                     trigger(("configuration", i), Role::Switch, name.to_owned()).toggled(on)
                 } else {
@@ -275,6 +281,22 @@ impl Kernel {
                             }
                         })),
                 );
+                if forced {
+                    body = body.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .px(px(8.))
+                            .pb(px(8.))
+                            .gap(px(6.))
+                            .text_size(scaled(12.))
+                            .text_color(rgb(AMBER))
+                            .child(approval_bolt(true))
+                            .child(div().min_w_0().child(format!(
+                                "Force approve is on. Kernel approves what {harness} asks."
+                            ))),
+                    );
+                }
                 if open && !disabled {
                     body = body.child(self.setting_choices(o, kit_defaults(&s.wire), w, cx));
                 }

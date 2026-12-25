@@ -2,7 +2,7 @@ use super::{Backend, Connection};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     fs,
     io::{self, Write},
     path::{Path, PathBuf},
@@ -50,14 +50,51 @@ struct Rules {
     harnesses: BTreeSet<String>,
     #[serde(default)]
     sessions: BTreeSet<SessionKey>,
+    // Temporary grants, kept apart from the lasting ones for the same reason.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    harnesses_until: BTreeMap<String, u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    sessions_until: Vec<(SessionKey, u64)>,
+}
+
+/// A deadline beyond the longest allowed grant means the clock moved back, so it
+/// no longer counts.
+fn lasts(until: u64, now: u64) -> bool {
+    until > now && until - now <= MAX_MINUTES * 60
 }
 
 impl Rules {
-    /// The end of a temporary grant while it lasts. A deadline beyond the longest
-    /// allowed grant means the clock moved back, so it no longer counts.
+    /// The end of a temporary grant for everything while it lasts.
     fn deadline(&self, now: u64) -> Option<u64> {
+        self.global_until.filter(|until| lasts(*until, now))
+    }
+
+    fn harness_deadline(&self, key: &str, now: u64) -> Option<u64> {
+        let until = self.harnesses_until.get(key).copied();
+        until.filter(|until| lasts(*until, now))
+    }
+
+    fn session_deadline(&self, key: &SessionKey, now: u64) -> Option<u64> {
+        let grant = self.sessions_until.iter().find(|(k, _)| k == key);
+        grant
+            .map(|(_, until)| *until)
+            .filter(|until| lasts(*until, now))
+    }
+
+    fn deadlines(&self) -> impl Iterator<Item = u64> + '_ {
         self.global_until
-            .filter(|until| *until > now && until - now <= MAX_MINUTES * 60)
+            .into_iter()
+            .chain(self.harnesses_until.values().copied())
+            .chain(self.sessions_until.iter().map(|(_, until)| *until))
+    }
+
+    /// Drop temporary grants that ended. Returns whether there were any.
+    fn expire(&mut self, now: u64) -> bool {
+        let before = self.deadlines().count();
+        self.global_until = self.deadline(now);
+        self.harnesses_until.retain(|_, until| lasts(*until, now));
+        self.sessions_until.retain(|(_, until)| lasts(*until, now));
+        self.deadlines().count() != before
     }
 
     fn global_enabled(&self) -> bool {
@@ -65,7 +102,13 @@ impl Rules {
     }
 
     fn session_enabled(&self, c: &Connection) -> bool {
-        SessionKey::from_connection(c).is_some_and(|key| self.sessions.contains(&key))
+        SessionKey::from_connection(c).is_some_and(|key| {
+            self.sessions.contains(&key) || self.session_deadline(&key, now()).is_some()
+        })
+    }
+
+    fn harness_enabled(&self, key: &str) -> bool {
+        self.harnesses.contains(key) || self.harness_deadline(key, now()).is_some()
     }
 
     fn load(path: &Path) -> io::Result<Self> {
@@ -147,7 +190,7 @@ impl Approvals {
     // `should_approve` enforces the deadline. This only tells viewers when a
     // temporary grant ends. Short sleeps follow the wall clock across suspend.
     fn watch(&self, policy: &mut Policy) {
-        if policy.watching || policy.rules.global_until.is_none() {
+        if policy.watching || policy.rules.deadlines().next().is_none() {
             return;
         }
         policy.watching = true;
@@ -156,11 +199,11 @@ impl Approvals {
             let Some(shared) = weak.upgrade() else { return };
             let mut policy = shared.lock().unwrap();
             let now = now();
-            let Some(until) = policy.rules.deadline(now) else {
+            if policy.rules.expire(now) {
+                policy.broadcast();
+            }
+            let Some(until) = policy.rules.deadlines().min() else {
                 policy.watching = false;
-                if policy.rules.global_until.take().is_some() {
-                    policy.broadcast();
-                }
                 return;
             };
             drop(policy);
@@ -182,7 +225,7 @@ impl Approvals {
             policy.emit(c);
         }
         policy.rules.global_enabled()
-            || policy.rules.harnesses.contains(&c.harness_key)
+            || policy.rules.harness_enabled(&c.harness_key)
             || policy.rules.session_enabled(c)
     }
 
@@ -194,25 +237,28 @@ impl Approvals {
         key: Option<String>,
         minutes: Option<u64>,
     ) -> Result<(), String> {
-        if minutes.is_some_and(|m| !(1..=MAX_MINUTES).contains(&m) || scope != "global" || !enabled)
-        {
+        if minutes.is_some_and(|m| !(1..=MAX_MINUTES).contains(&m) || !enabled) {
             return Err("Invalid approval time limit".into());
         }
+        let until = minutes.map(|m| now() + m * 60);
         let mut policy = self.0.lock().unwrap();
         let mut rules = policy.rules.clone();
         match scope {
             "session" => {
                 let c = c.ok_or("Missing connection for session approval")?;
                 let key = SessionKey::from_connection(c).ok_or("Missing session identity")?;
-                if enabled {
+                // The latest choice replaces any earlier one, lasting or not.
+                rules.sessions.remove(&key);
+                rules.sessions_until.retain(|(k, _)| *k != key);
+                if let Some(until) = until {
+                    rules.sessions_until.push((key, until));
+                } else if enabled {
                     rules.sessions.insert(key);
-                } else {
-                    rules.sessions.remove(&key);
                 }
             }
             "global" => {
                 rules.global = enabled && minutes.is_none();
-                rules.global_until = minutes.map(|m| now() + m * 60);
+                rules.global_until = until;
             }
             "harness" => {
                 let key = key
@@ -221,9 +267,13 @@ impl Approvals {
                 if enabled {
                     serde_json::from_str::<(String, Vec<String>)>(&key)
                         .map_err(|_| "Invalid harness key")?;
+                }
+                rules.harnesses.remove(&key);
+                rules.harnesses_until.remove(&key);
+                if let Some(until) = until {
+                    rules.harnesses_until.insert(key, until);
+                } else if enabled {
                     rules.harnesses.insert(key);
-                } else {
-                    rules.harnesses.remove(&key);
                 }
             }
             _ => return Err("Unknown approval scope".into()),
@@ -240,18 +290,32 @@ impl Approvals {
 
 impl Policy {
     fn snapshot(&self, c: Option<&Connection>) -> Value {
-        // `timed` tells viewers that this host enforces time limits. Older hosts
+        let now = now();
+        let mut ends = self.rules.harnesses_until.clone();
+        ends.retain(|_, until| lasts(*until, now));
+        let harnesses: BTreeSet<_> = self.rules.harnesses.iter().chain(ends.keys()).collect();
+        // `timed` tells viewers that this host enforces time limits for all
+        // sessions, and `timedScopes` for one session or harness too. Older hosts
         // ignore the limit and would keep the grant on.
         let mut state = json!({
             "global": self.rules.global_enabled(),
-            "harnesses": self.rules.harnesses,
+            "harnesses": harnesses,
             "timed": true,
+            "timedScopes": true,
         });
-        if let Some(until) = self.rules.deadline(now()).filter(|_| !self.rules.global) {
+        if let Some(until) = self.rules.deadline(now).filter(|_| !self.rules.global) {
             state["globalUntil"] = json!(until);
+        }
+        if !ends.is_empty() {
+            state["harnessesUntil"] = json!(ends);
         }
         if let Some(c) = c {
             state["session"] = json!(self.rules.session_enabled(c));
+            if let Some(until) = SessionKey::from_connection(c)
+                .and_then(|key| self.rules.session_deadline(&key, now))
+            {
+                state["sessionUntil"] = json!(until);
+            }
             state["seen"] = json!(c.seen_permission.load(Ordering::Relaxed));
         }
         state
@@ -346,7 +410,8 @@ mod tests {
             ("global", true, 0),
             ("global", true, MAX_MINUTES + 1),
             ("global", false, 60),
-            ("harness", true, 60),
+            ("session", true, MAX_MINUTES + 1),
+            ("harness", false, 60),
         ] {
             assert!(backend
                 .set_approval(scope.into(), enabled, None, None, Some(minutes))
@@ -415,6 +480,52 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
+    async fn one_session_or_harness_can_be_approved_for_a_limited_time() {
+        let rules = Approvals::default();
+        let c = super::super::spawn(
+            "a".into(),
+            "/bin/sh",
+            &["-c".into(), "read line".into()],
+            "/tmp",
+            Arc::new(|_, _| {}),
+        )
+        .unwrap();
+        *c.session.lock().unwrap() = Some("s".into());
+        for scope in ["session", "harness"] {
+            rules.set(scope, true, Some(&c), None, None).unwrap();
+            // A limit replaces the lasting grant instead of hiding behind it.
+            rules.set(scope, true, Some(&c), None, Some(60)).unwrap();
+            assert!(rules.should_approve(&c));
+            let mut policy = rules.0.lock().unwrap();
+            let state = policy.snapshot(Some(&c));
+            let until = if scope == "session" {
+                assert_eq!(state["session"], true);
+                &state["sessionUntil"]
+            } else {
+                assert_eq!(state["harnesses"], json!([c.harness_key]));
+                &state["harnessesUntil"][&c.harness_key]
+            };
+            assert!(until.as_u64().unwrap() > now());
+            // Versions without these limits must read the file as no grant.
+            let saved: Value =
+                serde_json::from_slice(&fs::read(policy.path.as_ref().unwrap()).unwrap()).unwrap();
+            assert_eq!(
+                (&saved["harnesses"], &saved["sessions"]),
+                (&json!([]), &json!([]))
+            );
+            let end = now() + 60 * 60 + 1;
+            assert!(policy.rules.expire(end));
+            assert!(!policy.rules.expire(end));
+            drop(policy);
+            assert!(!rules.should_approve(&c));
+        }
+        c.stop();
+        let path = rules.0.lock().unwrap().path.clone().unwrap();
+        fs::remove_file(path).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
     async fn session_approval_survives_reconnect_and_restart_only_for_the_same_identity() {
         let path = std::env::temp_dir().join(format!("kernel-{}.json", uuid::Uuid::new_v4()));
         fs::write(&path, br#"{"global":false,"harnesses":[]}"#).unwrap();
@@ -445,7 +556,7 @@ mod tests {
         let state = rules.0.lock().unwrap().snapshot(Some(&resumed));
         assert_eq!(
             state,
-            json!({"session":true,"seen":false,"global":false,"harnesses":[],"timed":true})
+            json!({"session":true,"seen":false,"global":false,"harnesses":[],"timed":true,"timedScopes":true})
         );
         assert!(rules.should_approve(&resumed));
         for other in [
@@ -481,21 +592,21 @@ mod tests {
         };
         assert_eq!(
             reloaded.approvals(None).unwrap(),
-            json!({"global":true,"harnesses":[key],"timed":true})
+            json!({"global":true,"harnesses":[key],"timed":true,"timedScopes":true})
         );
         reloaded
             .set_approval("global".into(), false, None, None, None)
             .unwrap();
         assert_eq!(
             reloaded.approvals(None).unwrap(),
-            json!({"global":false,"harnesses":[key],"timed":true})
+            json!({"global":false,"harnesses":[key],"timed":true,"timedScopes":true})
         );
         reloaded
             .set_approval("harness".into(), false, None, Some(key), None)
             .unwrap();
         assert_eq!(
             reloaded.approvals(None).unwrap(),
-            json!({"global":false,"harnesses":[],"timed":true})
+            json!({"global":false,"harnesses":[],"timed":true,"timedScopes":true})
         );
         fs::remove_file(path).unwrap();
     }

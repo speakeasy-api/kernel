@@ -462,7 +462,7 @@ impl Lock {
         match self {
             Self::Connecting => "Connecting. You can send when the agent is ready.",
             Self::Offline => "Disconnected. Reconnect this session to send.",
-            Self::Request => "Respond to the request above to continue.",
+            Self::Request => "Answer the request above to continue.",
             Self::Settings => "Applying settings. You can send in a moment.",
         }
     }
@@ -899,7 +899,8 @@ pub(super) struct Editor {
     prompt_rows: usize,
     turn_clock: Option<(Instant, Task<()>)>,
     placeholder: String,
-    force: Option<&'static str>,
+    // The rule that approves everything, and when it ends.
+    force: Option<(&'static str, Option<u64>)>,
     filter: Entity<InputState>,
     menu: Option<Menu>,
     dismissed: Option<(Menu, Instant)>,
@@ -915,6 +916,8 @@ pub(super) struct Editor {
     gate: Gate,
     notice: Option<Notice>,
     refused: bool,
+    // The keyboard just came back from a request. Keys meant for it come first.
+    resumed: Option<questions::Guard>,
     fresh: bool,
     picture: Option<Arc<RenderImage>>,
     files: Vec<String>,
@@ -976,7 +979,12 @@ impl Editor {
                 InputEvent::PressEnter {
                     shift: false,
                     secondary,
-                } if !MOBILE || *secondary => this.submit(w, cx),
+                } if !MOBILE || *secondary => {
+                    // This action runs before `key`, so it needs the same check.
+                    if this.resumed.is_none_or(|guard| guard.open(Instant::now())) {
+                        this.submit(w, cx)
+                    }
+                }
                 _ => {}
             }
             cx.notify();
@@ -1016,6 +1024,7 @@ impl Editor {
             },
             notice: None,
             refused: false,
+            resumed: None,
             fresh: true,
             picture: None,
             files: vec![],
@@ -1073,6 +1082,13 @@ impl Editor {
             return;
         }
         self.input.update(cx, |s, cx| s.focus(w, cx));
+    }
+
+    /// Take the keyboard back from a request that was just answered. A second Esc
+    /// or Enter meant for it must not stop the turn or send the draft.
+    pub(super) fn resume(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.focus(w, cx);
+        self.resumed = Some(questions::Guard::new(Instant::now()));
     }
 
     fn reset(&mut self) {
@@ -1261,7 +1277,7 @@ impl Editor {
         .detach();
     }
 
-    fn has_input(&self, cx: &App) -> bool {
+    pub(super) fn has_input(&self, cx: &App) -> bool {
         !self.input.read(cx).text().chars().all(char::is_whitespace) || !self.attachments.is_empty()
     }
 
@@ -1294,6 +1310,26 @@ impl Editor {
                     a.name
                 )
             })
+    }
+
+    // How to reach the request from here. Tapping it is enough on a phone.
+    fn way_in(&self) -> String {
+        if MOBILE {
+            return "Answer the request above".into();
+        }
+        format!(
+            "Press {} to answer",
+            shortcuts::keys(&palette::Command::Answer)
+        )
+    }
+
+    // Esc leaves the turn alone while a request is open.
+    fn stop_key(&self) -> String {
+        shortcuts::format(if self.gate.lock == Some(Lock::Request) {
+            "ctrl-c"
+        } else {
+            "escape"
+        })
     }
 
     fn delivery(&self) -> Option<Delivery> {
@@ -1402,7 +1438,10 @@ impl Editor {
         let force = if preview {
             None
         } else {
-            dock::force(&state.approvals, &wire["harness"])
+            dock::force(&state.approvals, &wire["harness"]).map(|scope| {
+                let end = settings::approval_end(&state.approvals, &wire["harness"], scope);
+                (scope, end)
+            })
         };
         if self.wire == *wire
             && self.force == force
@@ -2190,6 +2229,17 @@ impl Editor {
         {
             return;
         }
+        if self
+            .resumed
+            .is_some_and(|guard| !e.is_held && guard.open(Instant::now()))
+        {
+            self.resumed = None;
+        }
+        if self.resumed.is_some() && (e.is_held || matches!(key, "escape" | "enter")) {
+            w.prevent_default();
+            cx.stop_propagation();
+            return;
+        }
         let ctrl = mods.control && !mods.platform;
         let menu_key = matches!(key, "escape" | "enter");
         let menu_options =
@@ -2218,6 +2268,15 @@ impl Editor {
             }
         } else if searching {
             return;
+        } else if self.running && key == "escape" && self.gate.lock == Some(Lock::Request) {
+            // In the request, Esc only cancels that. It must not do more here.
+            // Once stopping, the status line already says what happens.
+            if self.gate.stopping.is_none() {
+                self.notice = Some(Notice::Info(format!(
+                    "Esc does not stop the turn while a request waits. {} or use Stop.",
+                    self.way_in()
+                )));
+            }
         } else if self.running
             && (key == "escape" || (ctrl && key == "c" && input.selected_range().is_empty()))
         {
@@ -2279,7 +2338,7 @@ impl Editor {
             .on_mouse_down_out(cx.listener(|this, _, _, cx| this.dismiss(cx)));
         match menu {
             Menu::Force => {
-                let scope = self.force?;
+                let (scope, end) = self.force?;
                 let label = match scope {
                     "global" => "All sessions on this machine".to_owned(),
                     "harness" => format!(
@@ -2288,6 +2347,11 @@ impl Editor {
                     ),
                     _ => "This session".to_owned(),
                 };
+                let label = match end {
+                    Some(end) => format!("{label}, until {}", settings::clock(end)),
+                    None => label,
+                };
+                let mode = self.config.iter().find(|c| is_mode(c));
                 let turn_off = ui::button("disable-force", "Turn off", ui::Kind::Secondary)
                     .label("Turn off force approve")
                     .min_h(px(if touch_targets(w) { 44. } else { 32. }));
@@ -2300,7 +2364,46 @@ impl Editor {
                             this.focus(w, cx);
                             cx.emit(EditorEvent::DisableForce(scope));
                             cx.notify();
-                        }))),
+                        })))
+                        .when_some(mode, |s, mode| {
+                            let id = config_id(mode).to_owned();
+                            let harness = workspace::harness_name(&self.wire["harness"]);
+                            s.child(
+                                div()
+                                    .pt(px(10.))
+                                    .border_t_1()
+                                    .border_color(rgb(LINE))
+                                    .text_size(scaled(12.5))
+                                    .line_height(scaled(18.))
+                                    .text_color(rgb(MUTED))
+                                    .child(format!(
+                                        "{harness}’s own mode is “{}”. Kernel approves what it asks.",
+                                        crate::editor::label(mode)
+                                    )),
+                            )
+                            .child(
+                                ui::button(
+                                    "agent-mode",
+                                    format!("Change {harness}’s mode"),
+                                    ui::Kind::Quiet,
+                                )
+                                .min_h(px(if touch_targets(w) { 44. } else { 32. }))
+                                .blocked((!self.can_set(mode)).then(|| {
+                                    self.gate.lock.map_or(
+                                        "This can change when the turn ends.",
+                                        Lock::reason,
+                                    )
+                                }))
+                                .on_click(cx.listener(move |this, _, w, cx| {
+                                    if this.toolbar_width <= px(740.) {
+                                        this.menu = None;
+                                        cx.emit(EditorEvent::Configuration(Some(id.clone())));
+                                    } else {
+                                        this.show(Menu::Config(id.clone()), w, cx);
+                                    }
+                                })),
+                            )
+                        }),
                 )
             }
             Menu::Usage => {
@@ -2392,9 +2495,23 @@ impl Editor {
     // One line between the prompt and the toolbar: what just happened, why
     // Send is unavailable, or what sending does while the agent works.
     fn status(&self, w: &Window, cx: &Context<Self>) -> Option<Stateful<Div>> {
+        let asked = self.gate.lock == Some(Lock::Request);
         let blocked = self
             .blocked()
-            .filter(|_| self.pending > 0 || self.has_input(cx));
+            .filter(|_| {
+                self.pending > 0 || self.has_input(cx) || asked && self.gate.stopping.is_none()
+            })
+            .map(|reason| {
+                if asked && !MOBILE {
+                    // Stays visible, because nothing else here says how to answer.
+                    format!(
+                        "Answer the request above · {}",
+                        shortcuts::keys(&palette::Command::Answer)
+                    )
+                } else {
+                    reason
+                }
+            });
         let alert = self.refused && blocked.is_some();
         let undo = matches!(self.notice, Some(Notice::Cleared { .. }));
         let text = if undo {
@@ -2411,7 +2528,7 @@ impl Editor {
             } else {
                 format!(
                     "The agent hasn’t stopped yet · {} tries again",
-                    shortcuts::format("escape")
+                    self.stop_key()
                 )
             }
         } else {
@@ -2760,6 +2877,8 @@ impl Editor {
         let compact = width <= px(740.);
         let narrow = narrow_composer(w);
         let (model, settings) = toolbar_pickers(&self.config);
+        // The Mode control shows the rule in force, so it needs no second one.
+        let mode_forced = self.force.is_some() && !compact && settings.iter().any(|c| is_mode(c));
         let has_settings = model.is_some() || !settings.is_empty();
         let has_profiles = has_settings && !compact && self.gate.lock.is_none();
         let harness = workspace::harness_name(&self.wire["harness"]);
@@ -2903,6 +3022,25 @@ impl Editor {
                             let id = config_id(c).to_owned();
                             let toggle = c["currentValue"].as_bool();
                             let value = label(c);
+                            if mode_forced && is_mode(c) {
+                                let name = format!(
+                                    "Mode: Force approve is on. {harness}’s own mode is {value}"
+                                );
+                                return picker(("config", i).into(), name)
+                                    .flex_none()
+                                    .tooltip(tip("Tool requests are approved without asking you"))
+                                    .aria_expanded(self.menu == Some(Menu::Force))
+                                    // Large text has no room for both.
+                                    .when(width > scaled(700.).to_pixels(w.rem_size()), |s| {
+                                        s.child(mono().text_color(rgb(MUTED)).child("Mode"))
+                                    })
+                                    .child(approval_bolt(true))
+                                    .child(mono().text_color(rgb(AMBER)).child("Force approve"))
+                                    .child(caret())
+                                    .on_click(
+                                        cx.listener(|this, _, w, cx| this.show(Menu::Force, w, cx)),
+                                    );
+                            }
                             let title = match category(c) {
                                 "thought_level" => "Effort",
                                 "mode" => "Mode",
@@ -2963,7 +3101,7 @@ impl Editor {
                         .on_click(cx.listener(|this, _, w, cx| this.show(Menu::Profiles, w, cx))),
                 )
             })
-            .when(self.force.is_some(), |s| {
+            .when(self.force.is_some() && !mode_forced, |s| {
                 s.child(
                     ui::control("force-approval", Role::Button, "Force approve is on")
                         .flex_none()
@@ -3013,7 +3151,7 @@ impl Editor {
             .when(self.running, |s| {
                 s.child(
                     ui::icon_button("cancel", "stop", "Stop the agent")
-                        .shortcut(shortcuts::format("escape"))
+                        .shortcut(self.stop_key())
                         .size(size)
                         .ml(px(4.))
                         .border_1()
@@ -3046,6 +3184,10 @@ impl Editor {
                     .on_click(cx.listener(|this, _, w, cx| this.submit(w, cx))),
             )
     }
+}
+
+fn is_mode(config: &Value) -> bool {
+    category(config) == "mode" && !config["currentValue"].is_boolean()
 }
 
 fn composer_placeholder(wire: &Value, delivery: Option<Delivery>, touch: bool) -> String {
@@ -3115,7 +3257,11 @@ impl Render for Editor {
             self.input
                 .update(cx, |state, cx| state.set_auto_grow(2, rows, cx));
         }
-        let placeholder = composer_placeholder(&self.wire, self.delivery(), MOBILE);
+        // A message cannot go out before the answer, so do not offer to steer.
+        let delivery = self
+            .delivery()
+            .filter(|_| self.gate.lock != Some(Lock::Request));
+        let placeholder = composer_placeholder(&self.wire, delivery, MOBILE);
         if self.placeholder != placeholder {
             self.placeholder = placeholder.clone();
             self.input
@@ -3661,6 +3807,51 @@ mod tests {
             ed.attachments = vec![song.unwrap()];
             assert!(ed.blocked().unwrap().contains("Remove a.wav"));
         });
+    }
+
+    #[gpui_kit::test]
+    fn escape_never_stops_a_turn_that_waits_for_an_answer(cx: &mut TestAppContext) {
+        let (editor, cx) = composer(cx);
+        let stops = std::rc::Rc::new(std::cell::Cell::new(0));
+        let _stops = cx.update(|_, cx| {
+            let stops = stops.clone();
+            cx.subscribe(&editor, move |_, event, _| {
+                if matches!(event, super::EditorEvent::Cancel) {
+                    stops.set(stops.get() + 1);
+                }
+            })
+        });
+        editor.update(cx, |ed, _| {
+            ed.running = true;
+            ed.gate.lock = Some(super::Lock::Request);
+        });
+        cx.simulate_keystrokes("escape escape");
+        assert_eq!(stops.get(), 0);
+        assert!(editor.read_with(cx, |ed, _| ed.notice.is_some()));
+        // Nor does it try again once the user pressed Stop. Ctrl-C does.
+        editor.update(cx, |ed, _| {
+            ed.notice = None;
+            ed.gate.stopping = Some(super::Instant::now());
+        });
+        cx.simulate_keystrokes("escape");
+        assert_eq!(stops.get(), 0);
+        assert!(editor.read_with(cx, |ed, _| ed.notice.is_none()));
+        cx.simulate_keystrokes("ctrl-c");
+        assert_eq!(stops.replace(0), 1);
+        // The request went while its Esc or Enter was still being pressed.
+        cx.simulate_keystrokes("h i");
+        cx.update(|w, cx| {
+            editor.update(cx, |ed, cx| {
+                ed.gate.lock = None;
+                ed.resume(w, cx);
+            })
+        });
+        cx.simulate_keystrokes("escape enter");
+        assert_eq!(stops.get(), 0);
+        assert_eq!(text(&editor, cx), "hi");
+        editor.update(cx, |ed, _| ed.resumed = None);
+        cx.simulate_keystrokes("escape");
+        assert_eq!(stops.get(), 1);
     }
 
     #[gpui_kit::test]
