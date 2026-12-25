@@ -458,6 +458,12 @@ impl Proxy {
                                 if client == LOCAL {
                                     wire["legacyHost"] = Value::Bool(true);
                                 }
+                                if let Some(id) = args["sessionId"].as_str() {
+                                    let folder = args["cwd"].as_str().unwrap_or_default();
+                                    let about = (Some(harness_key(args)), folder.to_owned());
+                                    let mut known = old.known.lock().unwrap();
+                                    known.sessions.insert(id.into(), about);
+                                }
                                 self.viewers
                                     .lock()
                                     .unwrap()
@@ -918,7 +924,15 @@ mod tests {
         };
         let call =
             |command: &str, args| proxy.call(Call::Dispatch(LOCAL.into(), command.into(), args));
-        call("acp_running", Value::Null).await.unwrap();
+        // A host that never answered can still be named by what is attached to it.
+        let shop = json!({"connectionId":"b", "sessionId":"shop", "attach":"resume", "executable":"kit", "args":["acp"], "cwd":"/code/shop"});
+        call("acp_connect", shop).await.unwrap();
+        assert!(proxy.legacy[1]
+            .known
+            .lock()
+            .unwrap()
+            .sessions
+            .contains_key("shop"));
         let rules = call("acp_approvals", json!({})).await.unwrap();
         assert_eq!(rules["older"][0]["sessions"], json!(["site"]));
         assert_eq!(rules["older"][1]["global"], true);
