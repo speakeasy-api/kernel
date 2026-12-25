@@ -9,10 +9,9 @@ fn hint(text: impl Into<SharedString>) -> impl Fn(&mut Window, &mut App) -> AnyV
 }
 
 const SHOW_FAMILIES: usize = 6;
+const WAITING_ROWS: usize = 4;
 
 enum SidebarRow {
-    /// Always present, so the workspaces below keep their place.
-    Waiting(usize),
     HiddenWorkspaces(usize),
     RestoreWorkspace {
         id: String,
@@ -574,7 +573,7 @@ impl Kernel {
             format!("{} offline", self.machine_label(&e.host))
         } else if remote {
             self.machine_label(&e.host)
-        } else if search || waiting {
+        } else if search || (waiting && self.width >= 300.) {
             workspace(e)
         } else {
             String::new()
@@ -731,9 +730,10 @@ impl Kernel {
 
     /// Session keys in the order the sidebar shows them.
     pub(super) fn sidebar_order(&self) -> Vec<String> {
-        self.sidebar_rows()
-            .0
+        let (waiting, rows, _) = self.sidebar_rows();
+        waiting
             .into_iter()
+            .chain(rows)
             .filter_map(|row| match row {
                 SidebarRow::Session { key, .. } => Some(key),
                 _ => None,
@@ -750,7 +750,8 @@ impl Kernel {
         }
     }
 
-    fn sidebar_rows(&self) -> (Vec<SidebarRow>, usize) {
+    // Sessions that need the user, then the workspaces, then the session count.
+    fn sidebar_rows(&self) -> (Vec<SidebarRow>, Vec<SidebarRow>, usize) {
         let entries = self.catalog_rows();
         let settings = &self.catalog.settings;
         let mut count = 0;
@@ -845,30 +846,28 @@ impl Kernel {
                 });
             }
         }
-        if count > 0 {
-            // A held session has been read, so its state no longer orders it.
-            waiting.sort_by(|(a, x), (b, y)| {
-                let rank = |activity: &Activity| (*activity).min(Activity::Unread);
-                rank(a)
-                    .cmp(&rank(b))
-                    .then_with(|| y.sort_time().cmp(x.sort_time()))
-            });
-            let mut top = vec![SidebarRow::Waiting(waiting.len())];
-            top.extend(waiting.into_iter().map(|(_, e)| SidebarRow::Session {
+        // A held session has been read, so its state no longer orders it.
+        waiting.sort_by(|(a, x), (b, y)| {
+            let rank = |activity: &Activity| (*activity).min(Activity::Unread);
+            rank(a)
+                .cmp(&rank(b))
+                .then_with(|| y.sort_time().cmp(x.sort_time()))
+        });
+        let waiting = waiting
+            .into_iter()
+            .map(|(_, e)| SidebarRow::Session {
                 key: e.key.clone(),
                 child: false,
                 waiting: true,
-            }));
-            top.append(&mut rows);
-            rows = top;
-        }
+            })
+            .collect();
         if !removed.is_empty() {
             rows.push(SidebarRow::HiddenWorkspaces(removed.len()));
             if self.show_hidden_workspaces {
                 rows.extend(removed);
             }
         }
-        (rows, count)
+        (waiting, rows, count)
     }
 
     fn catalog_row(
@@ -947,18 +946,6 @@ impl Kernel {
                     }))
                     .into_any_element()
             }
-            SidebarRow::Waiting(count) => row()
-                .h(row_height())
-                .px(px(16.))
-                .justify_between()
-                .text_color(rgb(if *count > 0 { AMBER } else { DIM }))
-                .child(heading("NEEDS YOU"))
-                .child(mono().child(if *count > 0 {
-                    count.to_string()
-                } else {
-                    "None".into()
-                }))
-                .into_any_element(),
             SidebarRow::More {
                 id,
                 hidden,
@@ -1115,8 +1102,8 @@ impl Kernel {
     }
 
     pub(super) fn sidebar(&self, width: f32, cx: &mut Context<Self>) -> Div {
-        let (rows, count) = self.sidebar_rows();
-        let list = CatalogList {
+        let (waiting, rows, count) = self.sidebar_rows();
+        let catalog = |rows: Vec<SidebarRow>, cx: &mut Context<Self>| CatalogList {
             kernel: cx.entity(),
             active: rows.iter().enumerate().find_map(|(i, row)| match row {
                 SidebarRow::Session { key, .. } if self.active() == Some(key) => {
@@ -1126,6 +1113,44 @@ impl Kernel {
             }),
             rows,
         };
+        // Fixed above the workspaces, so it is in view however far they scroll.
+        let needs_you = (count > 0).then(|| {
+            let total = waiting.len();
+            col()
+                .id("needs-you")
+                .flex_none()
+                .w_full()
+                .border_b_1()
+                .border_color(rgb(LINE))
+                .child(
+                    row()
+                        .h(row_height())
+                        .px(px(16.))
+                        .justify_between()
+                        .text_color(rgb(if total > 0 { AMBER } else { DIM }))
+                        .child(heading("NEEDS YOU"))
+                        .child(mono().child(if total > 0 {
+                            total.to_string()
+                        } else {
+                            "None".into()
+                        })),
+                )
+                .when(total > 0, |el| {
+                    // A half row shows that a long list scrolls.
+                    let visible = if total > WAITING_ROWS {
+                        WAITING_ROWS as f32 + 0.5
+                    } else {
+                        total as f32
+                    };
+                    el.child(
+                        col()
+                            .w_full()
+                            .h(row_height() * visible + px(14.))
+                            .child(catalog(waiting, cx)),
+                    )
+                })
+        });
+        let list = catalog(rows, cx);
         let machine = if self.machine_visible("")
             && (self.hosts.is_empty() || self.hosts.keys().any(|host| self.machine_visible(host)))
         {
@@ -1289,6 +1314,7 @@ impl Kernel {
                                     ),
                             ),
                     )
+                    .children(needs_you)
                     .child(list)
                     .child(
                         row()

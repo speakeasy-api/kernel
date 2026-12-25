@@ -271,7 +271,19 @@ impl Kernel {
     /// The state or age shown beside a session, and its color.
     pub(super) fn session_status(&self, e: &Entry) -> (String, u32) {
         match self.activity(e) {
-            Activity::Attention => ("Needs you".into(), AMBER),
+            Activity::Attention => {
+                let pending = self
+                    .sessions
+                    .get(&e.key)
+                    .and_then(|s| s.state.pending.first());
+                let status = match pending.map(|event| event["kind"] == "permission") {
+                    Some(true) => "Approve",
+                    Some(false) => "Answer",
+                    // Another machine only reports that it is waiting.
+                    None => "Needs you",
+                };
+                (status.into(), AMBER)
+            }
             Activity::Unread => ("Unread".into(), GREEN),
             Activity::Working => ("Working".into(), MUTED),
             Activity::Ready | Activity::Idle => (
@@ -355,10 +367,10 @@ impl Kernel {
     }
 
     /// Sessions that need the user, most urgent first, then most recent.
-    pub(super) fn waiting(&self) -> Vec<&Entry> {
-        let mut rows: Vec<_> = self
-            .catalog_rows()
-            .into_iter()
+    pub(super) fn waiting<'a>(&self, entries: &[&'a Entry]) -> Vec<&'a Entry> {
+        let mut rows: Vec<_> = entries
+            .iter()
+            .copied()
             .filter(|e| listed(e))
             .map(|e| (self.activity(e), e))
             .filter(|(activity, _)| *activity <= Activity::Unread)
@@ -508,12 +520,13 @@ impl Kernel {
         let [session, mut app] = self.commands(narrow);
         if query.is_empty() {
             let waiting: Vec<_> = self
-                .waiting()
+                .waiting(&entries)
                 .into_iter()
                 .filter(|e| self.active() != Some(&e.key))
                 .take(RECENT_LIMIT)
                 .collect();
-            // The open session is left out, so Enter goes back to the previous one.
+            // The open session is left out. With nothing waiting, Enter goes back to
+            // the previous one.
             let recent: Vec<_> = entries
                 .iter()
                 .filter(|e| listed(e) && self.active() != Some(&e.key))
@@ -844,7 +857,7 @@ impl Kernel {
                 self.sync(w, cx);
             }
             Command::Waiting => {
-                let rows = self.waiting();
+                let rows = self.waiting(&self.catalog_rows());
                 let next = rows
                     .iter()
                     .position(|e| self.active() == Some(&e.key))
