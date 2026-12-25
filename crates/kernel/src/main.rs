@@ -602,6 +602,10 @@ impl Kernel {
                     .to_owned();
                 // The connection bar explains a lost session's last error.
                 t.disconnected = !session.connected();
+                let stopping = session.state.running && session.stopping.is_some();
+                if std::mem::replace(&mut t.stopping, stopping) != stopping {
+                    cx.notify();
+                }
                 t.missing = missing;
                 t.file_search = editor::accepts(&session.wire, "fileSearch");
                 if !preview {

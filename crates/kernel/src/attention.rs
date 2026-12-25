@@ -373,7 +373,7 @@ impl Kernel {
             };
             let color = match t.label {
                 "Finished" => GREEN,
-                "Stopped" | "Failed" => RED,
+                "Failed" | "Disconnected" => RED,
                 _ => AMBER,
             };
             stack = stack.child(

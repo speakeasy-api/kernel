@@ -682,6 +682,8 @@ pub(super) struct Timeline {
     error: Option<String>,
     recovery: Option<Recovery>,
     pub disconnected: bool,
+    /// The user asked this turn to stop and the agent hasn't yet.
+    pub stopping: bool,
     /// Why an existing conversation has nothing to show.
     pub missing: Option<Missing>,
     plan: Vec<Value>,
@@ -738,6 +740,7 @@ impl Timeline {
             error: None,
             recovery: None,
             disconnected: false,
+            stopping: false,
             missing: None,
             plan: vec![],
             agents: HashMap::new(),
@@ -1152,6 +1155,10 @@ impl Timeline {
             .iter()
             .filter(|t| t.parent.is_none() && t.failed())
             .count();
+        let unfinished = calls
+            .iter()
+            .filter(|t| t.state() == Some("No result"))
+            .count();
         let running = !self.disconnected
             && tools
                 .iter()
@@ -1218,6 +1225,9 @@ impl Timeline {
         if failed > 0 {
             spoken.push_str(&format!(", {failed} failed"));
         }
+        if unfinished > 0 {
+            spoken.push_str(&format!(", {unfinished} without a result"));
+        }
         if running {
             spoken.push_str(", running");
         }
@@ -1277,6 +1287,13 @@ impl Timeline {
                     small()
                         .text_color(rgb(RED))
                         .child(format!("{failed} failed")),
+                )
+            })
+            .when(unfinished > 0, |s| {
+                s.child(
+                    small()
+                        .text_color(rgb(MUTED))
+                        .child(format!("{unfinished} no result")),
                 )
             })
             .when(running, |s| {
@@ -1344,7 +1361,13 @@ impl Timeline {
                 let earlier = i - first + usize::from(last);
                 if earlier > 0 {
                     let open = tools[first].open;
-                    let label = attempts_label(earlier, last);
+                    // The provider's own count includes attempts that sent no notice.
+                    let reported = tools[i].retry.as_ref().map_or(0, |(_, n)| *n as usize);
+                    let label = if last {
+                        attempts_label(earlier.max(reported), true)
+                    } else {
+                        attempts_label(earlier, false)
+                    };
                     let mut history = col().id(("retry", first)).child(
                         disclosure("history", label.clone(), open)
                             .child(mono().child(label))
@@ -1823,25 +1846,24 @@ impl Timeline {
             footer = footer.child(notices::Problem::new("turn-error", error));
         }
         if self.busy() {
+            let doing = if self.stopping {
+                "Stopping"
+            } else if self.compacting {
+                "Compacting context"
+            } else {
+                "Working"
+            };
             footer = footer.child(
                 row()
                     .id("working")
                     .role(Role::Status)
-                    .aria_label(if self.compacting {
-                        "Compacting context"
-                    } else {
-                        "Working"
-                    })
+                    .aria_label(doing)
                     .mt(px(4.))
                     .gap(px(10.))
                     .text_color(rgb(MUTED))
                     .text_size(scaled(13.))
                     .child(spinner())
-                    .child(if self.compacting {
-                        "Compacting context"
-                    } else {
-                        "Working"
-                    }),
+                    .child(doing),
             );
         } else if let Some(recovery) = self.recoverable() {
             let says = recovery.says();
