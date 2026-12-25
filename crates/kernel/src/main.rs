@@ -29,6 +29,7 @@ mod preferences;
 mod bench;
 mod content;
 mod demo;
+mod diff;
 mod dispatch;
 mod editor;
 mod file_links;
@@ -39,6 +40,7 @@ mod ios;
 mod lifecycle;
 mod machines;
 mod management;
+mod messages;
 mod network;
 mod notices;
 mod questions;
@@ -293,6 +295,7 @@ struct Kernel {
     benchmarking: bool,
     reduced_motion: bool,
     management: management::Management,
+    messages: messages::Messages,
     dispatch: dispatch::Dispatch,
     lifecycle: lifecycle::Lifecycle,
     unsent: unsent::Unsent,
@@ -308,8 +311,12 @@ impl Kernel {
         let workspace = cx.new(|cx| Workspace::new(w, cx));
         let questions = cx.new(|cx| Questions::new(w, cx));
         let search = cx.new(|cx| InputState::new(w, cx).placeholder("Search sessions…"));
-        cx.subscribe(&search, |app, _, event: &InputEvent, cx| {
+        cx.subscribe(&search, |app, search, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Change) {
+                if app.panel == Panel::Search {
+                    let query = search.read(cx).value();
+                    app.search_messages(&query, cx);
+                }
                 app.selected = 0;
                 app.palette_scroll.scroll_to_item(0, ScrollStrategy::Top);
                 cx.notify()
@@ -389,6 +396,7 @@ impl Kernel {
             benchmarking,
             reduced_motion: cx.reduce_motion(),
             management: Default::default(),
+            messages: Default::default(),
             dispatch: Default::default(),
             lifecycle: Default::default(),
             unsent: Default::default(),
@@ -642,6 +650,7 @@ impl Kernel {
             }
         }
         self.question = question;
+        self.reveal_message(w, cx);
         cx.notify();
     }
 }

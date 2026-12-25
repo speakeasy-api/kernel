@@ -265,6 +265,8 @@ impl Server {
         tokio::spawn(async move {
             let result = if command == "mesh_directories" {
                 directories(args).await
+            } else if command == "session_search" {
+                crate::recall::search(args).await
             } else if command.starts_with("workspace_") {
                 match store {
                     Ok(store) => store.command(&command, args).await,

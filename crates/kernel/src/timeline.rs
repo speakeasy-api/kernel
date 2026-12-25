@@ -424,28 +424,24 @@ impl Activity {
             let lang = if tab == "Source" { "runlet" } else { "json" };
             detail = detail.child(content::render(key, &fenced(lang, &body), window, cx));
         } else {
-            let spans =
-                if tab == "Diff" || body.starts_with("diff --git ") || body.starts_with("@@ ") {
-                    content::diff_colors(&body)
-                } else {
-                    Vec::new()
-                };
-            detail = detail.child(
-                div()
-                    .id(key)
-                    .w_full()
-                    .max_h(px(if timeline.inline { 396. } else { 720. }))
-                    .overflow_scroll()
-                    .font_family(MONO)
-                    .text_size(scaled(12.))
-                    .line_height(scaled(19.))
-                    .whitespace_nowrap()
-                    .child(
-                        SelectableText::new("body", body)
-                            .in_paint_order()
-                            .highlights(spans),
-                    ),
-            );
+            let height = px(if timeline.inline { 396. } else { 720. });
+            detail = if tab == "Diff" || body.starts_with("diff --git ") || body.starts_with("@@ ")
+            {
+                detail.child(diff::view(key, &body, height, window, cx))
+            } else {
+                detail.child(
+                    div()
+                        .id(key)
+                        .w_full()
+                        .max_h(height)
+                        .overflow_scroll()
+                        .font_family(MONO)
+                        .text_size(scaled(12.))
+                        .line_height(scaled(19.))
+                        .whitespace_nowrap()
+                        .child(SelectableText::new("body", body).in_paint_order()),
+                )
+            };
         }
         if let Some(raw) = extra {
             detail = detail.child(content::render(
@@ -2146,7 +2142,7 @@ fn attempts_label(n: usize, all: bool) -> String {
     format!("{n} {kind} attempt{}", if n == 1 { "" } else { "s" })
 }
 
-fn stats((added, removed): (usize, usize)) -> Div {
+pub(super) fn stats((added, removed): (usize, usize)) -> Div {
     row()
         .gap(px(4.))
         .child(mono().text_color(rgb(GREEN)).child(format!("+{added}")))

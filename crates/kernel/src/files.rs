@@ -17,6 +17,8 @@ pub(super) struct Files {
     rendered: bool,
     image: Option<Arc<Image>>,
     zoomed: bool,
+    /// Closing it returns to the workspace changes that it was opened from.
+    pub(super) back: bool,
     scroll: ScrollHandle,
     lines: UniformListScrollHandle,
     error: Option<String>,
@@ -248,6 +250,15 @@ impl Kernel {
             image.release_asset(cx);
         }
         self.files = Files::default();
+    }
+
+    pub(super) fn leave_file(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        let panel = if self.files.back {
+            Panel::Environment
+        } else {
+            Panel::None
+        };
+        self.show(panel, w, cx);
     }
 
     pub(super) fn open_file(
@@ -483,7 +494,7 @@ impl Kernel {
                 .child(label)
         };
         let close = button("file-close", "Close")
-            .on_click(cx.listener(|app, _, w, cx| app.show(Panel::None, w, cx)));
+            .on_click(cx.listener(|app, _, w, cx| app.leave_file(w, cx)));
         let backdrop = div()
             .absolute()
             .inset_0()
@@ -494,7 +505,7 @@ impl Kernel {
             .bg(rgb(BG).opacity(if file.image.is_some() { 0.96 } else { 0.84 }))
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(|app, _, w, cx| app.show(Panel::None, w, cx)),
+                cx.listener(|app, _, w, cx| app.leave_file(w, cx)),
             );
         if let Some(image) = file.image.clone() {
             let ratio = image.clone().use_render_image(w, cx).map_or(1., |decoded| {

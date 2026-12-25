@@ -606,6 +606,7 @@ impl Kernel {
                 self.sync(w, cx);
             }
             Panel::Workspace if self.session().is_none() => (),
+            Panel::File => self.leave_file(w, cx),
             _ => self.show(Panel::None, w, cx),
         }
     }

@@ -262,13 +262,66 @@ fn append_content(
     }
 }
 
+fn diff_path(block: &Value) -> Option<&str> {
+    block["changes"][0]["path"]
+        .as_str()
+        .or_else(|| block["path"].as_str())
+}
+
+/// Tell each edit where its text starts, from the locations its tool call
+/// reports. Most agents send one location per edit, in the same order.
+fn locate(blocks: &Value, locations: &Value) -> Option<Value> {
+    let edits = |v: &Value| v["type"] == "diff" && v["newText"].is_string();
+    if !blocks.as_array()?.iter().any(edits) {
+        return None;
+    }
+    let mut blocks = blocks.clone();
+    let mut seen: HashMap<String, (usize, i64)> = HashMap::new();
+    for block in blocks.as_array_mut()?.iter_mut().filter(|v| edits(v)) {
+        let Some(path) = diff_path(block).map(str::to_owned) else {
+            continue;
+        };
+        let (nth, moved) = seen.entry(path.clone()).or_default();
+        let line = locations
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|l| l["path"] == path.as_str())
+            .nth(*nth)
+            .and_then(|l| l["line"].as_i64());
+        *nth += 1;
+        let count = |v: &Value| v.as_str().unwrap_or_default().lines().count() as i64;
+        let starts = if block["oldText"].is_null() {
+            Some((0, 1))
+        } else {
+            line.filter(|l| *l > 0).map(|l| ((l - *moved).max(1), l))
+        };
+        *moved += count(&block["newText"]) - count(&block["oldText"]);
+        if let Some((old, new)) = starts {
+            block["starts"] = serde_json::json!([old, new]);
+        }
+    }
+    Some(blocks)
+}
+
+/// Where both texts begin in the file, if that is certain. A reported line can
+/// be the start of a quoted piece, or the change inside a whole file.
+fn starts(block: &Value, change: usize) -> Option<(usize, usize)> {
+    let at = |i: usize| block["starts"][i].as_u64().map(|n| n as usize);
+    let (old, new) = (at(0)?, at(1)?);
+    if new == 1 || change + 1 < new {
+        Some((old, new))
+    } else if change > 3 && new + 3 > change {
+        Some((1, 1))
+    } else {
+        None
+    }
+}
+
 // Use bounded LCS and three lines of context.
 fn file_diff(block: &Value) -> String {
     use std::fmt::Write;
-    let path = block["changes"][0]["path"]
-        .as_str()
-        .or_else(|| block["path"].as_str())
-        .unwrap_or("File change");
+    let path = diff_path(block).unwrap_or("File change");
     if block["oldText"].is_null() && block["newText"].is_null() {
         return format!(
             "{path}\n{}",
@@ -288,59 +341,68 @@ fn file_diff(block: &Value) -> String {
     let mut out = format!("{path}\n");
     let width = new.len() + 1;
     let cells = (old.len() + 1).saturating_mul(width);
-    if cells > 4_000_000 || old.is_empty() || new.is_empty() {
-        for line in old {
-            let _ = writeln!(out, "-{line}");
-        }
-        for line in new {
-            let _ = writeln!(out, "+{line}");
-        }
-        return out;
-    }
-    let mut lcs = vec![0u32; cells];
-    for i in (0..old.len()).rev() {
-        for j in (0..new.len()).rev() {
-            let k = i * width + j;
-            lcs[k] = if old[i] == new[j] {
-                lcs[k + width + 1] + 1
-            } else {
-                lcs[k + 1].max(lcs[k + width])
-            };
-        }
-    }
-    let (mut i, mut j) = (0, 0);
     let mut lines = vec![];
-    while i < old.len() || j < new.len() {
-        let k = i * width + j;
-        if i < old.len() && j < new.len() && old[i] == new[j] {
-            lines.push((' ', new[j]));
-            i += 1;
-            j += 1;
-        } else if j < new.len() && (i == old.len() || lcs[k + 1] > lcs[k + width]) {
-            lines.push(('+', new[j]));
-            j += 1;
-        } else {
-            lines.push(('-', old[i]));
-            i += 1;
+    if cells > 4_000_000 || old.is_empty() || new.is_empty() {
+        lines.extend(old.iter().map(|line| ('-', *line)));
+        lines.extend(new.iter().map(|line| ('+', *line)));
+    } else {
+        let mut lcs = vec![0u32; cells];
+        for i in (0..old.len()).rev() {
+            for j in (0..new.len()).rev() {
+                let k = i * width + j;
+                lcs[k] = if old[i] == new[j] {
+                    lcs[k + width + 1] + 1
+                } else {
+                    lcs[k + 1].max(lcs[k + width])
+                };
+            }
+        }
+        let (mut i, mut j) = (0, 0);
+        while i < old.len() || j < new.len() {
+            let k = i * width + j;
+            if i < old.len() && j < new.len() && old[i] == new[j] {
+                lines.push((' ', new[j]));
+                i += 1;
+                j += 1;
+            } else if j < new.len() && (i == old.len() || lcs[k + 1] > lcs[k + width]) {
+                lines.push(('+', new[j]));
+                j += 1;
+            } else {
+                lines.push(('-', old[i]));
+                i += 1;
+            }
         }
     }
-    let mut hidden = 0;
-    for (i, (sign, line)) in lines.iter().enumerate() {
-        if lines[i.saturating_sub(3)..(i + 4).min(lines.len())]
+    let change = lines.iter().position(|(s, _)| *s != ' ');
+    let mut at = change.and_then(|change| starts(block, change));
+    let near = |i: usize| {
+        lines[i.saturating_sub(3)..(i + 4).min(lines.len())]
             .iter()
-            .all(|(s, _)| *s == ' ')
-        {
-            hidden += 1;
-            continue;
+            .any(|(s, _)| *s != ' ')
+    };
+    let mut i = 0;
+    while i < lines.len() {
+        let shown = near(i);
+        let end = (i..lines.len())
+            .find(|&n| near(n) != shown)
+            .unwrap_or(lines.len());
+        let count = |sign| lines[i..end].iter().filter(|(s, _)| *s != sign).count();
+        let (removed, added) = (count('+'), count('-'));
+        if let Some((old, new)) = &mut at {
+            if shown {
+                let _ = writeln!(out, "@@ -{old},{removed} +{new},{added} @@");
+            }
+            *old += removed;
+            *new += added;
+        } else if !shown {
+            let _ = writeln!(out, "@@ {} unchanged lines @@", end - i);
         }
-        if hidden > 0 {
-            let _ = writeln!(out, "@@ {hidden} unchanged lines @@");
-            hidden = 0;
+        if shown {
+            for (sign, line) in &lines[i..end] {
+                let _ = writeln!(out, "{sign}{line}");
+            }
         }
-        let _ = writeln!(out, "{sign}{line}");
-    }
-    if hidden > 0 {
-        let _ = writeln!(out, "@@ {hidden} unchanged lines @@");
+        i = end;
     }
     out
 }
@@ -1114,6 +1176,8 @@ impl Transcript {
                     row.body.clear();
                     row.media.clear();
                     row.diff.clear();
+                    let located = locate(blocks, &row.metadata["locations"]);
+                    let blocks = located.as_ref().unwrap_or(blocks);
                     append_content(blocks, &mut row.body, &mut row.media, Some(&mut row.diff));
                     row.fallback = false;
                 }
@@ -1498,6 +1562,34 @@ mod tests {
         assert!(change.contains("@@ 2 unchanged lines @@\n c\n d\n e\n-f\n+x"));
         let patch = "diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -1 +1 @@\n-x\n+y";
         assert!(file_diff(&json!({"patch":{"text":patch}})).ends_with(patch));
+        let edit = |old: Value, new: &str| json!({"type":"diff", "path":"a.rs", "oldText":old, "newText":new});
+        let numbered = |blocks: Value, locations: Value| {
+            let blocks = super::locate(&blocks, &locations).unwrap();
+            let blocks = blocks.as_array().unwrap();
+            blocks.iter().map(file_diff).collect::<Vec<_>>()
+        };
+        // Two quoted pieces of one file, each at its own line.
+        let pieces = json!([edit(json!("a\nb"), "a\nx\ny"), edit(json!("c"), "d")]);
+        let at = json!([{"path":"a.rs", "line":41}, {"path":"b.rs", "line":7}, {"path":"a.rs", "line":90}]);
+        assert_eq!(
+            numbered(pieces.clone(), at),
+            [
+                "a.rs\n@@ -41,2 +41,3 @@\n a\n-b\n+x\n+y\n",
+                "a.rs\n@@ -89,1 +90,1 @@\n-c\n+d\n"
+            ]
+        );
+        assert!(!numbered(pieces, json!([]))[0].contains("@@"));
+        // A whole file, whose location is the change inside it.
+        let whole = json!([edit(json!("a\nb\nc\nd\ne\nf"), "a\nb\nc\nd\ne\nx")]);
+        let line = |line: u32| json!([{"path":"a.rs", "line":line}]);
+        assert!(numbered(whole.clone(), line(6))[0].contains("@@ -3,4 +3,4 @@\n c\n"));
+        assert!(numbered(whole.clone(), line(3))[0].contains("@@ -3,4 +3,4 @@"));
+        assert!(numbered(whole.clone(), line(60))[0].contains("@@ -62,4 +62,4 @@"));
+        assert!(numbered(whole, line(2))[0].contains("@@ 2 unchanged lines @@"));
+        assert_eq!(
+            numbered(json!([edit(Value::Null, "a\nb")]), Value::Null),
+            ["a.rs\n@@ -0,0 +1,2 @@\n+a\n+b\n"]
+        );
     }
 
     #[test]

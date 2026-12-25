@@ -11,6 +11,7 @@ mod host;
 #[cfg(desktop)]
 mod lifecycle;
 mod mesh;
+pub mod recall;
 
 #[cfg(desktop)]
 mod startup;
@@ -208,6 +209,11 @@ impl Service {
                 let refresh = args["refresh"] == true;
                 value(discovery::discover_harnesses(take(&mut args, "names")?, refresh).await?)
             }
+            #[cfg(desktop)]
+            "session_search" => recall::search(args).await,
+            // Reading this machine's own checkouts needs no mesh.
+            #[cfg(desktop)]
+            "workspace_review" => mesh::workspace_review(args).await,
             #[cfg(desktop)]
             "kit_cli" => acp::kit_cli(take(&mut args, "executable")?, take(&mut args, "args")?)
                 .await

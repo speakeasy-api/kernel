@@ -12,6 +12,7 @@ if-addrs = "0.14"
 chacha20poly1305 = "0.10"
 keyring-core = "1"
 qrcode.workspace = true
+regex = "1"
 libc.workspace = true
 serde.workspace = true
 serde_json.workspace = true

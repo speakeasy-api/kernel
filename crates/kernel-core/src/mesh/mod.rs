@@ -23,6 +23,8 @@ mod tailnet;
 mod wire;
 #[cfg(desktop)]
 mod workspaces;
+#[cfg(desktop)]
+pub(crate) use workspaces::review_local as workspace_review;
 
 use crate::AppHandle;
 use serde::Serialize;

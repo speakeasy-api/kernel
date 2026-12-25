@@ -103,6 +103,21 @@ const SCENES: &[(&str, &str)] = &[
     ("toasts", "Notification toasts from other sessions"),
     ("palette", "Search palette before typing"),
     ("search", "Search palette with ranked results"),
+    (
+        "search-messages",
+        "Search with matches in messages, one of them archived",
+    ),
+    (
+        "search-open",
+        "Conversation opened at a message that was found",
+    ),
+    (
+        "changes",
+        "Workspace changes with new, renamed and binary files",
+    ),
+    ("changes-none", "Workspace without changes"),
+    ("changes-folder", "Workspace that is not a Git repository"),
+    ("changes-large", "Changes too large to show in full"),
     ("shortcuts", "Keyboard shortcut list"),
     ("settings", "Settings"),
     ("machines", "Paired and discovered machines"),
@@ -1104,6 +1119,105 @@ fn script(id: &str) -> Vec<Value> {
     s.events
 }
 
+/// What a review of an invented workspace finds.
+fn changes(scene: &str, path: &Value) -> Value {
+    if scene == "changes-folder" {
+        return json!({"git":false});
+    }
+    let mut review = json!({"git":true, "worktrees":[path], "base":null, "unborn":false, "status":"",
+        "untracked":[], "patch":"", "files":null, "truncated":false, "untrackedTruncated":false});
+    if scene == "changes-none" {
+        return review;
+    }
+    review["worktrees"] = json!([
+        path,
+        format!("{}-hotfix", path.as_str().unwrap_or_default())
+    ]);
+    review["untracked"] = json!(["src/fares/leg_test.rs", "docs/refunds/partial returns.md"]);
+    let mut patch = String::from(
+        r#"diff --git a/src/fares/policy.rs b/src/fares/policy.rs
+index 5e1c309..9b7ad10 100644
+--- a/src/fares/policy.rs
++++ b/src/fares/policy.rs
+@@ -41,7 +41,9 @@ impl Ticket
+ pub fn refund(ticket: &Ticket, now: Timestamp) -> Money {
+-    if ticket.legs.iter().any(Leg::used) {
+-        return Money::ZERO;
+-    }
+-    ticket.price
++    let unused = ticket
++        .legs
++        .iter()
++        .filter(|leg| !leg.used() && leg.departs_after(now));
++    // A discount applies to the whole ticket before the split, so the sum of the unused legs never exceeds what the passenger paid.
++    unused.map(|leg| leg.fare).sum()
+ }
+ 
+@@ -118,3 +120,3 @@ mod tests
+     #[test]
+-    fn used_leg_refunds_nothing() {
++    fn used_leg_refunds_the_return() {
+         let ticket = sample();
+diff --git a/docs/refunds.md b/docs/refund guide.md
+similarity index 91%
+rename from docs/refunds.md
+rename to docs/refund guide.md
+index 1f0c2aa..7de0b14 100644
+--- a/docs/refunds.md
++++ b/docs/refund guide.md
+@@ -7 +7 @@ Return tickets
+-A used return ticket has no refund.
++Each leg that is unused and has not departed is refunded.
+diff --git a/docs/ticket.png b/docs/ticket.png
+index 88aa012..c01d3f7 100644
+Binary files a/docs/ticket.png and b/docs/ticket.png differ
+"#,
+    );
+    if scene == "changes-large" {
+        for file in 1..=60 {
+            patch.push_str(&format!(
+                "diff --git a/tests/port_{file}.json b/tests/port_{file}.json\nnew file mode 100644\n--- /dev/null\n+++ b/tests/port_{file}.json\n@@ -0,0 +1,120 @@\n"
+            ));
+            for line in 1..=120 {
+                patch.push_str(&format!(
+                    "+{{\"sailing\":{line}, \"minutes\":{}}},\n",
+                    line * file
+                ));
+            }
+        }
+        review["files"] = json!(412);
+        review["truncated"] = json!(true);
+    }
+    review["patch"] = json!(patch);
+    review
+}
+
+/// Searches the invented conversations the way a machine searches real ones.
+fn conversations(args: &Value) -> Value {
+    use kernel_core::recall::{self, Outcome};
+    let Some(pattern) = recall::pattern(args["query"].as_str().unwrap_or_default()) else {
+        return json!([]);
+    };
+    let search = |session: &Value| {
+        if session["executable"] == CODEX {
+            return Outcome::Unsupported;
+        }
+        let events = script(session["sessionId"].as_str().unwrap_or_default());
+        let messages = events.iter().filter_map(|event| {
+            let update = &event["data"]["update"];
+            let mine = match update["sessionUpdate"].as_str()? {
+                "user_message" => true,
+                "agent_message" => false,
+                _ => return None,
+            };
+            Some((mine, update["content"][0]["text"].as_str()?))
+        });
+        recall::latest(messages, &pattern).map_or(Outcome::Nothing, Outcome::Found)
+    };
+    let sessions = args["sessions"].as_array().into_iter().flatten();
+    json!(sessions.map(search).collect::<Vec<_>>())
+}
+
 // --- Canned service --------------------------------------------------------
 
 struct Connection {
@@ -1294,8 +1408,8 @@ impl Demo {
             "workspace_prepare" => json!({"cwd":"/home/maya/Kernel Environments/ferry-api", "workspaceId":"ferry-api",
                 "workspaceName":"ferry-api", "environmentId":"demo-environment"}),
             "workspace_progress" => json!("Copying files…"),
-            "workspace_review" => json!({"git":true, "worktrees":[args["path"]], "status":" M tests/booking.spec.ts",
-                "patch":"diff --git a/tests/booking.spec.ts b/tests/booking.spec.ts\n--- a/tests/booking.spec.ts\n+++ b/tests/booking.spec.ts\n@@ -88 +88 @@\n-  await page.waitForTimeout(300);\n+  await expect(hold).toBeVisible();\n", "truncated":false}),
+            "workspace_review" => changes(options().map_or("", |o| o.scene), &args["path"]),
+            "session_search" => conversations(args),
             "acp_request" => match args["method"].as_str().unwrap_or_default() {
                 "session/prompt" | "session/inject" => {
                     self.play(alias, "This is a demo, so no agent is running. In a real session, the reply would stream in here.");
@@ -1594,6 +1708,7 @@ const SETTLE: Duration = Duration::from_millis(1500);
 fn keys(options: &Options) -> Vec<Step> {
     let preset = match options.scene {
         "search" => "t i c k e t",
+        "search-messages" => "c l o c k",
         "blocked" => workspace::START,
         "permission-armed" => "a",
         // "Copy resume command" at the default size.
@@ -1881,7 +1996,17 @@ fn stage(app: &mut Kernel, scene: &str, w: &mut Window, cx: &mut Context<Kernel>
             );
         }
         "shortcuts" => app.show(Panel::Shortcuts, w, cx),
-        "palette" | "search" => app.show(Panel::Search, w, cx),
+        "palette" | "search" | "search-messages" => app.show(Panel::Search, w, cx),
+        "search-open" => app.open_message(
+            "refunds".into(),
+            "departed".into(),
+            "a leg that has departed".into(),
+            w,
+            cx,
+        ),
+        "changes" | "changes-none" | "changes-folder" | "changes-large" => {
+            app.open_environment(w, cx)
+        }
         "settings" => app.show(Panel::Settings, w, cx),
         "machines" => app.show(Panel::Machines, w, cx),
         "pairing" => {
@@ -2053,6 +2178,12 @@ mod tests {
                 );
             }
             assert!(demo.reply("", "kit_cli", &json!({})).unwrap().is_err());
+            let review = changes(scene, &json!(FERRY));
+            let new = diff::Diff::parse(review["patch"].as_str().unwrap_or_default()).totals();
+            assert_eq!(
+                review["patch"] == "" || review["git"] == false,
+                new == (0, 0, 0)
+            );
         }
     }
 }

@@ -45,7 +45,7 @@ pub(super) fn all() -> Vec<Shortcut> {
     const SESSION: &str = "This session";
     add(
         Command::Panel(Panel::Search),
-        "Search sessions and commands",
+        "Search sessions, messages and commands",
         GENERAL,
         const { &[primary!("k")] },
     );
@@ -140,6 +140,12 @@ pub(super) fn all() -> Vec<Shortcut> {
         } else {
             &["shift-f3"]
         },
+    );
+    add(
+        Command::Changes,
+        "Review workspace changes",
+        SESSION,
+        const { &[primary!("shift-d")] },
     );
     add(
         Command::Copy,
@@ -371,6 +377,7 @@ fn menus() -> Vec<Menu> {
             item("Next Session", Command::Step(true)),
             item("Previous Session", Command::Step(false)),
             MenuItem::separator(),
+            item("Review Workspace Changes…", Command::Changes),
             item("Copy Last Reply", Command::Copy),
             MenuItem::separator(),
             session("Pin or Unpin", SessionAction::Pin),

@@ -16,6 +16,12 @@ pub(super) enum Command {
     Panel(Panel),
     Launch(String),
     Select(String),
+    /// Open a session at the message that contains `text`.
+    Message {
+        key: String,
+        query: String,
+        text: String,
+    },
     /// Without a key, act on the open session.
     Session(SessionAction, Option<String>),
     Theme(Appearance),
@@ -49,6 +55,7 @@ pub(super) enum Command {
 }
 // Rows are not virtual. More than this is not useful to scan by eye.
 const SESSION_LIMIT: usize = 60;
+const MESSAGE_LIMIT: usize = 40;
 const RECENT_LIMIT: usize = 8;
 const WORKSPACE_LIMIT: usize = 5;
 
@@ -58,6 +65,8 @@ struct Match {
     label: String,
     detail: String,
     hint: String,
+    /// A line of the matching message, who said it, and where the match is.
+    snippet: Option<(String, std::ops::Range<usize>)>,
 }
 
 fn boundary(text: &[char], index: usize) -> bool {
@@ -392,9 +401,12 @@ impl Kernel {
             detail,
             hint: if self.active() == Some(&entry.key) {
                 "Open".into()
+            } else if entry.archived {
+                "Archived".into()
             } else {
                 self.session_status(entry).0
             },
+            snippet: None,
         }
     }
 
@@ -437,10 +449,7 @@ impl Kernel {
                     add(Transfer, "Copy workspace to another machine");
                 }
             }
-            if self
-                .current()
-                .is_some_and(|e| !e.host.is_empty() || self.mesh["hosting"].is_string())
-            {
+            if self.current().is_some_and(|e| !e.workspace_draft) {
                 add(Changes, "Review workspace changes");
             }
             if !s.connecting {
@@ -502,7 +511,7 @@ impl Kernel {
     }
 
     // Results, plus how many matching sessions are not shown.
-    fn palette(&self, narrow: bool, cx: &App) -> (Vec<Match>, usize) {
+    fn palette<'a>(&'a self, narrow: bool, cx: &App) -> (Vec<Match>, usize) {
         let query = self.search.read(cx).value().trim().to_lowercase();
         let mut entries = self.catalog_rows();
         entries.sort_by(|a, b| {
@@ -523,6 +532,7 @@ impl Kernel {
             group,
             label,
             detail: String::new(),
+            snippet: None,
         };
         let [session, mut app] = self.commands(narrow);
         if query.is_empty() {
@@ -563,22 +573,30 @@ impl Kernel {
             .collect();
         // Stable sorts keep recent sessions first among equal matches.
         actions.sort_by_key(|(score, _)| std::cmp::Reverse(*score));
-        let mut sessions: Vec<_> = entries
-            .into_iter()
-            .filter(|e| listed(e))
-            .filter_map(|e| {
-                let detail = format!(
-                    "{} {} {} {}",
-                    view::workspace(e),
-                    self.machine_label(&e.host),
-                    workspace::harness_name(&e.harness),
-                    e.harness["cwd"].as_str().unwrap_or_default()
-                );
-                Some((score(&query, &self.session_title(e), &detail)?, e))
-            })
-            .collect();
-        sessions.sort_by_key(|(score, _)| std::cmp::Reverse(*score));
-        let hidden = sessions.len().saturating_sub(SESSION_LIMIT);
+        let ranked = |entries: Vec<&'a Entry>| {
+            let mut found: Vec<_> = entries
+                .into_iter()
+                .filter_map(|e| {
+                    let detail = format!(
+                        "{} {} {} {}",
+                        view::workspace(e),
+                        self.machine_label(&e.host),
+                        workspace::harness_name(&e.harness),
+                        e.harness["cwd"].as_str().unwrap_or_default()
+                    );
+                    Some((score(&query, &self.session_title(e), &detail)?, e))
+                })
+                .collect();
+            found.sort_by_key(|(score, _)| std::cmp::Reverse(*score));
+            found
+        };
+        entries.retain(|e| listed(e));
+        let sessions = ranked(entries);
+        let archived = ranked(self.archived_rows());
+        let hits = &self.messages.hits;
+        let hidden = sessions.len().saturating_sub(SESSION_LIMIT)
+            + archived.len().saturating_sub(SESSION_LIMIT)
+            + hits.len().saturating_sub(MESSAGE_LIMIT);
         let best = |score: Option<usize>| score.unwrap_or_default();
         let actions_first =
             best(actions.first().map(|(s, _)| *s)) > best(sessions.first().map(|(s, _)| *s));
@@ -587,12 +605,38 @@ impl Kernel {
             .take(SESSION_LIMIT)
             .map(|(_, e)| self.session_match(e, "Sessions"));
         let actions = actions.into_iter().map(|(_, c)| command("Actions", c));
-        let rows = if actions_first {
+        let mut rows: Vec<_> = if actions_first {
             actions.chain(sessions).collect()
         } else {
             sessions.chain(actions).collect()
         };
+        rows.extend(
+            archived
+                .into_iter()
+                .take(SESSION_LIMIT)
+                .map(|(_, e)| self.session_match(e, "Archived")),
+        );
+        // Last, because they arrive while the rows above are already in use.
+        rows.extend(hits.iter().take(MESSAGE_LIMIT).filter_map(|hit| {
+            let entry = self.catalog.get(&hit.key)?;
+            let who = if hit.found.mine { "You: " } else { "Agent: " };
+            let (line, range) = messages::snippet(&hit.found.text, &query);
+            Some(Match {
+                action: self.message_command(hit),
+                snippet: Some((
+                    format!("{who}{line}"),
+                    range.start + who.len()..range.end + who.len(),
+                )),
+                ..self.session_match(entry, "In messages")
+            })
+        }));
         (rows, hidden)
+    }
+
+    #[cfg(test)]
+    pub(super) fn palette_rows(&self, cx: &App) -> Vec<(&'static str, String)> {
+        let (rows, _) = self.palette(false, cx);
+        rows.into_iter().map(|row| (row.group, row.label)).collect()
     }
 
     pub(super) fn palette_key(&mut self, key: &Keystroke, w: &mut Window, cx: &mut Context<Self>) {
@@ -659,7 +703,7 @@ impl Kernel {
                     .p(px(14.))
                     .text_color(rgb(DIM))
                     .text_size(scaled(12.5))
-                    .child("No session or command matches. Archived sessions have their own list."),
+                    .child("No session, message or command matches."),
             );
         }
         let mut previous = None;
@@ -690,7 +734,8 @@ impl Kernel {
                     row()
                         .id(("command", i))
                         .w_full()
-                        .h(px(row_height))
+                        .min_h(px(row_height))
+                        .when(item.snippet.is_some(), |s| s.py(px(6.)))
                         .px(px(14.))
                         .gap(px(16.))
                         .cursor_pointer()
@@ -701,6 +746,7 @@ impl Kernel {
                         .aria_label(
                             [&item.label, &item.detail, &item.hint]
                                 .into_iter()
+                                .chain(item.snippet.as_ref().map(|(line, _)| line))
                                 .filter(|text| !text.is_empty())
                                 .map(String::as_str)
                                 .collect::<Vec<_>>()
@@ -709,7 +755,32 @@ impl Kernel {
                         .aria_selected(active)
                         .aria_position_in_set(i + 1)
                         .aria_size_of_set(count)
-                        .child(div().flex_1().min_w_0().truncate().child(item.label))
+                        .child(
+                            col()
+                                .flex_1()
+                                .min_w_0()
+                                .child(div().truncate().child(item.label))
+                                .when_some(item.snippet, |s, (line, range)| {
+                                    let mark = HighlightStyle {
+                                        color: Some(rgb(TX).into()),
+                                        font_weight: Some(FontWeight::MEDIUM),
+                                        underline: Some(UnderlineStyle {
+                                            thickness: px(1.),
+                                            ..Default::default()
+                                        }),
+                                        ..Default::default()
+                                    };
+                                    s.child(
+                                        div()
+                                            .truncate()
+                                            .text_size(scaled(12.))
+                                            .text_color(rgb(DIM))
+                                            .child(StyledText::new(line).with_highlights(
+                                                (!range.is_empty()).then_some((range, mark)),
+                                            )),
+                                    )
+                                }),
+                        )
                         .when(!item.detail.is_empty(), |s| {
                             s.child(
                                 mono()
@@ -774,6 +845,20 @@ impl Kernel {
                     ),
             )
             .child(list)
+            .children(self.messages.status().map(|status| {
+                div()
+                    .id("message-search")
+                    .role(Role::Status)
+                    .aria_label(status.clone())
+                    .flex_none()
+                    .px(px(14.))
+                    .py(px(8.))
+                    .border_t_1()
+                    .border_color(rgb(LINE))
+                    .text_size(scaled(12.))
+                    .text_color(rgb(MUTED))
+                    .child(status)
+            }))
             .when_else(
                 narrow,
                 |pane| {
@@ -820,6 +905,7 @@ impl Kernel {
                 self.panel == *panel
             }
             Command::Roster => self.panel == Panel::Dock,
+            Command::Changes => self.panel == Panel::Environment,
             _ => false,
         };
         if close {
@@ -829,9 +915,12 @@ impl Kernel {
         }
     }
     pub(super) fn execute(&mut self, command: Command, w: &mut Window, cx: &mut Context<Self>) {
-        if let Command::Select(key) = command {
-            self.select(&key, w, cx);
-            return;
+        match command {
+            Command::Select(key) => return self.select(&key, w, cx),
+            Command::Message { key, query, text } => {
+                return self.open_message(key, query, text, w, cx);
+            }
+            _ => {}
         }
         // These leave whatever is open alone.
         match command {
@@ -937,6 +1026,7 @@ impl Kernel {
             Command::Browse => self.browse_sessions(w, cx),
             Command::TakeBack => self.undo(w, cx),
             Command::Select(_)
+            | Command::Message { .. }
             | Command::Sidebar
             | Command::Hide
             | Command::HideOthers

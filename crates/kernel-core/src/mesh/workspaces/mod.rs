@@ -173,6 +173,21 @@ fn directory(args: &Value) -> Result<PathBuf, String> {
     }
     Ok(path)
 }
+// Reading is safe anywhere, including folders that must never be copied.
+fn readable(args: &Value) -> Result<PathBuf, String> {
+    let path = Path::new(args["path"].as_str().ok_or("Missing workspace path")?);
+    if !path.is_absolute() {
+        return Err("Choose an absolute project directory.".into());
+    }
+    path.canonicalize()
+        .map_err(|_| "The session folder is unavailable.".into())
+}
+/// Review a checkout on this machine without a mesh.
+pub(crate) async fn review_local(args: Value) -> Response {
+    tokio::task::spawn_blocking(move || review::review(&readable(&args)?, None))
+        .await
+        .map_err(|e| e.to_string())?
+}
 fn private_dir(path: &Path) -> Result<(), String> {
     let mut builder = fs::DirBuilder::new();
     #[cfg(unix)]
@@ -392,7 +407,7 @@ impl Store {
     pub(super) async fn command(self: Arc<Self>, command: &str, args: Value) -> Response {
         if command == "workspace_review" {
             return tokio::task::spawn_blocking(move || {
-                let path = directory(&args)?;
+                let path = readable(&args)?;
                 let record = self.project(&path).1;
                 review::review(&path, record.as_ref().and_then(|r| r.base.as_deref()))
             })

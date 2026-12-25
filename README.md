@@ -102,13 +102,15 @@ You can also choose **Copy workspace to another machine** from search to start a
 - **Git checkouts:** Kernel transfers the current commit and its history, the staged index, unstaged edits and non-ignored untracked files. No push, stash or user commit is needed. A private repository cache on the destination reduces repeat transfers. Use a checkout with an initial commit and complete history. Other branches, remotes, submodule contents, LFS storage, ignored dependencies and machine-local settings aren't provisioned. Install dependencies on the destination as needed.
 - **Other folders:** Kernel snapshots the whole directory, including hidden files. Repeat transfers reuse matching blocks from the previous snapshot. Links that escape the folder and special files are unsupported. Choose a project directory that contains only material intended for the destination.
 
-Each checkout persists under `~/Kernel Environments/` with room for sibling worktrees. Sessions still appear under the same project in the sidebar. **Changes** in a remote session shows a Git preview against the starting commit and lets you select a worktree. **Copy to this computer** retrieves an independent copy for review, including the selected checkout’s current working changes. Nothing is merged or written back automatically. Closing a session doesn't delete its checkout.
+Each checkout persists under `~/Kernel Environments/` with room for sibling worktrees. Sessions still appear under the same project in the sidebar. **Changes** in such a session compares it with the starting commit and lets you select a worktree. **Copy to this computer** retrieves an independent copy for review, including the selected checkout’s current working changes. Nothing is merged or written back automatically. Closing a session doesn't delete its checkout.
 
 Upgrading stops Kernel’s old private sync service on each updated host. Existing copies under `~/Kernel Workspaces/` are left in place. Check them for changes before retiring them.
 
 ## Working in a session
 
 - Send a prompt to see streamed Markdown, tool calls and their results. Respond to questions and permission requests in the session. Cancel an active turn to stop it.
+- Select **Changes** to review what differs from the last commit in the session’s folder, on any machine and without hosting or pairing. Reviewing only reads: it doesn't touch the repository or its index, or run programs that the repository configures.
+- Search finds sessions, archived ones included, by title and by what was said. Kernel keeps no copy of your conversations. It reads the history that Kit and Claude Code save on each machine, plus any session you have opened since starting Kernel. Search says how many sessions it could not cover.
 - Attach images or audio if the harness supports them. Each prompt accepts up to eight attachments, at most 10 MiB each and 20 MiB total.
 - Switch sessions in the sidebar while work continues. Available actions such as resume, fork and rename depend on the harness.
 

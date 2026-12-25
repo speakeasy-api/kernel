@@ -4,7 +4,8 @@
 use super::*;
 use content::{Marks, Spot};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
-use regex::{Regex, RegexBuilder};
+use kernel_core::recall::pattern;
+use regex::Regex;
 use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -129,19 +130,6 @@ impl Job {
     }
 }
 
-/// A literal, case-insensitive search. Any run of spaces matches any other, so
-/// a phrase is found across a line break.
-fn pattern(query: &str) -> Option<Regex> {
-    let words: Vec<_> = query.split_whitespace().map(regex::escape).collect();
-    if words.is_empty() {
-        return None;
-    }
-    RegexBuilder::new(&words.join(r"\s+"))
-        .case_insensitive(true)
-        .build()
-        .ok()
-}
-
 /// Matches by turn, and the one the reader is on.
 #[derive(Default)]
 struct Results {
@@ -204,6 +192,16 @@ impl Results {
         });
     }
 
+    /// The first match in one message.
+    fn within(&self, turn: usize, place: Place) -> Option<(usize, usize)> {
+        let indexed = self.turns.get(turn)?;
+        let nth = indexed
+            .hits
+            .iter()
+            .position(|hit| indexed.leaves[hit.leaf as usize].place == place)?;
+        Some((turn, nth))
+    }
+
     /// An edited message can lose the active match. Stay close to it.
     fn settled(&self, origin: usize) -> Option<(usize, usize)> {
         match self.current {
@@ -239,6 +237,8 @@ pub(super) struct Find {
     counted: u64,
     // Results start at the turn being read when the search opened.
     origin: usize,
+    // The message to go to first, when a search result led here.
+    aim: Option<(usize, Place)>,
     visit: u64,
     shown: u64,
     task: Option<Task<()>>,
@@ -259,6 +259,56 @@ impl Find {
 impl Timeline {
     /// Open the search, or return to it with its text selected.
     pub(in super::super) fn find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_find(window, cx);
+        if let Some(find) = &self.find {
+            find.input.update(cx, |input, cx| {
+                input.focus(window, cx);
+                let end = input.value().len();
+                input.set_selected_range(0..end, cx);
+            });
+        }
+        cx.notify();
+    }
+
+    /// Show the matches for `query`, starting at the message that contains
+    /// `text`. Typing stays in the composer. False when that message isn't here.
+    pub(in super::super) fn reveal(
+        &mut self,
+        query: &str,
+        text: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let aim = self.turns.iter().enumerate().rev().find_map(|(i, turn)| {
+            let reply = turn.replies.iter().rposition(|(_, r, _)| r.contains(text));
+            reply
+                .map(Place::Reply)
+                .or_else(|| turn.prompt.contains(text).then_some(Place::Prompt))
+                .map(|place| (i, place))
+        });
+        self.open_find(window, cx);
+        let Some(find) = &mut self.find else {
+            return false;
+        };
+        find.aim = aim;
+        if let Some((turn, _)) = aim {
+            find.origin = turn;
+            // The match can be in text that is not shown, such as a link.
+            self.list.pause_following_tail();
+            self.list.scroll_to(ListOffset {
+                item_ix: turn,
+                offset_in_item: px(0.),
+            });
+        }
+        let input = find.input.clone();
+        input.update(cx, |input, cx| {
+            input.set_value(query.to_owned(), window, cx)
+        });
+        self.search(query, cx);
+        aim.is_some()
+    }
+
+    fn open_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.turns.is_empty() {
             return;
         }
@@ -281,6 +331,7 @@ impl Timeline {
                 results: Results::default(),
                 counted: 0,
                 origin: top.min(self.turns.len() - 1),
+                aim: None,
                 visit: 0,
                 shown: 0,
                 task: None,
@@ -292,14 +343,6 @@ impl Timeline {
                 self.list.scroll_by(px(find_height(window)));
             }
         }
-        if let Some(find) = &self.find {
-            find.input.update(cx, |input, cx| {
-                input.focus(window, cx);
-                let end = input.value().len();
-                input.set_selected_range(0..end, cx);
-            });
-        }
-        cx.notify();
     }
 
     /// Height the open search takes from the top of the transcript.
@@ -395,7 +438,10 @@ impl Timeline {
         let Some(find) = &mut self.find else { return };
         let first = find.counted != find.query;
         find.counted = find.query;
-        let current = find.results.settled(find.origin);
+        let aim = find.aim.take();
+        let current = aim
+            .and_then(|(turn, place)| find.results.within(turn, place))
+            .or_else(|| find.results.settled(find.origin));
         find.results.select(current);
         if first {
             self.visit_match(cx);

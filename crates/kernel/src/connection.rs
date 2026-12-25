@@ -108,6 +108,12 @@ impl Kernel {
         } else {
             format!("{agent} sent no earlier messages. You can continue here.")
         };
+        let reason = match self.missed_message(&entry.key) {
+            Some(text) if !session.connecting => {
+                format!("{reason} Search found this in it: “{text}”")
+            }
+            _ => reason,
+        };
         let heading = if session.connecting {
             "Loading conversation"
         } else {

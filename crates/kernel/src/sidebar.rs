@@ -269,7 +269,11 @@ fn workspace_id(entry: &Entry) -> Option<&str> {
 
 // Only merge a local reference with a route back to this very machine.
 // Identical paths or IDs on independent hosts are different sessions.
-fn remove_mirrors(entries: &mut Vec<&Entry>, local_host: Option<&str>, active: Option<&str>) {
+pub(super) fn remove_mirrors(
+    entries: &mut Vec<&Entry>,
+    local_host: Option<&str>,
+    active: Option<&str>,
+) {
     let Some(own) = local_host.filter(|host| !host.is_empty()) else {
         return;
     };

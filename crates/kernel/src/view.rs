@@ -102,7 +102,7 @@ impl Kernel {
             Panel::Settings => "Settings",
             Panel::Shortcuts => "Keyboard shortcuts",
             Panel::Machines => "Machines",
-            Panel::Search => "Search sessions and commands",
+            Panel::Search => "Search sessions, messages and commands",
             Panel::File => "File preview",
             Panel::Configuration => "Session settings",
             Panel::Report(ref title, _) => return title.clone().into(),
@@ -127,6 +127,9 @@ impl Kernel {
         }
         if self.panel == Panel::Dock && panel != Panel::Dock {
             self.dock_closed(cx);
+        }
+        if panel != Panel::Search {
+            self.search_messages("", cx);
         }
         self.drawer_drag = None;
         if self.panel == Panel::Configuration {
@@ -162,7 +165,7 @@ impl Kernel {
                         match self.panel {
                             Panel::Rename(_) => "Empty restores the generated title",
                             Panel::Archive => "Search archived sessions…",
-                            _ => "Search sessions and commands",
+                            _ => "Search sessions, messages and commands",
                         },
                         w,
                         cx,
@@ -400,7 +403,10 @@ impl Kernel {
                 if (self.panel == Panel::Workspace
                     || self.panel == Panel::None && self.session().is_none())
                     && self.workspace.update(cx, |p, cx| p.escape(w, cx)) => {}
+            "escape" if self.panel == Panel::File => self.leave_file(w, cx),
             "escape" if self.panel != Panel::None => self.show(Panel::None, w, cx),
+            "up" | "down" | "pageup" | "pagedown" | "home" | "end"
+                if self.panel == Panel::Environment && self.scroll_changes(&key.key) => {}
             "escape" if self.cancel_preview(w, cx) => {}
             "escape" if cfg!(mobile) && self.sidebar => self.toggle(w, cx),
             "enter" if matches!(self.panel, Panel::Rename(_)) => {
@@ -585,11 +591,10 @@ impl Kernel {
                 )
                 .child(indicator);
         }
-        if !entry.workspace_draft
-            && (!entry.host.is_empty() || entry.harness["environmentId"].is_string())
-        {
+        if !entry.workspace_draft {
             header = header.child(
                 button("changes", "Changes")
+                    .shortcut(shortcuts::keys(&Command::Changes))
                     .text_color(rgb(MUTED))
                     .on_click(cx.listener(|a, _, w, cx| a.open_environment(w, cx))),
             );
@@ -1130,7 +1135,8 @@ impl Kernel {
                 pane = pane
                     .w(px(width.min(820.)))
                     .max_h(px((height - 32.).max(80.)))
-                    .child(self.environment_panel(cx))
+                    .when(self.changes_tall(), |s| s.h(px((height - 32.).max(80.))))
+                    .child(self.environment_panel(w, cx))
             }
             Panel::Preferences => {
                 pane = pane
