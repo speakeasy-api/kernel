@@ -125,13 +125,7 @@ pub(super) fn accepts(wire: &Value, kind: &str) -> bool {
     wire["features"][kind]
         .as_bool()
         .unwrap_or_else(|| match kind {
-            "steer" => {
-                caps["prompt"]["delivery"]["steer"].is_object()
-                    || (list(&caps["inject"]["modes"]).iter().any(|m| m == "steer")
-                        && list(&caps["inject"]["steerInStream"])
-                            .iter()
-                            .any(|m| m == "finish"))
-            }
+            "steer" => dock::can_steer(wire),
             "fileSearch" | "providerCommands" => wire["info"]["name"] == "kit",
             _ => caps["prompt"][kind].is_object(),
         })
@@ -596,15 +590,12 @@ pub(super) enum Delivery {
 impl Delivery {
     pub(super) fn new(wire: &Value, tool_running: bool, text_only: bool) -> Self {
         let caps = &wire["capabilities"]["session"];
-        let modern = caps["prompt"]["delivery"]["steer"].is_object();
-        if !modern && !dock::legacy_steer(caps) {
+        if !dock::can_steer(wire) {
             return Self::AfterTurn;
         }
-        let replaceable = if modern {
-            wire["info"]["name"] == "kit"
-        } else {
-            text_only && caps["inject"]["pending"]["replace"] == true
-        };
+        let modern = caps["prompt"]["delivery"]["steer"].is_object();
+        let replaceable = dock::tracked_steer(wire)
+            || (!modern && text_only && caps["inject"]["pending"]["replace"] == true);
         if tool_running && !replaceable {
             Self::AfterTool
         } else {
@@ -3945,6 +3936,11 @@ mod tests {
         use super::Delivery;
         let mut wire = json!({"info":{"name":"other"},"capabilities":{"session":{}}});
         assert_eq!(Delivery::new(&wire, false, true), Delivery::AfterTurn);
+        // Every v2 agent takes a prompt during a turn.
+        wire["protocolVersion"] = json!(2);
+        assert_eq!(Delivery::new(&wire, true, false), Delivery::Steer);
+        wire["protocolVersion"] = json!(1);
+        assert_eq!(Delivery::new(&wire, true, false), Delivery::AfterTurn);
         wire["capabilities"]["session"] = json!({"prompt":{"delivery":{"steer":{}}}});
         assert_eq!(Delivery::new(&wire, false, true), Delivery::Steer);
         assert_eq!(Delivery::new(&wire, true, true), Delivery::AfterTool);

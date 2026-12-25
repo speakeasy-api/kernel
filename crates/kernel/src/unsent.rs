@@ -46,6 +46,10 @@ pub(super) fn settle(blocks: &mut [Value]) {
     }
 }
 
+// Between messages that go out as one. Without the empty lines, Markdown turns
+// the line above the dashes into a heading.
+const SEPARATOR: &str = "\n\n---\n\n";
+
 const FILE: &str = "unsent.sqlite";
 const LOCK: &str = "unsent.lock";
 // The new-session form in place of a session key.
@@ -74,8 +78,10 @@ impl Queue {
         let mut messages = self.drain(..count);
         let (mut text, mut blocks) = messages.next()?;
         for (next, content) in messages {
-            text.push('\n');
+            text.push_str(SEPARATOR);
             text.push_str(&next);
+            // Agents and transcripts join text blocks without a space.
+            blocks.push(json!({"type":"text", "text":SEPARATOR}));
             blocks.extend(content);
         }
         Some((text, blocks))
@@ -147,7 +153,7 @@ impl IntoIterator for Queue {
 enum Kind {
     Messages,
     Draft,
-    /// What is typed in the new-session form. It belongs to no session yet.
+    /// What an earlier version kept from its start form.
     Task,
     /// Questions that are partly filled in.
     Answers,
@@ -304,7 +310,10 @@ pub(super) struct Unsent {
     /// Kept until the question is answered or withdrawn. The flag marks a change.
     answers: HashMap<String, (Partials, bool)>,
     saved: HashMap<(String, Kind), Stamp>,
-    /// The stored task. `None` when that is not known.
+    /// Text from the start form of an earlier version. The next blank session
+    /// takes it over as its draft.
+    pub(super) leftover: String,
+    /// The stored copy of it. `None` when that is not known.
     task: Option<String>,
     failed: HashSet<String>,
     retry: Option<Instant>,
@@ -369,11 +378,6 @@ impl Unsent {
         self.store.is_some() && !self.failed.contains(key)
     }
 
-    /// Whether the task in the form would disappear if Kernel quit now.
-    pub(super) fn loses_task(&self, task: &str) -> bool {
-        !task.is_empty() && !self.saves(FORM)
-    }
-
     /// Messages that would disappear if Kernel quit now.
     pub(super) fn unsaved(&self, sessions: &HashMap<String, Session>) -> usize {
         self.held
@@ -386,6 +390,7 @@ impl Unsent {
     }
 
     fn adopt(&mut self, loaded: Loaded) {
+        self.leftover.clone_from(&loaded.task);
         self.task = Some(loaded.task);
         for (key, messages) in loaded.messages {
             // Messages held since launch follow the ones from last time.
@@ -532,7 +537,7 @@ impl Unsent {
 impl Kernel {
     /// Restore what an earlier run could not send. Retried while a previous
     /// copy of Kernel is still closing.
-    pub(super) fn open_unsent(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn open_unsent(&mut self, cx: &mut Context<Self>) {
         if self.unsent.store.is_some() || self.unsent.broken || self.benchmarking || !self.can_save
         {
             return;
@@ -575,10 +580,6 @@ impl Kernel {
                 self.dirty = true;
             }
         }
-        // The task only goes back into the form. Starting a session sends it.
-        let task = loaded.task.clone();
-        self.workspace
-            .update(cx, |form, cx| form.restore_task(task, w, cx));
         self.unsent.adopt(loaded);
         self.unsent.store = Some(Arc::new(store));
         for key in self.sessions.keys().cloned().collect::<Vec<_>>() {
@@ -642,7 +643,7 @@ impl Kernel {
             }
         }
         let catalog = &self.catalog;
-        let task = self.workspace.read(cx).task(cx);
+        let task = self.unsent.leftover.clone();
         let changes = self.unsent.changes(
             |key| key == FORM || catalog.get(key).is_some(),
             &self.sessions,
@@ -721,13 +722,13 @@ mod tests {
             texts(&queue),
             ["now one", "now two", "later two", "later one"]
         );
-        assert_eq!(queue.take_now().unwrap().0, "now one\nnow two");
+        assert_eq!(queue.take_now().unwrap().0, "now one\n\n---\n\nnow two");
         assert!(queue.take_now().is_none());
         assert_eq!(queue.take_at(0).unwrap().0, "later two");
         assert_eq!((queue.len(), queue.now()), (1, 0));
         queue.push_now(say("now"));
         // At the end of the turn everything goes, as one message.
-        assert_eq!(queue.take_batch().unwrap().0, "now\nlater one");
+        assert_eq!(queue.take_batch().unwrap().0, "now\n\n---\n\nlater one");
         queue.push_now(say("next"));
         assert_eq!(queue.now(), 1);
     }
@@ -741,11 +742,14 @@ mod tests {
         queue.extend(messages.clone());
 
         let (text, blocks) = queue.take_batch().unwrap();
-        assert_eq!(text, "first\nsecond\nthird");
-        assert_eq!(
-            blocks,
-            messages.into_iter().flat_map(|m| m.1).collect::<Vec<_>>()
-        );
+        assert_eq!(text, "first\n\n---\n\nsecond\n\n---\n\nthird");
+        // The agent reads the blocks, so they say the same as the text.
+        let joined: String = blocks.iter().filter_map(|b| b["text"].as_str()).collect();
+        assert_eq!(joined, text);
+        let [first, second, third] = messages.map(|m| m.1);
+        assert_eq!(blocks[..1], first);
+        assert_eq!(blocks[2..4], second);
+        assert_eq!(blocks[5..], third);
         assert_eq!(queue.take_batch(), None);
     }
 

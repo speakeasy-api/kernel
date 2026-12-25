@@ -147,7 +147,6 @@ impl Kernel {
         }
         if self.panel == Panel::Workspace && panel != Panel::Workspace {
             self.workspace.update(cx, |p, cx| p.cancel(cx));
-            self.start_at = None;
             // The form may have been looking at another machine.
             if let Some(entry) = self.current() {
                 self.host = entry.host.clone();
@@ -217,8 +216,7 @@ impl Kernel {
                     return;
                 }
                 self.close_drawer();
-                self.workspace.update(cx, |p, _| p.origin = None);
-                self.prepare_workspace(true, w, cx);
+                self.prepare_workspace(w, cx);
             }
             _ => {
                 let target = if self.dialog_open() {
@@ -231,47 +229,7 @@ impl Kernel {
         }
         cx.notify();
     }
-    /// Point the start form at another machine. The task stays, and the folder is
-    /// the same project there if it has one.
-    pub(super) fn move_start(
-        &mut self,
-        host: &str,
-        folder: &str,
-        w: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let name = |path: &str| {
-            path.rsplit(['/', '\\'])
-                .find(|part| !part.is_empty())
-                .map(str::to_owned)
-        };
-        let wanted = name(folder);
-        let mut entries = self.catalog.visible();
-        entries.retain(|e| e.host == host && sidebar::listed(e));
-        entries.sort_by(|a, b| b.saved_at.cmp(&a.saved_at));
-        let same = entries
-            .iter()
-            .find(|e| wanted.is_some() && e.harness["cwd"].as_str().and_then(name) == wanted)
-            .map(|e| e.harness.clone());
-        // Another project's folder would be a guess, so the form asks for one.
-        let start = same.or_else(|| {
-            let mut harness = entries.first()?.harness.clone();
-            for field in [
-                "cwd",
-                "additionalDirectories",
-                "workspaceId",
-                "environmentId",
-            ] {
-                harness.as_object_mut()?.remove(field);
-            }
-            Some(harness)
-        });
-        self.start_at = start.map(|harness| (host.to_owned(), harness));
-        self.host = host.to_owned();
-        self.prepare_workspace(false, w, cx);
-        cx.notify();
-    }
-    fn prepare_workspace(&mut self, focus: bool, w: &mut Window, cx: &mut Context<Self>) {
+    fn prepare_workspace(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         let hosts = self.online();
         let Some(host) = hosts
             .iter()
@@ -298,24 +256,13 @@ impl Kernel {
             }
         }
         let closable = self.session().is_some();
-        // The project the form was opened for, the open session, or the last one
-        // here. Folder and harness go together.
+        // The open session, or the last one here. Folder and harness go together.
         let template = self
-            .start_at
-            .as_ref()
-            .filter(|(at, _)| *at == host)
-            .map(|(_, harness)| harness.clone())
-            .or_else(|| {
-                self.current()
-                    .filter(|e| e.host == host)
-                    .map(|e| e.harness.clone())
-            })
+            .current()
+            .filter(|e| e.host == host)
+            .map(|e| e.harness.clone())
             .or(last)
             .unwrap_or_else(|| json!({"cwd":""}));
-        let machines = hosts
-            .iter()
-            .map(|h| (h.clone(), self.machine_label(h)))
-            .collect();
         let last_profile = self.catalog.settings.last_profiles.get(&host).cloned();
         let used = self
             .catalog
@@ -324,14 +271,13 @@ impl Kernel {
             .filter(|e| e.host == host && !e.workspace_draft)
             .map(|e| workspace::harness_id(&e.harness))
             .collect();
-        let focus = focus && matches!(self.panel, Panel::None | Panel::Workspace);
+        let focus = matches!(self.panel, Panel::None | Panel::Workspace);
         self.workspace.update(cx, |p, cx| {
             p.used = used;
             p.last_profile = last_profile;
             p.epoch = self.network_epoch;
             p.machine = self.machine_name(&host);
             p.network = network;
-            p.machines = machines;
             p.recent = recent;
             p.closable = closable;
             p.open(host, hosts, template, w, cx);
@@ -1095,7 +1041,7 @@ impl Kernel {
                 .read(cx)
                 .needs_open(&self.host, &self.mesh, self.network_epoch)
         {
-            self.prepare_workspace(true, w, cx);
+            self.prepare_workspace(w, cx);
         }
         body.child(self.workspace.clone())
     }
@@ -1212,7 +1158,6 @@ impl Render for Kernel {
                 let page = available - side - inspector_width;
                 el.child(self.header(side, cfg!(mobile) || page < 760., w, cx))
             })
-            .when(!launching, |el| el.children(self.approval_strip(cx)))
             .when(self.benchmarking && cfg!(desktop), |el| el.pt(px(52.)))
             .children(alerts)
             .when(clear, |el| el.pt(px(40.)))

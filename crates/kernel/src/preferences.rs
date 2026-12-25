@@ -421,132 +421,9 @@ fn merge_launch(options: &mut Vec<Value>, catalog: &[Value]) -> bool {
     }
     changed
 }
-/// What Kernel knows about a harness's settings before one of its sessions runs.
-#[derive(Default)]
-pub(super) struct Start {
-    /// The choices it offered last. Nothing says which of them it would use.
-    pickers: Vec<Value>,
-    /// What its last new session began with, before Kernel changed anything.
-    reported: Vec<Value>,
-    /// What the user chose for its last session, as saved options.
-    pub(super) picks: Vec<Value>,
-}
-impl Start {
-    /// Whether it has ever listed its settings on this machine.
-    pub(super) fn known(&self) -> bool {
-        !self.pickers.is_empty()
-    }
-    /// The first group name, or none, with the options of one kind of setting.
-    pub(super) fn choices(&self, of: &str) -> Vec<(&str, &Value)> {
-        self.pickers
-            .iter()
-            .find(|o| kind(o) == of)
-            .map(choices)
-            .unwrap_or_default()
-    }
-    pub(super) fn reported(&self, of: &str) -> Option<&str> {
-        let label = self.reported.iter().find(|o| kind(o) == of)?["label"].as_str()?;
-        Some(label).filter(|label| !label.is_empty())
-    }
-    /// The option to launch with when this value is chosen.
-    pub(super) fn option(&self, of: &str, value: &Value) -> Option<Value> {
-        let mut picker = self.pickers.iter().find(|o| kind(o) == of)?.clone();
-        picker["currentValue"] = value.clone();
-        capture(&[picker]).pop()
-    }
-}
 pub(super) fn kind(o: &Value) -> &str {
     o["category"].as_str().unwrap_or(text(&o["configId"]))
 }
-/// The same harness in any folder: presets by ID, other commands exactly.
-fn identity(h: &Value) -> Value {
-    match workspace::registered(h) {
-        Some(_) => json!(workspace::harness_id(h)),
-        None => json!([h["executable"], h["args"]]),
-    }
-}
-fn start_scope(network: &str, host: &str, h: &Value) -> String {
-    json!(["start", network, host, identity(h)]).to_string()
-}
-fn start_at(db: &Connection, network: &str, host: &str, h: &Value, profile: &str) -> Start {
-    let mut pickers = read(db, &picker_scope(network, host, h));
-    if pickers.as_array().is_none_or(Vec::is_empty) {
-        // It has not run in this folder. Another folder's choices are close, and a
-        // session checks every pick against its own before the task is sent.
-        pickers = db
-            .prepare(
-                r#"SELECT scope,data FROM composer WHERE scope LIKE '["pickers",%' ORDER BY rowid DESC"#,
-            )
-            .and_then(|mut stmt| {
-                let rows = stmt.query_map([], |r| {
-                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-                })?;
-                Ok(rows
-                    .flatten()
-                    .find(|(scope, data)| {
-                        let parts: Value = serde_json::from_str(scope).unwrap_or_default();
-                        let other = json!({"harnessId":parts[3], "executable":parts[4], "args":parts[5]});
-                        parts[1] == network
-                            && parts[2] == host
-                            && data != "[]"
-                            && identity(&other) == identity(h)
-                    })
-                    .and_then(|(_, data)| serde_json::from_str(&data).ok())
-                    .unwrap_or_default())
-            })
-            .unwrap_or_default();
-    }
-    let saved = read(db, &start_scope(network, host, h));
-    let list = |v: &Value| {
-        Some(v.clone())
-            .filter(valid_options)
-            .and_then(|v| v.as_array().cloned())
-            .unwrap_or_default()
-    };
-    let mut start = Start {
-        pickers: pickers.as_array().cloned().unwrap_or_default(),
-        reported: list(&saved["reported"]),
-        picks: list(&saved["picks"][profile]),
-    };
-    // A choice that is no longer offered would only hold up the task.
-    let offered: Vec<_> = start
-        .picks
-        .iter()
-        .map(|pick| {
-            start
-                .choices(kind(pick))
-                .iter()
-                .any(|(_, v)| v["value"] == pick["value"])
-        })
-        .collect();
-    let mut offered = offered.into_iter();
-    start.picks.retain(|_| offered.next() == Some(true));
-    start
-}
-/// `profile` is empty when the session starts without one.
-pub(super) fn load_start(network: &str, host: &str, h: &Value, profile: &str) -> Start {
-    database()
-        .map(|db| start_at(&db, network, host, h, profile))
-        .unwrap_or_default()
-}
-fn save_start(network: &str, host: &str, h: &Value, field: &[&str], options: &[Value]) {
-    // Only a convenience. The next form asks again if this is lost.
-    let Ok(db) = database() else { return };
-    let scope = start_scope(network, host, h);
-    let mut data = Some(read(&db, &scope))
-        .filter(Value::is_object)
-        .unwrap_or_else(|| json!({}));
-    let mut slot = &mut data;
-    for name in field {
-        slot = &mut slot[*name];
-    }
-    *slot = json!(options);
-    let _ = write(&db, &scope, &data);
-}
-pub(super) fn save_picks(network: &str, host: &str, h: &Value, profile: &str, picks: &[Value]) {
-    save_start(network, host, h, &["picks", profile], picks);
-}
-
 #[derive(Default)]
 pub(super) struct Preferences {
     pub(super) sheet: configuration::Sheet,
@@ -638,15 +515,6 @@ impl Kernel {
         let Some(s) = self.sessions.get_mut(key) else {
             return;
         };
-        if std::mem::take(&mut s.fresh) {
-            save_start(
-                text(&s.wire["network"]),
-                text(&s.wire["host"]),
-                &s.wire["harness"],
-                &["reported"],
-                &capture(&s.state.config),
-            );
-        }
         let mut saved = database()
             .map(|db| read(&db, &settings_key(&s.wire)))
             .unwrap_or_default();
@@ -961,7 +829,7 @@ impl Kernel {
                     && o["configId"].is_string()
                     && choices(o).iter().all(|(_, v)| v["value"].is_string())
             });
-            // What the start form already chose, so that it is not asked for again.
+            // What the profile already chose, so that it is not asked for again.
             for picker in &mut cached {
                 if let Some(pick) = e.harness["launchOptions"]
                     .as_array()
@@ -1433,8 +1301,7 @@ impl Kernel {
 mod tests {
     use super::{
         Profile, Restore, accepts, cache_pickers, capture, defaults, merge_launch, picker_scope,
-        profile_scope, profiles, read, replace_profiles, settings_key, start_at, start_scope,
-        write,
+        profile_scope, profiles, read, replace_profiles, settings_key,
     };
     use rusqlite::Connection;
     use serde_json::{Value, json};
@@ -1455,37 +1322,6 @@ mod tests {
             json!({"type":"select","configId":"effort","category":"thought_level","name":"Effort","currentValue":"high","options":[{"name":"High","value":"high"}]}),
             json!({"type":"text","configId":"prompt"}),
         ]
-    }
-    #[test]
-    fn a_start_shows_only_what_the_harness_said() {
-        let db = memory();
-        let kit = |cwd: &str| json!({"harnessId":"kit","executable":"/kit","args":["--root",cwd],"cwd":cwd});
-        let unknown = start_at(&db, "", "", &kit("/a"), "");
-        assert!(!unknown.known() && unknown.reported("mode").is_none());
-        let mode = json!({"configId":"m","name":"Mode","category":"mode","type":"select","currentValue":"ask",
-            "options":[{"name":"Ask first","value":"ask"},{"name":"Auto","value":"auto"}]});
-        cache_pickers(&db, &json!({"harness":kit("/a")}), &[mode.clone()]);
-        // Another folder offers the same choices, but no value is claimed for it.
-        let start = start_at(&db, "", "", &kit("/b"), "");
-        assert_eq!(start.choices("mode").len(), 2);
-        assert!(start.reported("mode").is_none() && start.picks.is_empty());
-        assert!(!start_at(&db, "", "", &json!({"harnessId":"claude"}), "").known());
-        assert!(!start_at(&db, "net", "peer", &kit("/b"), "").known());
-
-        let auto = start.option("mode", &json!("auto")).unwrap();
-        assert_eq!(
-            (&auto["configId"], &auto["label"]),
-            (&json!("m"), &json!("Auto"))
-        );
-        let mut gone = auto.clone();
-        gone["value"] = json!("gone");
-        let scope = start_scope("", "", &kit("/a"));
-        let saved = json!({"reported":capture(&[mode]),"picks":{"":[auto],"Review":[gone]}});
-        write(&db, &scope, &saved).unwrap();
-        let start = start_at(&db, "", "", &kit("/b"), "");
-        assert_eq!(start.reported("mode"), Some("Ask first"));
-        assert_eq!(start.picks[0]["value"], "auto");
-        assert!(start_at(&db, "", "", &kit("/b"), "Review").picks.is_empty());
     }
 
     #[test]

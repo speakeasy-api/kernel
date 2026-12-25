@@ -28,16 +28,6 @@ const SCENES: &[(&str, &str)] = &[
         "launch",
         "New session form with harnesses, recents and profiles",
     ),
-    ("launch-task", "New session form with a task typed"),
-    ("launch-open", "New session form with every setting open"),
-    (
-        "launch-mode",
-        "New session form with the permission modes open",
-    ),
-    (
-        "launch-machine",
-        "New session form after another machine was chosen",
-    ),
     (
         "sidebar",
         "Working, attention, unread, offline, remote and child sessions",
@@ -527,15 +517,7 @@ impl World {
         }
         let quiet = matches!(
             scene,
-            "launch"
-                | "launch-task"
-                | "launch-open"
-                | "launch-mode"
-                | "launch-machine"
-                | "notices-form"
-                | "blocked"
-                | "custom"
-                | "focus-form"
+            "launch" | "notices-form" | "blocked" | "custom" | "focus-form"
         );
         for (id, title, agent, cwd, host, minutes) in [
             (
@@ -2135,7 +2117,6 @@ fn stage(app: &mut Kernel, scene: &str, w: &mut Window, cx: &mut Context<Kernel>
         "custom" => form(app, "", FERRY, w, cx),
         "focus-form" => {
             form(app, "kit", FERRY, w, cx);
-            app.workspace.update(cx, |form, cx| form.open_settings(cx));
         }
         "unpaired" if cfg!(desktop) => app.show(Panel::Machines, w, cx),
         "focus-sidebar" => w.blur(cx),
@@ -2407,15 +2388,6 @@ fn stage(app: &mut Kernel, scene: &str, w: &mut Window, cx: &mut Context<Kernel>
                 [(text.to_owned(), vec![json!({"type":"text", "text":text})])],
             );
         }
-        "launch-task" | "launch-mode" | "launch-machine" => app.workspace.update(cx, |form, cx| {
-            form.set_task(
-                "Fix the seat map on small phones. The aisle seats are cut off below 360 points.",
-                w,
-                cx,
-            );
-            form.open_choice(scene, cx);
-        }),
-        "launch-open" => app.workspace.update(cx, |form, cx| form.open_settings(cx)),
         "notices-form" => {
             app.warn(None, "This link can’t be opened. Its address is not valid.");
             app.fail(

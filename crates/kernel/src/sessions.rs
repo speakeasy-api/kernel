@@ -347,8 +347,8 @@ impl Kernel {
             self.focus(w, cx);
         }
     }
-    /// Open the start form for this project. A blank session that still has the
-    /// user's unsent text comes back instead.
+    /// Open a blank session in this project, with its whole composer. One that is
+    /// still blank comes back instead, with whatever was typed there.
     pub(super) fn start_in(
         &mut self,
         host: String,
@@ -356,22 +356,7 @@ impl Kernel {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.catalog.workspace_draft(&host, &harness).is_some() {
-            self.open_session(host, harness, None, String::new(), w, cx);
-            return;
-        }
-        self.start_form(host, harness, w, cx);
-    }
-    pub(super) fn start_form(
-        &mut self,
-        host: String,
-        harness: Value,
-        w: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.host = host.clone();
-        self.start_at = Some((host, harness));
-        self.show(Panel::Workspace, w, cx);
+        self.open_session(host, harness, None, String::new(), w, cx);
     }
     pub(super) fn open_session(
         &mut self,
@@ -426,6 +411,7 @@ impl Kernel {
         let entry = self.catalog.get_mut(&key).unwrap();
         entry.workspace_draft = true;
         entry.title = title;
+        entry.draft = std::mem::take(&mut self.unsent.leftover);
         entry.saved_at = chrono::Utc::now().to_rfc3339();
         self.select(&key, w, cx);
     }
@@ -503,7 +489,6 @@ impl Kernel {
         session.alias = alias.clone();
         session.connecting = true;
         session.since = Some(Instant::now());
-        session.fresh = attach == "new";
         if session.wire["harness"].is_null() {
             // Name the agent even if it never answers.
             session.wire["harness"] = entry.harness.clone();
@@ -964,16 +949,10 @@ impl Kernel {
         }
     }
 
-    /// Move the task from the new-session form into the session's queue, where it
+    /// Put the text that came with a new session into its queue, where it
     /// waits until the agent is ready. The session is named now, so that it stays
     /// in the sidebar with its message even if the agent never starts.
-    pub(super) fn first_message(
-        &mut self,
-        key: &str,
-        text: String,
-        w: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    pub(super) fn first_message(&mut self, key: &str, text: String, cx: &mut Context<Self>) {
         let Some(session) = self.sessions.get_mut(key) else {
             return;
         };
@@ -981,7 +960,6 @@ impl Kernel {
         session.queued.push_back((text.clone(), blocks));
         session.halted = false;
         self.name_draft(key, &text);
-        self.workspace.update(cx, |form, cx| form.clear_task(w, cx));
         // The stored session comes first, then one write moves the task into it.
         // A crash can neither lose the task nor leave two copies.
         self.flush();

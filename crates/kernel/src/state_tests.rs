@@ -211,7 +211,7 @@ fn stopped_host_retries_a_new_launch_before_the_first_prompt(cx: &mut TestAppCon
             cx,
         );
         let key = app.active().unwrap().to_owned();
-        app.first_message(&key, "start".into(), w, cx);
+        app.first_message(&key, "start".into(), cx);
         for _ in 0..2 {
             let (_, connect) = take(&mut jobs, "acp_connect").remove(0);
             connect(app, Err("Kernel session host stopped".into()), w, cx);
@@ -2065,16 +2065,24 @@ fn stopping_holds_messages_for_later_too(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
-fn starting_in_a_project_opens_the_form_there(cx: &mut TestAppContext) {
+fn starting_in_a_project_opens_a_blank_session_with_its_composer(cx: &mut TestAppContext) {
     let (app, cx) = open(cx);
     app.update_in(cx, |app, w, cx| {
         open_session(app, "a", w, cx);
         let harness = json!({"harnessId":"kit","executable":"/bin/kit","args":["acp"],"cwd":"/work/b"});
-        app.start_in(String::new(), harness.clone(), w, cx);
-        assert!(app.panel == Panel::Workspace, "no agent starts yet");
         let sessions = app.catalog.sessions.len();
-        assert_eq!(app.start_at.as_ref().unwrap().1["cwd"], "/work/b");
-        // The session starts with what the form chose, before its first message.
+        // Text that an earlier version kept from its start form is not lost.
+        app.unsent.leftover = "Fix it".into();
+        app.start_in(String::new(), harness.clone(), w, cx);
+        assert!(app.panel == Panel::None);
+        assert_eq!(app.catalog.sessions.len(), sessions + 1);
+        let blank = app.active().unwrap().to_owned();
+        assert_eq!(app.catalog.get(&blank).unwrap().draft, "Fix it");
+        assert!(app.unsent.leftover.is_empty());
+        assert!(app.sessions[&blank].views.is_some());
+        app.start_in(String::new(), harness.clone(), w, cx);
+        assert_eq!(app.active(), Some(blank.as_str()), "a blank one comes back");
+        // The session starts with the profile that the form chose.
         let mut launch = harness;
         launch["launchOptions"] = json!([{"configId":"mode","name":"Mode","category":"mode",
             "type":"select","value":"ask","label":"Ask first"}]);
@@ -2083,13 +2091,12 @@ fn starting_in_a_project_opens_the_form_there(cx: &mut TestAppContext) {
             harness: launch,
             session_id: None,
             title: "New session".into(),
-            task: "Fix it".into(),
             profile: None,
         };
         app.workspace_event(&event, w, cx);
-        assert!(app.panel == Panel::None && app.start_at.is_none());
-        assert_eq!(app.catalog.sessions.len(), sessions + 1);
+        assert_eq!(app.catalog.sessions.len(), sessions + 2);
         let key = app.active().unwrap().to_owned();
+        app.first_message(&key, "Fix it".into(), cx);
         assert_eq!(app.sessions[&key].queued.len(), 1);
         let mut jobs = serve(app);
         let mode = |value: &str| {
@@ -2246,5 +2253,30 @@ fn a_machine_that_goes_offline_is_not_a_stopped_agent(cx: &mut TestAppContext) {
         app.advance_stops(w, cx);
         assert!(!app.catalog.get(&key).unwrap().archived);
         assert!(!app.is_stopping(&key) && app.has_notices());
+    });
+}
+
+#[gpui_kit::test]
+fn a_v2_agent_takes_a_message_during_a_tool_call(cx: &mut TestAppContext) {
+    let (app, cx) = open(cx);
+    app.update_in(cx, |app, w, cx| {
+        let mut jobs = serve(app);
+        let key = open_session(app, "a", w, cx);
+        app.sessions.get_mut(&key).unwrap().wire["protocolVersion"] = json!(2);
+        let wire = app.sessions[&key].wire.clone();
+        app.dock_connected(&key, &wire);
+        work_on(app, &key);
+        let tool = json!({"sessionUpdate":"tool_call","toolCallId":"t","title":"Build",
+            "kind":"execute","status":"in_progress"});
+        update(app, "a", tool, w, cx);
+        say(app, &key, "use tabs", cx);
+        assert_eq!(take(&mut jobs, "kernel/steer").len(), 1);
+        assert!(app.sessions[&key].queued.is_empty());
+
+        // A v1 agent gets it after the turn.
+        app.sessions.get_mut(&key).unwrap().wire["protocolVersion"] = json!(1);
+        say(app, &key, "then test", cx);
+        assert!(take(&mut jobs, "kernel/steer").is_empty());
+        assert_eq!(app.sessions[&key].queued.len(), 1);
     });
 }

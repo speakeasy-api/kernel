@@ -187,8 +187,6 @@ struct Session {
     connecting: bool,
     // Shared budget across reconnects and resubmissions of an undelivered prompt.
     host_retries: u8,
-    // The agent is making a new session, so it reports its own settings.
-    fresh: bool,
     // When the current connection attempt began.
     since: Option<Instant>,
     attaching: Vec<Value>,
@@ -286,8 +284,6 @@ struct Kernel {
     restore_key: Option<String>,
     mesh: Value,
     mesh_sync: network::MeshSync,
-    // The machine and launch that the start form was opened for.
-    start_at: Option<(String, Value)>,
     syncing: HashSet<String>,
     hosts: HashMap<String, Value>,
     network_epoch: u64,
@@ -418,7 +414,6 @@ impl Kernel {
             recovering: VecDeque::new(),
             mesh: Value::Null,
             mesh_sync: Default::default(),
-            start_at: None,
             syncing: HashSet::new(),
             hosts: HashMap::new(),
             network_epoch: 0,
@@ -500,7 +495,7 @@ impl Kernel {
                 .detach();
             let (service, rx) = Runtime::start();
             app.service = Some(service);
-            app.open_unsent(w, cx);
+            app.open_unsent(cx);
             let kernel = cx.weak_entity();
             w.on_window_should_close(cx, move |w, cx| {
                 kernel
@@ -542,11 +537,6 @@ impl Kernel {
                             let starting = app.tick <= 12
                                 && app.restore_key.is_some()
                                 && app.session().is_none();
-                            if app.tick % 8 == 0
-                                && (app.panel == Panel::Workspace || app.session().is_none())
-                            {
-                                app.workspace.update(cx, |p, cx| p.refresh_approvals(cx));
-                            }
                             if app.tick % 8 == 0 || (starting && app.tick % 2 == 0) {
                                 app.refresh_mesh()
                             }

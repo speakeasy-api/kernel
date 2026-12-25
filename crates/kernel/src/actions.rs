@@ -252,12 +252,11 @@ impl Kernel {
         };
         match name {
             "new" => {
-                if param.trim().is_empty() {
-                    self.start_in(entry.host, entry.harness, w, cx);
-                } else {
-                    self.start_form(entry.host, entry.harness, w, cx);
-                    self.workspace
-                        .update(cx, |form, cx| form.restore_task(param.to_owned(), w, cx));
+                self.start_in(entry.host, entry.harness, w, cx);
+                if !param.trim().is_empty()
+                    && let Some(key) = self.active().map(str::to_owned)
+                {
+                    self.first_message(&key, param.trim().to_owned(), cx);
                 }
             }
             "resume" if !param.is_empty() => self.open_session(

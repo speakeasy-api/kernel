@@ -959,6 +959,7 @@ async fn initialize(
         "management": c.management.get().map(|s| s.role),
         "sessionId": id,
         "info": init["info"],
+        "protocolVersion": init["protocolVersion"],
         "capabilities": init["capabilities"],
         "authMethods": init["authMethods"],
         "configOptions": result["configOptions"],
@@ -1193,7 +1194,18 @@ async fn session_request(c: &Connection, method: &str, mut params: Value) -> Res
                 .await?;
             return Ok(Value::Null);
         }
-        let prompt = json!({"sessionId":params["sessionId"], "delivery":"steer", "prompt":params["prompt"].take()});
+        if c.legacy().is_some() {
+            return Err("This agent does not accept messages during a turn".into());
+        }
+        let mut prompt = json!({"sessionId":params["sessionId"], "prompt":params["prompt"].take()});
+        // Without this choice, a v2 agent decides itself how a prompt joins the turn.
+        let caps = c
+            .protocol
+            .get()
+            .map(|p| &p.session["prompt"]["delivery"]["steer"]);
+        if caps.is_some_and(Value::is_object) {
+            prompt["delivery"] = json!("steer");
+        }
         validate_request(c, "session/prompt", &prompt)?;
         return c
             .tracked_request("session/prompt", prompt, None, Some(token))
@@ -2000,6 +2012,29 @@ read line"#,
         assert!(session_request(&c, "kernel/withdraw_steer", token)
             .await
             .is_err());
+        c.stop();
+    }
+    #[tokio::test]
+    async fn a_steer_names_its_delivery_only_where_the_agent_offers_it() {
+        let (c, _) = fake(
+            r#"read line
+case "$line" in *'"delivery"'*) exit 1;; *'"session/prompt"'*) ;; *) exit 1;; esac
+echo '{"jsonrpc":"2.0","id":1,"result":{"messageId":"m"}}'
+read line"#,
+        )
+        .await;
+        *c.session.lock().unwrap() = Some("s".into());
+        assert!(c
+            .protocol
+            .set(Negotiated {
+                legacy: None,
+                kit: false,
+                session: json!({"prompt":{}}),
+            })
+            .is_ok());
+        let steer = json!({"sessionId":"s","steerId":"x","prompt":[{"type":"text","text":"hi"}]});
+        let reply = session_request(&c, "kernel/steer", steer).await.unwrap();
+        assert_eq!(reply["messageId"], "m");
         c.stop();
     }
     #[tokio::test]

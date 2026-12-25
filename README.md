@@ -54,11 +54,11 @@ See what each subagent is doing and, where the agent reports it, its context use
 
 ### Use all your machines
 
-Pair computers over [Tailscale](https://tailscale.com) and their sessions appear in one sidebar. Start a session on another machine in a folder that is already there, or copy your checkout with its uncommitted changes. The session runs on that machine, and its harness keeps the history there.
+Pair computers over [Tailscale](https://tailscale.com) and their sessions appear in one sidebar. Pick another machine in a blank session's composer, and Kernel copies your checkout there, with its uncommitted changes, when you send the first message. The session runs on that machine, and its harness keeps the history there.
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/images/launch-machine-dark.webp">
-  <img alt="The new session form with another machine selected, offering a folder on that machine or a copy from this computer." src="docs/images/launch-machine-light.webp">
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/machines-dark.webp">
+  <img alt="The Machines dialog with paired computers and others found on Tailscale." src="docs/images/machines-light.webp">
 </picture>
 
 ### Carry on from your iPhone
@@ -109,7 +109,7 @@ cd kernel
 cargo run -p kernel
 ```
 
-Describe a task, check the folder and agent, and choose **Start session**. If an agent is missing, Kernel shows the commands to install it and sign in.
+Choose a folder and an agent, then **Start session**. The session opens with an empty composer, where you can paste screenshots, attach files and pick the model. If an agent is missing, Kernel shows the commands to install it and sign in.
 
 To look around first, without an agent or any real sessions, open a demo scene:
 

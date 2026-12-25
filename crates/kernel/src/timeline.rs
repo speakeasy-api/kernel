@@ -11,7 +11,7 @@ mod find;
 /// Shared with the composer, so both columns line up.
 const COLUMN: f32 = 780.;
 
-/// Lines of a failed call that show before it is opened.
+/// Lines of a long failed output that show above it once it is opened.
 const EXCERPT: usize = 5;
 /// Lines of output that its panel shows without scrolling.
 const FITS: usize = 20;
@@ -753,18 +753,6 @@ impl Message {
         why
     }
 
-    /// The failure that a folded group shows: its last one, unless the same
-    /// call has gone well since.
-    fn exposed(&self, start: usize, end: usize) -> Option<usize> {
-        let tools = &self.tools;
-        let calls = || (start..end).filter(move |&i| tools[i].parent.is_none());
-        let last = calls().rfind(|&i| !self.excerpt(i).text.is_empty())?;
-        let fixed = calls().any(|i| {
-            i > last && tools[i].title == tools[last].title && tools[i].state() == Some("Done")
-        });
-        (!fixed).then_some(last)
-    }
-
     /// The text after the last activity is the answer. Earlier replies narrate.
     /// A request that ends later says nothing about the answer.
     fn answer(&self) -> Option<usize> {
@@ -1334,11 +1322,12 @@ impl Timeline {
                 .into_any_element()
         };
         panel = panel.child(line);
-        let excerpt = self.turns[index].excerpt(i).clone();
-        // A failure says why before anyone asks. A full output that fits into its
-        // panel replaces this. In a longer one the cause would need a search.
-        let whole = open && self.inline && excerpt.lines <= FITS;
-        if !excerpt.text.is_empty() && !whole {
+        // Agents recover from most failures, so a failed call stays folded like any
+        // other. In a long output the cause would need a search, so it comes first.
+        let excerpt = (open && self.inline)
+            .then(|| self.turns[index].excerpt(i).clone())
+            .filter(|why| !why.text.is_empty() && why.lines > FITS);
+        if let Some(excerpt) = excerpt {
             panel = panel.child(
                 div()
                     .id("why")
@@ -1450,12 +1439,10 @@ impl Timeline {
     ) -> (ui::Control, bool) {
         let tools = &self.turns[index].tools[start..end];
         let first = &tools[0];
-        // The failure under a folded group opens in place.
-        let exposed = self.turns[index].exposed(start, end);
         let selected = self.inline
-            && self.selected.is_some_and(|(t, i)| {
-                t == index && (start..end).contains(&i) && exposed != Some(i)
-            });
+            && self
+                .selected
+                .is_some_and(|(t, i)| t == index && (start..end).contains(&i));
         let open = if context {
             first.context_open.unwrap_or(false)
                 || selected
@@ -1590,7 +1577,7 @@ impl Timeline {
             .when(failed > 0, |s| {
                 s.child(
                     small()
-                        .text_color(rgb(RED))
+                        .text_color(rgb(MUTED))
                         .child(format!("{failed} failed")),
                 )
             })
@@ -1711,9 +1698,6 @@ impl Timeline {
                 let (header, open) = self.activity_group(index, i, context_end, true, window, cx);
                 section = section.child(header);
                 if !open {
-                    if let Some(j) = self.turns[index].exposed(i, context_end) {
-                        section = section.child(self.activity_line(index, j, window, cx));
-                    }
                     group = group.child(section);
                     i = context_end;
                     continue;
@@ -1749,8 +1733,6 @@ impl Timeline {
                     {
                         run = run.child(self.activity_line(index, j, window, cx));
                     }
-                } else if let Some(j) = self.turns[index].exposed(i, run_end) {
-                    run = run.child(self.activity_line(index, j, window, cx));
                 }
                 entries = entries.child(run);
                 i = run_end;
@@ -2928,33 +2910,23 @@ mod tests {
     }
 
     #[::core::prelude::v1::test]
-    fn a_failed_call_says_why_until_it_goes_well() {
+    fn an_open_failure_says_why_until_it_goes_well() {
         // "error: no such file\n", in base64 as terminals send it.
         let failure = "ZXJyb3I6IG5vIHN1Y2ggZmlsZQo=";
         let shell = |status: &str| {
             json!({"sessionUpdate":"tool_call", "toolCallId":"sh", "title":"make", "kind":"execute",
                 "status":status, "content":[{"type":"terminal", "terminalId":"t"}]})
         };
-        let mut updates = vec![
+        let failed = message([
             shell("failed"),
             json!({"sessionUpdate":"terminal_update", "terminalId":"t", "command":"make",
                 "output":{"data":failure}, "exitStatus":{"exitCode":2}}),
             call("read", "read", "completed", "quiet", json!(null)),
-        ];
-        let failed = message(updates.clone());
+        ]);
         assert_eq!(failed.excerpt(0).text.as_ref(), "error: no such file");
         assert_eq!(failed.excerpt(1).text.as_ref(), "");
         assert_eq!(failed.tools[0].console(), Some("t"));
         assert_eq!(failed.terminals[0].exit.as_deref(), Some("Exit code 2"));
-        assert_eq!(failed.exposed(0, 2), Some(0));
-        assert_eq!(failed.exposed(1, 2), None);
-
-        let mut again = call("make", "execute", "completed", "built", json!(null));
-        updates.push(again.clone());
-        assert_eq!(message(updates.clone()).exposed(0, 3), None, "fixed since");
-        again["status"] = "failed".into();
-        *updates.last_mut().unwrap() = again;
-        assert_eq!(message(updates).exposed(0, 3), Some(2), "the last one");
         // Without output the exit code is all there is.
         let silent = message([
             shell("failed"),
@@ -2962,6 +2934,7 @@ mod tests {
                 "exitStatus":{"exitCode":1}}),
         ]);
         assert_eq!(silent.excerpt(0).text.as_ref(), "Exit code 1");
+        assert_eq!(silent.tools[0].tabs(), vec!["Output"], "it can be opened");
         // It was read already when the call or its terminal reports more.
         let steps = [
             (call("sh", "execute", "running", "one", json!(null)), ""),
@@ -3443,6 +3416,77 @@ mod window_tests {
                 .child(self.timeline.clone())
                 .child(div().h(px(40.)).track_focus(&self.composer))
         }
+    }
+
+    #[gpui_kit::test]
+    fn a_failed_call_takes_no_more_room_than_any_other(cx: &mut gpui_kit::TestAppContext) {
+        use gpui_kit::VisualTestContext;
+        cx.update(gpui_kit::init);
+        let mut transcript = Transcript::default();
+        transcript.connected(&json!({"sessionId":"root"}));
+        let output = "error: no such file\n".repeat(super::FITS * 2);
+        // The first turn has no space above it, so it is not compared.
+        let turns = ["completed", "completed", "failed", "completed"];
+        for (i, status) in turns.into_iter().enumerate() {
+            transcript.submit("Go".into(), false);
+            for part in ["a", "b"] {
+                transcript.event(&json!({"kind":"update","data":{"sessionId":"root","update":
+                    {"sessionUpdate":"tool_call", "toolCallId":format!("{part}{i}"), "title":part,
+                        "kind":"execute", "status":status, "content":[{"type":"content",
+                            "content":{"type":"text", "text":output}}]}}}));
+            }
+            transcript.finish(Ok("done".into()));
+        }
+        let mut found = None;
+        let window = cx.add_window(|w, cx| {
+            let timeline = cx.new(|cx| {
+                let mut view = Timeline::new();
+                view.collapse_activity = true;
+                view.sync(&transcript, cx);
+                view
+            });
+            let composer = cx.focus_handle();
+            found = Some(timeline.clone());
+            let page = cx.new(|_| Page { composer, timeline });
+            gpui_kit::component::Root::new(page, w, cx)
+        });
+        let timeline = found.unwrap();
+        let cx = VisualTestContext::from_window(window.into(), cx).into_mut();
+        let heights = |cx: &mut VisualTestContext| {
+            for _ in 0..6 {
+                cx.run_until_parked();
+                cx.update(|w, cx| {
+                    w.simulate_next_frame(cx);
+                    w.refresh();
+                });
+            }
+            timeline.read_with(cx, |t, _| {
+                [1, 2].map(|i| t.list.bounds_for_item(i).expect("on screen").size.height)
+            })
+        };
+        // The whole activity folded, then its run of calls, then every call in view.
+        let mut last = px(0.);
+        for step in 0..3 {
+            timeline.update_in(cx, |t, _, cx| {
+                for turn in 0..3 {
+                    let first = &mut t.turns[turn].tools[0];
+                    first.context_open = Some(step > 0);
+                    first.run_open = step > 1;
+                    t.resize(turn, cx);
+                }
+                t.top(cx);
+            });
+            let [good, failed] = heights(cx);
+            assert_eq!(good, failed, "step {step}");
+            assert!(good > last, "step {step} shows more");
+            last = good;
+        }
+        timeline.update_in(cx, |t, _, cx| t.select(2, 0, None, cx));
+        let [good, failed] = heights(cx);
+        assert!(failed > good, "opening it shows the output");
+        timeline.update_in(cx, |t, _, cx| t.select(2, 0, None, cx));
+        let [good, failed] = heights(cx);
+        assert_eq!(good, failed, "and it closes again");
     }
 
     #[gpui_kit::test]

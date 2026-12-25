@@ -778,8 +778,6 @@ impl Kernel {
                     || !self.unsent.saves(&e.key) && files()
             })
             .count();
-        let task = self.workspace.read(cx).task(cx);
-        losses.drafts += usize::from(self.unsent.loses_task(&task));
         losses.reports = self.dispatch.undelivered();
         losses
     }
@@ -804,7 +802,7 @@ impl Kernel {
             return;
         }
         if self.tick % 4 == 0 {
-            self.open_unsent(w, cx);
+            self.open_unsent(cx);
         }
         self.check_offers(cx);
         self.advance_stops(w, cx);
@@ -1100,14 +1098,7 @@ impl Kernel {
                     .when(ready && certain > 1 && editing.is_none(), |el| {
                         el.child(ui::button("send-all", "Send all", Kind::Quiet).on_click(
                             cx.listener(move |app, _, _, cx| {
-                                for message in app.unsent.take_all(&all) {
-                                    // Each of these needs a decision of its own.
-                                    if unsent::doubted(&message.1) {
-                                        app.unsent.hold(&all, [message]);
-                                    } else {
-                                        app.send(&all, message.0, message.1, cx);
-                                    }
-                                }
+                                app.send_held(&all, cx);
                                 cx.notify();
                             }),
                         ))
@@ -1166,6 +1157,25 @@ impl Kernel {
                 .child(waiting_message(w, text.trim(), note, tools).id(("held-message", index)));
         }
         Some(held_frame(w, list))
+    }
+
+    /// Send every held message together, as queued ones are. One by one, the first
+    /// would start a turn and the others would wait for its end.
+    fn send_held(&mut self, key: &str, cx: &mut Context<Self>) {
+        // One that may have arrived needs a decision of its own.
+        let mut certain = unsent::Queue::default();
+        let mut doubted = Vec::new();
+        for message in self.unsent.take_all(key) {
+            if unsent::doubted(&message.1) {
+                doubted.push(message);
+            } else {
+                certain.push_back(message);
+            }
+        }
+        self.unsent.hold(key, doubted);
+        if let Some((text, blocks)) = certain.take_batch() {
+            self.send(key, text, blocks, cx);
+        }
     }
 
     fn remove_held(
@@ -1467,10 +1477,7 @@ pub(super) mod tests {
             entry.session_id = None;
             entry.title = "New session".into();
             let alias = std::mem::take(&mut app.sessions.get_mut(&key).unwrap().alias);
-            app.workspace
-                .update(cx, |form, cx| form.set_task("Fix the login page", w, cx));
-            app.first_message(&key, "Fix the login page".into(), w, cx);
-            assert!(app.workspace.read(cx).task(cx).is_empty());
+            app.first_message(&key, "Fix the login page".into(), cx);
             // The agent has not started, and may never start.
             let entry = app.catalog.get(&key).unwrap();
             assert!(sidebar::listed(entry));
@@ -1906,9 +1913,6 @@ pub(super) mod tests {
             assert!(!app.may_quit(w, cx), "a held shortcut does not answer");
             app.unsent.take_all(&key);
             assert!(app.may_quit(w, cx));
-            app.workspace
-                .update(cx, |form, cx| form.set_task("Fix it", w, cx));
-            assert!(!app.may_quit(w, cx), "nor is the task saved");
         });
     }
 
@@ -1923,6 +1927,34 @@ pub(super) mod tests {
             event(app, "a", "exit", json!({"message":"gone"}), w, cx);
             assert!(app.sessions[&key].queued.is_empty());
             assert_eq!(held(app, &key), ["next"]);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn send_all_sends_every_held_message_in_one_turn(cx: &mut TestAppContext) {
+        let (app, cx) = open(cx);
+        app.update_in(cx, |app, w, cx| {
+            let mut jobs = crate::state_tests::serve(app);
+            let key = add(app, "a", true, w, cx);
+            let image = json!({"type":"image","data":"YQ=="});
+            let mut second = message("two");
+            second.1.push(image.clone());
+            let unsure = unsent::doubt(message("maybe"));
+            app.unsent
+                .hold(&key, [message("one"), unsure, second, message("three")]);
+            app.send_held(&key, cx);
+            let sent = crate::state_tests::take(&mut jobs, "session/prompt");
+            assert_eq!(sent.len(), 1);
+            let sent = sent[0].0.to_string();
+            for text in ["one", "two", "three", &image.to_string()] {
+                assert!(sent.contains(text), "{text} is missing from {sent}");
+            }
+            assert!(!sent.contains("maybe"));
+            assert!(
+                app.sessions[&key].queued.is_empty(),
+                "nothing waits for the next turn"
+            );
+            assert_eq!(held(app, &key), ["maybe"]);
         });
     }
 

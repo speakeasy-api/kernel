@@ -435,22 +435,6 @@ impl Kernel {
             .to_owned()
     }
 
-    /// Shown above the conversation for as long as Kernel approves its requests.
-    pub(super) fn approval_strip(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let key = self.active()?.to_owned();
-        let session = self.session().filter(|s| s.connected())?;
-        let machine = self.machine_name(&session.route);
-        let (scope, text) =
-            approval_notice(&session.state.approvals, &session.wire["harness"], &machine)?;
-        Some(
-            approval_banner(
-                text,
-                cx.listener(move |app, _, _, cx| app.disable_force(&key, scope, cx)),
-            )
-            .into_any_element(),
-        )
-    }
-
     // A local viewer can be attached through the other desktop's mesh host.
     // Read and modify rules on the keeper that actually serves that session.
     fn approval_host(&self) -> &str {
@@ -466,28 +450,6 @@ impl Kernel {
     }
 }
 
-/// The widest rule that approves this harness's requests, and how to say so.
-pub(super) fn approval_notice(
-    approvals: &Value,
-    harness: &Value,
-    machine: &str,
-) -> Option<(&'static str, String)> {
-    let scope = dock::force(approvals, harness)?;
-    let subject = match scope {
-        "global" => format!("Approving new requests on {machine} without asking"),
-        "harness" => format!(
-            "Approving new {} requests on {machine} without asking",
-            workspace::harness_name(harness)
-        ),
-        _ => "Approving new requests in this session without asking".into(),
-    };
-    let text = match approval_end(approvals, harness, scope) {
-        Some(until) => format!("{subject} until {}", clock(until)),
-        None => subject,
-    };
-    Some((scope, text))
-}
-
 /// When the rule for this scope ends by itself, in Unix seconds.
 pub(super) fn approval_end(approvals: &Value, harness: &Value, scope: &str) -> Option<u64> {
     match scope {
@@ -499,27 +461,6 @@ pub(super) fn approval_end(approvals: &Value, harness: &Value, scope: &str) -> O
         }
     }
     .as_u64()
-}
-
-pub(super) fn approval_banner(
-    text: String,
-    turn_off: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-) -> Stateful<Div> {
-    row()
-        .id("approval-strip")
-        .role(Role::Status)
-        .aria_label(text.clone())
-        .flex_none()
-        .gap(px(8.))
-        .px(px(16.))
-        .py(px(if cfg!(mobile) { 0. } else { 3. }))
-        .bg(rgb(AMBER).opacity(0.1))
-        .border_b_1()
-        .border_color(rgb(AMBER))
-        .text_size(scaled(12.))
-        .child(approval_bolt(true))
-        .child(div().flex_1().min_w_0().text_color(rgb(TX)).child(text))
-        .child(choice("approval-strip-off", "Turn off", false).on_click(turn_off))
 }
 
 const ON_OFF: [(&str, bool); 2] = [("On", true), ("Off", false)];
@@ -940,7 +881,6 @@ impl RenderOnce for ApprovalSettings {
 }
 #[cfg(test)]
 mod tests {
-    use super::approval_notice;
     use super::{
         AMBER, Appearance, BG, DIM, GREEN, HOVER, LIGHT, MUTED, Motion, ON_AMBER, PANEL, READABLE,
         RED, Rules, Settings, TX, TextSize, amber_fill, json, rgb, rule_name, sidebar,
@@ -1021,32 +961,6 @@ mod tests {
             }
         }
         LIGHT.set(false);
-    }
-    #[test]
-    fn notice_names_the_scope_machine_and_end() {
-        let kit = json!({"executable":"/bin/kit","args":["acp"]});
-        let mut approvals =
-            json!({"global":true,"globalUntil":0,"harnesses":["[\"/bin/kit\",[\"acp\"]]"]});
-        // The new-session form may not have a harness yet.
-        let (scope, text) = approval_notice(&approvals, &json!(null), "Studio").unwrap();
-        assert_eq!(scope, "global");
-        assert!(text.starts_with("Approving new requests on Studio without asking until "));
-        approvals["global"] = json!(false);
-        assert_eq!(
-            approval_notice(&approvals, &kit, "Studio"),
-            Some((
-                "harness",
-                "Approving new Kit requests on Studio without asking".into()
-            ))
-        );
-        assert_eq!(approval_notice(&approvals, &json!(null), "Studio"), None);
-        approvals["harnessesUntil"] = json!({"[\"/bin/kit\",[\"acp\"]]":60});
-        let (_, text) = approval_notice(&approvals, &kit, "Studio").unwrap();
-        assert!(text.contains(" without asking until "));
-        let session = json!({"session":true,"sessionUntil":60});
-        let (scope, text) = approval_notice(&session, &kit, "Studio").unwrap();
-        assert!(scope == "session" && text.contains(" until "));
-        assert_eq!(approval_notice(&json!(null), &kit, "Studio"), None);
     }
     #[test]
     fn time_limits_are_offered_only_by_hosts_that_enforce_them() {

@@ -641,10 +641,6 @@ impl Transcript {
             },
             "approval-state" => self.approvals = d.clone(),
             "permission-auto" => {
-                // A subagent has a transcript of its own, which gets this too.
-                if !child {
-                    self.forced(d);
-                }
                 if !d["toolCallId"].is_string() {
                     return;
                 }
@@ -782,36 +778,6 @@ impl Transcript {
         for event in self.pending.clone() {
             let id = string(&event["data"]["requestId"]);
             self.decide(&id, &serde_json::json!({"withdrawn":why}));
-        }
-    }
-
-    /// One line per turn for each rule, or it would bury the conversation.
-    fn forced(&mut self, d: &Value) {
-        let scope = d["scope"].as_str().unwrap_or_default();
-        let id = format!("force:{scope}");
-        let turn = self.current();
-        let line = self.turns[turn].tools.iter().position(|t| t.id == id);
-        let count = line.map_or(1, |i| {
-            let count = &self.turns[turn].tools[i].metadata["count"];
-            count.as_u64().unwrap_or_default() + 1
-        });
-        let what = if count == 1 {
-            super::questions::subject(d["title"].as_str().unwrap_or("a request"))
-        } else {
-            format!("{count} requests in this turn")
-        };
-        let rule = match super::questions::force_scope(scope, self.remote) {
-            Some(scope) => format!(" ({scope})"),
-            None => String::new(),
-        };
-        let title = format!("Approved by Force approve{rule}: {what}");
-        let count = serde_json::json!({"count":count});
-        if let Some(i) = line {
-            let row = &mut self.touch(turn).tools[i];
-            row.title = title;
-            row.metadata = count;
-        } else {
-            self.note(id, title, String::new(), count);
         }
     }
 
@@ -2194,27 +2160,6 @@ mod tests {
         assert_eq!(decisions(&t), ["Another device answered: Which port?"]);
         let row = t.turns.iter().flat_map(|t| &t.tools).next().unwrap();
         assert!(row.body.contains("were not reported"));
-    }
-
-    #[test]
-    fn force_approval_adds_one_line_per_turn_and_rule() {
-        let mut t = session();
-        let auto = |scope: &str| json!({"kind":"permission-auto","data":{"sessionId":"root","title":"ls\nrm x","toolCallId":null,"scope":scope}});
-        t.submit("go".into(), false);
-        t.event(&auto("session"));
-        assert_eq!(
-            decisions(&t),
-            ["Approved by Force approve (this session): ls…"]
-        );
-        t.event(&auto("session"));
-        t.event(&auto("harness"));
-        t.submit("more".into(), false);
-        t.event(&auto("session"));
-        assert_eq!(decisions(&t).len(), 3);
-        assert_eq!(
-            decisions(&t)[0],
-            "Approved by Force approve (this session): 2 requests in this turn"
-        );
     }
 
     #[test]

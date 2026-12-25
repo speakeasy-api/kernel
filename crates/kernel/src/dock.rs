@@ -517,6 +517,21 @@ pub(super) fn legacy_steer(caps: &Value) -> bool {
             .as_array()
             .is_some_and(|xs| xs.iter().any(|x| x == "finish"))
 }
+/// Whether a message can join the running turn and still be taken back until the
+/// agent has read it. In ACP v2 any prompt may arrive during a turn, and its reply
+/// waits until the agent has inserted it.
+pub(super) fn tracked_steer(wire: &Value) -> bool {
+    let caps = &wire["capabilities"]["session"];
+    if caps["prompt"]["delivery"]["steer"].is_object() {
+        wire["info"]["name"] == "kit"
+    } else {
+        wire["protocolVersion"] == 2 && !legacy_steer(caps)
+    }
+}
+pub(super) fn can_steer(wire: &Value) -> bool {
+    let caps = &wire["capabilities"]["session"];
+    caps["prompt"]["delivery"]["steer"].is_object() || legacy_steer(caps) || tracked_steer(wire)
+}
 pub(super) fn foreground(s: &Session) -> bool {
     s.state.turns.last().is_some_and(|turn| {
         turn.tools.iter().any(|t| {
@@ -779,7 +794,7 @@ impl Kernel {
         };
         let caps = &s.wire["capabilities"]["session"];
         let modern = caps["prompt"]["delivery"]["steer"].is_object();
-        let tracked = modern && s.wire["info"]["name"] == "kit";
+        let tracked = tracked_steer(&s.wire);
         let inject = &caps["inject"];
         let legacy = !modern && legacy_steer(caps);
         let replaceable = tracked
@@ -789,10 +804,7 @@ impl Kernel {
         // Messages on their way back for an edit still go first.
         let returning = self.dock.live.get(key);
         let returning = returning.is_some_and(|l| l.pending.iter().any(Pending::returning));
-        if (!modern && !legacy)
-            || returning
-            || s.queued.now() > 0
-            || (!replaceable && foreground(s))
+        if !can_steer(&s.wire) || returning || s.queued.now() > 0 || (!replaceable && foreground(s))
         {
             s.queued.push_now((text.into(), blocks.to_vec()));
             self.dock_dequeue(key, cx);
@@ -939,10 +951,7 @@ impl Kernel {
         }
         // A gap between tool calls is not permission to cancel a turn.
         // Without steering, leave the queue intact until the root goes idle.
-        let caps = &s.wire["capabilities"]["session"];
-        if foreground(s)
-            || (!caps["prompt"]["delivery"]["steer"].is_object() && !legacy_steer(caps))
-        {
+        if !can_steer(&s.wire) || (foreground(s) && !tracked_steer(&s.wire)) {
             return true;
         }
         if let Some((text, blocks)) = self.sessions.get_mut(key).unwrap().queued.take_now() {
@@ -2966,8 +2975,8 @@ mod tests {
             let sent = take(&mut jobs, "session/prompt");
             assert_eq!(sent.len(), 1);
             let sent = sent[0].0["params"]["prompt"].as_array().unwrap();
-            let sent: Vec<_> = sent.iter().map(|b| b["text"].as_str().unwrap()).collect();
-            assert_eq!(sent, ["one", "two", "three"]);
+            let sent: String = sent.iter().map(|b| b["text"].as_str().unwrap()).collect();
+            assert_eq!(sent, ["one", "two", "three"].join("\n\n---\n\n"));
             end(app, cx, w);
 
             // Stop moves it to the unsent messages, where the edit goes on.
@@ -3200,8 +3209,8 @@ mod tests {
             let sent = take(&mut jobs, "kernel/steer");
             assert_eq!(sent.len(), 1);
             let sent = sent[0].0["params"]["prompt"].as_array().unwrap();
-            let sent: Vec<_> = sent.iter().map(|b| b["text"].as_str().unwrap()).collect();
-            assert_eq!(sent, ["2", "three", "four"]);
+            let sent: String = sent.iter().map(|b| b["text"].as_str().unwrap()).collect();
+            assert_eq!(sent, ["2", "three", "four"].join("\n\n---\n\n"));
 
             // Too late: the agent read it first. Nothing is sent again.
             let id = app.dock.live[&key].pending[0].id.clone();
