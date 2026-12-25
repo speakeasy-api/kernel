@@ -918,6 +918,8 @@ pub(super) struct Editor {
     refused: bool,
     // The keyboard just came back from a request. Keys meant for it come first.
     resumed: Option<questions::Guard>,
+    // Enter answered it and is still down.
+    enter: bool,
     fresh: bool,
     picture: Option<Arc<RenderImage>>,
     files: Vec<String>,
@@ -981,7 +983,7 @@ impl Editor {
                     secondary,
                 } if !MOBILE || *secondary => {
                     // This action runs before `key`, so it needs the same check.
-                    if this.resumed.is_none_or(|guard| guard.open(Instant::now())) {
+                    if !this.enter && this.resumed.is_none_or(|guard| guard.open(Instant::now())) {
                         this.submit(w, cx)
                     }
                 }
@@ -1025,6 +1027,7 @@ impl Editor {
             notice: None,
             refused: false,
             resumed: None,
+            enter: false,
             fresh: true,
             picture: None,
             files: vec![],
@@ -1086,8 +1089,9 @@ impl Editor {
 
     /// Take the keyboard back from a request that was just answered. A second Esc
     /// or Enter meant for it must not stop the turn or send the draft.
-    pub(super) fn resume(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn resume(&mut self, enter: bool, w: &mut Window, cx: &mut Context<Self>) {
         self.focus(w, cx);
+        self.enter = enter;
         self.resumed = Some(questions::Guard::new(Instant::now()));
     }
 
@@ -2235,7 +2239,9 @@ impl Editor {
         {
             self.resumed = None;
         }
-        if self.resumed.is_some() && (e.is_held || matches!(key, "escape" | "enter")) {
+        if self.enter && key == "enter"
+            || self.resumed.is_some() && (e.is_held || matches!(key, "escape" | "enter"))
+        {
             w.prevent_default();
             cx.stop_propagation();
             return;
@@ -2395,7 +2401,7 @@ impl Editor {
                                     )
                                 }))
                                 .on_click(cx.listener(move |this, _, w, cx| {
-                                    if this.toolbar_width <= px(740.) {
+                                    if this.compact(w) {
                                         this.menu = None;
                                         cx.emit(EditorEvent::Configuration(Some(id.clone())));
                                     } else {
@@ -3313,6 +3319,7 @@ impl Render for Editor {
             .px(px(if narrow { 6. } else { 8. }))
             .pb(px(if narrow { 6. } else { 8. }))
             .capture_key_down(cx.listener(Self::key))
+            .capture_key_up(cx.listener(|this, _: &KeyUpEvent, _, _| this.enter = false))
             .capture_action(cx.listener(|this, _: &MoveUp, w, cx| this.arrow(true, w, cx)))
             .capture_action(cx.listener(|this, _: &MoveDown, w, cx| this.arrow(false, w, cx)))
             .capture_action(cx.listener(|this, _: &IndentInline, w, cx| this.tab(true, w, cx)))
@@ -3853,13 +3860,21 @@ mod tests {
         cx.update(|w, cx| {
             editor.update(cx, |ed, cx| {
                 ed.gate.lock = None;
-                ed.resume(w, cx);
+                ed.resume(true, w, cx);
             })
         });
         cx.simulate_keystrokes("escape enter");
         assert_eq!(stops.get(), 0);
         assert_eq!(text(&editor, cx), "hi");
         editor.update(cx, |ed, _| ed.resumed = None);
+        // An Enter held for longer than that still sends nothing, until released.
+        editor.update(cx, |ed, _| ed.running = false);
+        cx.simulate_keystrokes("enter enter");
+        assert_eq!(text(&editor, cx), "hi");
+        let enter = super::Keystroke::parse("enter").unwrap();
+        cx.simulate_event(super::KeyUpEvent { keystroke: enter });
+        assert!(editor.read_with(cx, |ed, _| !ed.enter));
+        editor.update(cx, |ed, _| ed.running = true);
         cx.simulate_keystrokes("escape");
         assert_eq!(stops.get(), 1);
     }

@@ -1870,6 +1870,8 @@ fn stage(app: &mut Kernel, scene: &str, w: &mut Window, cx: &mut Context<Kernel>
     if let Some(key) = World::new(scene).active {
         app.select(key, w, cx);
     }
+    // A phone starts on its list of sessions.
+    app.sidebar &= cfg!(desktop) || !(scene.starts_with("launch") || scene == "notices-form");
     app.sidebar |= scene.starts_with("sidebar") || scene == "focus-sidebar";
     let draft = |app: &mut Kernel, text: &str, w: &mut Window, cx: &mut Context<Kernel>| {
         let Some(key) = app.catalog.active.clone() else {

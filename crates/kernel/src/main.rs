@@ -685,7 +685,11 @@ impl Kernel {
             && cfg!(desktop)
             && let Some(views) = self.session().and_then(|s| s.views.as_ref())
         {
-            views.editor.clone().update(cx, |ed, cx| ed.resume(w, cx));
+            let enter = std::mem::take(&mut self.questions.update(cx, |q, _| q.enter));
+            views
+                .editor
+                .clone()
+                .update(cx, |ed, cx| ed.resume(enter, w, cx));
         }
         self.reach_request(w, cx);
         self.reveal_message(w, cx);

@@ -654,6 +654,8 @@ pub(super) struct Questions {
     details: Details,
     earlier: (Value, String),
     guard: Guard,
+    // Enter is down. Whatever takes the keyboard next must not act on its repeats.
+    pub(super) enter: bool,
     armed: Option<usize>,
     // Answers on their way, by connection and request. Looking at another request
     // and coming back must not allow a second one.
@@ -695,6 +697,7 @@ impl Questions {
             details: Details::default(),
             earlier: Default::default(),
             guard: Guard::new(Instant::now()),
+            enter: false,
             armed: None,
             sent: HashSet::new(),
             below: false,
@@ -1073,6 +1076,7 @@ impl Questions {
     }
     fn key(&mut self, e: &KeyDownEvent, w: &mut Window, cx: &mut Context<Self>) {
         let k = &e.keystroke;
+        self.enter = k.key == "enter";
         if k.modifiers.platform || k.modifiers.control || k.modifiers.alt || k.key == "tab" {
             return;
         }
@@ -1479,7 +1483,7 @@ impl Questions {
         let wait = (self.sent() || !self.guard.open(Instant::now())).then_some("One moment…");
         let (question, reach) = if scope == "harness" {
             (
-                format!("Approve every {} request on {machine}?", self.agent()),
+                format!("Approve all new {} requests on {machine}?", self.agent()),
                 format!(
                     "It covers all {} sessions there, now and later, in every project.",
                     self.agent()
@@ -1487,9 +1491,14 @@ impl Questions {
             )
         } else {
             (
-                format!("Approve every request in this session on {machine}?"),
+                format!("Approve all new requests in this session on {machine}?"),
                 "It includes subagents and stays on when you resume the session.".into(),
             )
+        };
+        let others = if self.waiting > 1 {
+            " Others already waiting still need your answer."
+        } else {
+            ""
         };
         // The limited choice comes first and stands out. Older hosts lack it.
         let limited = button("force-hour", "Approve for 1 hour", false)
@@ -1517,7 +1526,7 @@ impl Questions {
             .child(div().font_weight(FontWeight::SEMIBOLD).child(question))
             .child(
                 hint(format!(
-                    "Kernel approves this and later requests without asking, even to delete or publish. {reach}"
+                    "Kernel approves this and later requests without asking, even to delete or publish.{others} {reach}"
                 ))
                 .text_color(rgb(TX)),
             )
@@ -1941,6 +1950,7 @@ impl Render for Questions {
             .track_focus(&self.focus)
             .tab_index(0)
             .capture_key_down(cx.listener(Self::key))
+            .capture_key_up(cx.listener(|this, _: &KeyUpEvent, _, _| this.enter = false))
             .w_full()
             // Gives way to the composer and whatever else is open below it.
             .min_h_0()

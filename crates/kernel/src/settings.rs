@@ -401,12 +401,12 @@ pub(super) fn approval_notice(
 ) -> Option<(&'static str, String)> {
     let scope = dock::force(approvals, harness)?;
     let subject = match scope {
-        "global" => format!("Approving every request on {machine} without asking"),
+        "global" => format!("Approving new requests on {machine} without asking"),
         "harness" => format!(
-            "Approving every {} request on {machine} without asking",
+            "Approving new {} requests on {machine} without asking",
             workspace::harness_name(harness)
         ),
-        _ => "Approving every request in this session without asking".into(),
+        _ => "Approving new requests in this session without asking".into(),
     };
     let text = match approval_end(approvals, harness, scope) {
         Some(until) => format!("{subject} until {}", clock(until)),
@@ -710,7 +710,7 @@ impl RenderOnce for ApprovalSettings {
                         )
                         .child(
                             hint(format!(
-                                "Every agent in every current and future session on {machine} can run commands, change files and delete data without asking you. This includes sessions started from your other devices."
+                                "Every agent in every current and future session on {machine} can run commands, change files and delete data without asking you. This includes sessions started from your other devices. Requests already waiting still need your answer."
                             ))
                             .text_color(rgb(TX)),
                         )
@@ -855,13 +855,13 @@ mod tests {
         // The new-session form may not have a harness yet.
         let (scope, text) = approval_notice(&approvals, &json!(null), "Studio").unwrap();
         assert_eq!(scope, "global");
-        assert!(text.starts_with("Approving every request on Studio without asking until "));
+        assert!(text.starts_with("Approving new requests on Studio without asking until "));
         approvals["global"] = json!(false);
         assert_eq!(
             approval_notice(&approvals, &kit, "Studio"),
             Some((
                 "harness",
-                "Approving every Kit request on Studio without asking".into()
+                "Approving new Kit requests on Studio without asking".into()
             ))
         );
         assert_eq!(approval_notice(&approvals, &json!(null), "Studio"), None);

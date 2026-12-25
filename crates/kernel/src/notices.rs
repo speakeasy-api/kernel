@@ -784,8 +784,9 @@ impl Kernel {
         let height = w.viewport_size().height;
         // The request on screen and the composer need the room of a short window.
         let asking = self.question.is_some();
-        let short = asking || height < px(760.);
-        let limit = match (asking, height < px(760.)) {
+        let small = cfg!(mobile) || height < px(760.);
+        let short = asking || small;
+        let limit = match (asking, small) {
             // Even one card would push the composer and its Stop button away.
             (true, true) => 0,
             (false, false) => SHOWN,
