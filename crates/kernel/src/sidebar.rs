@@ -13,6 +13,13 @@ const WAITING_ROWS: usize = 4;
 /// Fades the mark of a session that is not running.
 pub(super) const IDLE: f32 = 0.8;
 
+struct SidebarRows {
+    waiting: Vec<SidebarRow>,
+    workspaces: Vec<SidebarRow>,
+    waiting_count: usize,
+    count: usize,
+}
+
 enum SidebarRow {
     HiddenWorkspaces(usize),
     ShowWorkspace {
@@ -28,6 +35,7 @@ enum SidebarRow {
     Session {
         key: String,
         child: bool,
+        children: usize,
         waiting: bool,
     },
     More {
@@ -35,6 +43,22 @@ enum SidebarRow {
         hidden: usize,
         working: usize,
     },
+}
+
+fn append_family(rows: &mut Vec<SidebarRow>, family: &[&Entry], waiting: bool, expanded: bool) {
+    let visible = if expanded { family } else { &family[..1] };
+    for (i, e) in visible.iter().enumerate() {
+        rows.push(SidebarRow::Session {
+            key: e.key.clone(),
+            child: i != 0,
+            children: if waiting && i == 0 {
+                family.len() - 1
+            } else {
+                0
+            },
+            waiting,
+        });
+    }
 }
 
 /// The state of a session. The header, sidebar, palette, alerts and badge all
@@ -821,10 +845,10 @@ impl Kernel {
 
     /// Session keys in the order the sidebar shows them.
     pub(super) fn sidebar_order(&self) -> Vec<String> {
-        let (waiting, rows, _) = self.sidebar_rows();
-        waiting
+        let rows = self.sidebar_rows();
+        rows.waiting
             .into_iter()
-            .chain(rows)
+            .chain(rows.workspaces)
             .filter_map(|row| match row {
                 SidebarRow::Session { key, .. } => Some(key),
                 _ => None,
@@ -841,8 +865,7 @@ impl Kernel {
         }
     }
 
-    // Sessions that need the user, then the workspaces, then the session count.
-    fn sidebar_rows(&self) -> (Vec<SidebarRow>, Vec<SidebarRow>, usize) {
+    fn sidebar_rows(&self) -> SidebarRows {
         let entries = self.catalog_rows();
         let settings = &self.catalog.settings;
         let mut count = 0;
@@ -873,11 +896,16 @@ impl Kernel {
             for family in &mut families {
                 family.retain(|entry| listed(entry));
                 count += family.len();
-                // Each session has one row. It returns here once dealt with.
+                // Move the whole family before filtering individual children. Otherwise
+                // the first remaining sibling becomes the apparent parent.
+                if let Some(&parent) = family.first().filter(|e| self.belongs_in_waiting(e)) {
+                    waiting.push((self.activity(parent), std::mem::take(family)));
+                    continue;
+                }
                 family.retain(|e| {
                     let moved = self.belongs_in_waiting(e);
                     if moved {
-                        waiting.push((self.activity(e), *e));
+                        waiting.push((self.activity(e), vec![*e]));
                     }
                     !moved
                 });
@@ -920,16 +948,7 @@ impl Kernel {
                 e.pinned || self.active() == Some(&e.key) || self.unsent.held(&e.key).is_some()
             });
             for family in shown {
-                rows.extend(
-                    family
-                        .into_iter()
-                        .enumerate()
-                        .map(|(i, e)| SidebarRow::Session {
-                            key: e.key.clone(),
-                            child: i != 0,
-                            waiting: false,
-                        }),
-                );
+                append_family(&mut rows, &family, false, true);
             }
             if foldable || !hidden.is_empty() {
                 rows.push(SidebarRow::More {
@@ -944,23 +963,31 @@ impl Kernel {
             let rank = |activity: &Activity| (*activity).min(Activity::Unread);
             rank(a)
                 .cmp(&rank(b))
-                .then_with(|| y.sort_time().cmp(x.sort_time()))
+                .then_with(|| y[0].sort_time().cmp(x[0].sort_time()))
         });
-        let waiting = waiting
-            .into_iter()
-            .map(|(_, e)| SidebarRow::Session {
-                key: e.key.clone(),
-                child: false,
-                waiting: true,
-            })
-            .collect();
+        let mut waiting_rows = Vec::new();
+        let mut waiting_count = waiting.len();
+        for (_, family) in waiting {
+            // Expanding a family must not change how many sessions need attention.
+            waiting_count += family[1..]
+                .iter()
+                .filter(|e| self.belongs_in_waiting(e))
+                .count();
+            let expanded = self.expanded_waiting.contains(&family[0].key);
+            append_family(&mut waiting_rows, &family, true, expanded);
+        }
         if !removed.is_empty() {
             rows.push(SidebarRow::HiddenWorkspaces(removed.len()));
             if self.show_hidden_workspaces {
                 rows.extend(removed);
             }
         }
-        (waiting, rows, count)
+        SidebarRows {
+            waiting: waiting_rows,
+            workspaces: rows,
+            waiting_count,
+            count,
+        }
     }
 
     fn catalog_row(
@@ -975,15 +1002,53 @@ impl Kernel {
             SidebarRow::Session {
                 key,
                 child,
+                children,
                 waiting,
             } => {
                 let session = match touch {
                     Some(touch) => self.touch_session(key, i, *waiting, touch, cx),
                     None => self.session_row(key, i, false, *waiting, hovered, cx),
                 };
-                if *child {
+                let gutter = if cfg!(mobile) { 44. } else { 32. };
+                if *children > 0 {
+                    let expanded = self.expanded_waiting.contains(key);
+                    let key = key.clone();
+                    let toggle = ui::control(
+                        ("fold-family", i),
+                        Role::Button,
+                        format!("Child sessions ({children})"),
+                    )
+                    .aria_expanded(expanded)
+                    .w(px(gutter))
+                    .h(row_height())
+                    .flex_none()
+                    .justify_center()
+                    .cursor_pointer()
+                    .hover(|s| s.bg(rgb(HOVER)))
+                    .child(icon(
+                        if expanded {
+                            "chevron-down"
+                        } else {
+                            "chevron-right"
+                        },
+                        10.,
+                        MUTED,
+                    ))
+                    .on_click(cx.listener(move |app, _, _, cx| {
+                        if !app.expanded_waiting.remove(&key) {
+                            app.expanded_waiting.insert(key.clone());
+                        }
+                        cx.notify();
+                    }));
+                    row()
+                        .w_full()
+                        .items_start()
+                        .child(toggle)
+                        .child(div().flex_1().min_w_0().child(session))
+                        .into_any_element()
+                } else if *child {
                     div()
-                        .ml(px(23.))
+                        .ml(px(23. + if *waiting { gutter } else { 0. }))
                         .border_l_1()
                         .border_color(rgb(EDGE))
                         .child(session)
@@ -1198,7 +1263,12 @@ impl Kernel {
     }
 
     pub(super) fn sidebar(&self, width: f32, cx: &mut Context<Self>) -> Div {
-        let (waiting, rows, count) = self.sidebar_rows();
+        let SidebarRows {
+            waiting,
+            workspaces: rows,
+            waiting_count: total,
+            count,
+        } = self.sidebar_rows();
         let catalog = |rows: Vec<SidebarRow>, cx: &mut Context<Self>| CatalogList {
             kernel: cx.entity(),
             active: rows.iter().enumerate().find_map(|(i, row)| match row {
@@ -1211,7 +1281,6 @@ impl Kernel {
         };
         // Fixed above the workspaces, so it is in view however far they scroll.
         let needs_you = (count > 0).then(|| {
-            let total = waiting.len();
             col()
                 .id("needs-you")
                 .flex_none()
@@ -1233,10 +1302,10 @@ impl Kernel {
                 )
                 .when(total > 0, |el| {
                     // A half row shows that a long list scrolls.
-                    let visible = if total > WAITING_ROWS {
+                    let visible = if waiting.len() > WAITING_ROWS {
                         WAITING_ROWS as f32 + 0.5
                     } else {
-                        total as f32
+                        waiting.len() as f32
                     };
                     el.child(
                         col()
@@ -1455,6 +1524,50 @@ impl Kernel {
 mod tests {
     use super::{Entry, groups, json, listed, remove_mirrors};
     use crate::view::title;
+
+    #[gpui_kit::test]
+    fn waiting_parent_keeps_its_children(cx: &mut gpui_kit::TestAppContext) {
+        use super::SidebarRow::Session;
+        use crate::lifecycle::tests::{add, open};
+        let (app, cx) = open(cx);
+        app.update_in(cx, |app, w, cx| {
+            let parent = add(app, "parent", true, w, cx);
+            for id in ["first", "second"] {
+                let key = add(app, id, true, w, cx);
+                app.catalog.get_mut(&key).unwrap().harness["parentKey"] =
+                    json!("agent\n/work/parent\nparent");
+            }
+            app.catalog.active = Some(parent.clone());
+            app.held = Some(parent.clone());
+            let rows = app.sidebar_rows();
+            assert_eq!(rows.count, 3);
+            assert_eq!(rows.waiting_count, 1);
+            assert!(
+                matches!(rows.waiting.as_slice(), [Session { key, children: 2, .. }] if key == &parent)
+            );
+            assert!(!rows.workspaces.iter().any(|row| matches!(row, Session { .. })));
+            app.expanded_waiting.insert(parent);
+            let rows = app.sidebar_rows();
+            assert_eq!(rows.waiting_count, 1);
+            assert!(matches!(
+                rows.waiting.as_slice(),
+                [
+                    Session { child: false, .. },
+                    Session { child: true, .. },
+                    Session { child: true, .. }
+                ]
+            ));
+            app.held = None;
+            let rows = app.sidebar_rows();
+            assert!(rows.waiting.is_empty());
+            assert_eq!(
+                rows.workspaces.iter()
+                    .filter(|r| matches!(r, Session { child: true, .. }))
+                    .count(),
+                2
+            );
+        });
+    }
 
     fn entry(host: &str, key: &str) -> Entry {
         let mut e = Entry::default();

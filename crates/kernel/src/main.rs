@@ -288,6 +288,7 @@ struct Kernel {
     resizing: bool,
     // Opened from "Needs you". It keeps its place there until another opens.
     held: Option<String>,
+    expanded_waiting: HashSet<String>,
     show_hidden_workspaces: bool,
     transition: Instant,
     modal_start: Instant,
@@ -396,6 +397,7 @@ impl Kernel {
             drawer_drag: None,
             resizing: false,
             held: None,
+            expanded_waiting: HashSet::new(),
             show_hidden_workspaces: false,
             transition: Instant::now(),
             modal_start: Instant::now(),
