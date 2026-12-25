@@ -59,9 +59,9 @@ const PREFIX: &str = if cfg!(debug_assertions) { "dev-" } else { "" };
 
 // Bump when the desktop needs a new host capability or incompatible IPC.
 // Compatible desktop builds must share the same per-user socket and lock.
-// Keep existing v5 sessions attached, but never launch new ones on a host
-// that archives evicted replay events.
-const HOST_PROTOCOL: u32 = 6;
+// Older keepers cancel remote-only sessions when the desktop restarts.
+// Reattach existing sessions there, but launch new ones on the fixed host.
+const HOST_PROTOCOL: u32 = 7;
 
 fn endpoint() -> io::Result<PathBuf> {
     Ok(socket_dir()?.join(format!("{PREFIX}v{HOST_PROTOCOL}.sock")))
@@ -448,11 +448,12 @@ async fn serve_at(path: PathBuf) -> io::Result<()> {
                 let (stream, _) = result?;
                 let _ = attached(stream, &sessions, &relay).await;
                 relay.0.lock().unwrap().take();
+                // Losing the desktop socket is not an explicit mesh leave.
+                // Give remote viewers the same reconnect window as a lost route.
                 sessions.desktop_disconnected();
-                sessions.leave();
             }
             Err(_) if sessions.empty() => break,
-            Err(_) => continue,
+            Err(_) => sessions.sweep(&Routes::new()),
         }
     }
     fs::remove_file(&path)?;
@@ -566,14 +567,23 @@ mod tests {
         let (mut client, server) = UnixStream::pair().unwrap();
         tokio::spawn(async move {
             let _ = attached(server, &sessions, &relay).await;
-            sessions.leave();
+            sessions.desktop_disconnected();
         });
         assert_eq!(client.read_u8().await.unwrap(), 1);
         client
     }
 
     async fn call(stream: &mut UnixStream, command: &str, args: Value) -> Response {
-        let request = Call::Dispatch(LOCAL.into(), command.into(), args);
+        call_as(stream, LOCAL, command, args).await
+    }
+
+    async fn call_as(
+        stream: &mut UnixStream,
+        client: &str,
+        command: &str,
+        args: Value,
+    ) -> Response {
+        let request = Call::Dispatch(client.into(), command.into(), args);
         let mut bytes = serde_json::to_vec(&(1, request)).unwrap();
         bytes.push(b'\n');
         stream.write_all(&bytes).await.unwrap();
@@ -614,6 +624,49 @@ mod tests {
         fs::remove_file(&path).unwrap();
         fs::remove_file(path.with_extension("lock")).unwrap();
         fs::remove_dir(directory).unwrap();
+    }
+
+    #[tokio::test]
+    async fn remote_only_turn_survives_desktop_restart() {
+        let directory = socket_dir()
+            .unwrap()
+            .join(uuid::Uuid::new_v4().simple().to_string());
+        fs::create_dir(&directory).unwrap();
+        let path = directory.join("host.sock");
+        let host = tokio::spawn(serve_at(path.clone()));
+        timeout(Duration::from_secs(5), async {
+            while !path.exists() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            let mut first = UnixStream::connect(&path).await.unwrap();
+            assert_eq!(first.read_u8().await.unwrap(), 1);
+            let mut launch = super::super::tests::test_launch();
+            call_as(&mut first, "phone", "acp_connect", launch.clone())
+                .await
+                .unwrap();
+            drop(first);
+            let mut second = UnixStream::connect(&path).await.unwrap();
+            assert_eq!(second.read_u8().await.unwrap(), 1);
+            launch["attach"] = json!("resume");
+            launch["sessionId"] = json!("same");
+            launch["reattachOnly"] = json!(true);
+            call_as(&mut second, "phone", "acp_connect", launch)
+                .await
+                .unwrap();
+            call_as(
+                &mut second,
+                "phone",
+                "acp_disconnect",
+                json!({"connectionId":"A"}),
+            )
+            .await
+            .unwrap();
+        })
+        .await
+        .unwrap();
+        host.abort();
+        let _ = host.await;
+        fs::remove_dir_all(directory).unwrap();
     }
 
     #[tokio::test]

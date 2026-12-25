@@ -20,7 +20,6 @@ struct Live {
     selected_background: Option<String>,
     busy: HashSet<String>,
     problem: Option<String>,
-    stopping: bool,
     paused: bool,
 }
 
@@ -669,7 +668,6 @@ impl Kernel {
         true
     }
     // Invoke once after a notification batch: sibling tools may start together.
-    // A cancellation write and the root idle event can arrive in either order.
     pub(super) fn dock_dequeue(&mut self, key: &str, cx: &mut Context<Self>) -> bool {
         let Some(s) = self.sessions.get(key) else {
             return false;
@@ -677,9 +675,6 @@ impl Kernel {
         if s.queued.is_empty() {
             if let Some(live) = self.dock.live.get_mut(key) {
                 live.paused = false;
-                if !s.state.running {
-                    live.stopping = false;
-                }
             }
             return false;
         }
@@ -703,40 +698,18 @@ impl Kernel {
         let Some(live) = self.dock.live.get_mut(key) else {
             return false;
         };
-        if live.paused || live.busy.contains("stop-turn") {
+        if live.paused {
             return true;
         }
         if !s.state.running {
-            live.stopping = false;
             return false;
         }
-        if live.stopping || foreground(s) {
-            return true;
-        }
+        // A gap between tool calls is not permission to cancel a turn.
+        // Without steering, leave the queue intact until the root goes idle.
         let caps = &s.wire["capabilities"]["session"];
-        if !caps["prompt"]["delivery"]["steer"].is_object() && !legacy_steer(caps) {
-            live.busy.insert("stop-turn".into());
-            self.rpc(
-                key,
-                "acp_cancel",
-                json!({"sessionId":s.wire["sessionId"]}),
-                |app, key, result, _, cx| {
-                    if let Some(live) = app.dock.live.get_mut(&key) {
-                        live.busy.remove("stop-turn");
-                        match result {
-                            Ok(_) => {
-                                live.stopping = true;
-                                app.dequeue(&key, cx);
-                            }
-                            Err(error) => {
-                                live.problem = Some(error);
-                                live.paused = true;
-                            }
-                        }
-                        cx.notify();
-                    }
-                },
-            );
+        if foreground(s)
+            || (!caps["prompt"]["delivery"]["steer"].is_object() && !legacy_steer(caps))
+        {
             return true;
         }
         let queued = std::mem::take(&mut self.sessions.get_mut(key).unwrap().queued);
