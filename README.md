@@ -47,7 +47,7 @@ APPLE_DEVELOPMENT_TEAM=YOUR_TEAM_ID bash crates/kernel/ios/run.sh --device YOUR_
 
 ## Start a session
 
-Sign in with the harness CLI first. Choose a workspace, select a harness and choose **Start session**. Use **Manage harnesses** to change which choices appear. Examples:
+Choose a project folder, select a harness and choose **Start session** (⌘↵, or Ctrl+Enter elsewhere). If a harness is missing, selecting it shows the commands to install it and sign in. Kernel copies these commands but never runs them. Choose **Check again** afterwards, or return to the window. Use **Manage harnesses** to change which choices appear. Examples:
 
 | Harness | Required commands |
 | --- | --- |
@@ -56,7 +56,7 @@ Sign in with the harness CLI first. Choose a workspace, select a harness and cho
 | Codex | `codex` and `codex-acp` |
 | Antigravity | `agy` or `antigravity` with the `acp` subcommand |
 
-Kernel looks on `PATH` and in common CLI install directories. For other locations or launch flags, choose **Other ACP harness** and enter the executable and arguments as a JSON array (for example `["acp"]`). Commands run directly in the workspace. Shell quoting, pipes and `~` expansion do not apply.
+Kernel looks on `PATH` and in common CLI install directories. For other locations or launch flags, choose **Custom command** and enter the command and its arguments. Separate arguments with spaces and put single or double quotes around any that contain one, for example `acp --root "/my project"`. Backslashes are literal. A JSON array of strings also works. Commands run directly in the workspace, so variables, pipes and `~` do not expand.
 
 ## Connect machines over Tailscale
 

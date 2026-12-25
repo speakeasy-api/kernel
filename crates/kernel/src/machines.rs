@@ -923,9 +923,13 @@ impl Machines {
                     actions.child(note("Kernel will reconnect when Tailscale is back online."));
             } else {
                 actions = actions
-                    .child(note(
-                        "Connect both devices to the same tailnet to use the device mesh.",
-                    ))
+                    .child(note(if s.mobile {
+                        "Tailscale is a private network between your own devices. Install it on \
+                         this phone and your computer, sign in to both with the same account, \
+                         then come back here."
+                    } else {
+                        "Connect both devices to the same tailnet to use the device mesh."
+                    }))
                     .child(button("Get Tailscale ↗", TX, cx, |_, _, cx| {
                         cx.open_url("https://tailscale.com/download")
                     }));
@@ -961,7 +965,31 @@ impl Machines {
                 }
             }
             if !s.joined && !confirming {
-                actions = actions.child(note("On the computer you want to connect to, open All machines → Host this computer to show its pairing code."));
+                actions = if s.mobile {
+                    actions.children(
+                        [
+                            "Open Kernel on your computer.",
+                            "Choose All machines, then Host this computer.",
+                            "Scan the QR code it shows.",
+                        ]
+                        .into_iter()
+                        .enumerate()
+                        .map(|(i, step)| {
+                            row()
+                                .items_start()
+                                .gap(px(12.))
+                                .child(
+                                    mono()
+                                        .text_size(px(13.))
+                                        .text_color(rgb(MUTED))
+                                        .child(format!("{}", i + 1)),
+                                )
+                                .child(div().flex_1().min_w_0().child(step))
+                        }),
+                    )
+                } else {
+                    actions.child(note("On the computer you want to connect to, open All machines → Host this computer to show its pairing code."))
+                };
                 #[cfg(target_os = "ios")]
                 {
                     actions = actions
@@ -1260,11 +1288,17 @@ impl Render for Machines {
                 .as_ref()
                 .is_none_or(|s| s.hosts.is_empty() && s.known.is_empty());
         if setup && self.status.is_none() {
-            return div().id("opening").text_color(rgb(TX)).child(
-                self.status_error
-                    .clone()
-                    .unwrap_or_else(|| "Opening Kernel…".into()),
-            );
+            let view = col().id("opening").gap(px(16.)).text_color(rgb(TX));
+            return match self.status_error.clone() {
+                None => view.child("Opening Kernel…"),
+                Some(error) => view
+                    .child("Kernel couldn’t start")
+                    .child(div().text_color(rgb(RED)).child(error))
+                    .child(button("Try again", TX, cx, |this, _, cx| {
+                        this.status_error = None;
+                        call("", "mesh_status", json!({}), cx)
+                    })),
+            };
         }
         let mut header = row().min_h(px(32.)).gap(px(8.)).flex_none();
         let mut body = col().gap(px(12.)).flex_none();
@@ -1369,6 +1403,13 @@ impl Render for Machines {
                         |el| el.p(px(20.)),
                     )
                     .child(header)
+                    .when(setup, |el| {
+                        el.child(note(
+                            "Coding agents run on your computer. This phone lets you start, \
+                             follow and answer them from anywhere.",
+                        ))
+                        .gap(px(12.))
+                    })
                     .child(body),
             )
     }

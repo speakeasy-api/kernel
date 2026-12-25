@@ -167,12 +167,24 @@ impl Kernel {
             .filter(|e| e.host == host)
             .map(|e| e.harness.clone())
             .unwrap_or_else(|| json!({"cwd":cwd}));
+        let used = self
+            .catalog
+            .sessions
+            .iter()
+            .filter(|e| e.host == host && !e.workspace_draft)
+            .map(|e| workspace::harness_id(&e.harness))
+            .collect();
+        let focus = matches!(self.panel, Panel::None | Panel::Workspace);
         self.workspace.update(cx, |p, cx| {
+            p.used = used;
             p.epoch = self.network_epoch;
             p.network = network;
             p.recent = recent;
             p.closable = closable;
             p.open(host, hosts, template, w, cx);
+            if focus {
+                p.focus(w, cx);
+            }
         });
     }
     fn drawer_gesture(&mut self, event: &BackGestureEvent, w: &mut Window, cx: &mut Context<Self>) {
@@ -314,6 +326,10 @@ impl Kernel {
                     });
                 }
             }
+            "escape"
+                if (self.panel == Panel::Workspace
+                    || self.panel == Panel::None && self.session().is_none())
+                    && self.workspace.update(cx, |p, cx| p.escape(w, cx)) => {}
             "escape" if self.panel != Panel::None => self.show(Panel::None, w, cx),
             "escape" if self.cancel_preview(w, cx) => {}
             "escape" if cfg!(mobile) && self.sidebar => self.toggle(w, cx),
@@ -664,9 +680,9 @@ impl Kernel {
         if cfg!(mobile) && self.online().is_empty() {
             let joined = self.mesh["joined"] == true;
             let instruction = if joined {
-                "Bring a paired computer online to start or resume a session."
+                "Wake a paired computer and check that Kernel and Tailscale are running on it. It reconnects by itself."
             } else {
-                "Connect both devices to the same tailnet. Open Machines on your computer to show its pairing code."
+                "Coding agents run on your computer. Pair it with this phone to start, follow and answer them from here."
             };
             return body
                 .items_center()

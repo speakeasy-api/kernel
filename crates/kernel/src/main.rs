@@ -454,6 +454,8 @@ impl Kernel {
     fn focus(&self, w: &mut Window, cx: &mut Context<Self>) {
         if let Some(views) = self.session().and_then(|s| s.views.as_ref()) {
             views.editor.update(cx, |ed, cx| ed.focus(w, cx));
+        } else {
+            self.workspace.update(cx, |p, cx| p.focus(w, cx));
         }
     }
     fn mount(&mut self, key: &str, w: &mut Window, cx: &mut Context<Self>) {

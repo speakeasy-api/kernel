@@ -244,6 +244,11 @@ fn reference() -> Vec<(&'static str, String, String)> {
     ] {
         rows.push(("Conversation", label.into(), format(keys)));
     }
+    rows.push((
+        "New session",
+        "Start from any field".into(),
+        format(workspace::START),
+    ));
     rows.push(("Conversation", "Commands".into(), "/".into()));
     rows.push(("Conversation", "Mention a file".into(), "@".into()));
     rows

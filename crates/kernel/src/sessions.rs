@@ -452,6 +452,10 @@ impl Kernel {
                 let error = result
                     .err()
                     .unwrap_or_else(|| "The harness did not return a session ID.".into());
+                let error = match self.catalog.get(key) {
+                    Some(entry) => workspace::sign_in_error(&entry.harness, &entry.host, error),
+                    None => error,
+                };
                 if only {
                     if self.active() == Some(key) {
                         self.catalog.active = None;
@@ -596,6 +600,13 @@ impl Kernel {
             self.dequeue(&key, cx);
         }
     }
+    /// Replace a generic sign-in failure with this harness's own command.
+    fn explain(&self, key: &str, error: String) -> String {
+        match self.catalog.get(key) {
+            Some(entry) => workspace::sign_in_error(&entry.harness, &entry.host, error),
+            None => error,
+        }
+    }
     pub(super) fn rpc(
         &self,
         key: &str,
@@ -610,6 +621,7 @@ impl Kernel {
         args["connectionId"] = json!(alias);
         self.call(&s.route, command, args, move |app, r, w, cx| {
             if let Some(key) = app.aliases.get(&alias).cloned() {
+                let r = r.map_err(|error| app.explain(&key, error));
                 done(app, key, r, w, cx);
             }
         });

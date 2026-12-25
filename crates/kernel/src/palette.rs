@@ -904,7 +904,7 @@ impl Kernel {
             Command::Transfer => {
                 self.show(Panel::Workspace, w, cx);
                 if self.panel == Panel::Workspace {
-                    self.workspace.update(cx, |p, cx| p.new_environment(cx));
+                    self.workspace.update(cx, |p, cx| p.new_environment(w, cx));
                 }
             }
             Command::Browse => self.browse_sessions(w, cx),

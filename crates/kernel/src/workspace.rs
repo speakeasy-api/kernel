@@ -32,6 +32,25 @@ struct Preset {
     args: Vec<String>,
     requires: Option<String>,
     adapter_package: Option<String>,
+    adapter_node: Option<String>,
+    // Commands come from each vendor's own documentation. Kernel shows and
+    // copies them; it never runs them.
+    #[serde(default)]
+    install: Install,
+    sign_in: Option<String>,
+    docs: Option<String>,
+}
+
+#[derive(Default, serde::Deserialize)]
+struct Install {
+    unix: Option<String>,
+    windows: Option<String>,
+}
+
+#[derive(Debug, PartialEq)]
+struct Step {
+    title: String,
+    command: Option<String>,
 }
 
 // Discovery only resolves paths; it never launches a process.
@@ -71,6 +90,70 @@ impl Preset {
             message.push_str(&format!(" · npm install -g {package}"));
         }
         Err(message)
+    }
+
+    /// What is left to do before this harness can start a session.
+    fn setup(&self, paths: &Value, windows: bool) -> Vec<Step> {
+        let found = |name: &String| paths[name].as_str().is_some_and(|s| !s.is_empty());
+        let adapter = !self.binaries.iter().any(found);
+        let cli = self.requires.as_ref().map_or(adapter, |name| !found(name));
+        let mut steps = vec![];
+        if cli {
+            let command = if windows {
+                &self.install.windows
+            } else {
+                &self.install.unix
+            };
+            steps.push(Step {
+                title: match (command, windows) {
+                    (Some(_), true) => format!("Install {} in PowerShell", self.name),
+                    (Some(_), false) => format!("Install {}", self.name),
+                    (None, _) => format!(
+                        "Install {} so that {} is on your PATH",
+                        self.name,
+                        self.requires
+                            .clone()
+                            .unwrap_or_else(|| self.binaries.join(" or "))
+                    ),
+                },
+                command: command.clone(),
+            });
+        }
+        if adapter && self.requires.is_some() {
+            steps.push(match &self.adapter_package {
+                Some(package) => Step {
+                    title: match &self.adapter_node {
+                        Some(version) => {
+                            format!("Install its ACP adapter (needs Node.js {version} or later)")
+                        }
+                        None => "Install its ACP adapter (needs Node.js)".into(),
+                    },
+                    command: Some(format!("npm install -g {package}")),
+                },
+                None => Step {
+                    title: format!("Install its ACP adapter, {}", self.binaries.join(" or ")),
+                    command: None,
+                },
+            });
+        }
+        steps.push(match &self.sign_in {
+            Some(command) => Step {
+                title: "Sign in".into(),
+                command: Some(command.clone()),
+            },
+            None => Step {
+                title: format!("Sign in using {}", self.name),
+                command: None,
+            },
+        });
+        steps
+    }
+
+    fn started(&self, paths: &Value) -> bool {
+        self.binaries
+            .iter()
+            .chain(&self.requires)
+            .any(|name| paths[name].as_str().is_some_and(|s| !s.is_empty()))
     }
 
     fn launch(&self, path: &str, cwd: &str) -> Value {
@@ -178,12 +261,167 @@ fn profile_launch(harness: &Value, paths: &Value, cwd: &str) -> Result<Value, St
 }
 
 fn custom(executable: &str, args: &str, cwd: &str) -> Result<Value, String> {
-    if executable.trim().is_empty() {
-        return Err("Enter an executable.".into());
+    let executable = executable.trim();
+    if executable.is_empty() {
+        return Err("Enter the command that starts your harness.".into());
     }
-    let args: Vec<String> = serde_json::from_str(if args.trim().is_empty() { "[]" } else { args })
-        .map_err(|_| "Arguments must be a JSON array of strings.")?;
-    Ok(json!({"cwd":cwd,"executable":executable.trim(),"args":args}))
+    if executable.starts_with('~') {
+        return Err("Enter the command’s full path. ~ isn’t expanded.".into());
+    }
+    if !executable.contains(['/', '\\']) && executable.contains(char::is_whitespace) {
+        return Err("Enter only the command here and put its arguments in the next field.".into());
+    }
+    Ok(json!({"cwd":cwd,"executable":executable,"args":parse_args(args)?}))
+}
+
+/// Space-separated arguments with single or double quotes, or a JSON array.
+/// Backslashes are literal so Windows paths survive.
+fn parse_args(text: &str) -> Result<Vec<String>, String> {
+    let text = text.trim();
+    if text.starts_with('[') {
+        return serde_json::from_str(text).map_err(|_| {
+            "That isn’t a valid JSON array of strings. Example: [\"acp\", \"--verbose\"]".into()
+        });
+    }
+    let mut args = vec![];
+    let mut current: Option<String> = None;
+    let mut quote = None;
+    for c in text.chars() {
+        match quote {
+            Some(q) if c == q => quote = None,
+            Some(_) => current.get_or_insert_default().push(c),
+            None if c == '"' || c == '\'' => {
+                quote = Some(c);
+                current.get_or_insert_default();
+            }
+            None if c.is_whitespace() => args.extend(current.take()),
+            None => current.get_or_insert_default().push(c),
+        }
+    }
+    if let Some(q) = quote {
+        return Err(format!("Close the {q} quote in the arguments."));
+    }
+    args.extend(current);
+    Ok(args)
+}
+
+fn format_args(args: &[String]) -> String {
+    let text = args
+        .iter()
+        .map(|arg| {
+            if arg.is_empty() || arg.contains(char::is_whitespace) || arg.contains('\'') {
+                format!("\"{arg}\"")
+            } else if arg.contains('"') {
+                format!("'{arg}'")
+            } else {
+                arg.clone()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+    // Mixed quotes and leading brackets have no plain spelling here.
+    if parse_args(&text).is_ok_and(|parsed| parsed == args) {
+        text
+    } else {
+        json!(args).to_string()
+    }
+}
+
+fn absolute(path: &str) -> bool {
+    let bytes = path.as_bytes();
+    path.starts_with('/')
+        || path.starts_with("\\\\")
+        || (bytes.len() > 2
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && matches!(bytes[2], b'/' | b'\\'))
+}
+
+/// Only this machine's home folder is known, so ~ stays invalid for remote paths.
+fn folder_path(text: &str, home: Option<&str>) -> Result<String, String> {
+    let text = text.trim();
+    if text.is_empty() {
+        return Err("Choose a project folder first.".into());
+    }
+    let expanded = match (home, text.strip_prefix('~')) {
+        (Some(home), Some(rest)) if rest.is_empty() || rest.starts_with(['/', '\\']) => {
+            format!("{home}{rest}")
+        }
+        _ => text.to_owned(),
+    };
+    if !absolute(&expanded) {
+        return Err(format!(
+            "Enter the folder’s full path, such as {}.",
+            home.map_or_else(
+                || "/home/me/project".into(),
+                |home| format!("{home}/project")
+            )
+        ));
+    }
+    let trimmed = expanded.trim_end_matches(['/', '\\']);
+    Ok(if trimmed.is_empty() || trimmed.ends_with(':') {
+        expanded
+    } else {
+        trimmed.to_owned()
+    })
+}
+
+/// Local and remote checks both report the OS error code in their message.
+fn folder_error(path: &str, error: &str) -> String {
+    let code = error
+        .rsplit_once("os error ")
+        .and_then(|(_, code)| code.trim_end_matches(')').parse::<i32>().ok());
+    match code {
+        Some(2 | 3) => format!("{path} doesn’t exist. Check the path or choose another folder."),
+        Some(20 | 267) => format!("{path} is a file. Choose a folder."),
+        Some(1 | 5 | 13) => {
+            format!("Kernel can’t read {path}. Check its permissions or choose another folder.")
+        }
+        _ => format!("Couldn’t open {path}. {error}"),
+    }
+}
+
+/// `read` also proves the folder can be listed. Background checks only stat it,
+/// so typing a path never raises a system permission prompt.
+fn check_folder(path: &str, read: bool) -> Result<(), String> {
+    let result = std::fs::metadata(path).and_then(|meta| {
+        if !meta.is_dir() {
+            return Err(std::io::Error::from_raw_os_error(if cfg!(windows) {
+                267
+            } else {
+                20
+            }));
+        }
+        if read {
+            std::fs::read_dir(path)?;
+        }
+        Ok(())
+    });
+    result.map_err(|error| folder_error(path, &error.to_string()))
+}
+
+pub(super) fn sign_in_error(harness: &Value, host: &str, error: String) -> String {
+    if !error.starts_with("Agent authentication is required") {
+        return error;
+    }
+    let place = if host.is_empty() {
+        "in a terminal".into()
+    } else {
+        format!("in a terminal on {host}")
+    };
+    match registered(harness).map(|i| &PRESETS[i]) {
+        Some(Preset {
+            name,
+            sign_in: Some(command),
+            ..
+        }) => {
+            format!("{name} isn’t signed in. Run `{command}` {place}, then reconnect this session.")
+        }
+        _ => format!(
+            "{} isn’t signed in. Sign in with its own command {place}, then reconnect this session.",
+            harness_name(harness)
+        ),
+    }
 }
 
 fn environment(preset: &Preset, executable: &str, environment: &Value) -> Result<Value, String> {
@@ -249,6 +487,8 @@ fn label(host: &str) -> String {
     }
 }
 
+const RESIZE: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><path d="M3 12L12 3 M8 12L12 8" stroke="black" stroke-width="1.3"/></svg>"#;
+
 // Remote paths use the destination's separator even when the controller runs another OS.
 fn split_path(path: &str) -> (&str, String) {
     let (sep, root) = if path.starts_with('/') {
@@ -297,6 +537,9 @@ enum Request {
     Destination(Transfer, String),
     Prepare(Transfer, String),
     Progress,
+    // Checks that the folder is usable, then opens the captured launch.
+    Launch(Value),
+    Folder(String),
 }
 
 pub(super) struct Workspace {
@@ -310,6 +553,17 @@ pub(super) struct Workspace {
     executable: Entity<InputState>,
     args: Entity<InputState>,
     pub(super) recent: Vec<String>,
+    /// Harness IDs that already have a session on this machine.
+    pub(super) used: HashSet<&'static str>,
+    pub(super) focus: FocusHandle,
+    copied: String,
+    show_extra: bool,
+    picker: u64,
+    // The user changed the form. Closing it keeps those changes until it starts.
+    touched: bool,
+    // Set once Start was refused, to emphasize what is missing.
+    refused: bool,
+    folder_problem: Option<(String, String)>,
     pub(super) closable: bool,
     pub(super) epoch: u64,
     folder: Value,
@@ -320,7 +574,7 @@ pub(super) struct Workspace {
     pub(super) network: String,
     profiles: Vec<preferences::Profile>,
     edits: Vec<(usize, Entity<InputState>)>,
-    rails: [ScrollHandle; 2],
+    rail: ScrollHandle,
     sessions: Vec<Value>,
     session_filter: Entity<InputState>,
     session_index: usize,
@@ -336,6 +590,12 @@ pub(super) struct Workspace {
 
 impl EventEmitter<WorkspaceEvent> for Workspace {}
 
+/// Starts the session wherever focus is in the form.
+pub(super) const START: &str = if cfg!(target_vendor = "apple") {
+    "cmd-enter"
+} else {
+    "ctrl-enter"
+};
 const VISIBILITY_FILE: &str = "gpui-harnesses.json";
 
 fn set(
@@ -355,19 +615,45 @@ impl Workspace {
         let cwd = field("/path/to/project");
         let session_filter = field("Filter 0 sessions");
 
-        let executable = field("Executable path or command name");
-        let args = field("Arguments · JSON array of strings");
+        let executable = field("Command name or full path");
+        let args = field("acp --verbose");
         let extra = cx.new(|cx| {
             TextareaState::new(w, cx)
                 .auto_grow(1, 6)
                 .submit_on_enter(false)
-                .placeholder("Optional, one absolute path per line")
+                .placeholder("One full path per line")
         });
-        cx.subscribe_in(&cwd, w, |this, _, event: &InputEvent, _, cx| {
-            if matches!(event, InputEvent::PressEnter { .. }) && this.page == Page::Form {
-                this.start(Page::Form, cx);
+        cx.subscribe(&cwd, |this, _, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change) {
+                this.edited(cx);
+                this.watch_folder(cx);
             }
-            cx.notify();
+        })
+        .detach();
+        for input in [&executable, &args] {
+            cx.subscribe(input, |this, _, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) {
+                    this.edited(cx);
+                }
+            })
+            .detach();
+        }
+        cx.subscribe(&extra, |this, _, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change) {
+                this.edited(cx);
+            }
+        })
+        .detach();
+        // Coming back from a terminal is when a missing harness or folder appears.
+        cx.observe_window_activation(w, |this, w, cx| {
+            if w.is_window_active()
+                && this.page == Page::Form
+                && this.hosts.contains(&this.host)
+                && this.blocked(cx).is_some()
+            {
+                this.discover(cx);
+                this.watch_folder(cx);
+            }
         })
         .detach();
         cx.subscribe(&session_filter, |this, _, event: &InputEvent, cx| {
@@ -398,6 +684,14 @@ impl Workspace {
             executable,
             args,
             recent: vec![],
+            used: HashSet::new(),
+            focus: cx.focus_handle(),
+            copied: String::new(),
+            show_extra: false,
+            picker: 0,
+            touched: false,
+            refused: false,
+            folder_problem: None,
             closable: false,
             epoch: 0,
             folder: Value::Null,
@@ -408,7 +702,7 @@ impl Workspace {
             network: String::new(),
             profiles: Vec::new(),
             edits: Vec::new(),
-            rails: Default::default(),
+            rail: Default::default(),
             sessions: vec![],
             session_filter,
             session_index: 0,
@@ -440,14 +734,14 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         self.cancel(cx);
+        let resume = self.touched && self.host == host && self.template == harness;
         self.host = host;
         self.hosts = hosts;
         self.page = Page::Form;
         self.error.clear();
         self.sessions.clear();
         self.edits.clear();
-        self.rails = Default::default();
-        self.extra_height = px(16.);
+        self.rail = Default::default();
         self.resize_origin = None;
         let network = if self.host.is_empty() {
             ""
@@ -460,7 +754,28 @@ impl Workspace {
         });
         self.listed = Value::Null;
         self.folder = Value::Null;
+        self.paths = Value::Null;
+        self.copied.clear();
+        self.refused = false;
+        self.folder_problem = None;
         self.template = harness;
+        if resume {
+            if matches!(self.selection, Choice::Profile(i) if i >= self.profiles.len()) {
+                self.selection = Choice::Auto;
+            }
+        } else {
+            self.reset(w, cx);
+        }
+        if self.hosts.contains(&self.host) {
+            self.discover(cx);
+            self.watch_folder(cx);
+        }
+        cx.notify();
+    }
+
+    fn reset(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.touched = false;
+        self.extra_height = px(16.);
         self.selection = if self.template["executable"].is_string() {
             Choice::Template
         } else {
@@ -469,6 +784,7 @@ impl Workspace {
         let directories: Vec<String> =
             serde_json::from_value(self.template["additionalDirectories"].clone())
                 .unwrap_or_default();
+        self.show_extra = !directories.is_empty();
         set(
             &self.cwd,
             self.template["cwd"].as_str().unwrap_or_default().to_owned(),
@@ -489,21 +805,167 @@ impl Workspace {
         );
         set(
             &self.args,
-            if self.template["args"].is_array() {
-                self.template["args"].to_string()
-            } else {
-                "[]".into()
-            },
+            serde_json::from_value::<Vec<String>>(self.template["args"].clone())
+                .map(|args| format_args(&args))
+                .unwrap_or_default(),
             w,
             cx,
         );
-        if self.hosts.contains(&self.host) {
-            if self.host.is_empty() && self.cwd.read(cx).value().is_empty() {
-                self.cwd.update(cx, |input, cx| input.focus(w, cx));
+    }
+
+    /// Enter starts a session from here, so focus lands where typing helps most.
+    pub(super) fn focus(&self, w: &mut Window, cx: &mut Context<Self>) {
+        if cfg!(desktop) && self.page == Page::Form && self.cwd.read(cx).value().is_empty() {
+            self.cwd.update(cx, |input, cx| input.focus(w, cx));
+        } else if cfg!(desktop) {
+            self.focus.focus(w, cx);
+        }
+    }
+
+    /// Close a nested dialog. Returns false when there was none.
+    pub(super) fn escape(&mut self, w: &mut Window, cx: &mut Context<Self>) -> bool {
+        if !matches!(self.page, Page::Manage | Page::Profiles | Page::Folder) {
+            return false;
+        }
+        self.dismiss_dialog(cx);
+        self.focus(w, cx);
+        true
+    }
+
+    fn edited(&mut self, cx: &mut Context<Self>) {
+        self.touched = true;
+        self.refused = false;
+        self.error.clear();
+        cx.notify();
+    }
+
+    fn cwd(&self, cx: &App) -> Result<String, String> {
+        let home = self
+            .host
+            .is_empty()
+            .then(std::env::home_dir)
+            .flatten()
+            .and_then(|home| home.into_os_string().into_string().ok());
+        folder_path(&self.cwd.read(cx).value(), home.as_deref())
+    }
+
+    /// Everything that stops a session from starting, as an instruction.
+    fn blocked(&self, cx: &App) -> Option<String> {
+        if let Err(reason) = self.harness(cx) {
+            return Some(reason);
+        }
+        let cwd = self.cwd(cx).ok()?;
+        self.folder_problem
+            .as_ref()
+            .filter(|(path, _)| *path == cwd)
+            .map(|(_, problem)| problem.clone())
+    }
+
+    fn watch_folder(&mut self, cx: &mut Context<Self>) {
+        self.pending.retain(|_, r| !matches!(r, Request::Folder(_)));
+        let Ok(path) = self.cwd(cx) else {
+            return;
+        };
+        self.serial += 1;
+        let token = self.serial;
+        self.pending.insert(token, Request::Folder(path.clone()));
+        let host = self.host.clone();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(350))
+                .await;
+            let current = this.update(cx, |this, cx| {
+                let current = this.pending.contains_key(&token);
+                if current && !host.is_empty() {
+                    cx.emit(WorkspaceEvent::Call {
+                        token,
+                        host: host.clone(),
+                        command: "mesh_directories".into(),
+                        args: json!({"path":path}),
+                    });
+                }
+                current && host.is_empty()
+            });
+            if current.unwrap_or(false) {
+                let result = cx
+                    .background_executor()
+                    .spawn(async move { check_folder(&path, false) })
+                    .await;
+                let _ = this.update(cx, |this, cx| {
+                    if let Some(Request::Folder(path)) = this.pending.remove(&token) {
+                        this.folder_problem = result.err().map(|problem| (path, problem));
+                        cx.notify();
+                    }
+                });
             }
-            self.discover(cx);
+        })
+        .detach();
+    }
+
+    fn launch(&mut self, harness: Value, cx: &mut Context<Self>) {
+        self.pending.retain(|_, r| !matches!(r, Request::Folder(_)));
+        let cwd = harness["cwd"].as_str().unwrap_or_default().to_owned();
+        if !self.host.is_empty() {
+            self.call(
+                self.host.clone(),
+                "mesh_directories",
+                json!({"path":cwd}),
+                Request::Launch(harness),
+                cx,
+            );
+            return;
+        }
+        let mut folders = vec![cwd];
+        folders.extend(
+            harness["additionalDirectories"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|dir| dir.as_str().map(str::to_owned)),
+        );
+        self.serial += 1;
+        let token = self.serial;
+        self.pending.insert(token, Request::Launch(harness));
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    folders
+                        .iter()
+                        .try_for_each(|folder| check_folder(folder, true))
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if let Some(Request::Launch(harness)) = this.pending.remove(&token) {
+                    this.launched(harness, result, cx);
+                }
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn launched(&mut self, harness: Value, result: Result<(), String>, cx: &mut Context<Self>) {
+        match result {
+            Ok(()) => self.finish(self.host.clone(), harness, None, "New session".into(), cx),
+            Err(error) => {
+                self.refused = true;
+                self.error = error;
+            }
         }
         cx.notify();
+    }
+
+    fn launching(&self) -> bool {
+        self.pending
+            .values()
+            .any(|r| matches!(r, Request::Launch(_)))
+    }
+
+    fn discovering(&self) -> bool {
+        self.pending
+            .values()
+            .any(|r| matches!(r, Request::Discover))
     }
 
     fn call(
@@ -526,7 +988,6 @@ impl Workspace {
     }
 
     fn discover(&mut self, cx: &mut Context<Self>) {
-        self.paths = Value::Null;
         self.pending.retain(|_, r| !matches!(r, Request::Discover));
         self.call(
             self.host.clone(),
@@ -558,25 +1019,59 @@ impl Workspace {
             .collect()
     }
 
-    fn default_choice(&self) -> Choice {
-        PRESETS
-            .iter()
-            .position(|p| self.enabled.contains(&p.id) && p.executable(&self.paths).is_ok())
-            .map_or(Choice::Custom, Choice::Preset)
+    fn ready(&self, index: usize) -> bool {
+        PRESETS[index].executable(&self.paths).is_ok()
     }
 
-    fn harness(&self, cx: &Context<Self>) -> Result<Value, String> {
+    /// An installed harness, then one that is partly installed. Otherwise the
+    /// user picks which one to set up.
+    fn default_choice(&self) -> Choice {
+        let enabled = |i: &usize| self.enabled.contains(&PRESETS[*i].id);
+        let find = |test: &dyn Fn(&usize) -> bool| (0..PRESETS.len()).find(test);
+        find(&|i| enabled(i) && self.ready(*i))
+            .or_else(|| find(&|i| self.ready(*i)))
+            .or_else(|| find(&|i| enabled(i) && PRESETS[*i].started(&self.paths)))
+            .map_or(Choice::Auto, Choice::Preset)
+    }
+
+    /// Hidden harnesses still appear when they are the only ones that work.
+    fn offered(&self) -> Vec<usize> {
+        let ready_enabled =
+            (0..PRESETS.len()).any(|i| self.enabled.contains(&PRESETS[i].id) && self.ready(i));
+        self.preset_order()
+            .into_iter()
+            .filter(|&i| {
+                self.enabled.contains(&PRESETS[i].id)
+                    || self.selection == Choice::Preset(i)
+                    || (self.selection == Choice::Template && registered(&self.template) == Some(i))
+                    || (!ready_enabled && self.ready(i))
+            })
+            .collect()
+    }
+
+    fn harness(&self, cx: &App) -> Result<Value, String> {
         if !self.hosts.contains(&self.host) {
             return Err("Select an online machine.".into());
         }
-        let path = self.cwd.read(cx).value();
-        let cwd = path.trim();
-        if cwd.is_empty() {
-            return Err("Choose a workspace folder first.".into());
-        }
+        let cwd = self.cwd(cx)?;
+        let cwd = cwd.as_str();
         let mut harness = match self.selection {
-            Choice::Auto => return Err("Checking installed harnesses…".into()),
-            Choice::Profile(i) => profile_launch(&self.profiles[i].harness, &self.paths, cwd)?,
+            Choice::Auto if self.discovering() => {
+                return Err("Checking installed harnesses…".into());
+            }
+            Choice::Auto if self.paths.is_null() => {
+                return Err("Couldn’t check for harnesses. Choose Check again.".into());
+            }
+            Choice::Auto => return Err("Choose a harness to set up.".into()),
+            Choice::Profile(i) => {
+                let profile = &self.profiles[i];
+                profile_launch(&profile.harness, &self.paths, cwd).map_err(|_| {
+                    format!(
+                        "{} isn’t installed. Choose another harness or set it up.",
+                        harness_name(&profile.harness)
+                    )
+                })?
+            }
             Choice::Template => from_template(&self.template, cwd),
             Choice::Custom => custom(
                 &self.executable.read(cx).value(),
@@ -585,12 +1080,31 @@ impl Workspace {
             )?,
             Choice::Preset(i) => {
                 let p = &PRESETS[i];
-                p.launch(p.executable(&self.paths)?, cwd)
+                if self.paths.is_null() {
+                    return Err(if self.discovering() {
+                        "Checking installed harnesses…"
+                    } else {
+                        "Couldn’t check for harnesses. Choose Check again."
+                    }
+                    .into());
+                }
+                let path = p
+                    .executable(&self.paths)
+                    .map_err(|_| format!("Finish setting up {}, then check again.", p.name))?;
+                p.launch(path, cwd)
             }
         };
         let mut dirs = Vec::new();
         for path in self.extra.read(cx).value().lines().map(str::trim) {
-            if !path.is_empty() && path != cwd && !dirs.iter().any(|p| p == path) {
+            if path.is_empty() {
+                continue;
+            }
+            if !absolute(path) {
+                return Err(format!(
+                    "Enter a full path for the additional directory “{path}”."
+                ));
+            }
+            if path != cwd && !dirs.iter().any(|p| p == path) {
                 dirs.push(path.to_owned());
             }
         }
@@ -601,7 +1115,9 @@ impl Workspace {
     fn select_path(&mut self, path: String, w: &mut Window, cx: &mut Context<Self>) {
         set(&self.cwd, path, w, cx);
         self.page = Page::Form;
-        self.error.clear();
+        self.edited(cx);
+        self.watch_folder(cx);
+        self.focus(w, cx);
         cx.notify();
     }
 
@@ -618,12 +1134,12 @@ impl Workspace {
             multiple: false,
             prompt: Some("Choose folder".into()),
         });
-        self.serial += 1;
-        let serial = self.serial;
+        self.picker += 1;
+        let request = self.picker;
         cx.spawn_in(w, async move |this, cx| {
             let result = picker.await;
             let _ = this.update_in(cx, |this, w, cx| {
-                if this.serial != serial {
+                if this.picker != request {
                     return;
                 }
                 match result {
@@ -670,6 +1186,7 @@ impl Workspace {
     ) {
         self.pending.clear();
         self.hosts.clear();
+        self.touched = false;
         let mut harness = harness;
         if session_id.is_none()
             && let Choice::Profile(i) = self.selection
@@ -684,11 +1201,14 @@ impl Workspace {
         });
     }
 
-    pub(super) fn new_environment(&mut self, cx: &mut Context<Self>) {
+    // Both act on the current session, not on unfinished edits to the form.
+    pub(super) fn new_environment(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.reset(w, cx);
         self.start(Page::Transfer, cx);
     }
 
     pub(super) fn browse_sessions(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.reset(w, cx);
         self.start(Page::Sessions, cx);
         if self.page == Page::Sessions {
             self.session_index = 0;
@@ -703,8 +1223,12 @@ impl Workspace {
     }
 
     fn start(&mut self, page: Page, cx: &mut Context<Self>) {
+        if self.launching() {
+            return;
+        }
         self.error.clear();
         match self.harness(cx) {
+            Err(_) if page == Page::Form => self.refused = true,
             Err(error) => self.error = error,
             Ok(harness) => match page {
                 Page::Sessions => {
@@ -733,7 +1257,7 @@ impl Workspace {
                         self.listed = harness;
                     }
                 }
-                _ => self.finish(self.host.clone(), harness, None, "New session".into(), cx),
+                _ => self.launch(harness, cx),
             },
         }
         cx.notify();
@@ -815,6 +1339,7 @@ impl Workspace {
 
     pub(super) fn cancel(&mut self, cx: &mut Context<Self>) {
         self.inline = None;
+        self.picker += 1;
         self.serial += 1;
         for (_, request) in self.pending.drain() {
             if let Request::Prepare(job, _) = request {
@@ -847,10 +1372,25 @@ impl Workspace {
             }
             return;
         }
-        if matches!(request, Request::Discover) && self.selection == Choice::Auto && result.is_err()
-        {
-            self.selection = Choice::Custom;
-        }
+        let request = match request {
+            Request::Launch(harness) => {
+                let path = harness["cwd"].as_str().unwrap_or_default();
+                let result = result
+                    .map(|_| ())
+                    .map_err(|error| folder_error(path, &error));
+                self.launched(harness, result, cx);
+                return;
+            }
+            Request::Folder(path) => {
+                self.folder_problem = result.err().map(|error| {
+                    let problem = folder_error(&path, &error);
+                    (path, problem)
+                });
+                cx.notify();
+                return;
+            }
+            request => request,
+        };
         let listing = matches!(request, Request::Sessions(_));
         let preparing = matches!(
             request,
@@ -931,7 +1471,7 @@ impl Workspace {
                     self.finish(job.session_host, harness, None, "New session".into(), cx);
                 }
             }
-            Request::Progress => (),
+            Request::Progress | Request::Launch(_) | Request::Folder(_) => (),
         }
         Ok(())
     }
@@ -1014,28 +1554,42 @@ fn choice(
     id: impl Into<ElementId>,
     name: String,
     selected: bool,
-    available: bool,
+    detail: Option<&'static str>,
     cx: &Context<Workspace>,
     select: impl Fn(&mut Workspace) + 'static,
 ) -> ui::Control {
     ui::control(id, Role::RadioButton, name.clone())
         .toggled(selected)
-        .when(cfg!(mobile), |s| s.min_h(px(ui::TOUCH)))
         .flex_none()
+        .min_h(px(if cfg!(mobile) { 44. } else { 38. }))
         .px(px(12.))
-        .py(px(9.))
         .gap(px(9.))
         .border_1()
         .border_color(rgb(if selected { AMBER } else { EDGE }))
         .when(selected, |s| s.bg(rgb(AMBER).opacity(0.05)))
+        .when_some(detail, |s, detail| s.label(format!("{name}, {detail}")))
         .child(ui::radio_mark(selected))
         .child(name)
+        .when_some(detail, |s, detail| {
+            s.child(note(detail).text_size(px(11.)).text_color(rgb(MUTED)))
+        })
         .hover(|b| b.bg(rgb(HOVER)))
-        .disabled(!available)
         .on_click(cx.listener(move |this, _, _, cx| {
             select(this);
-            cx.notify();
+            this.edited(cx);
         }))
+}
+/// Why Start is unavailable. It turns into an error once Start was refused.
+fn problem(text: String, refused: bool) -> Stateful<Div> {
+    div()
+        .id("start-problem")
+        .role(Role::Status)
+        .aria_label(text.clone())
+        .flex_1()
+        .min_w(px(220.))
+        .line_height(px(18.))
+        .text_color(rgb(if refused { RED } else { MUTED }))
+        .child(text)
 }
 fn caption(text: &'static str) -> Div {
     sidebar::heading(&text.to_uppercase())
@@ -1070,8 +1624,8 @@ impl Workspace {
         }
     }
 
-    fn rail_arrows(&self, index: usize, cx: &Context<Self>) -> Option<Div> {
-        let handle = &self.rails[index];
+    fn rail_arrows(&self, cx: &Context<Self>) -> Option<Div> {
+        let handle = &self.rail;
         let max = handle.max_offset().x;
         if max <= px(1.) {
             return None;
@@ -1084,12 +1638,12 @@ impl Workspace {
                 pos > px(1.)
             };
             button(
-                (if forward { "next" } else { "previous" }, index),
+                if forward { "next" } else { "previous" },
                 if forward { "→" } else { "←" },
                 false,
                 cx,
                 move |this, _, _| {
-                    let scroll = &this.rails[index];
+                    let scroll = &this.rail;
                     let mut offset = scroll.offset();
                     let amount = scroll.bounds().size.width * 0.8;
                     offset.x = (offset.x + if forward { -amount } else { amount })
@@ -1106,13 +1660,13 @@ impl Workspace {
         };
         Some(row().gap(px(4.)).child(arrow(false)).child(arrow(true)))
     }
-    fn rail(&self, index: usize, content: Stateful<Div>) -> Stateful<Div> {
+    fn rail(&self, content: Stateful<Div>) -> Stateful<Div> {
         content
             .min_w_0()
             .w_full()
             .gap(px(8.))
             .overflow_x_scroll()
-            .track_scroll(&self.rails[index])
+            .track_scroll(&self.rail)
     }
     fn profile_rail(&self, width: f32, cx: &Context<Self>) -> Div {
         let manage = button(
@@ -1152,8 +1706,8 @@ impl Workspace {
                     !self.paths.is_null() && profile_launch(&p.harness, &self.paths, ".").is_err();
                 let (summary, meta) = profile_info(p, unavailable);
                 let title = format!("{} · {summary} · {meta}", p.name);
-                row()
-                    .id(("profile", i))
+                ui::control(("profile", i), Role::RadioButton, title.clone())
+                    .toggled(selected)
                     .flex_none()
                     .w(px(222f32.min(width * 0.75)))
                     .h(px(94.))
@@ -1190,18 +1744,17 @@ impl Workspace {
                                     .line_height(px(14.)),
                             ),
                     )
-                    .when(
-                        !unavailable
-                            && (!self.paths.is_null() || !p.harness["harnessId"].is_string()),
-                        |s| {
-                            s.cursor_pointer()
-                                .hover(|s| s.bg(rgb(HOVER)))
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.selection = Choice::Profile(i);
-                                    cx.notify();
-                                }))
-                        },
-                    )
+                    .hover(|s| s.bg(rgb(HOVER)))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.selection = Choice::Profile(i);
+                        this.edited(cx);
+                    }))
+                    .blocked(unavailable.then(|| {
+                        format!(
+                            "{} isn’t installed. Set it up, then check again.",
+                            harness_name(&p.harness)
+                        )
+                    }))
             }));
         col()
             .mt(px(18.))
@@ -1216,10 +1769,10 @@ impl Workspace {
                                 .text_size(px(12.))
                                 .text_color(rgb(MUTED)),
                         )
-                        .children(self.rail_arrows(0, cx)),
+                        .children(self.rail_arrows(cx)),
                 ),
             )
-            .child(self.rail(0, choices))
+            .child(self.rail(choices))
     }
     fn edit_profiles(&self, cx: &Context<Self>) -> Div {
         let mut body = col();
@@ -1276,11 +1829,185 @@ impl Workspace {
         }
         cx.notify();
     }
+    /// A command to run in a terminal. Kernel only ever copies it.
+    fn command(&self, id: &'static str, command: &str, cx: &Context<Self>) -> Div {
+        let copied = self.copied == command;
+        let text = command.to_owned();
+        row()
+            .items_start()
+            .gap(px(8.))
+            .pl(px(10.))
+            .border_1()
+            .border_color(rgb(EDGE))
+            .bg(rgb(PANEL))
+            .child(
+                mono()
+                    .flex_1()
+                    .min_w_0()
+                    .py(px(if cfg!(mobile) { 12. } else { 7. }))
+                    .text_size(px(12.))
+                    .line_height(px(18.))
+                    .text_color(rgb(TX))
+                    .child(command.to_owned()),
+            )
+            .child(
+                button(
+                    id,
+                    if copied { "Copied" } else { "Copy" },
+                    false,
+                    cx,
+                    move |this, _, cx| {
+                        cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
+                        this.copied = text.clone();
+                    },
+                )
+                .label(format!("Copy command: {command}"))
+                .border_0()
+                .bg(rgb(PANEL))
+                .text_size(px(12.))
+                .text_color(rgb(MUTED)),
+            )
+    }
+
+    fn check_again(&self, cx: &Context<Self>) -> ui::Control {
+        button(
+            "check-again",
+            if self.discovering() {
+                "Checking…"
+            } else {
+                "Check again"
+            },
+            false,
+            cx,
+            |this, _, cx| {
+                this.edited(cx);
+                this.discover(cx);
+                this.watch_folder(cx);
+            },
+        )
+        .text_size(px(12.))
+    }
+
+    fn remote_windows(&self, cx: &App) -> bool {
+        self.host.is_empty() && cfg!(windows)
+            || !self.host.is_empty() && self.cwd.read(cx).value().contains('\\')
+    }
+
+    /// Setup steps for a missing harness, or a sign-in reminder before its first use.
+    fn guidance(&self, cx: &Context<Self>) -> Option<Div> {
+        let Choice::Preset(i) = self.selection else {
+            return (self.selection == Choice::Auto && !self.discovering())
+                .then(|| div().child(self.check_again(cx).w_auto()).flex());
+        };
+        if self.paths.is_null() {
+            return (!self.discovering()).then(|| div().flex().child(self.check_again(cx)));
+        }
+        let preset = &PRESETS[i];
+        let place = if self.host.is_empty() {
+            "in a terminal".to_owned()
+        } else {
+            format!("in a terminal on {}", self.host)
+        };
+        if self.ready(i) {
+            let command = preset.sign_in.as_ref()?;
+            return (!self.used.contains(preset.id.as_str())).then(|| {
+                col()
+                    .gap(px(8.))
+                    .child(
+                        note(format!(
+                            "First time with {}? Run this {place} to sign in.",
+                            preset.name
+                        ))
+                        .font_family(SANS)
+                        .text_size(px(12.5)),
+                    )
+                    .child(self.command("copy-sign-in", command, cx))
+            });
+        }
+        let mut panel = col()
+            .gap(px(12.))
+            .p(px(14.))
+            .border_1()
+            .border_color(rgb(EDGE))
+            .child(
+                div()
+                    .font_weight(FontWeight::MEDIUM)
+                    .child(format!("Set up {}", preset.name)),
+            )
+            .child(
+                div()
+                    .text_color(rgb(MUTED))
+                    .child(format!("Run these {place}, then check again.")),
+            );
+        let copy = ["copy-step-1", "copy-step-2", "copy-step-3"];
+        for (n, step) in preset
+            .setup(&self.paths, self.remote_windows(cx))
+            .into_iter()
+            .enumerate()
+        {
+            panel = panel.child(
+                col()
+                    .gap(px(6.))
+                    .child(format!("{}. {}", n + 1, step.title))
+                    .when_some(step.command, |el, command| {
+                        el.child(self.command(copy[n], &command, cx))
+                    }),
+            );
+        }
+        Some(panel.child(group().child(self.check_again(cx)).when_some(
+            preset.docs.as_ref(),
+            |el, url| {
+                el.child(
+                    button("setup-docs", "Official instructions ↗", false, cx, {
+                        let url = url.clone();
+                        move |_, _, cx| cx.open_url(&url)
+                    })
+                    .border_0()
+                    .text_size(px(12.))
+                    .text_color(rgb(MUTED)),
+                )
+            },
+        )))
+    }
+
+    /// Shown until this machine has a session, and only as long as it helps.
+    fn welcome(&self) -> Option<&'static str> {
+        if !self.used.is_empty() || !self.recent.is_empty() || !self.profiles.is_empty() {
+            return None;
+        }
+        let ready = (0..PRESETS.len()).any(|i| self.ready(i));
+        if ready {
+            Some(
+                "Kernel is a window for coding agents that run on your computer. \
+                 Pick a project folder and the agent, called a harness, that will work in it.",
+            )
+        } else if self.paths.is_null() {
+            None
+        } else {
+            Some(
+                "Kernel is a window for coding agents that run on your computer, such as \
+                 Claude Code or Codex. It calls them harnesses. None is ready yet, \
+                 so choose one below to set it up.",
+            )
+        }
+    }
+
     fn form(&self, width: f32, cx: &Context<Self>) -> Div {
-        let mut body = col()
+        let small = if cfg!(mobile) { 44. } else { 26.5 };
+        let body = col()
             .w_full()
             .gap(px(10.))
-            .child(caption("Workspace"))
+            .when_some(self.welcome(), |el, text| {
+                el.child(
+                    div()
+                        .mb(px(14.))
+                        .text_size(px(14.))
+                        .line_height(px(21.))
+                        .text_color(rgb(MUTED))
+                        .child(text),
+                )
+            })
+            .child(caption("Project folder"))
             .child(
                 row()
                     .items_end()
@@ -1312,8 +2039,16 @@ impl Workspace {
                                 .find(|p| !p.is_empty())
                                 .unwrap_or(path)
                                 .to_owned();
+                            let hint = path.clone();
                             button(("recent", i), name, false, cx, move |this, w, cx| {
                                 this.select_path(this.recent[i].clone(), w, cx)
+                            })
+                            .label(format!("Use {path}"))
+                            .when(cfg!(desktop), |el| {
+                                el.tooltip(move |w, cx| {
+                                    gpui_kit::component::tooltip::Tooltip::new(hint.clone())
+                                        .build(w, cx)
+                                })
                             })
                             .font_family(MONO)
                             .text_size(px(11.5))
@@ -1336,99 +2071,177 @@ impl Workspace {
                     .flex_wrap()
                     .child(caption("Harness"))
                     .child(
-                        group()
-                            .child(
-                                button("refresh", "Refresh", false, cx, |this, _, cx| {
-                                    this.error.clear();
-                                    this.discover(cx);
-                                })
-                                .border_0()
-                                .px(px(2.))
-                                .font_family(MONO)
-                                .text_size(px(11.))
-                                .when(width <= 540., |el| el.px(px(5.)))
-                                .min_h(px(if cfg!(mobile) { 44. } else { 26.5 }))
-                                .text_color(rgb(MUTED)),
-                            )
-                            .child(
-                                button(
-                                    "manage",
-                                    "Manage harnesses…",
-                                    false,
-                                    cx,
-                                    |this, w, cx| {
-                                        w.blur(cx);
-                                        this.error.clear();
-                                        this.page = Page::Manage
-                                    },
-                                )
-                                .when(width <= 540., |el| el.px(px(5.)))
-                                .min_h(px(if cfg!(mobile) { 44. } else { 26.5 }))
-                                .text_size(px(12.))
-                                .text_color(rgb(MUTED)),
-                            )
-                            .children(self.rail_arrows(1, cx)),
+                        button("manage", "Manage harnesses…", false, cx, |this, w, cx| {
+                            this.focus.focus(w, cx);
+                            this.error.clear();
+                            this.page = Page::Manage
+                        })
+                        .when(width <= 540., |el| el.px(px(5.)))
+                        .min_h(px(small))
+                        .text_size(px(12.))
+                        .text_color(rgb(MUTED)),
                     ),
             );
-        let mut choices = row().id("harness-rail");
         let current = registered(&self.template);
-        for i in self.preset_order() {
+        let mut choices = group()
+            .id("harness-choices")
+            .gap(px(8.))
+            .role(Role::RadioGroup)
+            .aria_label("Harness");
+        for i in self.offered() {
             let preset = &PRESETS[i];
             let reuse = self.selection == Choice::Template && current == Some(i);
-            if self.enabled.contains(&preset.id) || reuse {
-                let available = reuse || preset.executable(&self.paths).is_ok();
-                let selected = reuse || self.selection == Choice::Preset(i);
-                choices = choices.child(choice(
-                    ("choice", i),
-                    preset.name.clone(),
-                    selected,
-                    available,
-                    cx,
-                    move |this| this.selection = Choice::Preset(i),
-                ));
-            }
+            let detail = (!reuse && !self.paths.is_null() && !self.ready(i)).then(|| {
+                if preset.started(&self.paths) {
+                    "Finish setup"
+                } else {
+                    "Not installed"
+                }
+            });
+            choices = choices.child(choice(
+                ("choice", i),
+                preset.name.clone(),
+                reuse || self.selection == Choice::Preset(i),
+                detail,
+                cx,
+                move |this| this.selection = Choice::Preset(i),
+            ));
         }
         let custom = self.selection == Choice::Custom
             || (self.selection == Choice::Template && current.is_none());
-        body = body.child(self.rail(
-            1,
-            choices.child(choice(
-                "custom",
-                "Other ACP harness".into(),
-                custom,
-                true,
-                cx,
-                |this| this.selection = Choice::Custom,
-            )),
+        body.child(choices.child(choice(
+            "custom",
+            "Custom command".into(),
+            custom,
+            None,
+            cx,
+            |this| this.selection = Choice::Custom,
+        )))
+        .when(self.selection == Choice::Custom, |el| {
+            el.child(self.custom_fields(cx))
+        })
+        .when_some(self.guidance(cx), |el, guidance| el.child(guidance))
+        .child(self.extra_directories(cx))
+    }
+
+    fn custom_fields(&self, cx: &Context<Self>) -> Div {
+        let text = self.args.read(cx).value();
+        let (hint, color) = match parse_args(&text) {
+            Err(error) => (error, RED),
+            Ok(args) if args.is_empty() => (
+                "Separate arguments with spaces and quote any that contain one: \
+                 acp --root \"/my project\". Variables and ~ aren’t expanded."
+                    .into(),
+                MUTED,
+            ),
+            Ok(args) => (
+                format!(
+                    "{} {}: {}",
+                    args.len(),
+                    if args.len() == 1 {
+                        "argument"
+                    } else {
+                        "arguments"
+                    },
+                    args.join("  ·  ")
+                ),
+                MUTED,
+            ),
+        };
+        col()
+            .gap(px(6.))
+            .child(note("Command that starts an ACP agent over stdio").font_family(SANS))
+            .child(row().child(field(&self.executable)))
+            .child(note("Arguments").font_family(SANS).mt(px(8.)))
+            .child(row().child(field(&self.args)))
+            .child(note(hint).text_color(rgb(color)))
+    }
+
+    fn extra_directories(&self, cx: &Context<Self>) -> Div {
+        let count = self
+            .extra
+            .read(cx)
+            .value()
+            .lines()
+            .filter(|line| !line.trim().is_empty())
+            .count();
+        let open = self.show_extra;
+        let toggle = button(
+            "additional-directories",
+            if count == 0 {
+                "Additional directories".to_owned()
+            } else {
+                format!("Additional directories ({count})")
+            },
+            false,
+            cx,
+            |this, w, cx| {
+                this.show_extra = !this.show_extra;
+                if this.show_extra {
+                    this.extra.update(cx, |input, cx| input.focus(w, cx));
+                }
+            },
+        )
+        .aria_expanded(open)
+        .border_0()
+        .px_0()
+        .gap(px(6.))
+        .flex_row_reverse()
+        .text_color(rgb(MUTED))
+        .child(icon(
+            if open { "chevron-down" } else { "chevron" },
+            14.,
+            MUTED,
         ));
-        if self
-            .pending
-            .values()
-            .any(|r| matches!(r, Request::Discover))
-        {
-            body = body.child(note("Checking installed harnesses…"));
-        }
-        body = body
-            .child(caption("Additional directories").mt(px(18.)))
-            .child(
-                div().relative().border_b_1().border_color(rgb(EDGE)).py(px(8.))
-                    .child(div().mx(px(-4.)).child(Textarea::new(&self.extra)
-                        .xsmall().appearance(false).bordered(false).p_0()
-                        .font_family(MONO).text_size(px(13.)).line_height(px(16.))
-                        .when(cfg!(desktop), |el|el.h(self.extra_height))))
-                    .when(cfg!(desktop), |s| s.child(div().absolute().right_0().bottom_0().size(px(16.))
-                        .cursor(CursorStyle::ResizeUpDown).child(svg().size(px(16.)).text_color(rgb(MUTED)).data(br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><path d="M3 12L12 3 M8 12L12 8" stroke="black" stroke-width="1.3"/></svg>"#.as_slice()))
-                        .on_mouse_down(MouseButton::Left,cx.listener(|this,e:&MouseDownEvent,_,cx|{
-                            this.resize_origin=Some((e.position.y,this.extra_height)); cx.stop_propagation();
-                        }))))
-            );
-        match self.selection {
-            Choice::Custom => body
-                .child(row().child(field(&self.executable)))
-                .child(note("Arguments · JSON array of strings"))
-                .child(row().child(field(&self.args))),
-            _ => body,
-        }
+        col()
+            .mt(px(10.))
+            .child(row().child(toggle))
+            .when(open, |el| {
+                el.child(
+                    note("Other folders the harness may work in, if it supports them.")
+                        .font_family(SANS)
+                        .mb(px(4.)),
+                )
+                .child(
+                    div()
+                        .relative()
+                        .border_b_1()
+                        .border_color(rgb(EDGE))
+                        .py(px(8.))
+                        .child(
+                            div().mx(px(-4.)).child(
+                                Textarea::new(&self.extra)
+                                    .xsmall()
+                                    .appearance(false)
+                                    .bordered(false)
+                                    .p_0()
+                                    .font_family(MONO)
+                                    .text_size(px(13.))
+                                    .line_height(px(16.))
+                                    .when(cfg!(desktop), |el| el.h(self.extra_height)),
+                            ),
+                        )
+                        .when(cfg!(desktop), |s| {
+                            s.child(
+                                div()
+                                    .absolute()
+                                    .right_0()
+                                    .bottom_0()
+                                    .size(px(16.))
+                                    .cursor(CursorStyle::ResizeUpDown)
+                                    .child(svg().size(px(16.)).text_color(rgb(MUTED)).data(RESIZE))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, e: &MouseDownEvent, _, cx| {
+                                            this.resize_origin =
+                                                Some((e.position.y, this.extra_height));
+                                            cx.stop_propagation();
+                                        }),
+                                    ),
+                            )
+                        }),
+                )
+            })
     }
 
     fn preset_order(&self) -> Vec<usize> {
@@ -1454,44 +2267,81 @@ impl Workspace {
                     .map(String::from)
                     .unwrap_or_else(|error| error)
             };
-            row()
-                .id(("toggle", i))
-                .gap(px(12.))
-                .px(px(12.))
-                .py(px(9.))
-                .min_h(px(44.))
-                .border_t_1()
-                .border_color(rgb(EDGE))
-                .cursor_pointer()
-                .hover(|el| el.bg(rgb(HOVER)))
-                .child(
-                    row()
-                        .flex_none()
-                        .justify_center()
-                        .size(px(14.))
-                        .border_1()
-                        .border_color(rgb(MUTED))
-                        .when(enabled, |el| {
-                            el.bg(rgb(AMBER))
-                                .border_color(rgb(AMBER))
-                                .child(icon("check", 12., BG))
-                        }),
-                )
-                .child(
-                    row()
-                        .flex_1()
-                        .min_w_0()
-                        .flex_wrap()
-                        .justify_between()
-                        .gap_x(px(12.))
-                        .child(div().font_weight(FontWeight::MEDIUM).child(p.name.clone()))
-                        .child(note(detail).text_size(px(12.))),
-                )
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.toggle(i, cx);
-                    cx.notify();
-                }))
+            ui::control(
+                ("toggle", i),
+                Role::CheckBox,
+                format!("{}, {detail}", p.name),
+            )
+            .toggled(enabled)
+            .gap(px(12.))
+            .px(px(12.))
+            .py(px(9.))
+            .min_h(px(44.))
+            .border_t_1()
+            .border_color(rgb(EDGE))
+            .hover(|el| el.bg(rgb(HOVER)))
+            .child(
+                row()
+                    .flex_none()
+                    .justify_center()
+                    .size(px(14.))
+                    .border_1()
+                    .border_color(rgb(MUTED))
+                    .when(enabled, |el| {
+                        el.bg(rgb(AMBER))
+                            .border_color(rgb(AMBER))
+                            .child(icon("check", 12., BG))
+                    }),
+            )
+            .child(
+                row()
+                    .flex_1()
+                    .min_w_0()
+                    .flex_wrap()
+                    .justify_between()
+                    .gap_x(px(12.))
+                    .child(div().font_weight(FontWeight::MEDIUM).child(p.name.clone()))
+                    .child(note(detail).text_size(px(12.))),
+            )
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.toggle(i, cx);
+                cx.notify();
+            }))
         }))
+    }
+
+    /// Try to start. When something is missing, say so and go to it.
+    fn submit(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.start(Page::Form, cx);
+        if self.refused && cfg!(desktop) && self.cwd(cx).is_err() {
+            self.cwd.update(cx, |input, cx| input.focus(w, cx));
+        }
+    }
+
+    /// Plain Enter starts from the form and its single-line fields. A focused
+    /// control keeps Enter for itself, where the secondary shortcut still starts.
+    fn form_key(&mut self, event: &KeyDownEvent, w: &mut Window, cx: &mut Context<Self>) {
+        let key = &event.keystroke;
+        if ui::activates(key, w)
+            || key.key != "enter"
+            || self.page != Page::Form
+            || key.modifiers.shift
+        {
+            return;
+        }
+        let fields = [&self.cwd, &self.executable, &self.args];
+        if fields.iter().any(|input| input.read(cx).is_composing()) {
+            return;
+        }
+        let plain = !key.modifiers.modified()
+            && (self.focus.is_focused(w)
+                || fields
+                    .iter()
+                    .any(|input| input.focus_handle(cx).is_focused(w)));
+        if plain || key.modifiers.secondary(cx) {
+            cx.stop_propagation();
+            self.submit(w, cx);
+        }
     }
 
     fn dismiss_dialog(&mut self, cx: &mut Context<Self>) {
@@ -1514,7 +2364,7 @@ impl Workspace {
         } else {
             (
                 "Show in harness picker",
-                "Install missing commands on your PATH, then refresh the picker.",
+                "Choose which harnesses to offer. To set up a missing one, tick it, choose Done and select it.",
                 self.manage(cx),
             )
         };
@@ -1538,8 +2388,8 @@ impl Workspace {
                     false,
                     cx,
                     |this, w, cx| {
-                        w.blur(cx);
-                        this.dismiss_dialog(cx)
+                        this.dismiss_dialog(cx);
+                        this.focus(w, cx);
                     },
                 )
                 .text_size(px(12.)),
@@ -1549,7 +2399,7 @@ impl Workspace {
                     button("save-profiles", "Save", true, cx, |this, w, cx| {
                         this.save_profiles(cx);
                         if this.page == Page::Form {
-                            w.blur(cx);
+                            this.focus(w, cx);
                         }
                     })
                     .text_size(px(12.)),
@@ -1598,14 +2448,12 @@ impl Workspace {
             .map(Vec::as_slice)
             .unwrap_or_default();
         let entry = |id: ElementId, name: String, next: String, is_parent: bool| {
-            row()
-                .id(id)
+            ui::control(id, Role::Button, name.clone())
                 .min_h(px(44.))
                 .px(px(12.))
                 .gap(px(8.))
                 .border_b_1()
                 .border_color(rgb(LINE))
-                .cursor_pointer()
                 .hover(|el| el.bg(rgb(HOVER)))
                 .child(icon(if is_parent { "up" } else { "folder" }, 16., MUTED))
                 .child(div().flex_1().min_w_0().child(name))
@@ -1665,8 +2513,9 @@ impl Workspace {
                     .py(px(10.))
                     .child("Remote workspace")
                     .child(
-                        button("dismiss-folder", "Cancel", false, cx, |this, _, cx| {
-                            this.dismiss_dialog(cx)
+                        button("dismiss-folder", "Cancel", false, cx, |this, w, cx| {
+                            this.dismiss_dialog(cx);
+                            this.focus(w, cx);
                         })
                         .min_h(px(44.)),
                     ),
@@ -1909,19 +2758,11 @@ impl Render for Workspace {
         let width = f32::from(window.viewport_size().width);
         let height = f32::from(window.viewport_size().height);
         if !matches!(self.page, Page::Transfer | Page::Preparing) {
-            let overflow = self
-                .rails
-                .each_ref()
-                .map(|rail| rail.max_offset().x > px(1.));
+            let overflow = self.rail.max_offset().x > px(1.);
             let workspace = cx.weak_entity();
             window.on_next_frame(move |_, cx| {
                 let _ = workspace.update(cx, |this, cx| {
-                    if overflow
-                        != this
-                            .rails
-                            .each_ref()
-                            .map(|rail| rail.max_offset().x > px(1.))
-                    {
+                    if overflow != (this.rail.max_offset().x > px(1.)) {
                         cx.notify();
                     }
                 });
@@ -1959,23 +2800,39 @@ impl Render for Workspace {
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation()),
                     )
                 });
-            let ready = self.harness(cx).is_ok();
-            let start = button("start", "Start session", true, cx, |this, _, cx| {
-                if this.harness(cx).is_ok() {
-                    this.start(Page::Form, cx);
-                }
-            })
+            let blocked = self.blocked(cx);
+            let launching = self.launching();
+            let ready = blocked.is_none() && !launching;
+            let start = button(
+                "start",
+                if launching {
+                    "Checking folder…"
+                } else {
+                    "Start session"
+                },
+                true,
+                cx,
+                Self::submit,
+            )
+            .shortcut(shortcuts::format(START))
             .justify_center()
             .gap(px(10.))
-            .child(mono().child("↵"))
+            .when(cfg!(desktop), |b| {
+                b.child(mono().child(shortcuts::format(START)))
+            })
             .px(px(16.))
-            .h(px(if mobile { 44. } else { 36. }))
+            .min_h(px(if mobile { 44. } else { 36. }))
             .font_weight(FontWeight::MEDIUM)
-            .bg(rgb(AMBER))
-            .text_color(rgb(ON_AMBER))
-            .hover(|b| b.bg(rgb(AMBER)))
-            .disabled(!ready)
+            .when(ready, |b| {
+                b.bg(rgb(AMBER))
+                    .text_color(rgb(ON_AMBER))
+                    .hover(|b| b.bg(rgb(AMBER)))
+            })
+            .when(!ready, |b| b.border_color(rgb(EDGE)).text_color(rgb(TX)))
+            .disabled(launching)
+            .when_some(blocked.clone(), |b, reason| b.blocked(Some(reason)))
             .when(mobile, |b| b.w_full());
+            let refused = self.refused;
             let summary = match self.selection {
                 Choice::Profile(i) => {
                     let p = &self.profiles[i];
@@ -1994,22 +2851,42 @@ impl Render for Workspace {
                 .pb(px(if mobile { 16. } else { 48. }))
                 .child(heading)
                 .child(self.form(width, cx))
-                .when(self.page == Page::Form && !self.error.is_empty(), |s| {
-                    s.child(div().text_color(rgb(RED)).child(self.error.clone()))
-                })
                 .child(
                     row()
                         .flex_wrap()
                         .gap(px(14.))
                         .mt(px(8.))
                         .child(start)
-                        .when_some(summary.filter(|_| !self.profiles.is_empty()), |s, t| {
-                            s.child(note(t).text_size(px(11.)))
+                        .map(|el| {
+                            let error = Some(self.error.clone())
+                                .filter(|e| self.page == Page::Form && !e.is_empty());
+                            if let Some(error) = error {
+                                el.child(problem(error, true))
+                            } else if let Some(reason) = blocked {
+                                el.child(problem(reason, refused))
+                            } else if let Some(summary) =
+                                summary.filter(|_| !self.profiles.is_empty())
+                            {
+                                el.child(note(summary).text_size(px(11.)))
+                            } else {
+                                el
+                            }
                         }),
                 );
             let form = col().size_full().relative().child(
                 col()
                     .id("start-session")
+                    .track_focus(&self.focus)
+                    // The directories field takes plain Enter for new lines.
+                    .capture_action(cx.listener(
+                        |this, enter: &gpui_kit::component::input::Enter, w, cx| {
+                            if enter.secondary && this.page == Page::Form {
+                                cx.stop_propagation();
+                                this.submit(w, cx);
+                            }
+                        },
+                    ))
+                    .on_key_down(cx.listener(Self::form_key))
                     .on_mouse_move(cx.listener(|this, e: &MouseMoveEvent, _, cx| {
                         if let Some((origin, height)) = this.resize_origin {
                             if e.pressed_button == Some(MouseButton::Left) {
@@ -2275,8 +3152,113 @@ mod tests {
         assert_eq!(super::harness_id(&serde_json::Value::Null), "unknown");
     }
     #[::core::prelude::v1::test]
+    fn arguments_accept_spaces_quotes_and_json() {
+        use super::{format_args, parse_args};
+        let parse = |text: &str| parse_args(text).unwrap();
+        assert!(parse("  ").is_empty());
+        assert_eq!(parse("acp  --port 1"), ["acp", "--port", "1"]);
+        assert_eq!(
+            parse(r#"--root "/my project" --x='a "b"' ''"#),
+            ["--root", "/my project", r#"--x=a "b""#, ""]
+        );
+        assert_eq!(parse(r"C:\new\tool"), [r"C:\new\tool"]);
+        assert_eq!(parse(r#"["a b","c"]"#), ["a b", "c"]);
+        assert!(parse_args("\"open").unwrap_err().contains("quote"));
+        assert!(parse_args("[acp]").unwrap_err().contains("Example"));
+        for args in [
+            vec![],
+            vec!["acp", "--root", "/my project", ""],
+            vec![r#"it's "both""#, "[x"],
+            vec!["[x"],
+            vec![r"C:\a b\"],
+        ] {
+            let args: Vec<String> = args.into_iter().map(String::from).collect();
+            assert_eq!(parse_args(&format_args(&args)).unwrap(), args);
+        }
+    }
+    #[::core::prelude::v1::test]
+    fn folders_are_checked_before_launch() {
+        use super::{check_folder, folder_path};
+        assert_eq!(folder_path(" ~/app/ ", Some("/me")).unwrap(), "/me/app");
+        assert!(folder_path("~/app", None).is_err());
+        assert!(folder_path("~other", Some("/me")).is_err());
+        assert!(folder_path("app", Some("/me")).is_err());
+        assert!(folder_path("", None).unwrap_err().contains("Choose"));
+        assert_eq!(folder_path("/", None).unwrap(), "/");
+        assert_eq!(folder_path(r"C:\", None).unwrap(), r"C:\");
+        assert_eq!(folder_path(r"C:\app\", None).unwrap(), r"C:\app");
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().to_str().unwrap();
+        assert!(check_folder(path, true).is_ok());
+        let missing = format!("{path}/missing");
+        assert!(
+            check_folder(&missing, false)
+                .unwrap_err()
+                .contains("doesn’t exist")
+        );
+        let file = format!("{path}/file");
+        std::fs::write(&file, "").unwrap();
+        assert!(
+            check_folder(&file, true)
+                .unwrap_err()
+                .contains("Choose a folder")
+        );
+        // Remote hosts send the same OS error as text.
+        assert!(
+            super::folder_error("/x", "Permission denied (os error 13)").contains("permissions")
+        );
+    }
+    #[::core::prelude::v1::test]
+    fn setup_lists_only_what_is_missing() {
+        let steps = |i: usize, paths: serde_json::Value, windows| {
+            PRESETS[i]
+                .setup(&paths, windows)
+                .into_iter()
+                .map(|s| s.command.unwrap_or_default())
+                .collect::<Vec<_>>()
+        };
+        let adapter = "npm install -g @agentclientprotocol/claude-agent-acp";
+        assert_eq!(
+            steps(1, json!({}), false),
+            [
+                "curl -fsSL https://claude.ai/install.sh | bash",
+                adapter,
+                "claude auth login"
+            ]
+        );
+        assert_eq!(
+            steps(1, json!({"claude":"/claude"}), false),
+            [adapter, "claude auth login"]
+        );
+        assert_eq!(
+            steps(1, json!({"claude-agent-acp":"/a"}), true)[0],
+            "irm https://claude.ai/install.ps1 | iex"
+        );
+        // Kit publishes no Windows installer, so none is offered.
+        assert_eq!(steps(0, json!({}), true)[0], "");
+        // Every preset can explain itself, with or without a verified command.
+        for preset in PRESETS.iter() {
+            let steps = preset.setup(&json!({}), false);
+            assert!((2..=3).contains(&steps.len()), "{}", preset.id);
+        }
+    }
+    #[::core::prelude::v1::test]
+    fn sign_in_failures_name_the_command_and_machine() {
+        let auth = "Agent authentication is required or failed. Sign in.".to_owned();
+        let harness = json!({"harnessId":"codex"});
+        assert_eq!(
+            super::sign_in_error(&harness, "", auth.clone()),
+            "Codex isn’t signed in. Run `codex login` in a terminal, then reconnect this session."
+        );
+        assert!(super::sign_in_error(&harness, "100.64.0.1", auth).contains("on 100.64.0.1"));
+        assert_eq!(super::sign_in_error(&harness, "", "Other".into()), "Other");
+    }
+    #[::core::prelude::v1::test]
     fn typed_arguments_and_remote_separators() {
         assert!(custom("test", "[1]", "/").is_err());
+        assert!(custom("kit acp", "", "/").is_err());
+        assert!(custom("~/bin/kit", "", "/").is_err());
         assert_eq!(
             custom(" test ", r#"["a b"]"#, "/").unwrap()["args"],
             json!(["a b"])
