@@ -13,6 +13,7 @@ pub(super) struct Files {
     range: Option<Range<usize>>,
     source: Option<Source>,
     markdown: Option<Entity<Timeline>>,
+    html: Option<NativeView>,
     rendered: bool,
     image: Option<Arc<Image>>,
     zoomed: bool,
@@ -214,6 +215,22 @@ impl Source {
 }
 
 impl Files {
+    fn show_html(&mut self, w: &mut Window, cx: &mut App) {
+        if self.html.is_none()
+            && let Some(source) = &self.source
+            && !source.text.is_empty()
+        {
+            match html_preview(&source.text, w, cx) {
+                Ok(view) => {
+                    self.html = view;
+                    self.error = None;
+                }
+                Err(error) => self.error = Some(error),
+            }
+        }
+        self.rendered = self.html.is_some();
+    }
+
     fn center_range(&self) {
         if let (Some(source), Some(range)) = (&self.source, &self.range)
             && range.start < source.lines.len()
@@ -336,10 +353,11 @@ impl Kernel {
             .detach();
             file.markdown = Some(timeline);
             file.rendered = file.range.is_none();
-        } else if kind(&file.path) == "html" && file.range.is_none() && !source.text.is_empty() {
-            file.error = html_preview(&source.text).err();
         }
         file.source = Some(source);
+        if kind(&file.path) == "html" && file.range.is_none() {
+            file.show_html(w, cx);
+        }
         file.center_range();
     }
 
@@ -425,12 +443,10 @@ impl Kernel {
         .detach();
     }
 
-    fn toggle_file(&mut self, cx: &mut Context<Self>) {
+    fn toggle_file(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         let file = &mut self.files;
-        if let Some(source) = &file.source
-            && kind(&file.path) == "html"
-        {
-            file.error = html_preview(&source.text).err();
+        if !file.rendered && kind(&file.path) == "html" {
+            file.show_html(w, cx);
         } else {
             file.rendered = !file.rendered;
             file.scroll = ScrollHandle::new();
@@ -572,7 +588,7 @@ impl Kernel {
                         "file-mode",
                         if file.rendered { "Source" } else { "Preview" },
                     )
-                    .on_click(cx.listener(|app, _, _, cx| app.toggle_file(cx))),
+                    .on_click(cx.listener(|app, _, w, cx| app.toggle_file(w, cx))),
                 );
             }
             header = header.child(
@@ -624,6 +640,10 @@ impl Kernel {
         };
         if source.text.is_empty() {
             panel = panel.child(note("Empty file".into()));
+        } else if file.rendered
+            && let Some(html) = &file.html
+        {
+            panel = panel.child(div().flex_1().min_h_0().child(html.clone()));
         } else if file.rendered
             && let Some(timeline) = &file.markdown
         {

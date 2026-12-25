@@ -89,19 +89,39 @@ pub(super) fn external(path: &str) -> Result<(), String> {
     }
 }
 
-pub(super) fn html_preview(text: &str) -> Result<(), String> {
-    #[cfg(target_vendor = "apple")]
+// iOS presents its own sheet because GPUI only embeds native views on macOS.
+pub(super) fn html_preview(
+    text: &str,
+    window: &mut gpui_kit::Window,
+    cx: &mut gpui_kit::App,
+) -> Result<Option<gpui_kit::NativeView>, String> {
+    #[cfg(target_os = "macos")]
+    {
+        use std::{ffi::c_void, ptr::NonNull};
+        unsafe extern "C" {
+            fn kernel_preview_html(bytes: *const u8, len: usize) -> *mut c_void;
+            fn kernel_release_preview(view: *mut c_void);
+        }
+        // WebKit copies the text and returns a retained, unattached NSView.
+        if let Some(view) = NonNull::new(unsafe { kernel_preview_html(text.as_ptr(), text.len()) })
+        {
+            // GPUI takes its own retain on success. Balance ours in either case.
+            let attached = unsafe { gpui_kit::NativeView::new(view, window, cx) };
+            unsafe { kernel_release_preview(view.as_ptr()) };
+            return attached.map(Some).map_err(|error| error.to_string());
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = (text, window, cx);
+    #[cfg(target_os = "ios")]
     {
         unsafe extern "C" {
             fn kernel_preview_html(bytes: *const u8, len: usize) -> bool;
         }
-        // The platform copies UTF-8 synchronously and presents on the UI thread.
         if unsafe { kernel_preview_html(text.as_ptr(), text.len()) } {
-            return Ok(());
+            return Ok(None);
         }
     }
-    #[cfg(not(target_vendor = "apple"))]
-    let _ = text;
     Err("Could not open HTML preview.".into())
 }
 

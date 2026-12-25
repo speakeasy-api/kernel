@@ -8,10 +8,10 @@
 
 // No file URL, shared cookies, or native script bridge. Both local and remote
 // HTML run in an opaque-origin sandbox.
-bool kernel_preview_html(const uint8_t *bytes, size_t length) {
-    if (![NSThread isMainThread]) return false;
+static WKWebView *previewView(const uint8_t *bytes, size_t length) {
+    if (![NSThread isMainThread]) return nil;
     NSString *text = [[NSString alloc] initWithBytes:bytes length:length encoding:NSUTF8StringEncoding];
-    if (!text) return false;
+    if (!text) return nil;
     text = [text stringByReplacingOccurrencesOfString:@"&" withString:@"&amp;"];
     text = [text stringByReplacingOccurrencesOfString:@"\"" withString:@"&quot;"];
     NSString *page = [NSString stringWithFormat:
@@ -22,27 +22,21 @@ bool kernel_preview_html(const uint8_t *bytes, size_t length) {
     config.websiteDataStore = WKWebsiteDataStore.nonPersistentDataStore;
     WKWebView *web = [[WKWebView alloc] initWithFrame:CGRectZero configuration:config];
     [web loadHTMLString:page baseURL:nil];
+    return web;
+}
+
 #if TARGET_OS_OSX
-    NSWindow *window = [[NSWindow alloc] initWithContentRect:NSMakeRect(0, 0, 960, 700)
-        styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskResizable
-        backing:NSBackingStoreBuffered defer:NO];
-    window.releasedWhenClosed = NO;
-    window.title = @"HTML preview";
-    window.contentView = web;
-    [window center];
-    // Retain the standalone preview until its window closes.
-    __block NSWindow *owner = window;
-    __block id observer;
-    observer = [NSNotificationCenter.defaultCenter addObserverForName:NSWindowWillCloseNotification
-        object:window queue:nil usingBlock:^(__unused NSNotification *note) {
-            [NSNotificationCenter.defaultCenter removeObserver:observer];
-            owner.contentView = nil;
-            owner = nil;
-            observer = nil;
-        }];
-    [window makeKeyAndOrderFront:nil];
-    return true;
+void *kernel_preview_html(const uint8_t *bytes, size_t length) {
+    return (__bridge_retained void *)previewView(bytes, length);
+}
+
+void kernel_release_preview(void *view) {
+    CFRelease(view);
+}
 #else
+bool kernel_preview_html(const uint8_t *bytes, size_t length) {
+    WKWebView *web = previewView(bytes, length);
+    if (!web) return false;
     for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
         if (![scene isKindOfClass:UIWindowScene.class] || scene.activationState != UISceneActivationStateForegroundActive) continue;
         UIViewController *root = ((UIWindowScene *)scene).keyWindow.rootViewController;
@@ -59,5 +53,5 @@ bool kernel_preview_html(const uint8_t *bytes, size_t length) {
         return true;
     }
     return false;
-#endif
 }
+#endif
