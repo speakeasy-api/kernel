@@ -1567,3 +1567,126 @@ fn page_keys_scroll_the_conversation_from_a_short_draft(cx: &mut TestAppContext)
     cx.simulate_keystrokes("shift-enter x pageup");
     assert_eq!(top(cx), above, "the draft has lines to move over");
 }
+
+#[gpui_kit::test]
+fn a_message_for_later_waits_for_the_end_of_a_turn_that_could_take_it(cx: &mut TestAppContext) {
+    let (app, cx) = open(cx);
+    app.update_in(cx, |app, w, cx| {
+        let mut jobs = serve(app);
+        let key = open_session(app, "a", w, cx);
+        kit(app, &key);
+        work_on(app, &key);
+        let later = |app: &mut Kernel, text: &str, cx: &mut Context<Kernel>| {
+            let (text, blocks) = message(text);
+            app.send_later(&key, text, blocks, cx);
+        };
+        later(app, "then test", cx);
+        later(app, "then commit", cx);
+        app.dequeue(&key, cx);
+        assert!(take(&mut jobs, "kernel/steer").is_empty());
+        // A message for now does not wait behind them, nor takes them along.
+        say(app, &key, "use tabs", cx);
+        let steers = take(&mut jobs, "kernel/steer");
+        assert_eq!(steers.len(), 1);
+        assert!(!steers[0].0.to_string().contains("then test"));
+        assert_eq!(app.sessions[&key].queued.len(), 2);
+        // The user can change their mind.
+        app.send_waiting(&key, 1, "then commit", cx);
+        assert_eq!(take(&mut jobs, "kernel/steer").len(), 1);
+
+        idle(app, "a", "end_turn", w, cx);
+        app.dequeue(&key, cx);
+        let prompts = take(&mut jobs, "session/prompt");
+        assert_eq!(prompts.len(), 1, "sent once");
+        assert!(prompts[0].0.to_string().contains("then test"));
+        assert!(app.sessions[&key].queued.is_empty());
+    });
+}
+
+#[gpui_kit::test]
+fn stopping_holds_messages_for_later_too(cx: &mut TestAppContext) {
+    let (app, cx) = open(cx);
+    app.update_in(cx, |app, w, cx| {
+        let mut jobs = serve(app);
+        let key = open_session(app, "a", w, cx);
+        kit(app, &key);
+        work_on(app, &key);
+        let (text, blocks) = message("then test");
+        app.send_later(&key, text, blocks, cx);
+        app.cancel(&key, cx);
+        assert_eq!(held(app, &key), ["then test"]);
+        idle(app, "a", "cancelled", w, cx);
+        assert_eq!(held(app, &key), ["then test"]);
+        assert!(take(&mut jobs, "session/prompt").is_empty());
+    });
+}
+
+#[gpui_kit::test]
+fn starting_in_a_project_opens_the_form_there(cx: &mut TestAppContext) {
+    let (app, cx) = open(cx);
+    app.update_in(cx, |app, w, cx| {
+        open_session(app, "a", w, cx);
+        let harness = json!({"harnessId":"kit","executable":"/bin/kit","args":["acp"],"cwd":"/work/b"});
+        app.start_in(String::new(), harness.clone(), w, cx);
+        assert!(app.panel == Panel::Workspace, "no agent starts yet");
+        let sessions = app.catalog.sessions.len();
+        assert_eq!(app.start_at.as_ref().unwrap().1["cwd"], "/work/b");
+        // The session starts with what the form chose, before its first message.
+        let mut launch = harness;
+        launch["launchOptions"] = json!([{"configId":"mode","name":"Mode","category":"mode",
+            "type":"select","value":"ask","label":"Ask first"}]);
+        let event = workspace::WorkspaceEvent::Open {
+            host: String::new(),
+            harness: launch,
+            session_id: None,
+            title: "New session".into(),
+            task: "Fix it".into(),
+            profile: None,
+        };
+        app.workspace_event(&event, w, cx);
+        assert!(app.panel == Panel::None && app.start_at.is_none());
+        assert_eq!(app.catalog.sessions.len(), sessions + 1);
+        let key = app.active().unwrap().to_owned();
+        assert_eq!(app.sessions[&key].queued.len(), 1);
+        let mut jobs = serve(app);
+        let mode = |value: &str| {
+            json!({"configId":"mode","name":"Mode","category":"mode","type":"select",
+                "currentValue":value,"options":[{"name":"Ask first","value":"ask"},{"name":"Auto","value":"auto"}]})
+        };
+        let s = app.sessions.get_mut(&key).unwrap();
+        s.alias = "alias".into();
+        s.connecting = false;
+        s.wire["sessionId"] = json!("new");
+        s.state.connected(&json!({"sessionId":"new"}));
+        s.state.config = vec![mode("auto")];
+        app.aliases.insert("alias".into(), key.clone());
+        app.preferences_connected(&key, w, cx);
+        app.dequeue(&key, cx);
+        let calls = calls(&mut jobs);
+        let names: Vec<_> = calls.iter().map(|(name, ..)| name.as_str()).collect();
+        assert!(names.contains(&"session/set_config_option"), "{names:?}");
+        assert!(!names.contains(&"session/prompt"), "the task waits for the mode");
+    });
+}
+
+#[gpui_kit::test]
+fn a_task_waits_when_its_mode_is_not_available(cx: &mut TestAppContext) {
+    let (app, cx) = open(cx);
+    app.update_in(cx, |app, w, cx| {
+        let mut jobs = serve(app);
+        let key = open_session(app, "a", w, cx);
+        app.catalog.get_mut(&key).unwrap().harness["launchOptions"] = json!([
+            {"configId":"mode","name":"Mode","category":"mode","type":"select","value":"plan","label":"Plan only"}]);
+        app.sessions.get_mut(&key).unwrap().state.config = vec![
+            json!({"configId":"mode","name":"Mode","category":"mode","type":"select",
+                "currentValue":"auto","options":[{"name":"Auto","value":"auto"}]}),
+        ];
+        let blocks = message("Fix it");
+        app.sessions.get_mut(&key).unwrap().queued.push_now(blocks);
+        app.preferences_connected(&key, w, cx);
+        app.dequeue(&key, cx);
+        assert!(app.preferences_blocked(&key));
+        assert!(take(&mut jobs, "session/prompt").is_empty(), "not with other permissions");
+        assert_eq!(app.sessions[&key].queued.len(), 1);
+    });
+}

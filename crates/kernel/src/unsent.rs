@@ -29,17 +29,57 @@ const FORM: &str = "";
 #[derive(Default)]
 pub(super) struct Queue {
     items: VecDeque<Message>,
+    /// How many messages at the end wait for the turn to end. The ones before
+    /// them go out as soon as the agent can take them.
+    later: usize,
     revision: u64,
 }
 impl Queue {
     pub(super) fn take_batch(&mut self) -> Option<Message> {
-        let (mut text, mut blocks) = self.pop_front()?;
-        for (next, content) in self.drain(..) {
+        self.later = 0;
+        self.take_now()
+    }
+    /// Everything that may join a running turn, as one message.
+    pub(super) fn take_now(&mut self) -> Option<Message> {
+        let count = self.now();
+        if count == 0 {
+            return None;
+        }
+        let mut messages = self.drain(..count);
+        let (mut text, mut blocks) = messages.next()?;
+        for (next, content) in messages {
             text.push('\n');
             text.push_str(&next);
             blocks.extend(content);
         }
         Some((text, blocks))
+    }
+    /// How many do not wait for the end of the turn.
+    pub(super) fn now(&self) -> usize {
+        self.items.len().saturating_sub(self.later)
+    }
+    pub(super) fn push_now(&mut self, message: Message) {
+        let place = self.now();
+        self.insert(place, message);
+    }
+    pub(super) fn push_later(&mut self, message: Message) {
+        self.push_back(message);
+        self.later += 1;
+    }
+    pub(super) fn take_at(&mut self, index: usize) -> Option<Message> {
+        if index >= self.now() {
+            self.later = self.later.saturating_sub(1);
+        }
+        self.remove(index)
+    }
+    /// Move a message ahead of the one before it, if both wait for the same thing.
+    pub(super) fn move_up(&mut self, index: usize) {
+        if self.moves_up(index) {
+            self.swap(index - 1, index);
+        }
+    }
+    pub(super) fn moves_up(&self, index: usize) -> bool {
+        index > 0 && index != self.now() && index < self.items.len()
     }
 
     fn stamp(&self) -> u64 {
@@ -628,6 +668,38 @@ mod tests {
     fn message(text: &str) -> Message {
         (text.into(), vec![json!({"type":"text","text":text})])
     }
+    #[test]
+    fn messages_for_later_stay_behind_the_ones_for_now() {
+        let say = |text: &str| (text.to_owned(), vec![json!({"type":"text","text":text})]);
+        let mut queue = super::Queue::default();
+        queue.push_later(say("later one"));
+        queue.push_now(say("now one"));
+        queue.push_later(say("later two"));
+        queue.push_now(say("now two"));
+        let texts = |q: &super::Queue| q.iter().map(|m| m.0.clone()).collect::<Vec<_>>();
+        assert_eq!(
+            texts(&queue),
+            ["now one", "now two", "later one", "later two"]
+        );
+        // Nothing moves into the other group.
+        assert!(!queue.moves_up(0) && !queue.moves_up(2) && !queue.moves_up(4));
+        queue.move_up(3);
+        queue.move_up(2);
+        assert_eq!(
+            texts(&queue),
+            ["now one", "now two", "later two", "later one"]
+        );
+        assert_eq!(queue.take_now().unwrap().0, "now one\nnow two");
+        assert!(queue.take_now().is_none());
+        assert_eq!(queue.take_at(0).unwrap().0, "later two");
+        assert_eq!((queue.len(), queue.now()), (1, 0));
+        queue.push_now(say("now"));
+        // At the end of the turn everything goes, as one message.
+        assert_eq!(queue.take_batch().unwrap().0, "now\nlater one");
+        queue.push_now(say("next"));
+        assert_eq!(queue.now(), 1);
+    }
+
     #[test]
     fn one_batch_drains_all_follow_ups_in_order_with_attachments() {
         let mut queue = Queue::default();

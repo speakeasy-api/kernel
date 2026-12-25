@@ -31,6 +31,14 @@ const SCENES: &[(&str, &str)] = &[
     ("launch-task", "New session form with a task typed"),
     ("launch-open", "New session form with every setting open"),
     (
+        "launch-mode",
+        "New session form with the permission modes open",
+    ),
+    (
+        "launch-machine",
+        "New session form after another machine was chosen",
+    ),
+    (
         "sidebar",
         "Working, attention, unread, offline, remote and child sessions",
     ),
@@ -493,6 +501,8 @@ impl World {
             "launch"
                 | "launch-task"
                 | "launch-open"
+                | "launch-mode"
+                | "launch-machine"
                 | "notices-form"
                 | "blocked"
                 | "custom"
@@ -771,6 +781,55 @@ impl World {
             rusqlite::Connection::open(root.join("composer.sqlite")).map_err(|e| e.to_string())?;
         db.execute_batch("CREATE TABLE composer(scope TEXT PRIMARY KEY, data TEXT NOT NULL)")
             .map_err(|e| e.to_string())?;
+        // What earlier sessions reported, and what was chosen for the last Kit one.
+        let host = home();
+        let network = if host.is_empty() { "" } else { NETWORK };
+        let picked = |index: usize, value: &str, label: &str| {
+            let option = &config()[index];
+            json!({"configId":option["configId"], "name":option["name"], "category":option["category"],
+                "type":"select", "value":value, "label":label})
+        };
+        let reported = json!([
+            picked(0, "opus-large", "Aurora Large"),
+            picked(2, "ask", "Ask first")
+        ]);
+        for (network, host, agent, picks) in [
+            (network, host, "claude", json!([])),
+            (network, host, "kit", json!([picked(2, "ask", "Ask first")])),
+            (NETWORK, BUILDER, "kit", json!([])),
+        ] {
+            let launch = harness(agent, FERRY);
+            let mut choices = config();
+            for option in &mut choices {
+                option["currentValue"] = json!("");
+            }
+            let rows = [
+                (
+                    json!([
+                        "pickers",
+                        network,
+                        host,
+                        agent,
+                        launch["executable"],
+                        launch["args"],
+                        FERRY,
+                        []
+                    ]),
+                    json!(choices),
+                ),
+                (
+                    json!(["start", network, host, agent]),
+                    json!({"reported":reported, "picks":{"":picks}}),
+                ),
+            ];
+            for (scope, data) in rows {
+                db.execute(
+                    "INSERT OR REPLACE INTO composer VALUES (?,?)",
+                    [scope.to_string(), data.to_string()],
+                )
+                .map_err(|e| e.to_string())?;
+            }
+        }
         for (order, (agent, name, picks)) in [
             ("kit", "Deep work", ["opus-large", "high", "auto"]),
             ("kit", "Quick fixes", ["swift-small", "low", "ask"]),
@@ -2217,12 +2276,13 @@ fn stage(app: &mut Kernel, scene: &str, w: &mut Window, cx: &mut Context<Kernel>
                 [(text.to_owned(), vec![json!({"type":"text", "text":text})])],
             );
         }
-        "launch-task" => app.workspace.update(cx, |form, cx| {
+        "launch-task" | "launch-mode" | "launch-machine" => app.workspace.update(cx, |form, cx| {
             form.set_task(
                 "Fix the seat map on small phones. The aisle seats are cut off below 360 points.",
                 w,
                 cx,
-            )
+            );
+            form.open_choice(scene, cx);
         }),
         "launch-open" => app.workspace.update(cx, |form, cx| form.open_settings(cx)),
         "notices-form" => {

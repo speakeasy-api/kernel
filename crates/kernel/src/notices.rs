@@ -400,8 +400,31 @@ fn command(text: &str) -> Option<&str> {
     (!command.is_empty()).then_some(command)
 }
 
+/// A command stands out by its copy button, not by the marks around it.
+pub(super) fn plain(text: &str) -> String {
+    match command(text) {
+        Some(_) => text.replace('`', ""),
+        None => text.to_owned(),
+    }
+}
+
+/// The cause and the command of an agent that wants the user to sign in, and
+/// what to do with it.
+pub(super) fn sign_in(raw: &str) -> Option<(String, String, String)> {
+    let text = explain(raw).text;
+    let command = command(&text)?.to_owned();
+    let (cause, rest) = text.split_once(". Run `")?;
+    if !cause.ends_with("isn’t signed in") {
+        return None;
+    }
+    let (_, place) = rest.split_once("` ")?;
+    let place = place.split_once(',').map_or(place, |(place, _)| place);
+    let step = format!("Run this {place}, then reconnect.");
+    Some((cause.to_owned(), command, step))
+}
+
 /// Copies just that command. Kernel never runs it.
-fn copy_command(text: &str) -> Option<impl IntoElement + use<>> {
+pub(super) fn copy_command(text: &str) -> Option<impl IntoElement + use<>> {
     let command = command(text)?.to_owned();
     Some(
         row().ml(px(-4.)).text_size(scaled(12.)).child(
@@ -533,6 +556,7 @@ impl RenderOnce for Problem {
     fn render(self, _: &mut Window, _: &mut App) -> impl IntoElement {
         let Explained { text, details, .. } = self.explained;
         let copy = copy_command(&text);
+        let text = plain(&text);
         div()
             .id(self.id.clone())
             .flex()
@@ -640,7 +664,7 @@ impl Kernel {
         for notice in self.notices.visible(self.active()) {
             let id = notice.id;
             let (mark, color) = notice.severity.mark();
-            let text = &notice.explained.text;
+            let text = plain(&notice.explained.text);
             cards.push((
                 Some(Timed::Notice(id)),
                 card(("notice", id))

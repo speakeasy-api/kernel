@@ -183,6 +183,8 @@ struct Session {
     alias: String,
     wire: Value,
     connecting: bool,
+    // The agent is making a new session, so it reports its own settings.
+    fresh: bool,
     // When the current connection attempt began.
     since: Option<Instant>,
     attaching: Vec<Value>,
@@ -270,6 +272,8 @@ struct Kernel {
     restore_key: Option<String>,
     mesh: Value,
     mesh_sync: network::MeshSync,
+    // The machine and launch that the start form was opened for.
+    start_at: Option<(String, Value)>,
     syncing: HashSet<String>,
     hosts: HashMap<String, Value>,
     network_epoch: u64,
@@ -399,6 +403,7 @@ impl Kernel {
             recovering: VecDeque::new(),
             mesh: Value::Null,
             mesh_sync: Default::default(),
+            start_at: None,
             syncing: HashSet::new(),
             hosts: HashMap::new(),
             network_epoch: 0,

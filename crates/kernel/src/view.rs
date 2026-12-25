@@ -147,6 +147,11 @@ impl Kernel {
         }
         if self.panel == Panel::Workspace && panel != Panel::Workspace {
             self.workspace.update(cx, |p, cx| p.cancel(cx));
+            self.start_at = None;
+            // The form may have been looking at another machine.
+            if let Some(entry) = self.current() {
+                self.host = entry.host.clone();
+            }
         }
         if self.panel == Panel::Dock && panel != Panel::Dock {
             self.dock_closed(cx);
@@ -209,6 +214,7 @@ impl Kernel {
                     return;
                 }
                 self.close_drawer();
+                self.workspace.update(cx, |p, _| p.origin = None);
                 self.prepare_workspace(w, cx);
             }
             _ => {
@@ -220,6 +226,46 @@ impl Kernel {
                 w.focus(target, cx)
             }
         }
+        cx.notify();
+    }
+    /// Point the start form at another machine. The task stays, and the folder is
+    /// the same project there if it has one.
+    pub(super) fn move_start(
+        &mut self,
+        host: &str,
+        folder: &str,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let name = |path: &str| {
+            path.rsplit(['/', '\\'])
+                .find(|part| !part.is_empty())
+                .map(str::to_owned)
+        };
+        let wanted = name(folder);
+        let mut entries = self.catalog.visible();
+        entries.retain(|e| e.host == host && sidebar::listed(e));
+        entries.sort_by(|a, b| b.saved_at.cmp(&a.saved_at));
+        let same = entries
+            .iter()
+            .find(|e| wanted.is_some() && e.harness["cwd"].as_str().and_then(name) == wanted)
+            .map(|e| e.harness.clone());
+        // Another project's folder would be a guess, so the form asks for one.
+        let start = same.or_else(|| {
+            let mut harness = entries.first()?.harness.clone();
+            for field in [
+                "cwd",
+                "additionalDirectories",
+                "workspaceId",
+                "environmentId",
+            ] {
+                harness.as_object_mut()?.remove(field);
+            }
+            Some(harness)
+        });
+        self.start_at = start.map(|harness| (host.to_owned(), harness));
+        self.host = host.to_owned();
+        self.prepare_workspace(w, cx);
         cx.notify();
     }
     fn prepare_workspace(&mut self, w: &mut Window, cx: &mut Context<Self>) {
@@ -248,21 +294,25 @@ impl Kernel {
                 }
             }
         }
-        let cwd = self
-            .current()
-            .filter(|e| e.host == host)
-            .and_then(|e| e.harness["cwd"].as_str())
-            .or_else(|| recent.first().map(String::as_str))
-            .map(str::to_owned)
-            .unwrap_or_default();
         let closable = self.session().is_some();
-        // The open session, or the last one here. Folder and harness go together.
+        // The project the form was opened for, the open session, or the last one
+        // here. Folder and harness go together.
         let template = self
-            .current()
-            .filter(|e| e.host == host)
-            .map(|e| e.harness.clone())
+            .start_at
+            .as_ref()
+            .filter(|(at, _)| *at == host)
+            .map(|(_, harness)| harness.clone())
+            .or_else(|| {
+                self.current()
+                    .filter(|e| e.host == host)
+                    .map(|e| e.harness.clone())
+            })
             .or(last)
-            .unwrap_or_else(|| json!({"cwd":cwd}));
+            .unwrap_or_else(|| json!({"cwd":""}));
+        let machines = hosts
+            .iter()
+            .map(|h| (h.clone(), self.machine_label(h)))
+            .collect();
         let last_profile = self.catalog.settings.last_profiles.get(&host).cloned();
         let used = self
             .catalog
@@ -278,6 +328,7 @@ impl Kernel {
             p.epoch = self.network_epoch;
             p.machine = self.machine_name(&host);
             p.network = network;
+            p.machines = machines;
             p.recent = recent;
             p.closable = closable;
             p.open(host, hosts, template, w, cx);

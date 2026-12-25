@@ -22,6 +22,11 @@ pub(super) enum WorkspaceEvent {
         task: String,
         profile: Option<String>,
     },
+    /// Start on another machine. `folder` is where the form is now.
+    Machine {
+        host: String,
+        folder: String,
+    },
     Close,
     Error(String),
 }
@@ -537,6 +542,9 @@ struct Transfer {
     path: String,
     destination: String,
     id: String,
+    source: String,
+    /// The start form asked for the copy, and starts its task there.
+    form: bool,
 }
 
 enum Request {
@@ -554,8 +562,38 @@ enum Request {
     Folder(String),
 }
 
+/// Where a task could be copied from, after another machine was chosen.
+pub(super) struct Origin {
+    host: String,
+    machine: String,
+    folder: String,
+    /// Start in a copy of that folder instead of a folder already there.
+    copy: bool,
+}
+
+/// The settings that the start form offers besides the harness's own setup.
+const SETTINGS: [(&str, &str); 2] = [("model", "Model"), ("mode", "Mode")];
+
+/// Which list of choices is open below the form's buttons.
+#[derive(Clone, Copy, PartialEq)]
+enum Open {
+    Machine,
+    Setting(usize),
+}
+
 pub(super) struct Workspace {
     host: String,
+    /// Every machine that is online, with its name.
+    pub(super) machines: Vec<(String, String)>,
+    pub(super) origin: Option<Origin>,
+    open: Option<Open>,
+    // What is known about the chosen harness, and which one that is.
+    start: preferences::Start,
+    start_key: Option<(String, String, Choice)>,
+    /// Settings changed here, by kind. None is the harness's own default.
+    picks: HashMap<&'static str, Option<Value>>,
+    pick_filter: Entity<InputState>,
+    pick_scroll: ScrollHandle,
     /// What copy calls that machine.
     pub(super) machine: String,
     // The machine's approval rules, which also cover a session that starts here.
@@ -637,6 +675,7 @@ impl Workspace {
         let cwd = field("/path/to/project");
         let session_filter = field("Filter 0 sessions");
 
+        let pick_filter = field("Filter");
         let executable = field("Command name or full path");
         let args = field("acp --verbose");
         let extra = cx.new(|cx| {
@@ -653,6 +692,7 @@ impl Workspace {
         });
         cx.subscribe(&cwd, |this, _, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Change) {
+                this.keep_folder();
                 this.edited(cx);
                 this.watch_folder(cx);
             }
@@ -684,6 +724,12 @@ impl Workspace {
             }
         })
         .detach();
+        cx.subscribe(&pick_filter, |_, _, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change) {
+                cx.notify();
+            }
+        })
+        .detach();
         cx.subscribe(&session_filter, |this, _, event: &InputEvent, cx| {
             if this.page == Page::Sessions && matches!(event, InputEvent::Change) {
                 this.session_index = 0;
@@ -703,6 +749,14 @@ impl Workspace {
             });
         Self {
             host: String::new(),
+            machines: vec![],
+            origin: None,
+            open: None,
+            start: Default::default(),
+            start_key: None,
+            picks: HashMap::new(),
+            pick_filter,
+            pick_scroll: ScrollHandle::new(),
             machine: String::new(),
             approvals: Value::Null,
             hosts: vec![],
@@ -853,6 +907,10 @@ impl Workspace {
         self.touched = false;
         self.folder_open = false;
         self.harness_open = false;
+        self.start_key = None;
+        if self.open != Some(Open::Machine) {
+            self.open = None;
+        }
         let known = self.template["executable"].is_string();
         // Start the way the last session did, unless it used another harness.
         let profile = self.profiles.iter().position(|p| {
@@ -913,6 +971,19 @@ impl Workspace {
     pub(super) fn open_settings(&mut self, cx: &mut Context<Self>) {
         self.folder_open = true;
         self.harness_open = true;
+        cx.notify();
+    }
+
+    /// Open one list of choices, for a demo scene.
+    pub(super) fn open_choice(&mut self, scene: &str, cx: &mut Context<Self>) {
+        match scene {
+            "launch-mode" => self.open = Some(Open::Setting(1)),
+            "launch-machine" => {
+                self.open = Some(Open::Machine);
+                self.move_to(1, cx);
+            }
+            _ => (),
+        }
         cx.notify();
     }
 
@@ -987,6 +1058,9 @@ impl Workspace {
     fn blocked(&self, cx: &App) -> Option<String> {
         if let Err(reason) = self.harness(cx) {
             return Some(reason);
+        }
+        if self.copying().is_some() {
+            return None;
         }
         let cwd = self.cwd(cx).ok()?;
         self.folder_problem
@@ -1098,6 +1172,131 @@ impl Workspace {
             }
         }
         cx.notify();
+    }
+
+    /// Copy the folder over first, then start the task in the copy.
+    fn launch_copy(&mut self, harness: Value, cx: &mut Context<Self>) {
+        let Some(origin) = &self.origin else { return };
+        let source = origin.host.clone();
+        self.listed = harness;
+        self.transfer(source, self.host.clone(), true, cx);
+    }
+
+    fn copying(&self) -> Option<&Origin> {
+        self.origin.as_ref().filter(|origin| origin.copy)
+    }
+
+    /// The user chose a folder that is already on this machine.
+    fn keep_folder(&mut self) {
+        if let Some(origin) = &mut self.origin {
+            origin.copy = false;
+        }
+    }
+
+    fn move_to(&mut self, i: usize, cx: &mut Context<Self>) {
+        let Some((host, _)) = self.machines.get(i).filter(|(host, _)| *host != self.host) else {
+            return;
+        };
+        let host = host.clone();
+        let folder = match &self.origin {
+            Some(origin) => origin.folder.clone(),
+            None => self.cwd.read(cx).value().trim().to_owned(),
+        };
+        if self.origin.as_ref().is_some_and(|o| o.host == host) {
+            self.origin = None;
+        } else if let Some(origin) = &mut self.origin {
+            origin.copy = false;
+        } else if absolute(&folder) {
+            self.origin = Some(Origin {
+                host: self.host.clone(),
+                machine: self.machine_title(&self.host),
+                folder: folder.clone(),
+                copy: false,
+            });
+        }
+        cx.emit(WorkspaceEvent::Machine { host, folder });
+    }
+
+    fn machine_title(&self, host: &str) -> String {
+        self.machines
+            .iter()
+            .find(|(h, _)| h == host)
+            .map_or_else(|| label(host), |(_, name)| name.clone())
+    }
+
+    fn profile(&self) -> Option<&preferences::Profile> {
+        match self.selection {
+            Choice::Profile(i) => self.profiles.get(i),
+            _ => None,
+        }
+    }
+
+    /// Look up what is known about the chosen harness, and what was chosen for it
+    /// last time.
+    fn learn(&mut self, cx: &App) {
+        let cwd = self.cwd(cx).unwrap_or_default();
+        let harness = self.agent(&cwd, cx).ok().or_else(|| {
+            // Its settings are known even while its program is still looked up.
+            self.profile().map(|p| p.harness.clone())
+        });
+        let Some(harness) = harness else {
+            self.start = Default::default();
+            self.start_key = None;
+            self.picks.clear();
+            return;
+        };
+        let name = match registered(&harness) {
+            Some(i) => PRESETS[i].id.clone(),
+            None => json!([harness["executable"], harness["args"]]).to_string(),
+        };
+        let key = (self.host.clone(), name, self.selection);
+        if self.start_key.as_ref() == Some(&key) {
+            return;
+        }
+        let network = if self.host.is_empty() {
+            ""
+        } else {
+            &self.network
+        };
+        let profile = self.profile().map_or("", |p| &p.name);
+        self.start = preferences::load_start(network, &self.host, &harness, profile);
+        self.picks = SETTINGS
+            .iter()
+            .filter_map(|(kind, ..)| {
+                let pick = self
+                    .start
+                    .picks
+                    .iter()
+                    .find(|o| preferences::kind(o) == *kind)?;
+                Some((*kind, Some(pick.clone())))
+            })
+            .collect();
+        self.start_key = Some(key);
+    }
+
+    /// What the session will be asked to use. None is the harness's own default.
+    fn setting(&self, kind: &str) -> Option<&Value> {
+        match self.picks.get(kind) {
+            Some(pick) => pick.as_ref(),
+            None => self
+                .profile()?
+                .options
+                .iter()
+                .find(|o| preferences::kind(o) == kind),
+        }
+    }
+
+    /// Everything to set before the first message. None leaves the harness alone.
+    fn launch_options(&self) -> Option<Vec<Value>> {
+        let mut options = self.profile().map(|p| p.options.clone());
+        for (kind, pick) in &self.picks {
+            if pick.is_some() || options.is_some() {
+                let options = options.get_or_insert_default();
+                options.retain(|o| preferences::kind(o) != *kind);
+                options.extend(pick.clone());
+            }
+        }
+        options
     }
 
     fn launching(&self) -> bool {
@@ -1258,7 +1457,11 @@ impl Workspace {
         if !self.hosts.contains(&self.host) {
             return Err("Select an online machine.".into());
         }
-        let folder = self.cwd(cx);
+        let copying = self.copying();
+        let folder = match copying {
+            Some(origin) => Ok(origin.folder.clone()),
+            None => self.cwd(cx),
+        };
         let mut harness = self.agent(folder.as_deref().unwrap_or_default(), cx)?;
         let cwd = folder?;
         let cwd = cwd.as_str();
@@ -1276,12 +1479,21 @@ impl Workspace {
                 dirs.push(path.to_owned());
             }
         }
+        if copying.is_some() {
+            if !dirs.is_empty() {
+                return Err("Remove the additional directories to start in a copy.".into());
+            }
+            if registered(&harness).is_none() {
+                return Err("A custom command can’t start in a copy. Choose a harness.".into());
+            }
+        }
         harness["additionalDirectories"] = json!(dirs);
         Ok(harness)
     }
 
     fn select_path(&mut self, path: String, w: &mut Window, cx: &mut Context<Self>) {
         set(&self.cwd, path, w, cx);
+        self.keep_folder();
         self.page = Page::Form;
         self.edited(cx);
         self.watch_folder(cx);
@@ -1356,13 +1568,18 @@ impl Workspace {
         self.pending.clear();
         self.hosts.clear();
         self.touched = false;
+        self.origin = None;
         let mut harness = harness;
         let mut profile = None;
-        if session_id.is_none()
-            && let Choice::Profile(i) = self.selection
-        {
-            harness["launchOptions"] = json!(self.profiles[i].options);
-            profile = Some(self.profiles[i].name.clone());
+        if session_id.is_none() {
+            profile = self.profile().map(|p| p.name.clone());
+            let network = if host.is_empty() { "" } else { &self.network };
+            let picks: Vec<_> = self.picks.values().flatten().cloned().collect();
+            let name = profile.as_deref().unwrap_or_default();
+            preferences::save_picks(network, &host, &harness, name, &picks);
+            if let Some(options) = self.launch_options() {
+                harness["launchOptions"] = json!(options);
+            }
         }
         cx.emit(WorkspaceEvent::Open {
             host,
@@ -1377,6 +1594,7 @@ impl Workspace {
     // Both act on the current session, not on unfinished edits to the form.
     pub(super) fn new_environment(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         self.reset(w, cx);
+        self.picks.clear();
         self.start(Page::Transfer, cx);
     }
 
@@ -1430,6 +1648,7 @@ impl Workspace {
                         self.listed = harness;
                     }
                 }
+                _ if self.copying().is_some() => self.launch_copy(harness, cx),
                 _ => self.launch(harness, cx),
             },
         }
@@ -1446,12 +1665,18 @@ impl Workspace {
     ) {
         self.cancel(cx);
         self.inline = Some(id);
-        self.host = source;
+        self.host = source.clone();
         self.listed = harness;
-        self.transfer(destination, cx);
+        self.transfer(source, destination, false, cx);
     }
 
-    fn transfer(&mut self, destination: String, cx: &mut Context<Self>) {
+    fn transfer(
+        &mut self,
+        source: String,
+        destination: String,
+        form: bool,
+        cx: &mut Context<Self>,
+    ) {
         let Some(preset) = registered(&self.listed) else {
             return;
         };
@@ -1461,6 +1686,8 @@ impl Workspace {
             preset,
             path: self.listed["cwd"].as_str().unwrap_or_default().into(),
             id: uuid::Uuid::new_v4().to_string(),
+            source,
+            form,
         };
         self.page = Page::Preparing;
         self.error.clear();
@@ -1581,18 +1808,21 @@ impl Workspace {
             request => request,
         };
         let listing = matches!(request, Request::Sessions(_));
-        let preparing = matches!(
-            request,
-            Request::Status(_) | Request::Destination(..) | Request::Prepare(..)
-        );
+        let preparing = match &request {
+            Request::Status(job) | Request::Destination(job, _) | Request::Prepare(job, _) => {
+                Some(job.form)
+            }
+            _ => None,
+        };
         if let Err(error) = result.and_then(|value| self.receive(request, value, cx)) {
-            if preparing {
+            if let Some(form) = preparing {
                 if let Some(id) = self.inline.take() {
                     self.pending.clear();
                     cx.emit(WorkspaceEvent::Prepared(id, Err(error)));
                     return;
                 }
-                self.page = Page::Transfer;
+                self.page = if form { Page::Form } else { Page::Transfer };
+                self.refused |= form;
                 self.pending.retain(|_, r| !matches!(r, Request::Progress));
             }
             self.error = error;
@@ -1624,7 +1854,7 @@ impl Workspace {
             }
             Request::Status(mut job) => {
                 let (source, destination) =
-                    transfer_addresses(&self.host, &job.session_host, &value)?;
+                    transfer_addresses(&job.source, &job.session_host, &value)?;
                 job.destination = destination;
                 self.progress = format!("Checking {}…", PRESETS[job.preset].name);
                 self.call(
@@ -1657,12 +1887,17 @@ impl Workspace {
                     self.pending.clear();
                     cx.emit(WorkspaceEvent::Prepared(id, Ok(harness)));
                 } else {
+                    let task = if job.form {
+                        self.task(cx).trim().to_owned()
+                    } else {
+                        String::new()
+                    };
                     self.finish(
                         job.session_host,
                         harness,
                         None,
                         "New session".into(),
-                        String::new(),
+                        task,
                         cx,
                     );
                 }
@@ -2164,6 +2399,9 @@ impl Workspace {
             self.harness_open = true;
         }
         self.harness_open |= self.unready(cx);
+        if self.copying().is_some() {
+            return;
+        }
         let Ok(cwd) = self.cwd(cx) else {
             self.folder_open = true;
             return;
@@ -2190,7 +2428,243 @@ impl Workspace {
         }
     }
 
-    /// The task, then where and how it runs. A returning user sees those as two
+    /// The machine, model and permission mode, each with its value in full.
+    fn setting_buttons(&self, cx: &Context<Self>) -> Vec<ui::Control> {
+        let toggle =
+            |id: &'static str, open: Open, name: &str, value: String, last: Option<&str>| {
+                let shown = self.open == Some(open);
+                let label = match last {
+                    Some(last) => format!("{name}: {value}, last time {last}"),
+                    None => format!("{name}: {value}"),
+                };
+                ui::control(id, Role::Button, format!("{label}. Change"))
+                    .aria_expanded(shown)
+                    .min_h(px(if cfg!(mobile) { ui::TOUCH } else { 32. }))
+                    .max_w_full()
+                    .px(px(12.))
+                    .gap(px(6.))
+                    .border_1()
+                    .border_color(rgb(if shown { MUTED } else { EDGE }))
+                    .hover(|s| s.bg(rgb(HOVER)).border_color(rgb(MUTED)))
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_color(rgb(MUTED))
+                            .child(name.to_owned()),
+                    )
+                    .child(div().min_w_0().child(value))
+                    .children(last.map(|last| {
+                        div()
+                            .min_w_0()
+                            .text_color(rgb(MUTED))
+                            .child(format!("last time {last}"))
+                    }))
+                    .on_click(cx.listener(move |this, _, w, cx| {
+                        this.open = (this.open != Some(open)).then_some(open);
+                        set(&this.pick_filter, "", w, cx);
+                        this.pick_scroll = ScrollHandle::new();
+                        cx.notify();
+                    }))
+            };
+        let mut buttons = Vec::new();
+        // With only this computer there is nothing to tell apart.
+        if self.machines.len() > 1 || !self.host.is_empty() {
+            let name = self.machine_title(&self.host);
+            buttons.push(toggle(
+                "change-machine",
+                Open::Machine,
+                "Machine",
+                name,
+                None,
+            ));
+        }
+        if self.start_key.is_none() {
+            return buttons;
+        }
+        let ids = ["change-model", "change-mode"];
+        for (i, (kind, name)) in SETTINGS.into_iter().enumerate() {
+            let choices = self.start.choices(kind);
+            let set = self.setting(kind);
+            if set.is_none() && choices.is_empty() && self.start.known() {
+                continue;
+            }
+            let value = set.map_or_else(
+                || self.default_name(),
+                |o| o["label"].as_str().unwrap_or_default().to_owned(),
+            );
+            let last = set.is_none().then(|| self.start.reported(kind)).flatten();
+            buttons.push(toggle(ids[i], Open::Setting(i), name, value, last));
+        }
+        buttons
+    }
+
+    fn agent_name(&self) -> String {
+        match self.selection {
+            Choice::Profile(i) => harness_name(&self.profiles[i].harness).to_owned(),
+            Choice::Custom => "The agent".into(),
+            _ => self.harness_label(),
+        }
+    }
+
+    fn default_name(&self) -> String {
+        "Agent’s default".into()
+    }
+
+    fn open_choices(&self, cx: &Context<Self>) -> Option<Div> {
+        match self.open? {
+            Open::Machine => Some(self.machine_choices(cx)),
+            Open::Setting(i) => Some(self.setting_choices(i, cx)),
+        }
+    }
+
+    fn machine_choices(&self, cx: &Context<Self>) -> Div {
+        let choices = group()
+            .id(ui::radios("machine-choices"))
+            .gap(px(8.))
+            .role(Role::RadioGroup)
+            .aria_label("Machine")
+            .children(self.machines.iter().enumerate().map(|(i, (host, name))| {
+                let selected = *host == self.host;
+                choice(("machine", i), name.clone(), selected, None, cx, |_| ()).on_click(
+                    cx.listener(move |this, _, _, cx| {
+                        this.move_to(i, cx);
+                        cx.notify();
+                    }),
+                )
+            }));
+        col()
+            .mt(px(10.))
+            .gap(px(10.))
+            .child(caption("Machine"))
+            .child(choices)
+            .when_some(self.origin.as_ref(), |el, origin| {
+                let folder = origin.folder.rsplit(['/', '\\']).next().unwrap_or_default();
+                let copy = origin.copy;
+                el.child(
+                    ui::checkbox(
+                        "copy-folder",
+                        format!("Start in a copy of {folder} from {}", origin.machine),
+                        copy,
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if let Some(origin) = &mut this.origin {
+                            origin.copy = !copy;
+                        }
+                        this.edited(cx);
+                    })),
+                )
+            })
+    }
+
+    fn setting_choices(&self, index: usize, cx: &Context<Self>) -> Div {
+        let (kind, name) = SETTINGS[index];
+        let choices = self.start.choices(kind);
+        if choices.is_empty() {
+            let text = format!(
+                "{} lists its choices once it has run on {}. Until then it uses its own default.",
+                self.agent_name(),
+                self.machine_title(&self.host)
+            );
+            return col().mt(px(10.)).gap(px(10.)).child(caption(name)).child(
+                div()
+                    .line_height(scaled(19.))
+                    .text_color(rgb(MUTED))
+                    .child(text),
+            );
+        }
+        let long = choices.len() > 10;
+        let query = self.pick_filter.read(cx).value().trim().to_lowercase();
+        let current = self.setting(kind).map(|o| &o["value"]);
+        let option = |i: usize, title: String, about: String, selected: bool| {
+            let label = if about.is_empty() {
+                title.clone()
+            } else {
+                format!("{title}, {about}")
+            };
+            ui::control(("setting", i), Role::RadioButton, label)
+                .toggled(selected)
+                .flex_none()
+                .items_start()
+                .gap(px(9.))
+                .px(px(12.))
+                .py(px(if cfg!(mobile) { 12. } else { 7. }))
+                .when(selected, |s| s.bg(rgb(AMBER).opacity(0.05)))
+                .hover(|s| s.bg(rgb(HOVER)))
+                .child(ui::radio_mark(selected).mt(px(3.)))
+                .child(
+                    col()
+                        .flex_1()
+                        .min_w_0()
+                        .child(div().line_height(scaled(20.)).child(title))
+                        .when(!about.is_empty(), |s| {
+                            s.child(
+                                div()
+                                    .text_size(scaled(12.))
+                                    .line_height(scaled(17.))
+                                    .text_color(rgb(MUTED))
+                                    .child(about),
+                            )
+                        }),
+                )
+        };
+        let default = match self.start.reported(kind) {
+            Some(last) => format!("It was {last} last time. The agent decides."),
+            None => "The agent decides, and shows it once the session is open.".into(),
+        };
+        let mut rows = vec![
+            option(0, self.default_name(), default, current.is_none()).on_click(cx.listener(
+                move |this, _, _, cx| {
+                    this.picks.insert(kind, None);
+                    this.pick_scroll.scroll_to_item(0);
+                    this.touched = true;
+                    cx.notify();
+                },
+            )),
+        ];
+        for (provider, v) in &choices {
+            let title = v["name"].as_str().unwrap_or_default().to_owned();
+            let about = [*provider, v["description"].as_str().unwrap_or_default()]
+                .into_iter()
+                .filter(|part| !part.is_empty())
+                .collect::<Vec<_>>()
+                .join(" · ");
+            if long && !format!("{title} {about}").to_lowercase().contains(&query) {
+                continue;
+            }
+            let value = v["value"].clone();
+            let place = rows.len();
+            rows.push(
+                option(place, title, about, current == Some(&value)).on_click(cx.listener(
+                    move |this, _, _, cx| {
+                        if let Some(pick) = this.start.option(kind, &value) {
+                            this.picks.insert(kind, Some(pick));
+                        }
+                        this.pick_scroll.scroll_to_item(place);
+                        this.touched = true;
+                        cx.notify();
+                    },
+                )),
+            );
+        }
+        col()
+            .mt(px(10.))
+            .gap(px(10.))
+            .child(caption(name))
+            .when(long, |el| el.child(row().child(field(&self.pick_filter))))
+            .child(
+                ui::radio_group(("setting-choices", index), name)
+                    .flex()
+                    .flex_col()
+                    .max_h(px(264.))
+                    .overflow_y_scroll()
+                    .track_scroll(&self.pick_scroll)
+                    .border_1()
+                    .border_color(rgb(EDGE))
+                    .children(rows),
+            )
+    }
+
+    /// The task, then where and how it runs. A returning user sees those as
     /// buttons with the last choices. On first run nothing can start without a
     /// harness and a folder, so those are asked for first.
     fn form(&self, width: f32, cx: &Context<Self>) -> Div {
@@ -2216,6 +2690,11 @@ impl Workspace {
                     1 => format!("{name} and 1 more folder"),
                     _ => format!("{name} and {extra} more folders"),
                 };
+                let copied = self.copying().map(|origin| {
+                    let name = origin.folder.rsplit(['/', '\\']).next();
+                    format!("Copy of {}", name.unwrap_or_default())
+                });
+                let value = copied.unwrap_or(value);
                 el.child(
                     closed("change-folder", "Project folder", "folder", value)
                         .when(cfg!(desktop), |el| {
@@ -2244,7 +2723,8 @@ impl Workspace {
                         }),
                     ),
                 )
-            });
+            })
+            .children(self.setting_buttons(cx));
         let first = self.welcome_needed();
         let task = col()
             .gap(px(10.))
@@ -2275,9 +2755,8 @@ impl Workspace {
                     .child(self.folder_choices(cx))
             })
             .child(task)
-            .when(!self.folder_open || !self.harness_open, |el| {
-                el.child(settings)
-            })
+            .child(settings)
+            .children(self.open_choices(cx))
             .when(!first && self.folder_open, |el| {
                 el.child(self.folder_choices(cx))
             })
@@ -3041,7 +3520,7 @@ impl Workspace {
         let name = registered(&self.listed).map_or("agent", |i| PRESETS[i].name.as_str());
         col().gap(px(10.)).child(note(format!("From {}",label(&self.host)))).child(self.listed["cwd"].as_str().unwrap_or_default().to_string())
             .child(format!("Choose a destination to copy this workspace and start a new {name} session there. The source session stays on its machine."))
-            .children(self.hosts.iter().enumerate().filter(|(_,host)|**host!=self.host).map(|(i,host)|button(("dest",i),format!("Copy to {}",label(host)),false,cx,move|this,_,cx|this.transfer(this.hosts[i].clone(),cx))))
+            .children(self.hosts.iter().enumerate().filter(|(_,host)|**host!=self.host).map(|(i,host)|button(("dest",i),format!("Copy to {}",label(host)),false,cx,move|this,_,cx|this.transfer(this.host.clone(),this.hosts[i].clone(),false,cx))))
     }
 }
 
@@ -3051,6 +3530,7 @@ impl Render for Workspace {
         let height = f32::from(window.viewport_size().height);
         if !matches!(self.page, Page::Transfer | Page::Preparing) {
             self.reveal_missing(cx);
+            self.learn(cx);
             let mobile = width <= 760.;
             let heading = row()
                 .justify_between()
@@ -3087,10 +3567,13 @@ impl Render for Workspace {
             let blocked = self.blocked(cx);
             let launching = self.launching();
             let ready = blocked.is_none() && !launching;
+            let empty = self.task.read(cx).value().trim().is_empty();
             let start = button(
                 "start",
                 if launching {
                     "Checking folder…"
+                } else if empty && ready {
+                    "Start without a task"
                 } else {
                     "Start session"
                 },
@@ -3107,19 +3590,21 @@ impl Render for Workspace {
             .px(px(16.))
             .min_h(px(if mobile { 44. } else { 36. }))
             .font_weight(FontWeight::MEDIUM)
-            .when(ready, |b| {
+            .when(ready && !empty, |b| {
                 b.bg(amber_fill())
                     .border_1()
                     .border_color(rgb(AMBER))
                     .text_color(rgb(ON_AMBER))
                     .hover(|b| b.bg(amber_fill()))
             })
-            .when(!ready, |b| b.border_color(rgb(EDGE)).text_color(rgb(TX)))
+            .when(!ready || empty, |b| {
+                b.border_color(rgb(EDGE)).text_color(rgb(TX))
+            })
             .disabled(launching)
             .when_some(blocked.clone(), |b, reason| b.blocked(Some(reason)))
             .when(mobile, |b| b.w_full());
             let refused = self.refused;
-            let untasked = self.untasked && self.task.read(cx).value().trim().is_empty();
+            let untasked = self.untasked && empty;
             let gutter = px(if mobile { 16. } else { 32. });
             let form = col()
                 .flex_none()
@@ -3143,7 +3628,8 @@ impl Render for Workspace {
                     (Some(error), _) => el.child(problem(error, true)),
                     (None, Some(reason)) => el.child(problem(reason, refused)),
                     (None, None) if untasked => el.child(problem(
-                        "Write a task first, or choose Start session to begin without one.".into(),
+                        "Write a task first, or start without one to attach files or use commands."
+                            .into(),
                         false,
                     )),
                     (None, None) => el,
@@ -3643,6 +4129,77 @@ mod tests {
             assert!(p.folder_open && !p.harness_open);
         });
     }
+    #[gpui_kit::test]
+    fn the_machine_model_and_mode_are_chosen_before_a_task_is_sent(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use super::{Choice, Workspace, WorkspaceEvent, preferences::Profile};
+        use gpui_kit::{AppContext as _, VisualTestContext};
+        cx.update(gpui_kit::init);
+        let heard = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let events = heard.clone();
+        let mut form = None;
+        let window = cx.add_window(|w, cx| {
+            let view = cx.new(|cx| Workspace::new(w, cx));
+            cx.subscribe(&view, move |_, _, event: &WorkspaceEvent, _| match event {
+                WorkspaceEvent::Open { harness, task, .. } => events
+                    .borrow_mut()
+                    .push((task.clone(), harness["launchOptions"].clone())),
+                WorkspaceEvent::Machine { host, folder } => {
+                    events.borrow_mut().push((host.clone(), json!(folder)))
+                }
+                _ => (),
+            })
+            .detach();
+            form = Some(view.clone());
+            gpui_kit::component::Root::new(view, w, cx)
+        });
+        let form = form.unwrap();
+        let cx = VisualTestContext::from_window(window.into(), cx).into_mut();
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().to_str().unwrap().to_owned();
+        let option = |kind: &str, value: &str| json!({"configId":kind,"name":kind,"category":kind,"type":"select","value":value,"label":value});
+        form.update_in(cx, |p, w, cx| {
+            p.machines = vec![("".into(), "This Mac".into()), ("peer".into(), "Studio".into())];
+            let harness = json!({"harnessId":"kit-test","executable":"/bin/agent-for-this-test","args":[],"cwd":path});
+            p.open("".into(), vec!["".into(), "peer".into()], harness.clone(), w, cx);
+            p.learn(cx);
+            assert!(p.launch_options().is_none(), "the agent decides");
+            assert!(p.setting("mode").is_none());
+            p.picks.insert("mode", Some(option("mode", "plan")));
+            assert_eq!(p.launch_options().unwrap(), [option("mode", "plan")]);
+            // A profile gives the rest. What was changed here goes first.
+            let mut profile = Profile::sample("Deep", harness);
+            profile.options = vec![option("model", "big"), option("mode", "auto")];
+            p.profiles = vec![profile];
+            p.selection = Choice::Profile(0);
+            assert_eq!(p.setting("model").unwrap()["value"], "big");
+            assert_eq!(p.setting("mode").unwrap()["value"], "plan");
+            p.picks.insert("mode", None);
+            assert_eq!(p.launch_options().unwrap(), [option("model", "big")]);
+            p.selection = Choice::Template;
+            p.learn(cx);
+            p.picks.insert("mode", Some(option("mode", "plan")));
+            // Another machine keeps the task and can take a copy of the folder.
+            p.set_task("Go", w, cx);
+            p.move_to(1, cx);
+            let origin = p.origin.as_mut().unwrap();
+            assert_eq!((origin.machine.as_str(), origin.copy), ("This Mac", false));
+            origin.copy = true;
+            assert_eq!(p.harness(cx).err().unwrap(), "A custom command can’t start in a copy. Choose a harness.");
+            p.keep_folder();
+            assert!(p.copying().is_none() && p.task(cx) == "Go");
+        });
+        cx.run_until_parked();
+        assert_eq!(heard.take(), [("peer".to_owned(), json!(path))]);
+        form.update_in(cx, |p, w, cx| p.submit(w, cx));
+        cx.run_until_parked();
+        assert_eq!(
+            heard.take(),
+            [("Go".to_owned(), json!([option("mode", "plan")]))]
+        );
+    }
+
     #[::core::prelude::v1::test]
     fn setup_lists_only_what_is_missing() {
         let steps = |i: usize, paths: serde_json::Value, windows| {

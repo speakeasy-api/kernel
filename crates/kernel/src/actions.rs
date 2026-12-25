@@ -46,8 +46,13 @@ impl Kernel {
                 text,
                 blocks,
                 steer,
+                later,
             } => {
                 if self.submit_preview(key, text, blocks, w, cx) {
+                    return;
+                }
+                if *later {
+                    self.send_later(key, text.clone(), blocks.clone(), cx);
                     return;
                 }
                 if *steer && !self.sessions[key].state.running {
@@ -247,15 +252,12 @@ impl Kernel {
         };
         match name {
             "new" => {
-                self.open_session(entry.host, entry.harness, None, String::new(), w, cx);
-                if !param.is_empty() {
-                    let k = self.active().unwrap().to_owned();
-                    self.send(
-                        &k,
-                        param.to_owned(),
-                        vec![json!({"type":"text","text":param})],
-                        cx,
-                    );
+                if param.trim().is_empty() {
+                    self.start_in(entry.host, entry.harness, w, cx);
+                } else {
+                    self.start_form(entry.host, entry.harness, w, cx);
+                    self.workspace
+                        .update(cx, |form, cx| form.restore_task(param.to_owned(), w, cx));
                 }
             }
             "resume" if !param.is_empty() => self.open_session(

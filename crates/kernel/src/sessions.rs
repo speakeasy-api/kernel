@@ -331,6 +331,32 @@ impl Kernel {
             self.focus(w, cx);
         }
     }
+    /// Open the start form for this project. A blank session that still has the
+    /// user's unsent text comes back instead.
+    pub(super) fn start_in(
+        &mut self,
+        host: String,
+        harness: Value,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.catalog.workspace_draft(&host, &harness).is_some() {
+            self.open_session(host, harness, None, String::new(), w, cx);
+            return;
+        }
+        self.start_form(host, harness, w, cx);
+    }
+    pub(super) fn start_form(
+        &mut self,
+        host: String,
+        harness: Value,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.host = host.clone();
+        self.start_at = Some((host, harness));
+        self.show(Panel::Workspace, w, cx);
+    }
     pub(super) fn open_session(
         &mut self,
         host: String,
@@ -347,25 +373,44 @@ impl Kernel {
                     && e.harness["cwd"] == harness["cwd"]
                     && e.harness["executable"] == harness["executable"]
             })
-        } else {
+        } else if harness["launchOptions"].is_null() {
             self.catalog.workspace_draft(&host, &harness)
+        } else {
+            // It may already run, with other settings than the ones chosen now.
+            None
         }
         .map(|e| e.key.clone());
-        let key = existing.unwrap_or_else(|| {
-            let mut harness = harness;
-            if id.is_none()
-                && let Some(h) = harness.as_object_mut()
-            {
-                h.remove("parentKey");
-            }
-            let key = self.catalog.create(host, harness);
+        let Some(key) = existing.or_else(|| {
+            let id = id?;
+            let key = self.catalog.create(host.clone(), harness.clone());
             let entry = self.catalog.get_mut(&key).unwrap();
-            entry.workspace_draft = id.is_none();
-            entry.session_id = id;
-            entry.title = title;
+            entry.session_id = Some(id);
+            entry.title = title.clone();
             entry.saved_at = chrono::Utc::now().to_rfc3339();
-            key
-        });
+            Some(key)
+        }) else {
+            self.new_session(host, harness, title, w, cx);
+            return;
+        };
+        self.select(&key, w, cx);
+    }
+    /// Start an agent in a session of its own, blank until its first message.
+    pub(super) fn new_session(
+        &mut self,
+        host: String,
+        mut harness: Value,
+        title: String,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(h) = harness.as_object_mut() {
+            h.remove("parentKey");
+        }
+        let key = self.catalog.create(host, harness);
+        let entry = self.catalog.get_mut(&key).unwrap();
+        entry.workspace_draft = true;
+        entry.title = title;
+        entry.saved_at = chrono::Utc::now().to_rfc3339();
         self.select(&key, w, cx);
     }
     pub(super) fn fork(&mut self, source_key: &str, w: &mut Window, cx: &mut Context<Self>) {
@@ -442,6 +487,11 @@ impl Kernel {
         session.alias = alias.clone();
         session.connecting = true;
         session.since = Some(Instant::now());
+        session.fresh = attach == "new";
+        if session.wire["harness"].is_null() {
+            // Name the agent even if it never answers.
+            session.wire["harness"] = entry.harness.clone();
+        }
         self.aliases.insert(alias.clone(), key.into());
         if attach == "new" || attach == "fork" {
             self.record_start(key);
@@ -487,6 +537,7 @@ impl Kernel {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let machine = self.sign_in_place(key);
         let Some(session) = self.sessions.get_mut(key) else {
             return;
         };
@@ -507,7 +558,7 @@ impl Kernel {
                     .err()
                     .unwrap_or_else(|| "The harness did not return a session ID.".into());
                 let error = match self.catalog.get(key) {
-                    Some(entry) => workspace::sign_in_error(&entry.harness, &entry.host, error),
+                    Some(entry) => workspace::sign_in_error(&entry.harness, &machine, error),
                     None => error,
                 };
                 if only {
@@ -730,10 +781,21 @@ impl Kernel {
         }
     }
 
+    /// The machine to sign in on, or nothing for this one.
+    fn sign_in_place(&self, key: &str) -> String {
+        self.catalog
+            .get(key)
+            .filter(|e| !e.host.is_empty())
+            .map(|e| self.machine_label(&e.host))
+            .unwrap_or_default()
+    }
+
     /// Replace a generic sign-in failure with this harness's own command.
     fn explain(&self, key: &str, error: String) -> String {
         match self.catalog.get(key) {
-            Some(entry) => workspace::sign_in_error(&entry.harness, &entry.host, error),
+            Some(entry) => {
+                workspace::sign_in_error(&entry.harness, &self.sign_in_place(key), error)
+            }
             None => error,
         }
     }
@@ -776,6 +838,27 @@ impl Kernel {
             self.send(key, text, blocks, cx);
         }
     }
+    /// Keep a message until the turn ends, although the agent could take it now.
+    pub(super) fn send_later(
+        &mut self,
+        key: &str,
+        text: String,
+        blocks: Vec<Value>,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.is_stopping(key)
+            && let Some(s) = self.sessions.get_mut(key)
+            && s.state.running
+            && s.stopping.is_none()
+        {
+            s.halted = false;
+            s.queued.push_later((text, blocks));
+            self.save_unsent(cx);
+            cx.notify();
+            return;
+        }
+        self.send(key, text, blocks, cx);
+    }
     pub(super) fn send(
         &mut self,
         key: &str,
@@ -793,7 +876,7 @@ impl Kernel {
             // is on its way, and the message that belongs to it goes first.
             let running = s.state.running;
             if s.stopping.is_some() || s.redirect.as_ref().is_some_and(|r| r.waits(running)) {
-                s.queued.push_back((text, blocks));
+                s.queued.push_now((text, blocks));
                 self.save_unsent(cx);
                 cx.notify();
                 return;
@@ -881,7 +964,7 @@ impl Kernel {
             if managed {
                 self.dispatch.queue_message(&s.alias, text);
             } else {
-                s.queued.push_back((text, blocks));
+                s.queued.push_now((text, blocks));
             }
             cx.notify();
             return;
@@ -1089,7 +1172,7 @@ impl Kernel {
         let Some(index) = s.queued.iter().rposition(|m| *m == message) else {
             return;
         };
-        s.queued.remove(index);
+        s.queued.take_at(index);
         let editor = s.views.as_ref().map(|v| v.editor.clone());
         let (text, blocks) = message.clone();
         if editor.is_some_and(|ed| {

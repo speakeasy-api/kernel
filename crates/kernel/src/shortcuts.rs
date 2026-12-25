@@ -284,6 +284,14 @@ fn reference() -> Vec<(&'static str, String, String)> {
         .collect();
     for (label, keys) in [
         ("Send, or steer a running turn", "enter"),
+        (
+            "Send after this turn, when the agent could take it now",
+            if cfg!(target_vendor = "apple") {
+                "cmd-enter"
+            } else {
+                "ctrl-enter"
+            },
+        ),
         ("New line", "shift-enter"),
         (
             "Refuse the request and send your message instead",

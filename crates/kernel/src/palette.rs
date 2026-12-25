@@ -960,7 +960,7 @@ impl Kernel {
             Command::Panel(panel) => self.show(panel, w, cx),
             Command::Launch(k) => {
                 if let Some(e) = self.catalog.get(&k).cloned() {
-                    self.open_session(e.host, e.harness, None, String::new(), w, cx)
+                    self.start_in(e.host, e.harness, w, cx)
                 }
             }
             Command::Theme(mode) => self.set_theme(mode, w, cx),

@@ -18,6 +18,8 @@ pub(super) enum EditorEvent {
         text: String,
         blocks: Vec<Value>,
         steer: bool,
+        /// Wait for the end of the turn, although the agent could take it now.
+        later: bool,
     },
     /// Sent while no agent is connected. It waits for the user, not the agent.
     Hold {
@@ -2253,6 +2255,19 @@ impl Editor {
     }
 
     fn submit(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.submit_as(false, w, cx);
+    }
+
+    /// Whether a message can either join this turn or wait for its end.
+    fn has_choice(&self) -> bool {
+        !self.agent
+            && !self.gate.beside
+            && !self.holding()
+            && self.gate.lock.is_none()
+            && matches!(self.delivery(), Some(Delivery::Steer | Delivery::AfterTool))
+    }
+
+    fn submit_as(&mut self, later: bool, w: &mut Window, cx: &mut Context<Self>) {
         if self.execution.progress.is_some() || (!self.has_input(cx) && self.pending == 0) {
             return;
         }
@@ -2374,6 +2389,7 @@ impl Editor {
                     text,
                     blocks,
                     steer: self.running,
+                    later: later && self.has_choice(),
                 }
             }
         };
@@ -2582,7 +2598,7 @@ impl Editor {
             }
         } else if key == "enter" && (!MOBILE || mods.platform || mods.control) {
             if !e.is_held {
-                self.submit(w, cx);
+                self.submit_as(mods.platform || mods.control, w, cx);
             }
         } else {
             return;
@@ -2794,6 +2810,7 @@ impl Editor {
                     reason
                 }
             });
+        let choose = self.notice.is_none() && blocked.is_none() && self.has_choice();
         let alert = self.refused && blocked.is_some();
         // Text and a request: the one can go out with a refusal of the other.
         let refuse = self.gate.asked.filter(|_| self.has_input(cx));
@@ -2864,6 +2881,22 @@ impl Editor {
                             .on_click(cx.listener(|this, _, w, cx| {
                                 this.undo_clear(w, cx);
                             })),
+                    )
+                })
+                .when(choose && self.has_input(cx), |s| {
+                    let chord = shortcuts::format(if cfg!(target_vendor = "apple") {
+                        "cmd-enter"
+                    } else {
+                        "ctrl-enter"
+                    });
+                    s.child(
+                        ui::button("send-later", "Send after this turn", ui::Kind::Secondary)
+                            .shortcut(chord.clone())
+                            .flex_none()
+                            .min_h(px(if touch_targets(w) { 44. } else { 24. }))
+                            .px(px(8.))
+                            .when(!MOBILE, |b| b.child(mono().child(chord)))
+                            .on_click(cx.listener(|this, _, w, cx| this.submit_as(true, w, cx))),
                     )
                 })
                 .when_some(refuse.filter(|_| !undo), |s, asked| {
@@ -3227,7 +3260,10 @@ impl Editor {
         // The Mode control shows the rule in force, so it needs no second one.
         let mode_forced = self.force.is_some() && !compact && settings.iter().any(|c| is_mode(c));
         let has_settings = model.is_some() || !settings.is_empty();
-        let has_profiles = has_settings && !compact && self.gate.lock.is_none();
+        // Details give way to the mode, which says whether you will be asked.
+        let has_profiles = has_settings && !compact && !self.running && self.gate.lock.is_none();
+        let mode = settings.iter().copied().find(|c| is_mode(c));
+        let settings: Vec<_> = settings.into_iter().filter(|c| !is_mode(c)).collect();
         let harness = workspace::harness_name(&self.wire["harness"]);
         let model_name = model.map(label).unwrap_or_else(|| harness.to_owned());
         let can_switch =
@@ -3282,6 +3318,84 @@ impl Editor {
                 .border_color(transparent_black())
                 .hover(|s| s.border_color(rgb(EDGE)))
         };
+        let config_control = |id: ElementId, c: &Value| {
+            let enabled = self.can_set(c);
+            let option = config_id(c).to_owned();
+            let toggle = c["currentValue"].as_bool();
+            let value = label(c);
+            if mode_forced && is_mode(c) {
+                let name = format!("Mode: Force approve is on. {harness}’s own mode is {value}");
+                return picker(id, name)
+                    .flex_none()
+                    .tooltip(tip("Tool requests are approved without asking you"))
+                    .aria_expanded(self.menu == Some(Menu::Force))
+                    // Large text has no room for both.
+                    .when(width > scaled(700.).to_pixels(w.rem_size()), |s| {
+                        s.child(mono().text_color(rgb(MUTED)).child("Mode"))
+                    })
+                    .child(approval_bolt(true))
+                    .child(mono().text_color(rgb(AMBER)).child("Force approve"))
+                    .child(caret())
+                    .on_click(cx.listener(|this, _, w, cx| this.show(Menu::Force, w, cx)));
+            }
+            let title = match category(c) {
+                "thought_level" => "Effort",
+                "mode" => "Mode",
+                _ => string(&c["name"]),
+            }
+            .to_owned();
+            let name = if toggle.is_some() {
+                title.clone()
+            } else {
+                format!("{title}: {value}")
+            };
+            gated(picker(id, name.clone()), enabled)
+                // A long value ends in an ellipsis instead of being cut.
+                .map(|s| {
+                    if is_mode(c) {
+                        s.flex_none()
+                    } else {
+                        s.min_w_0()
+                    }
+                })
+                .when(enabled, |s| s.tooltip(tip(name)))
+                .when_some(toggle, |s, on| s.role(Role::Switch).toggled(on))
+                .when(toggle.is_none(), |s| {
+                    s.aria_expanded(self.menu == Some(Menu::Config(option.clone())))
+                        .child(mono().flex_none().text_color(rgb(MUTED)).child(title))
+                })
+                .child(
+                    mono()
+                        .text_color(rgb(if toggle.is_some() { MUTED } else { TX }))
+                        .when(!is_mode(c), |s| s.max_w(px(170.)).min_w_0().truncate())
+                        .child(value),
+                )
+                .when_some(toggle, |s, on| {
+                    s.child(
+                        row()
+                            .w(px(24.))
+                            .h(px(14.))
+                            .rounded_full()
+                            .px(px(2.))
+                            .bg(rgb(if on { TX } else { DIM }))
+                            .when(on, |s| s.justify_end())
+                            .child(div().size(px(10.)).rounded_full().bg(rgb(BG))),
+                    )
+                })
+                .when(toggle.is_none(), |s| s.child(caret()))
+                .on_click(cx.listener(move |this, _, w, cx| {
+                    if !enabled {
+                        explain(this, cx);
+                    } else if let Some(on) = toggle {
+                        cx.emit(EditorEvent::Config {
+                            id: option.clone(),
+                            value: (!on).into(),
+                        });
+                    } else {
+                        this.show(Menu::Config(option.clone()), w, cx);
+                    }
+                }))
+        };
         row()
             .w_full()
             .mt(px(if narrow { 4. } else { 8. }))
@@ -3323,145 +3437,98 @@ impl Editor {
                         .on_click(cx.listener(|this, _, w, cx| this.show(Menu::Execution, w, cx))),
                 )
             })
-            .when(!model_name.is_empty() && !self.agent, |bar| {
-                let trigger = gated(
-                    picker(
-                        "harness-model".into(),
-                        format!("Model: {model_name}, {harness}"),
-                    ),
-                    can_switch,
-                )
-                .min_w_0()
-                .max_w(px(260.))
-                .tooltip(tip("Change model or harness"))
-                .aria_expanded(self.menu == Some(Menu::Model))
-                .child(harness_icon(
-                    workspace::harness_id(&self.wire["harness"]),
-                    14.,
-                    MUTED,
-                ))
-                .child(
-                    mono()
-                        .when(narrow, |s| s.text_size(scaled(12.)))
-                        .text_color(rgb(TX))
-                        .min_w_0()
-                        .truncate()
-                        .child(model_name),
-                )
-                .child(caret())
-                .on_click(cx.listener(move |this, _, w, cx| {
-                    if can_switch {
-                        this.show(Menu::Model, w, cx);
+            // An agent that never connected has no model to show.
+            .when(
+                !model_name.is_empty() && !self.agent && !self.wire["sessionId"].is_null(),
+                |bar| {
+                    let trigger = gated(
+                        picker(
+                            "harness-model".into(),
+                            format!("Model: {model_name}, {harness}"),
+                        ),
+                        can_switch,
+                    )
+                    .min_w_0()
+                    .max_w(px(260.))
+                    .tooltip(tip("Change model or harness"))
+                    .aria_expanded(self.menu == Some(Menu::Model))
+                    .child(harness_icon(
+                        workspace::harness_id(&self.wire["harness"]),
+                        14.,
+                        MUTED,
+                    ))
+                    .child(
+                        mono()
+                            .when(narrow, |s| s.text_size(scaled(12.)))
+                            .text_color(rgb(TX))
+                            .min_w_0()
+                            .truncate()
+                            .child(model_name),
+                    )
+                    .child(caret())
+                    .on_click(cx.listener(move |this, _, w, cx| {
+                        if can_switch {
+                            this.show(Menu::Model, w, cx);
+                        } else {
+                            explain(this, cx);
+                        }
+                    }));
+                    if compact {
+                        bar.child(row().min_w_0().flex_1().child(trigger))
                     } else {
-                        explain(this, cx);
+                        bar.child(trigger)
                     }
-                }));
-                if compact {
-                    bar.child(row().min_w_0().flex_1().child(trigger))
-                } else {
-                    bar.child(trigger)
-                }
-            })
+                },
+            )
             .when(compact && has_settings, |bar| {
                 bar.child(
-                    ui::icon_button("configuration", "sliders", "Session settings")
-                        .size(size)
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.menu = None;
-                            cx.emit(EditorEvent::Configuration(None));
-                            cx.notify();
-                        })),
+                    ui::control(
+                        "configuration",
+                        Role::Button,
+                        match mode {
+                            Some(mode) => format!("Session settings. Mode: {}", label(mode)),
+                            None => "Session settings".into(),
+                        },
+                    )
+                    .flex_none()
+                    .h(size)
+                    .min_w(size)
+                    .justify_center()
+                    .gap(px(6.))
+                    .px(px(if narrow { 4. } else { 8. }))
+                    .hover(|s| s.bg(rgb(HOVER)))
+                    .tooltip(tip("Session settings"))
+                    .child(icon("sliders", 16., MUTED))
+                    // While Kernel approves everything, the bolt says so instead.
+                    .children(mode.filter(|_| self.force.is_none()).map(|mode| {
+                        mono()
+                            .when(narrow, |s| s.text_size(scaled(12.)))
+                            .text_color(rgb(TX))
+                            .child(label(mode))
+                    }))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.menu = None;
+                        cx.emit(EditorEvent::Configuration(None));
+                        cx.notify();
+                    })),
                 )
             })
             .when(!compact && !self.agent, |bar| {
-                bar.child(
-                    row()
-                        .id("config-bar")
-                        .flex_1()
-                        .min_w_0()
-                        .overflow_hidden()
-                        .gap(px(2.))
-                        .children(settings.into_iter().enumerate().map(|(i, c)| {
-                            let enabled = self.can_set(c);
-                            let id = config_id(c).to_owned();
-                            let toggle = c["currentValue"].as_bool();
-                            let value = label(c);
-                            if mode_forced && is_mode(c) {
-                                let name = format!(
-                                    "Mode: Force approve is on. {harness}’s own mode is {value}"
-                                );
-                                return picker(("config", i).into(), name)
-                                    .flex_none()
-                                    .tooltip(tip("Tool requests are approved without asking you"))
-                                    .aria_expanded(self.menu == Some(Menu::Force))
-                                    // Large text has no room for both.
-                                    .when(width > scaled(700.).to_pixels(w.rem_size()), |s| {
-                                        s.child(mono().text_color(rgb(MUTED)).child("Mode"))
-                                    })
-                                    .child(approval_bolt(true))
-                                    .child(mono().text_color(rgb(AMBER)).child("Force approve"))
-                                    .child(caret())
-                                    .on_click(
-                                        cx.listener(|this, _, w, cx| this.show(Menu::Force, w, cx)),
-                                    );
-                            }
-                            let title = match category(c) {
-                                "thought_level" => "Effort",
-                                "mode" => "Mode",
-                                _ => string(&c["name"]),
-                            }
-                            .to_owned();
-                            let name = if toggle.is_some() {
-                                title.clone()
-                            } else {
-                                format!("{title}: {value}")
-                            };
-                            gated(picker(("config", i).into(), name.clone()), enabled)
-                                // A long value ends in an ellipsis instead of being cut.
-                                .min_w_0()
-                                .when(enabled, |s| s.tooltip(tip(name)))
-                                .when_some(toggle, |s, on| s.role(Role::Switch).toggled(on))
-                                .when(toggle.is_none(), |s| {
-                                    s.aria_expanded(self.menu == Some(Menu::Config(id.clone())))
-                                        .child(
-                                            mono().flex_none().text_color(rgb(MUTED)).child(title),
-                                        )
-                                })
-                                .child(
-                                    mono()
-                                        .text_color(rgb(if toggle.is_some() { MUTED } else { TX }))
-                                        .max_w(px(170.))
-                                        .min_w_0()
-                                        .truncate()
-                                        .child(value),
-                                )
-                                .when_some(toggle, |s, on| {
-                                    s.child(
-                                        row()
-                                            .w(px(24.))
-                                            .h(px(14.))
-                                            .rounded_full()
-                                            .px(px(2.))
-                                            .bg(rgb(if on { TX } else { DIM }))
-                                            .when(on, |s| s.justify_end())
-                                            .child(div().size(px(10.)).rounded_full().bg(rgb(BG))),
-                                    )
-                                })
-                                .when(toggle.is_none(), |s| s.child(caret()))
-                                .on_click(cx.listener(move |this, _, w, cx| {
-                                    if !enabled {
-                                        explain(this, cx);
-                                    } else if let Some(on) = toggle {
-                                        cx.emit(EditorEvent::Config {
-                                            id: id.clone(),
-                                            value: (!on).into(),
-                                        });
-                                    } else {
-                                        this.show(Menu::Config(id.clone()), w, cx);
-                                    }
-                                }))
-                        })),
-                )
+                bar.children(mode.map(|c| config_control("config-mode".into(), c)))
+                    .child(
+                        row()
+                            .id("config-bar")
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .gap(px(2.))
+                            .children(
+                                settings
+                                    .into_iter()
+                                    .enumerate()
+                                    .map(|(i, c)| config_control(("config", i).into(), c)),
+                            ),
+                    )
             })
             .when(has_profiles, |s| {
                 s.child(
@@ -3489,7 +3556,7 @@ impl Editor {
                         .hover(|s| s.bg(rgb(HOVER)))
                         .tooltip(tip("Tool requests are approved without asking you"))
                         .child(approval_bolt(false))
-                        .when(!compact, |s| s.child("Force approve"))
+                        .when(!compact || mode.is_some(), |s| s.child("Force approve"))
                         .on_click(cx.listener(|this, _, w, cx| this.show(Menu::Force, w, cx))),
                 )
             })
@@ -4221,6 +4288,9 @@ mod tests {
         cx.update(|_, cx| {
             cx.subscribe(editor, move |_, event, _| {
                 log.borrow_mut().push(match event {
+                    super::EditorEvent::Send {
+                        text, later: true, ..
+                    } => format!("later {text}"),
                     super::EditorEvent::Send { text, .. } => format!("send {text}"),
                     super::EditorEvent::Hold { text, .. } => format!("hold {text}"),
                     super::EditorEvent::Cancel => "stop".into(),
@@ -4249,6 +4319,35 @@ mod tests {
         cx.simulate_keystrokes("enter");
         assert!(heard.take().is_empty());
         assert_eq!(text(&editor, cx), "yo");
+    }
+
+    #[gpui_kit::test]
+    fn the_modifier_queues_only_where_the_agent_could_steer(cx: &mut TestAppContext) {
+        let (editor, cx) = composer(cx);
+        let heard = listen(&editor, cx);
+        let chord = if cfg!(target_vendor = "apple") {
+            "cmd-enter"
+        } else {
+            "ctrl-enter"
+        };
+        editor.update(cx, |ed, _| {
+            ed.running = true;
+            ed.gate = super::Gate::default();
+            ed.wire["capabilities"]["session"]["prompt"] = json!({"delivery":{"steer":{}}});
+        });
+        cx.simulate_keystrokes("a enter b");
+        cx.simulate_keystrokes(chord);
+        assert_eq!(heard.take(), ["send a", "later b"]);
+        // There is nothing to choose when every message waits anyway.
+        editor.update(cx, |ed, _| {
+            ed.wire["capabilities"]["session"]["prompt"] = json!({})
+        });
+        cx.simulate_keystrokes("c");
+        cx.simulate_keystrokes(chord);
+        editor.update(cx, |ed, _| ed.running = false);
+        cx.simulate_keystrokes("d");
+        cx.simulate_keystrokes(chord);
+        assert_eq!(heard.take(), ["send c", "send d"]);
     }
 
     #[gpui_kit::test]

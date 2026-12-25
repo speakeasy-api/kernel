@@ -749,8 +749,8 @@ impl Kernel {
             || (legacy
                 && inject["pending"]["replace"] == true
                 && blocks.iter().all(|b| b["type"] == "text"));
-        if (!modern && !legacy) || !s.queued.is_empty() || (!replaceable && foreground(s)) {
-            s.queued.push_back((text.into(), blocks.to_vec()));
+        if (!modern && !legacy) || s.queued.now() > 0 || (!replaceable && foreground(s)) {
+            s.queued.push_now((text.into(), blocks.to_vec()));
             self.dock_dequeue(key, cx);
             cx.notify();
             return true;
@@ -897,7 +897,7 @@ impl Kernel {
         {
             return true;
         }
-        if let Some((text, blocks)) = self.sessions.get_mut(key).unwrap().queued.take_batch() {
+        if let Some((text, blocks)) = self.sessions.get_mut(key).unwrap().queued.take_now() {
             self.send(key, text, blocks, cx);
         }
         true
@@ -1330,7 +1330,7 @@ impl Kernel {
                 if let Some(text) = new {
                     *item = (text.clone(), replacement(&blocks, &text));
                 } else {
-                    s.queued.remove(index);
+                    s.queued.take_at(index);
                 }
             } else if let Some(text) = new
                 && let Some(place) = self
@@ -1351,6 +1351,24 @@ impl Kernel {
         let Target::Remote(id) = target else { return };
         let how = new.map_or(Withdrawal::Remove, Withdrawal::Replace);
         self.withdraw(key, &id, how, |_, _| (), cx);
+    }
+
+    /// Let the agent have a message now that waited for the end of the turn.
+    pub(super) fn send_waiting(
+        &mut self,
+        key: &str,
+        index: usize,
+        text: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(s) = self.sessions.get_mut(key) else {
+            return;
+        };
+        if s.queued.get(index).is_some_and(|m| m.0 == text)
+            && let Some((text, blocks)) = s.queued.take_at(index)
+        {
+            self.send(key, text, blocks, cx);
+        }
     }
 
     /// Ask the agent for a message that it has not read yet.
@@ -1574,6 +1592,7 @@ impl Kernel {
         editable: bool,
         label: &str,
         busy: bool,
+        mut tools: Vec<ui::Control>,
         w: &Window,
         cx: &Context<Self>,
     ) -> Stateful<Div> {
@@ -1581,7 +1600,6 @@ impl Kernel {
             .text_color(rgb(DIM))
             .child(format!("⇥ {}", capital(label)))
             .into_any_element();
-        let mut tools = Vec::new();
         if !busy {
             if editable {
                 let target = target.clone();
@@ -1664,7 +1682,10 @@ impl Kernel {
                 let key = key.to_string();
                 rows.push(
                     row()
-                        .child(summary(&notices::explain(error).text).text_color(rgb(RED)))
+                        .child(
+                            summary(&notices::plain(&notices::explain(error).text))
+                                .text_color(rgb(RED)),
+                        )
                         .child(
                             action("Dismiss").on_click(cx.listener(move |app, _, _, cx| {
                                 if let Some(l) = app.dock.live.get_mut(&key) {
@@ -1790,6 +1811,7 @@ impl Kernel {
                             editor::Delivery::Steer.promise()
                         },
                         p.sending || p.withdrawal.is_some(),
+                        vec![],
                         w,
                         cx,
                     )
@@ -1805,11 +1827,40 @@ impl Kernel {
                 "sends after your answers"
             } else if s.redirect.as_ref().is_some_and(|r| r.after_turn) {
                 editor::Delivery::AfterTurn.promise()
+            } else if s.state.running && i >= s.queued.now() {
+                editor::Delivery::AfterTurn.promise()
             } else if s.state.running {
                 editor::Delivery::new(&s.wire, foreground(s), text_only).promise()
             } else {
                 "queued"
             };
+            let mut tools = Vec::new();
+            if s.queued.moves_up(i) {
+                let (key, text) = (key.to_owned(), text.clone());
+                tools.push(
+                    ui::icon_button(("move-up", i), "up", "Move up").on_click(cx.listener(
+                        move |app, _, _, cx| {
+                            // Rows can change under a click.
+                            if let Some(s) = app.sessions.get_mut(&key)
+                                && s.queued.get(i).is_some_and(|m| m.0 == text)
+                            {
+                                s.queued.move_up(i);
+                            }
+                            cx.notify();
+                        },
+                    )),
+                );
+            }
+            if s.state.running
+                && i >= s.queued.now()
+                && s.stopping.is_none()
+                && s.state.pending.is_empty()
+            {
+                let (key, text) = (key.to_owned(), text.clone());
+                tools.push(action("Send now").on_click(
+                    cx.listener(move |app, _, _, cx| app.send_waiting(&key, i, &text, cx)),
+                ));
+            }
             rows.push(
                 self.queue_row(
                     key,
@@ -1819,6 +1870,7 @@ impl Kernel {
                     true,
                     label,
                     false,
+                    tools,
                     w,
                     cx,
                 )
@@ -2568,6 +2620,7 @@ mod tests {
                 text: "Use 400 users".into(),
                 blocks: vec![],
                 steer: true,
+                later: false,
             };
             app.agent_event(&key, "child", &send, w, cx);
             let mut steers = Vec::new();

@@ -252,6 +252,7 @@ impl Kernel {
                 self.prepared(*id, result.clone(), cx);
                 self.sync(w, cx);
             }
+            WorkspaceEvent::Machine { host, folder } => self.move_start(host, folder, w, cx),
             WorkspaceEvent::Open {
                 host,
                 harness,
@@ -267,14 +268,19 @@ impl Kernel {
                         None => used.remove(host),
                     };
                 }
-                self.open_session(
-                    host.clone(),
-                    harness.clone(),
-                    session_id.clone(),
-                    title.clone(),
-                    w,
-                    cx,
-                );
+                if session_id.is_none() && !task.is_empty() {
+                    // A blank session may hold other unsent text. It stays there.
+                    self.new_session(host.clone(), harness.clone(), title.clone(), w, cx);
+                } else {
+                    self.open_session(
+                        host.clone(),
+                        harness.clone(),
+                        session_id.clone(),
+                        title.clone(),
+                        w,
+                        cx,
+                    );
+                }
                 if !task.is_empty()
                     && let Some(key) = self.active().map(str::to_owned)
                 {

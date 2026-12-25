@@ -1971,7 +1971,7 @@ impl Kernel {
                                 cx.notify();
                                 return;
                             }
-                            a.open_session(host.clone(), h.clone(), None, String::new(), w, cx);
+                            a.start_in(host.clone(), h.clone(), w, cx);
                         })),
                 )
                 .on_click(cx.listener(move |a, _, _, cx| {

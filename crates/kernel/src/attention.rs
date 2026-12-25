@@ -127,8 +127,11 @@ fn outcome_notice(outcome: Outcome, state: &Transcript, rest: Background) -> (St
     let reason = state.error.as_deref().unwrap_or("The agent stopped.");
     let (label, text) = match outcome {
         // Backend errors can be raw protocol text.
-        Outcome::Failed => ("Failed", notices::explain(reason).text),
-        Outcome::Disconnected => ("Disconnected", notices::explain(reason).text),
+        Outcome::Failed => ("Failed", notices::plain(&notices::explain(reason).text)),
+        Outcome::Disconnected => (
+            "Disconnected",
+            notices::plain(&notices::explain(reason).text),
+        ),
         Outcome::Finished => {
             let reply = state.turns.last().and_then(|t| t.parts.last());
             let reply = reply.cloned().unwrap_or_default();

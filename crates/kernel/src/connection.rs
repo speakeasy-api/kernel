@@ -10,7 +10,9 @@ struct Outage {
     title: String,
     /// The raw failure, explained by [`notices::Problem`].
     error: Option<String>,
-    note: &'static str,
+    /// What to run before reconnecting can work.
+    command: Option<String>,
+    note: String,
     offline: bool,
     /// Reconnecting cannot bring the conversation back.
     ended: bool,
@@ -37,7 +39,21 @@ fn outage(entry: &Entry, offline: Option<&str>, error: Option<&str>) -> Outage {
         (true, false, Some(true)) => "Your history is saved by the agent.",
         (true, false, _) => "Reconnecting loads the history the agent has saved.",
     };
+    if offline.is_none()
+        && let Some((title, command, note)) = error.and_then(notices::sign_in)
+    {
+        // Nothing else matters, or helps, until the user has signed in.
+        return Outage {
+            title,
+            error: None,
+            command: Some(command),
+            note,
+            offline: false,
+            ended: false,
+        };
+    }
     Outage {
+        command: None,
         title: offline.map_or_else(
             || {
                 if gone {
@@ -53,7 +69,7 @@ fn outage(entry: &Entry, offline: Option<&str>, error: Option<&str>) -> Outage {
         error: error
             .filter(|_| offline.is_none() && !gone)
             .map(str::to_owned),
-        note,
+        note: note.into(),
         offline: offline.is_some(),
         ended,
     }
@@ -131,6 +147,19 @@ impl Kernel {
         }
         let agent = workspace::harness_name(&entry.harness);
         let offline = self.unreachable_machine(entry);
+        let signed_out = !session.connecting
+            && offline.is_none()
+            && !session.connected()
+            && outage(entry, None, session.state.error.as_deref())
+                .command
+                .is_some();
+        if signed_out {
+            // The bar below names the agent and the command.
+            return Some(timeline::Missing {
+                heading: "Sign in to open this conversation",
+                reason: String::new(),
+            });
+        }
         let reason = if session.connecting {
             format!("Loading it from {}…", self.agent_place(entry))
         } else if let Some(machine) = &offline {
@@ -229,7 +258,7 @@ impl Kernel {
                 ui::button("outage-new", "New session here", ui::Kind::Primary).on_click(
                     cx.listener(|a, _, w, cx| {
                         if let Some(e) = a.current().cloned() {
-                            a.open_session(e.host, e.harness, None, String::new(), w, cx);
+                            a.start_in(e.host, e.harness, w, cx);
                         }
                     }),
                 ),
@@ -240,13 +269,18 @@ impl Kernel {
             } else {
                 "Try again"
             };
-            actions = actions.child(ui::button("resume", label, ui::Kind::Primary).on_click(
-                cx.listener(|a, _, w, cx| {
+            // With a command to run first, that is the main step.
+            let kind = match outage.command {
+                Some(_) => ui::Kind::Secondary,
+                None => ui::Kind::Primary,
+            };
+            actions = actions.child(ui::button("resume", label, kind).on_click(cx.listener(
+                |a, _, w, cx| {
                     if let Some(key) = a.catalog.active.clone() {
                         a.select(&key, w, cx)
                     }
-                }),
-            ));
+                },
+            )));
         }
         Some(
             bar.child(
@@ -267,7 +301,16 @@ impl Kernel {
                             .when_some(outage.error, |el, error| {
                                 el.child(notices::Problem::new("outage-reason", &error))
                             })
-                            .child(div().pl(px(22.)).text_color(rgb(MUTED)).child(outage.note)),
+                            .child(div().pl(px(22.)).text_color(rgb(MUTED)).child(outage.note))
+                            .children(outage.command.map(|command| {
+                                row()
+                                    .ml(px(22.))
+                                    .mt(px(4.))
+                                    .gap(px(10.))
+                                    .flex_wrap()
+                                    .child(mono().text_color(rgb(TX)).child(command.clone()))
+                                    .children(notices::copy_command(&format!("Run `{command}`")))
+                            })),
                     )
                     .child(actions),
             )
@@ -380,6 +423,30 @@ mod tests {
         let o = outage(&e, None, None);
         assert!(o.ended && o.note.contains("can’t be resumed"));
         assert!(!outage(&e, Some("Linux"), None).note.contains("saved"));
+    }
+
+    #[::core::prelude::v1::test]
+    fn a_failed_sign_in_shows_one_cause_and_one_command() {
+        let mut e = Entry::default();
+        e.session_id = Some("s".into());
+        e.features = Some(json!({"resume":true}));
+        let raw = format!(
+            "{}\nAgent error: {{\"code\":-32000}}",
+            kernel_core::auth::REQUIRED
+        );
+        let error = workspace::sign_in_error(&json!({"harnessId":"codex"}), "Studio", raw);
+        let o = outage(&e, None, Some(&error));
+        assert_eq!(o.title, "Codex isn’t signed in");
+        assert_eq!(o.command.as_deref(), Some("codex login"));
+        assert_eq!(o.note, "Run this in a terminal on Studio, then reconnect.");
+        assert!(o.error.is_none() && !o.ended && !o.offline);
+        // Without a command to run, the ordinary explanation stays.
+        let raw = kernel_core::auth::REQUIRED.to_owned();
+        let error = workspace::sign_in_error(&json!({"executable":"/bin/mine"}), "", raw);
+        let o = outage(&e, None, Some(&error));
+        assert!(o.command.is_none() && o.error.is_some());
+        // A machine that is offline comes first.
+        assert!(outage(&e, Some("Studio"), Some("x")).offline);
     }
 
     #[::core::prelude::v1::test]
