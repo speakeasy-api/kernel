@@ -1,0 +1,306 @@
+//! What the user sees while a session has no live agent: why it is
+//! disconnected, whether its history is safe, and what to do.
+use super::*;
+
+/// When to explain a connection that is taking its time.
+const SLOW: Duration = Duration::from_secs(8);
+
+struct Outage {
+    title: String,
+    /// The raw failure, explained by [`notices::Problem`].
+    error: Option<String>,
+    note: &'static str,
+    offline: bool,
+    /// Reconnecting cannot bring the conversation back.
+    ended: bool,
+}
+
+/// `offline` names the machine that runs the session if it is unreachable.
+fn outage(entry: &Entry, offline: Option<&str>, error: Option<&str>) -> Outage {
+    let resume = entry.features.as_ref().and_then(|f| f["resume"].as_bool());
+    let gone = error.is_some_and(|e| {
+        dispatch::session_gone(e, entry.session_id.as_deref().unwrap_or_default())
+    });
+    let started = entry.session_id.is_some() && !entry.workspace_draft;
+    let ended = started && offline.is_none() && (gone || resume == Some(false));
+    let note = match (started, offline.is_some(), resume) {
+        (false, true, _) => "No conversation has started. Anything you typed is kept.",
+        (false, false, _) => {
+            "No conversation has started. Anything you typed is kept. Try again when it is fixed."
+        }
+        _ if ended => "It can’t be resumed. Messages shown here stay until you close Kernel.",
+        (true, true, Some(false)) => "Kernel can’t reach it until the machine is back.",
+        (true, true, _) => {
+            "Your history is saved on that machine. Kernel reconnects when it is back."
+        }
+        (true, false, Some(true)) => "Your history is saved by the agent. Reconnect to continue.",
+        (true, false, _) => "Reconnect to load its saved history and continue.",
+    };
+    Outage {
+        title: offline.map_or_else(
+            || {
+                if gone {
+                    "This session no longer exists".into()
+                } else if started {
+                    "Session disconnected".into()
+                } else {
+                    "The agent didn’t start".into()
+                }
+            },
+            |name| format!("{name} is offline"),
+        ),
+        error: error
+            .filter(|_| offline.is_none() && !gone)
+            .map(str::to_owned),
+        note,
+        offline: offline.is_some(),
+        ended,
+    }
+}
+
+impl Kernel {
+    fn agent_place(&self, entry: &Entry) -> String {
+        let agent = workspace::harness_name(&entry.harness);
+        if entry.host.is_empty() {
+            agent.to_string()
+        } else {
+            format!("{agent} on {}", self.machine_label(&entry.host))
+        }
+    }
+
+    fn unreachable_machine(&self, entry: &Entry) -> Option<String> {
+        let missing = if entry.host.is_empty() {
+            cfg!(mobile)
+        } else {
+            self.mesh["hosts"].get(&entry.host).is_none()
+                || self.mesh["network"].as_str().unwrap_or_default() != entry.network
+        };
+        missing.then(|| self.machine_label(&entry.host))
+    }
+
+    /// Sits between the conversation and the composer while disconnected.
+    pub(super) fn connection_bar(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let entry = self.current()?;
+        let session = self.session()?;
+        if session.connected() {
+            return None;
+        }
+        let elapsed = session.since.map_or(Duration::ZERO, |t| t.elapsed());
+        let bar = col()
+            .flex_none()
+            .w_full()
+            .items_center()
+            .px(px(if cfg!(mobile) { 12. } else { 20. }))
+            .py(px(10.))
+            .border_t_1()
+            .border_color(rgb(LINE))
+            .text_size(px(if cfg!(mobile) { 14. } else { 13. }))
+            .line_height(px(if cfg!(mobile) { 21. } else { 19. }));
+        let content = row()
+            .id("connection-status")
+            .role(Role::Status)
+            .w_full()
+            .max_w(px(780.))
+            .flex_wrap()
+            .gap(px(10.));
+        if session.connecting {
+            // A new or quick connection needs no more than the header status.
+            if session.state.turns.is_empty() && elapsed < Duration::from_secs(4) {
+                return None;
+            }
+            let text = format!("Connecting to {}…", self.agent_place(entry));
+            return Some(
+                bar.child(
+                    content
+                        .aria_label(text.clone())
+                        .child(self.activity_mark(entry))
+                        .child(
+                            col()
+                                .flex_1()
+                                .min_w(px(180.))
+                                .child(text)
+                                .child(div().text_color(rgb(MUTED)).child(if elapsed < SLOW {
+                                    "What you see here stays while it connects."
+                                } else {
+                                    "Still waiting for the agent. You can open another session and come back."
+                                })),
+                        )
+                        .when(elapsed >= SLOW, |el| el.child(seconds(elapsed))),
+                )
+                .into_any_element(),
+            );
+        }
+        let offline = self.unreachable_machine(entry);
+        let outage = outage(entry, offline.as_deref(), session.state.error.as_deref());
+        let mut actions = row().flex_none().flex_wrap().gap(px(8.));
+        if outage.offline {
+            actions = actions.child(
+                ui::button("outage-machines", "Open Machines", ui::Kind::Secondary)
+                    .on_click(cx.listener(|a, _, w, cx| a.show(Panel::Machines, w, cx))),
+            );
+        } else if outage.ended {
+            actions = actions.child(
+                ui::button("outage-new", "New session here", ui::Kind::Primary).on_click(
+                    cx.listener(|a, _, w, cx| {
+                        if let Some(e) = a.current().cloned() {
+                            a.open_session(e.host, e.harness, None, String::new(), w, cx);
+                        }
+                    }),
+                ),
+            );
+        } else {
+            let label = if entry.session_id.is_some() {
+                "Reconnect"
+            } else {
+                "Try again"
+            };
+            actions = actions.child(ui::button("resume", label, ui::Kind::Primary).on_click(
+                cx.listener(|a, _, w, cx| {
+                    if let Some(key) = a.catalog.active.clone() {
+                        a.select(&key, w, cx)
+                    }
+                }),
+            ));
+        }
+        Some(
+            bar.child(
+                content
+                    .aria_label(format!("{}. {}", outage.title, outage.note))
+                    .child(
+                        col()
+                            .flex_1()
+                            .min_w(px(180.))
+                            .gap(px(2.))
+                            .child(
+                                row()
+                                    .gap(px(8.))
+                                    .child(icon("warning", 14., AMBER))
+                                    .child(outage.title),
+                            )
+                            .when_some(outage.error, |el, error| {
+                                el.child(notices::Problem::new("outage-reason", &error))
+                            })
+                            .child(div().text_color(rgb(MUTED)).child(outage.note)),
+                    )
+                    .child(actions),
+            )
+            .into_any_element(),
+        )
+    }
+
+    fn activity_mark(&self, entry: &Entry) -> AnyElement {
+        let id = workspace::harness_id(&entry.harness);
+        if self.reduced_motion {
+            harness_icon(id, 16., TX).into_any_element()
+        } else {
+            pulse(id, 16.).into_any_element()
+        }
+    }
+
+    /// Replaces an empty conversation until the first replay arrives.
+    pub(super) fn restoring_view(&self, entry: &Entry, cx: &mut Context<Self>) -> Div {
+        let elapsed = self
+            .session()
+            .and_then(|s| s.since)
+            .map_or(Duration::ZERO, |t| t.elapsed());
+        let slow = elapsed >= SLOW;
+        let text = if slow {
+            "The agent is taking longer than usual to answer. Kernel keeps trying while you work in another session, and stops after about a minute."
+        } else {
+            "Loading its history from the agent."
+        };
+        col()
+            .id("restoring")
+            .role(Role::Status)
+            .aria_label("Restoring session")
+            .max_w(px(420.))
+            .px(px(20.))
+            .items_center()
+            .gap(px(12.))
+            .child(
+                row()
+                    .gap(px(10.))
+                    .child(self.activity_mark(entry))
+                    .child(format!(
+                        "Restoring session with {}…",
+                        self.agent_place(entry)
+                    )),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .truncate()
+                    .text_center()
+                    .text_color(rgb(MUTED))
+                    .child(self.session_title(entry)),
+            )
+            .child(
+                div()
+                    .text_center()
+                    .line_height(px(19.))
+                    .text_color(rgb(MUTED))
+                    .child(text),
+            )
+            .when(slow, |el| el.child(seconds(elapsed)))
+            .child(
+                row()
+                    .gap(px(8.))
+                    .child(
+                        ui::button("restoring-new", "New session", ui::Kind::Secondary)
+                            .on_click(cx.listener(|a, _, w, cx| a.show(Panel::Workspace, w, cx))),
+                    )
+                    .child(
+                        ui::button("restoring-search", "Open another", ui::Kind::Quiet)
+                            .on_click(cx.listener(|a, _, w, cx| a.show(Panel::Search, w, cx))),
+                    ),
+            )
+            .map(|el| div().child(el))
+    }
+}
+
+fn seconds(elapsed: Duration) -> Div {
+    mono()
+        .flex_none()
+        .text_color(rgb(MUTED))
+        .child(format!("{}s", elapsed.as_secs()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[::core::prelude::v1::test]
+    fn a_disconnected_session_says_why_and_whether_history_is_safe() {
+        let mut e = Entry::default();
+        e.session_id = Some("s".into());
+        e.features = Some(json!({"resume":true}));
+        let o = outage(&e, None, Some("Agent exited: 1"));
+        assert!(!o.ended && o.error.is_some() && o.note.contains("saved by the agent"));
+
+        let o = outage(&e, Some("Linux"), Some("Agent exited: 1"));
+        assert_eq!(o.title, "Linux is offline");
+        assert!(
+            o.offline && o.error.is_none(),
+            "an old error is not the cause"
+        );
+        assert!(o.note.contains("saved on that machine"));
+
+        let gone = r#"Agent error: {"code":-32002,"message":"Session not found."}"#;
+        assert!(outage(&e, None, Some(gone)).ended);
+
+        e.features = Some(json!({"resume":false}));
+        let o = outage(&e, None, None);
+        assert!(o.ended && o.note.contains("can’t be resumed"));
+        assert!(!outage(&e, Some("Linux"), None).note.contains("saved"));
+    }
+
+    #[::core::prelude::v1::test]
+    fn a_session_that_never_started_can_be_retried() {
+        let mut e = Entry::default();
+        e.workspace_draft = true;
+        let o = outage(&e, None, Some("Cannot launch kit: missing."));
+        assert!(!o.ended && o.error.is_some());
+        assert_eq!(o.title, "The agent didn’t start");
+        assert!(o.note.contains("kept"));
+    }
+}

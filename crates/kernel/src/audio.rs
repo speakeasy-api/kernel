@@ -143,7 +143,7 @@ impl Kernel {
 
     fn audio_error(&mut self, error: String, cx: &mut Context<Self>) {
         self.audio = None;
-        self.error = Some(format!("Could not play audio: {error}"));
+        self.fail(None, "Could not play this audio.", &error);
         cx.notify();
     }
 

@@ -475,9 +475,18 @@ impl Kernel {
                         .truncate()
                         .child(format!("· {}", id.chars().take(12).collect::<String>()))
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .on_click(move |_, _, cx| {
-                            cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()))
-                        }),
+                        .on_click(cx.listener(move |app, _, _, cx| {
+                            cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()));
+                            app.inform(
+                                None,
+                                if copy.starts_with("kit ") {
+                                    "Copied the command that opens this session in Kit."
+                                } else {
+                                    "Copied the session ID."
+                                },
+                            );
+                            cx.notify();
+                        })),
                 )
             });
         let labels = div()
@@ -603,16 +612,10 @@ impl Kernel {
             if let Some(entry) = restoring
                 .filter(|e| !e.workspace_draft && !e.archived && !e.display_title().is_empty())
             {
-                return body.items_center().justify_center().child(
-                    row()
-                        .gap(px(10.))
-                        .child(harness_icon(
-                            workspace::harness_id(&entry.harness),
-                            16.,
-                            MUTED,
-                        ))
-                        .child(mono().text_color(rgb(MUTED)).child("Restoring session…")),
-                );
+                return body
+                    .items_center()
+                    .justify_center()
+                    .child(self.restoring_view(entry, cx));
             }
         }
         if self.dock_child_active() {
@@ -659,15 +662,7 @@ impl Kernel {
                 );
             }
             body = body.child(v.timeline.clone());
-            if !s.connected() && !s.connecting {
-                body = body.child(button("resume", "Reconnect session").on_click(cx.listener(
-                    |a, _, w, cx| {
-                        if let Some(key) = a.catalog.active.clone() {
-                            a.select(&key, w, cx)
-                        }
-                    },
-                )));
-            }
+            body = body.children(self.connection_bar(cx));
             if self.question.is_some() {
                 body = body.child(self.questions.clone());
             }
@@ -729,6 +724,7 @@ impl Render for Kernel {
         // The unpaired phone uses MachineList directly, before the session shell.
         if cfg!(mobile) && !self.benchmarking && self.host.is_empty() && self.panel == Panel::None {
             return div()
+                .relative()
                 .size_full()
                 .flex()
                 .justify_center()
@@ -745,7 +741,8 @@ impl Render for Kernel {
                         .max_w(px(448.))
                         .max_h_full()
                         .child(self.machines.clone()),
-                );
+                )
+                .children(self.notices_view(0., 0., cx));
         }
         if cfg!(mobile) {
             self.width = available.min(420.);
@@ -771,7 +768,7 @@ impl Render for Kernel {
             progress(self.transition, 0.18, w)
         };
         let launching = self.panel == Panel::Workspace || self.session().is_none();
-        let mut body = col()
+        let body = col()
             .flex_1()
             .min_w_0()
             .h_full()
@@ -802,19 +799,7 @@ impl Render for Kernel {
                     .top(px(7. * (1. - t)))
                     .opacity(t),
             );
-        if let Some(error) = &self.error {
-            body = body.child(
-                row()
-                    .bg(rgb(PANEL))
-                    .p(px(10.))
-                    .flex_none()
-                    .child(div().text_color(rgb(RED)).flex_1().child(error.clone()))
-                    .child(control("x").on_click(cx.listener(|a, _, _, cx| {
-                        a.error = None;
-                        cx.notify()
-                    }))),
-            );
-        }
+        let mut notice_right = 0.;
         let mut layout = div().relative().flex().size_full().overflow_hidden();
         if cfg!(desktop) && width > 0. {
             layout = layout.child(self.sidebar(width, cx));
@@ -826,6 +811,7 @@ impl Render for Kernel {
             } else {
                 (available * 0.38).clamp(340., 600.)
             };
+            notice_right = panel_width;
             layout = layout.child(
                 div()
                     .flex_none()
@@ -882,7 +868,14 @@ impl Render for Kernel {
                 w,
                 cx,
             ));
+            notice_right = 0.;
         }
+        let notice_left = if cfg!(mobile) || !matches!(self.panel, Panel::None | Panel::Workspace) {
+            0.
+        } else {
+            width
+        };
+        layout = layout.children(self.notices_view(notice_left, notice_right, cx));
         div()
             .size_full()
             .pt(insets.top)

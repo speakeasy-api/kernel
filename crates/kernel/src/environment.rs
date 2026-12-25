@@ -112,7 +112,7 @@ impl Kernel {
         if env.source.is_empty() {
             let Some(local) = hosting(&self.mesh) else {
                 env.review_error =
-                    Some("Enable hosting on this computer to review local changes.".into());
+                    Some("Start hosting this computer in Machines to review local changes.".into());
                 cx.notify();
                 return;
             };
@@ -135,6 +135,10 @@ impl Kernel {
 
     pub(super) fn cancel_environment(&mut self) {
         if let Some(job) = self.environment.transfer.take() {
+            self.inform(
+                None,
+                "Workspace copy cancelled. The original folder is unchanged.",
+            );
             self.call(
                 &job.destination,
                 "workspace_cancel",
@@ -252,7 +256,15 @@ impl Kernel {
         if env.request.is_some() {
             body = body.child("Checking the working directory…");
         } else if let Some(error) = &env.review_error {
-            body = body.child(div().text_color(rgb(RED)).child(error.clone()));
+            body = body.child(notices::Problem::new("review-error", error));
+            if env.source.is_empty() {
+                body = body.child(
+                    row().child(
+                        ui::button("review-machines", "Open Machines", ui::Kind::Secondary)
+                            .on_click(cx.listener(|a, _, w, cx| a.show(Panel::Machines, w, cx))),
+                    ),
+                );
+            }
         } else if let Some(review) = &env.review {
             if !review.git {
                 body = body.child("This folder has no Git history to compare.");
@@ -316,7 +328,9 @@ impl Kernel {
                 .border_color(rgb(EDGE))
                 .gap(px(6.));
             if let Some(error) = &env.transfer_error {
-                footer = footer.child(div().text_color(rgb(RED)).child(error.clone()));
+                footer = footer
+                    .child("The workspace was not copied.")
+                    .child(notices::Problem::new("transfer-error", error));
             }
             if let Some(path) = &env.saved {
                 footer = footer
@@ -345,7 +359,7 @@ impl Kernel {
                 );
             } else if env.destination(&self.mesh).is_some() {
                 footer = footer.child(div().text_color(rgb(MUTED)).child("Create a separate copy of the working directory. The original folder stays unchanged."))
-                    .child(button("copy-workspace", "Copy to this computer").on_click(cx.listener(|app,_,_,cx| app.copy_environment(cx))));
+                    .child(button("copy-workspace", if env.transfer_error.is_some() { "Try again" } else { "Copy to this computer" }).on_click(cx.listener(|app,_,_,cx| app.copy_environment(cx))));
             }
             panel = panel.child(footer);
         }

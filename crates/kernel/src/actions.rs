@@ -51,11 +51,14 @@ impl Kernel {
                     return;
                 }
                 if *steer && !self.sessions[key].state.running {
-                    self.error = Some("Turn finished. Sending as a new message.".into());
+                    self.inform(
+                        Some(key),
+                        "The turn had already finished, so this was sent as a new message.",
+                    );
                 }
                 self.send(key, text.clone(), blocks.clone(), cx);
             }
-            EditorEvent::Error(e) => self.error = Some(e.clone()),
+            EditorEvent::Error(e) => self.fail(Some(key), "", e),
             EditorEvent::Cancel => self.cancel(key),
             EditorEvent::Config { id, value } => self.configure(key, id, value, None),
             EditorEvent::DisableForce(scope) => self.disable_force(key, scope, cx),
@@ -120,7 +123,7 @@ impl Kernel {
         }
         match event {
             TimelineEvent::Rewind(message) => self.preview_rewind(key, message, w, cx),
-            TimelineEvent::Error(e) => self.error = Some(e.clone()),
+            TimelineEvent::Error(e) => self.fail(Some(key), "", e),
             TimelineEvent::Send(text) => self.send(
                 key,
                 text.clone(),
@@ -189,7 +192,7 @@ impl Kernel {
                             warning["saveDefaultFor"] = if save { json!(key) } else { Value::Null };
                             app.show(Panel::Model(id, value, warning), w, cx);
                         } else {
-                            app.error = Some(e);
+                            app.fail(Some(&key), "Could not change this setting.", &e);
                         }
                     }
                 }
@@ -290,7 +293,7 @@ impl Kernel {
             return;
         };
         if s.connecting || s.state.running || !s.state.pending.is_empty() {
-            self.error = Some("Finish or stop this turn before disconnecting.".into());
+            self.warn(Some(key), "Finish or stop this turn before disconnecting.");
             return;
         }
         let remove = |app: &mut Self, key: &str| {
@@ -309,7 +312,7 @@ impl Kernel {
                 json!({}),
                 move |app, k, r, _, _| match r {
                     Ok(_) => remove(app, &k),
-                    Err(e) => app.error = Some(e),
+                    Err(e) => app.fail(Some(&k), "Could not disconnect.", &e),
                 },
             );
         } else {
@@ -336,9 +339,14 @@ impl Kernel {
         {
             let host = e.host.clone();
             let args = json!({"executable":e.harness["executable"],"args":["sessions","rename",id,if name.is_empty(){"--clear"}else{&name},"--root",e.harness["cwd"]]});
-            self.call(&host, "kit_cli", args, |app, r, _, _| {
+            let key = key.clone();
+            self.call(&host, "kit_cli", args, move |app, r, _, _| {
                 if let Err(e) = r {
-                    app.error = Some(e)
+                    app.fail(
+                        Some(&key),
+                        "Renamed in Kernel, but the agent did not save the new name.",
+                        &e,
+                    )
                 }
             });
         }
@@ -393,14 +401,19 @@ impl Kernel {
         if !e.host.is_empty()
             && (self.mesh["network"] != e.network || self.mesh["hosts"].get(&e.host).is_none())
         {
-            self.error = Some("Reconnect this machine before deleting its session.".into());
+            self.warn(
+                None,
+                "This session’s machine is offline. Delete it when the machine is back.",
+            );
             return;
         }
         if self.sessions.get(key).is_some_and(|s| {
             s.connecting || s.state.running || !s.state.pending.is_empty() || !s.queued.is_empty()
         }) {
-            self.error =
-                Some("Restore this session and finish the pending work before deleting it.".into());
+            self.warn(
+                None,
+                "This session still has work in progress. Restore it and finish or stop that work before deleting it.",
+            );
             return;
         }
         self.deleting.insert(key.to_owned());
@@ -414,7 +427,7 @@ impl Kernel {
                 move |app, r, _, _| {
                     if let Err(error) = r {
                         app.deleting.remove(&key);
-                        app.error = Some(error);
+                        app.fail(None, "Could not delete the session.", &error);
                         return;
                     }
                     app.aliases.remove(&alias);
@@ -445,7 +458,7 @@ impl Kernel {
                 if let Err(error) = r
                     && !dispatch::session_gone(&error, &id)
                 {
-                    app.error = Some(error);
+                    app.fail(None, "Could not delete the session.", &error);
                     app.deleting.remove(&entry.key);
                     return;
                 }

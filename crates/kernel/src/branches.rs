@@ -175,12 +175,16 @@ fn forkable(cursor: &Value, message: &str) -> bool {
 }
 
 fn ready(entry: &Entry, session: &Session) -> bool {
-    let caps = &session.wire["capabilities"];
     session.connected()
-        && entry.session_id.as_deref() == session.wire["sessionId"].as_str()
         && !session.state.running
         && session.state.pending.is_empty()
         && session.queued.is_empty()
+        && replayable(entry, session)
+}
+
+fn replayable(entry: &Entry, session: &Session) -> bool {
+    let caps = &session.wire["capabilities"];
+    entry.session_id.as_deref() == session.wire["sessionId"].as_str()
         && caps["session"]["resume"].is_object()
         && caps["session"]["fork"].is_object()
         && matches!(
@@ -258,7 +262,12 @@ impl Kernel {
             return;
         };
         if self.preferences_blocked(key) || !self.current().is_some_and(|e| ready(e, session)) {
-            self.error = Some("Rewind requires an idle session with fork replay support.".into());
+            let reason = if !self.current().is_some_and(|e| replayable(e, session)) {
+                "This agent can’t rewind messages."
+            } else {
+                "Wait for the current work to finish, then rewind."
+            };
+            self.warn(Some(key), reason);
             return;
         }
         let state = &session.state;
@@ -275,7 +284,10 @@ impl Kernel {
             .map(|(k, _)| k.clone())
             .min()
         else {
-            self.error = Some("This message no longer has a rewind point.".into());
+            self.warn(
+                Some(key),
+                "The agent no longer has a rewind point for this message.",
+            );
             return;
         };
         let (prompt, blocks) = editable_prompt(&state.turns[position]);
@@ -325,7 +337,7 @@ impl Kernel {
             original,
             revision: None,
         });
-        self.error = None;
+        self.notices.clear(key);
         self.sync(w, cx);
         self.focus(w, cx);
     }
@@ -392,15 +404,18 @@ impl Kernel {
                 .get(&p.cursor)
                 .is_some_and(|c| forkable(c, &p.message))
         {
-            self.error = Some(
-                "That rewind point is no longer available. Cancel and choose another message."
-                    .into(),
+            self.warn(
+                Some(key),
+                "That rewind point is no longer available. Your text is kept. Cancel and choose another message.",
             );
             cx.notify();
             return true;
         }
         let Some(branch) = new_branch(entry, p.turn, &self.catalog.sessions) else {
-            self.error = Some("Cannot allocate another version for this message.".into());
+            self.warn(
+                Some(key),
+                "This message already has the maximum number of versions.",
+            );
             cx.notify();
             return true;
         };
@@ -424,7 +439,7 @@ impl Kernel {
                 updates: 0,
                 waiting: false,
             });
-            self.error = None;
+            self.notices.clear(key);
         } else {
             self.catalog.sessions.retain(|e| e.key != target);
         }
@@ -455,7 +470,11 @@ impl Kernel {
         }
         self.catalog.sessions.retain(|e| e.key != p.key);
         self.dirty = true;
-        self.error = Some(reason);
+        self.fail(
+            Some(&p.source),
+            "Could not create the branch. The original conversation and your text are kept.",
+            &reason,
+        );
     }
 
     fn finish_branch(&mut self, w: &mut Window, cx: &mut Context<Self>) {

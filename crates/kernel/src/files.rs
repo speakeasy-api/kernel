@@ -272,7 +272,7 @@ impl Kernel {
             .or_else(|| entry.harness["cwd"].as_str())
             .unwrap_or_default();
         let Some(path) = resolve(cwd, target) else {
-            self.error = Some("Could not open link".into());
+            self.warn(None, "This link can’t be opened. Its address is not valid.");
             cx.notify();
             return;
         };
@@ -280,7 +280,7 @@ impl Kernel {
         let local = cfg!(desktop) && host.is_empty();
         if external_only(&path) {
             if local && let Err(error) = external(&path) {
-                self.error = Some(error);
+                self.fail(None, "Could not open this file.", &error);
                 cx.notify();
             }
             return;

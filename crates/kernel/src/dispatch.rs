@@ -238,7 +238,7 @@ impl Kernel {
         let args = Management::reply_args(&call.alias, &call.data, response);
         self.call("", "acp_management_reply", args, |app, r, _, _| {
             if let Err(e) = r {
-                app.error = Some(e)
+                app.fail(None, "Could not answer an agent’s request.", &e)
             }
         });
     }
@@ -601,9 +601,13 @@ impl Kernel {
                 &key,
                 "acp_management_notify",
                 json!({"uri":uri}),
-                |app, _, r, _, _| {
+                |app, key, r, _, _| {
                     if let Err(e) = r {
-                        app.error = Some(e)
+                        app.fail(
+                            Some(&key),
+                            "Could not update this agent about its sessions.",
+                            &e,
+                        )
                     }
                 },
             );

@@ -968,7 +968,7 @@ impl Kernel {
                     }
                 }
             } else {
-                self.error = Some("This message is no longer queued.".into());
+                self.warn(Some(key), "This message is no longer queued.");
             }
             cx.notify();
             return;

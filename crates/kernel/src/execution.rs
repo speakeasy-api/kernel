@@ -112,11 +112,13 @@ impl Kernel {
             || !session.connected()
             || !self.online().contains(&destination)
         {
-            self.error =
-                Some("The selected machine is unavailable. Choose an online machine.".into());
+            self.warn(
+                Some(key),
+                "The selected machine is unavailable. Choose an online machine.",
+            );
             return;
         }
-        self.error = None;
+        self.notices.clear(key);
         let id = Uuid::new_v4();
         self.preparation = Some(Preparation {
             id,
@@ -149,8 +151,8 @@ impl Kernel {
                         app.start_transfer(cx);
                     }
                     Err(e) => {
-                        app.preparation = None;
-                        app.error = Some(e);
+                        let key = app.preparation.take().map(|p| p.source);
+                        app.fail(key.as_deref(), "Could not read the attachments.", &e);
                     }
                 }
                 app.sync(w, cx);
@@ -236,8 +238,8 @@ impl Kernel {
         let harness = match result {
             Ok(harness) => harness,
             Err(error) => {
-                self.error = Some(error);
-                self.preparation = None;
+                let source = self.preparation.take().map(|p| p.source);
+                self.fail(source.as_deref(), "Could not copy the workspace.", &error);
                 return;
             }
         };
@@ -266,7 +268,14 @@ impl Kernel {
             return;
         };
         if self.active() != Some(&p.source) || !self.sessions[key].connected() {
-            self.error = self.sessions[key].state.error.clone();
+            if let Some(error) = self.sessions[key].state.error.clone() {
+                let source = p.source.clone();
+                self.fail(
+                    Some(&source),
+                    "Could not start the session on that machine.",
+                    &error,
+                );
+            }
             self.cancel_preparation(cx);
             return;
         }

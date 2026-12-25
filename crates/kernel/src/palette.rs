@@ -345,7 +345,7 @@ impl Kernel {
                 .iter()
                 .any(|(available, ..)| *available == action)
         {
-            self.error = Some("That isn’t available for this session.".into());
+            self.warn(None, "That isn’t available for this session.");
             return;
         }
         match action {
@@ -887,6 +887,7 @@ impl Kernel {
                     .and_then(|s| s.state.turns.iter().rev().find(|t| !t.reply.is_empty()))
                 {
                     cx.write_to_clipboard(ClipboardItem::new_string(turn.reply.clone()));
+                    self.inform(None, "Copied the last reply.");
                 }
             }
             Command::Thoughts => {

@@ -1079,7 +1079,8 @@ impl Kernel {
                         .on_click(cx.listener(move |a, _, w, cx| {
                             cx.stop_propagation();
                             if !host.is_empty() && a.mesh["hosts"].get(&host).is_none() {
-                                a.error = Some(format!("{} is offline.", a.machine_label(&host)));
+                                let name = a.machine_label(&host);
+                                a.fail(None, "", &format!("{name} is offline."));
                                 cx.notify();
                                 return;
                             }

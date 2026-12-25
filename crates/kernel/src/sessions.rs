@@ -253,7 +253,7 @@ impl Kernel {
                 app.dirty = true;
                 app.recover_next();
             }
-            Err(e) => app.error = Some(e),
+            Err(e) => app.fail(None, "Could not find running sessions.", &e),
         });
     }
     // Serialize keeper snapshots: one long session can have megabytes of replay.
@@ -280,7 +280,7 @@ impl Kernel {
         self.cancel_preview(w, cx);
         self.catalog.active = Some(key.into());
         self.dirty = true;
-        self.error = None;
+        self.notices.navigated(Instant::now());
         self.show(Panel::None, w, cx);
         if cfg!(mobile) {
             self.sidebar = false;
@@ -378,7 +378,10 @@ impl Kernel {
                     && entry.network != self.mesh["network"].as_str().unwrap_or_default())
                     || self.mesh["hosts"].get(&host).is_none()))
         {
-            self.error = Some("This machine is offline. Reconnect it in Machines.".into());
+            // An open session already says this above its composer.
+            if self.active() != Some(key) {
+                self.fail(None, "", "This machine is offline.");
+            }
             return false;
         }
         let session = self.sessions.entry(key.into()).or_default();
@@ -401,6 +404,7 @@ impl Kernel {
         session.route = host.clone();
         session.alias = alias.clone();
         session.connecting = true;
+        session.since = Some(Instant::now());
         self.aliases.insert(alias.clone(), key.into());
         self.call(&host.clone(), "acp_connect", args, move |app, r, w, cx| {
             if let Some(key) = app.aliases.get(&alias).cloned() {
@@ -460,14 +464,12 @@ impl Kernel {
                     if self.active() == Some(key) {
                         self.catalog.active = None;
                         self.dirty = true;
+                        self.fail(
+                            None,
+                            "Could not reopen your last session. Select it in the sidebar to try again.",
+                            &error,
+                        );
                     }
-                } else if error.contains("session is actively locked")
-                    && !self.dispatch.pending(key)
-                    && self.catalog.active.as_deref() == Some(key)
-                {
-                    self.error = Some("This session is open in another Kit instance. Close it there before reconnecting.".into());
-                    self.catalog.active = None;
-                    self.dirty = true;
                 } else {
                     session.state.error = Some(error);
                 }
@@ -513,6 +515,7 @@ impl Kernel {
         } else {
             self.preferences_connected(key, w, cx);
         }
+        self.notices.clear(key);
         self.dirty = true;
         self.flush();
         if !only || renamed {
@@ -533,7 +536,9 @@ impl Kernel {
         cx: &mut Context<Self>,
     ) {
         if name == "mesh-request" {
-            self.show(Panel::Machines, w, cx);
+            if let Some(name) = data["name"].as_str() {
+                self.announce_pairing(name, w, cx);
+            }
             self.machines.update(cx, |m, cx| m.request(data, cx));
             return;
         }
@@ -686,6 +691,7 @@ impl Kernel {
             cx.notify();
             return;
         };
+        self.notices.clear(key);
         s.state.submit_blocks(text.clone(), &blocks, steer);
         if let Some(view) = &s.views {
             view.timeline.update(cx, |t, cx| {
@@ -732,9 +738,9 @@ impl Kernel {
             key,
             "acp_cancel",
             json!({"sessionId":session.wire["sessionId"]}),
-            |app, _, r, _, _| {
+            |app, key, r, _, _| {
                 if let Err(e) = r {
-                    app.error = Some(e)
+                    app.fail(Some(&key), "Could not stop this turn.", &e)
                 }
             },
         );
@@ -758,7 +764,7 @@ impl Kernel {
                     .retain(|p| p["data"]["requestId"] != request),
                 Err(e) => {
                     app.question = None;
-                    app.error = Some(e);
+                    app.fail(Some(&key), "Your answer was not delivered.", &e);
                 }
             },
         );

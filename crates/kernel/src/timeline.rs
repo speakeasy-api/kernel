@@ -538,6 +538,7 @@ pub(super) struct Timeline {
     compacting: bool,
     truncated: bool,
     error: Option<String>,
+    pub disconnected: bool,
     plan: Vec<Value>,
     agents: HashMap<String, Value>,
     selected_agent: Option<String>,
@@ -584,6 +585,7 @@ impl Timeline {
             compacting: false,
             truncated: false,
             error: None,
+            disconnected: false,
             plan: vec![],
             agents: HashMap::new(),
             selected_agent: None,
@@ -1435,12 +1437,8 @@ impl Timeline {
         if self.inline && !self.plan.is_empty() {
             footer = footer.child(self.plans(window, cx));
         }
-        if let Some(error) = &self.error {
-            footer = footer.child(
-                div()
-                    .text_color(rgb(RED))
-                    .child(SelectableText::new("error", error.clone()).in_paint_order()),
-            );
+        if let Some(error) = self.error.as_ref().filter(|_| !self.disconnected) {
+            footer = footer.child(notices::Problem::new("turn-error", error));
         }
         if (self.running || self.compacting) && !self.awaiting && !self.live_context() {
             footer = footer.child(

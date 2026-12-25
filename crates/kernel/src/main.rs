@@ -19,6 +19,7 @@ use settings::{is_light, rgb, scaled};
 mod attention;
 mod audio;
 mod branches;
+mod connection;
 mod dock;
 mod environment;
 mod execution;
@@ -36,6 +37,7 @@ mod ios;
 mod machines;
 mod management;
 mod network;
+mod notices;
 mod questions;
 mod runtime;
 mod sessions;
@@ -155,6 +157,8 @@ struct Session {
     alias: String,
     wire: Value,
     connecting: bool,
+    // When the current connection attempt began.
+    since: Option<Instant>,
     attaching: Vec<Value>,
     state: Transcript,
     unread: bool,
@@ -251,7 +255,7 @@ struct Kernel {
     show_hidden_workspaces: bool,
     transition: Instant,
     modal_start: Instant,
-    error: Option<String>,
+    notices: notices::Notices,
     dirty: bool,
     can_save: bool,
     search_sequence: u64,
@@ -292,7 +296,7 @@ impl Kernel {
         } else {
             storage_root().and_then(Catalog::load)
         };
-        let error = loaded.as_ref().err().cloned();
+        let unreadable = loaded.as_ref().err().cloned();
         shortcuts::init(cx.weak_entity(), w.window_handle(), cx);
         let mut app = Self {
             root: cx.focus_handle(),
@@ -339,8 +343,8 @@ impl Kernel {
             show_hidden_workspaces: false,
             transition: Instant::now(),
             modal_start: Instant::now(),
-            can_save: error.is_none() && !benchmarking,
-            error,
+            can_save: unreadable.is_none() && !benchmarking,
+            notices: Default::default(),
             dirty: false,
             search_sequence: 0,
             benchmarking,
@@ -349,6 +353,13 @@ impl Kernel {
             dispatch: Default::default(),
         };
         app.catalog.settings.motion.apply(cx);
+        if let Some(error) = unreadable {
+            app.fail(
+                None,
+                "Could not read your saved sessions. Changes won’t be saved until this is fixed and Kernel is restarted.",
+                &error,
+            );
+        }
         app.management.enabled = cfg!(desktop) && app.catalog.management_enabled;
         if !benchmarking {
             app.sidebar = cfg!(desktop) && !app.catalog.settings.sidebar_hidden;
@@ -376,7 +387,9 @@ impl Kernel {
                                 match msg {
                                     Message::Result(done, result) => done(app, result, w, cx),
                                     Message::Event(name, data) => app.events(&name, data, w, cx),
-                                    Message::Error(error) => app.error = Some(error),
+                                    Message::Error(error) => {
+                                        app.fail(None, "Could not save your sessions.", &error)
+                                    }
                                 }
                             }
                             app.sync(w, cx);
@@ -397,6 +410,7 @@ impl Kernel {
                         .update_in(cx, |app, w, cx| {
                             app.attention_tick(w, cx);
                             app.audio_tick(cx);
+                            app.feedback_tick(cx);
                             app.flush();
                             app.tick += 1;
                             // Discover an already-running desktop viewer promptly;
@@ -516,6 +530,8 @@ impl Kernel {
                     .or_else(|| session.wire["info"]["name"].as_str())
                     .unwrap_or("the harness")
                     .to_owned();
+                // The connection bar explains a lost session's last error.
+                t.disconnected = !session.connected();
                 t.file_search = editor::accepts(&session.wire, "fileSearch");
                 if !preview {
                     t.sync(state, cx)

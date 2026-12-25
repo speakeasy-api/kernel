@@ -540,7 +540,11 @@ impl Kernel {
         let saved =
             json!({"options":options,"customized":self.preferences.customized.contains(key)});
         if let Err(e) = db.and_then(|db| write(&db, &settings_key(&s.wire), &saved)) {
-            self.error = Some(format!("Could not save session settings: {e}"))
+            self.fail(
+                Some(key),
+                "Could not save session settings.",
+                &e.to_string(),
+            )
         }
     }
     fn advance_preferences(&mut self, key: &str, cx: &mut Context<Self>) {
@@ -559,10 +563,13 @@ impl Kernel {
         } else if restore.waiting.is_none() {
             let restore = self.preferences.restore.remove(key).unwrap();
             if !restore.skipped.is_empty() {
-                self.error = Some(format!(
-                    "Could not restore {}. Kept the harness settings for these options.",
-                    restore.skipped.join(", ")
-                ))
+                self.warn(
+                    Some(key),
+                    format!(
+                        "Could not restore {}. The agent’s own settings are used for these options.",
+                        restore.skipped.join(", ")
+                    ),
+                )
             }
             self.preferences_updated(key);
             self.dequeue(key, cx);
@@ -621,8 +628,11 @@ impl Kernel {
                     if let Some((expected_id, v)) = requested
                         && (expected_id != id || current.unwrap()["currentValue"] != v)
                     {
-                        app.error =
-                            Some("The harness did not confirm the replacement model.".into());
+                        app.fail(
+                            Some(&key),
+                            "",
+                            "The agent did not confirm the replacement model. Choose it again.",
+                        );
                         cx.notify();
                         return;
                     }
@@ -723,7 +733,7 @@ impl Kernel {
                 json!({"executable":executable,"args":args}),
                 move |app, r, w, cx| match r {
                     Err(e) => {
-                        app.error = Some(e);
+                        app.fail(None, "Could not save this default.", &e);
                         cx.notify()
                     }
                     Ok(_) if commands.is_empty() => {
@@ -980,7 +990,7 @@ impl Kernel {
             return;
         };
         match save_profile(s, name, overwrite) {
-            Err(e) => self.error = Some(e),
+            Err(e) => self.fail(None, "Could not save this profile.", &e),
             Ok(()) => {
                 self.preferences.name.take();
                 self.show(Panel::None, w, cx);

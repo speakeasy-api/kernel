@@ -63,6 +63,7 @@ impl Cache {
 pub(super) struct MeshSync {
     cache: RefCell<Option<Cache>>,
     storage_error: RefCell<Option<String>>,
+    reported_error: Option<String>,
     last_status: Option<Instant>,
     status_again: bool,
     interrupted: bool,
@@ -202,6 +203,10 @@ impl Kernel {
                 }
             }
             MachineEvent::Close => self.show(Panel::None, w, cx),
+            MachineEvent::Inform(text) => {
+                self.inform(None, text.clone());
+                cx.notify();
+            }
         }
     }
     pub(super) fn workspace_event(
@@ -250,7 +255,7 @@ impl Kernel {
                 });
             }
             WorkspaceEvent::Error(e) => {
-                self.error = Some(e.clone());
+                self.fail(None, "", e);
                 cx.notify();
             }
             WorkspaceEvent::Close => self.show(Panel::None, w, cx),
@@ -412,8 +417,17 @@ impl Kernel {
             self.sync_info(&id);
             self.sync_catalog(&id);
         }
-        if let Some(error) = self.mesh_sync.storage_error.borrow().as_ref() {
-            self.error = Some(format!("Could not save mesh changes: {error}"));
+        // Report once. Every status poll sees the same stored error.
+        let storage_error = self.mesh_sync.storage_error.borrow().clone();
+        if storage_error != self.mesh_sync.reported_error {
+            if let Some(error) = &storage_error {
+                self.fail(
+                    None,
+                    "Changes to sessions on other machines won’t be kept after you close Kernel.",
+                    error,
+                );
+            }
+            self.mesh_sync.reported_error = storage_error;
         }
         if let Some(entry) = self
             .current()
@@ -425,11 +439,7 @@ impl Kernel {
             self.mount(&key, w, cx);
             let session = &self.sessions[&key];
             if restored && resumable && !session.connected() && !session.connecting {
-                if self.error.as_deref()
-                    == Some("This machine is offline. Reconnect it in Machines.")
-                {
-                    self.error = None;
-                }
+                self.notices.machine_restored();
                 self.connect(&key, json!("resume"), false);
             }
         }

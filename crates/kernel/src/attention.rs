@@ -17,6 +17,9 @@ impl Target {
     }
 }
 
+// Opening this notification only needs to bring the window forward.
+const PAIRING: &str = "pairing-request";
+
 struct Toast {
     id: usize,
     target: Target,
@@ -128,11 +131,11 @@ impl Kernel {
         let Some(e) = self.catalog.get(key).filter(|e| !e.archived) else {
             return;
         };
+        // Backend errors can be raw protocol text.
+        let explained = matches!(label, "Stopped" | "Failed").then(|| notices::explain(text).text);
+        let text = explained.as_deref().unwrap_or(text);
+        // The connection bar explains a stopped session that is already open.
         let viewed = self.active() == Some(key);
-        if viewed && label == "Stopped" {
-            self.error = Some(text.to_owned());
-            cx.notify();
-        }
         let focused = w.is_window_active();
         if (focused && viewed) || (!focused && !self.catalog.settings.notifications) {
             return;
@@ -175,12 +178,32 @@ impl Kernel {
         cx.notify();
     }
 
+    /// The request card is only visible inside Kernel and expires in 90 seconds.
+    pub(super) fn announce_pairing(&self, name: &str, w: &Window, cx: &App) {
+        if !w.is_window_active() && self.catalog.settings.notifications {
+            let target = Target {
+                host: String::new(),
+                network: String::new(),
+                key: PAIRING.into(),
+            };
+            native::send(
+                "Pairing request",
+                &format!("{name} wants to connect. Answer within 90 seconds."),
+                &target,
+                cx,
+            );
+        }
+    }
+
     fn open_notice(&mut self, target: &Target, w: &mut Window, cx: &mut Context<Self>) {
+        if target.key == PAIRING {
+            return;
+        }
         if self.catalog.visible().iter().any(|e| target.matches(e)) {
             self.show(Panel::None, w, cx);
             self.select(&target.key, w, cx);
         } else {
-            self.error = Some("This notification’s thread is no longer available.".into());
+            self.warn(None, "That notification’s session is no longer available.");
         }
         cx.notify();
     }
@@ -256,8 +279,12 @@ impl Kernel {
         }
         let mut stack = col()
             .absolute()
-            .when(cfg!(mobile), |el| el.top(px(60.)))
-            .when(cfg!(desktop), |el| el.bottom(px(16.)))
+            // Notices own the top of a narrow window.
+            .when_else(
+                cfg!(mobile) && !self.has_notices(),
+                |el| el.top(px(60.)),
+                |el| el.bottom(px(if cfg!(mobile) { 120. } else { 16. })),
+            )
             .right(px(16.))
             .w(px(if cfg!(mobile) { 320. } else { 300. }))
             .max_w(relative(0.92))

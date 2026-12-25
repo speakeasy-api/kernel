@@ -13,6 +13,7 @@ pub(super) enum MachineEvent {
     Select(String),
     All,
     Close,
+    Inform(String),
 }
 
 #[derive(Default, Deserialize)]
@@ -57,11 +58,23 @@ struct Peer {
     online: bool,
 }
 
+// Limits enforced by kernel_core::mesh.
+const APPROVAL: Duration = Duration::from_secs(90);
+const INVITATION: Duration = Duration::from_secs(120);
+const ARMING: Duration = Duration::from_millis(800);
+
+fn remaining(age: Duration, limit: Duration) -> String {
+    let left = limit.saturating_sub(age).as_secs_f32().ceil() as u64;
+    format!("{}:{:02}", left / 60, left % 60)
+}
+
 #[derive(Deserialize)]
 struct Request {
     id: String,
     name: String,
     ip: String,
+    #[serde(skip, default = "Instant::now")]
+    received: Instant,
 }
 
 #[derive(Default)]
@@ -74,6 +87,7 @@ enum Page {
         code: String,
         qr: Rc<QrCode>,
         copied: bool,
+        issued: Instant,
     },
     Name {
         host: String,
@@ -142,7 +156,7 @@ impl Operation {
             Self::Leave => "Leaving mesh…",
             Self::Request => "Waiting for approval on the other computer…",
             Self::Check => "Checking Kernel and harnesses…",
-            Self::Install => "Installing Kernel…",
+            Self::Install => "Installing Kernel. This can take a few minutes…",
         }
     }
 }
@@ -152,13 +166,14 @@ pub(super) struct Machines {
     status_error: Option<String>,
     page: Page,
     pending: Option<Operation>,
+    started: Instant,
     error: Option<String>,
     message: Option<String>,
     invitation: Entity<InputState>,
     name: Entity<InputState>,
     user: Entity<InputState>,
     requests: VecDeque<Request>,
-    responding: Option<String>,
+    responding: Option<(String, bool)>,
     response_error: Option<(String, String)>,
     peers: Vec<Peer>,
     active: bool,
@@ -211,6 +226,7 @@ impl Machines {
             status_error: None,
             page: Page::List,
             pending: None,
+            started: Instant::now(),
             error: None,
             message: None,
             invitation: cx.new(|cx| {
@@ -249,11 +265,23 @@ impl Machines {
         }
         self.requests.push_back(req);
         cx.spawn(async move |this, cx| {
-            cx.background_executor()
-                .timer(Duration::from_secs(90))
-                .await;
+            cx.background_executor().timer(APPROVAL).await;
             _ = this.update(cx, |this, cx| {
-                this.requests.retain(|r| r.id != id);
+                // An answer in flight reports its own result.
+                let expired = this
+                    .requests
+                    .iter()
+                    .position(|r| r.id == id)
+                    .and_then(|i| this.requests.remove(i))
+                    .filter(|_| this.responding.as_ref().is_none_or(|(r, _)| *r != id));
+                if let Some(r) = expired
+                    && this.response_error.is_none()
+                {
+                    cx.emit(MachineEvent::Inform(format!(
+                        "The pairing request from {} expired. Send it again to connect.",
+                        r.name
+                    )));
+                }
                 if this
                     .response_error
                     .as_ref()
@@ -286,11 +314,22 @@ impl Machines {
             self.names.clear();
             self.filter = None;
         }
-        if matches!(self.page, Page::Invite { .. }) && (!status.inviting || status.local.is_none())
-        {
-            self.page = Page::List;
-            if status.inviting {
-                self.start(Operation::Hide, cx);
+        if let Page::Invite { issued, .. } = &self.page {
+            // An expired code stays, so it can be explained and replaced.
+            // The host may notice the expiry slightly before this window does.
+            let expired = issued.elapsed() + Duration::from_secs(2) >= INVITATION;
+            if status.local.is_none() {
+                self.navigate(Page::List);
+                self.error =
+                    Some("Tailscale disconnected, so the invitation was closed. Reconnect it, then show a new code.".into());
+                if status.inviting {
+                    self.start(Operation::Hide, cx);
+                }
+            } else if !status.inviting && !expired {
+                self.navigate(Page::List);
+                self.message = Some(
+                    "The invitation was used. The new device appears here once it connects.".into(),
+                );
             }
         }
         self.status = Some(status);
@@ -307,6 +346,7 @@ impl Machines {
         self.error = None;
         self.message = None;
         self.pending = Some(op);
+        self.started = Instant::now();
         if matches!(op, Host | Show) {
             self.cancel_invitation = false;
         }
@@ -376,9 +416,22 @@ impl Machines {
                 }
             }
             "mesh_respond" => {
-                if let Some(id) = self.responding.take() {
+                if let Some((id, allow)) = self.responding.take() {
                     match result {
-                        Ok(_) => self.requests.retain(|r| r.id != id),
+                        Ok(_) => {
+                            let Some(i) = self.requests.iter().position(|r| r.id == id) else {
+                                return;
+                            };
+                            let r = self.requests.remove(i).unwrap();
+                            cx.emit(MachineEvent::Inform(if allow {
+                                format!(
+                                    "Allowed {}. It appears in Machines once pairing finishes.",
+                                    r.name
+                                )
+                            } else {
+                                format!("Declined {}. Nothing was shared.", r.name)
+                            }));
+                        }
                         Err(error) if self.requests.front().is_some_and(|r| r.id == id) => {
                             self.response_error = Some((id, error))
                         }
@@ -392,6 +445,13 @@ impl Machines {
                 };
                 if let Err(e) = result.and_then(|value| self.finish(op, command, value, cx)) {
                     self.error = Some(e);
+                    // Joining and naming are separate calls. Only the name failed.
+                    if matches!(op, Operation::Rename)
+                        && matches!(self.page, Page::Name { select: true, .. })
+                    {
+                        self.message =
+                            Some("This device is paired. Only its name was not saved.".into());
+                    }
                 }
                 if self.pending.is_none() {
                     call("", "mesh_status", json!({}), cx);
@@ -425,6 +485,8 @@ impl Machines {
                     code,
                     qr: Rc::new(qr),
                     copied: false,
+                    // The host starts its clock while this call is in flight.
+                    issued: self.started,
                 };
             }
             Hide => {}
@@ -452,8 +514,11 @@ impl Machines {
             Rename => {
                 if let Page::Name { host, select, .. } = std::mem::take(&mut self.page) {
                     self.cache_name(host.clone(), &value);
+                    let name = self.label(&host);
                     if select {
                         self.select(host, cx);
+                    } else {
+                        self.message = Some(format!("Saved. This machine is now shown as {name}."));
                     }
                 }
             }
@@ -483,12 +548,6 @@ impl Machines {
     }
 
     pub(super) fn dismiss(&mut self, cx: &mut Context<Self>) {
-        if self.active
-            && let Some(request) = self.requests.front()
-        {
-            let id = request.id.clone();
-            self.respond(&id, false, cx);
-        }
         self.active = false;
         self.paste_open = false;
         self.back(cx);
@@ -769,7 +828,7 @@ impl Machines {
             return view.child(note("Checking Tailscale…"));
         }
         if let Some(e) = &self.discovery_error {
-            return view.child(div().text_color(rgb(RED)).child(e.clone()));
+            return view.child(notices::Problem::new("discovery-error", e));
         }
         let (online, offline): (Vec<_>, Vec<_>) = self
             .peers
@@ -1106,11 +1165,35 @@ impl Machines {
                 })
                 .child(note("You’ll need a new invitation to rejoin."))
                 .child(run("Leave mesh", Operation::Leave, cx)),
-            Page::Invite { qr, copied, .. } => body
+            Page::Invite { issued, .. } if issued.elapsed() >= INVITATION => body
+                .child(
+                    row()
+                        .gap(px(8.))
+                        .child(icon("warning", 14., AMBER))
+                        .child("This code expired"),
+                )
+                .child(note(
+                    "Codes work for two minutes so nobody can use an old one. Show a new code, then scan it or copy the new invitation.",
+                ))
+                .child(
+                    ui::button("new-code", "Show a new code", ui::Kind::Primary)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.start(Operation::Show, cx);
+                            cx.notify();
+                        })),
+                ),
+            Page::Invite { qr, copied, issued, .. } => body
                 .child(row().justify_center().child(qr_image(qr.clone())))
+                .child(
+                    row()
+                        .justify_center()
+                        .gap(px(6.))
+                        .child(note("Expires in"))
+                        .child(mono().child(remaining(issued.elapsed(), INVITATION))),
+                )
                 .child(note(
                     "Scan this code or paste the invitation on your other device. \
-                    Keep this window open. The invitation works once and expires in two minutes.",
+                    Keep this window open. The invitation works once.",
                 ))
                 .child(button(
                     if *copied {
@@ -1224,49 +1307,115 @@ impl Machines {
     fn respond(&mut self, id: &str, allow: bool, cx: &mut Context<Self>) {
         // A timed-out request may still have a queued click when a newer
         // request arrives. Responses must never migrate to another requester.
-        if self.responding.is_some()
+        if self
+            .requests
+            .front()
+            .is_some_and(|r| r.received.elapsed() < ARMING)
+            || self.responding.is_some()
             || self.response_error.is_some()
             || self.requests.front().is_none_or(|r| r.id != id)
         {
             return;
         }
-        self.responding = Some(id.into());
+        self.responding = Some((id.into(), allow));
         call("", "mesh_respond", json!({"id":id,"allow":allow}), cx);
+        cx.notify();
     }
 
-    fn approval(&self, r: &Request, cx: &Context<Self>) -> Div {
-        let mut view = col()
-            .gap(px(12.))
-            .child(format!("Allow {} to connect?", r.name))
-            .child(mono().child(format!("Tailscale address: {}", r.ip)))
+    /// Whether something on screen shows the time left.
+    pub(super) fn counting(&self) -> bool {
+        !self.requests.is_empty() || matches!(self.page, Page::Invite { .. })
+    }
+
+    /// A pairing request floats over the window. It must be noticed, but it
+    /// never takes focus or replaces what the user is doing.
+    pub(super) fn approval(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let r = self.requests.front()?;
+        let age = r.received.elapsed();
+        let heading = format!("Allow {} to connect?", r.name);
+        let mut view = notices::card("pair-request")
+            .role(Role::Alert)
+            .aria_label(format!(
+                "Pairing request. {heading} Answer within {} seconds.",
+                APPROVAL.as_secs()
+            ))
+            .border_color(rgb(AMBER))
+            .flex()
+            .flex_col()
+            .p(px(14.))
+            .gap(px(8.))
+            .child(
+                row()
+                    .gap(px(10.))
+                    .child(icon("warning", 15., AMBER))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .font_weight(FontWeight::MEDIUM)
+                            .child(heading),
+                    )
+                    .child(
+                        mono()
+                            .flex_none()
+                            .text_color(rgb(AMBER))
+                            .child(format!("{} left", remaining(age, APPROVAL))),
+                    ),
+            )
+            .child(
+                mono()
+                    .text_color(rgb(MUTED))
+                    .child(format!("Tailscale address {}", r.ip)),
+            )
             .child(note(
-                "This computer will start hosting. Every device in the requesting mesh \
-                    can run commands as you and access your files.",
+                "Only allow a computer you started pairing from. This computer will start hosting, \
+                and every device in the other mesh can run commands as you and access your files.",
             ));
+        if self.requests.len() > 1 {
+            view = view.child(note(format!("{} more waiting", self.requests.len() - 1)));
+        }
         if let Some((id, error)) = &self.response_error
             && id == &r.id
         {
-            return view
-                .child(div().text_color(rgb(RED)).child(error.clone()))
-                .child(button("Close", TX, cx, |this, _, _| {
-                    if let Some((id, _)) = this.response_error.take() {
-                        this.requests.retain(|r| r.id != id);
-                    }
-                }));
+            return Some(
+                view.child(notices::Problem::new("pair-error", error))
+                    .child(row().justify_end().child(
+                        ui::button("close-request", "Close", ui::Kind::Secondary).on_click(
+                            cx.listener(|this, _, _, cx| {
+                                if let Some((id, _)) = this.response_error.take() {
+                                    this.requests.retain(|r| r.id != id);
+                                }
+                                cx.notify();
+                            }),
+                        ),
+                    ))
+                    .into_any_element(),
+            );
         }
-        if self.responding.is_some() {
-            return view.child(note("Responding…"));
+        if let Some((_, allow)) = &self.responding {
+            return Some(
+                view.child(note(if *allow {
+                    "Allowing and starting to host…"
+                } else {
+                    "Declining…"
+                }))
+                .into_any_element(),
+            );
         }
-        for (label, allow) in [("Decline", false), ("Allow and host", true)] {
-            let id = r.id.clone();
-            view = view.child(button(
-                label,
-                if allow { AMBER } else { TX },
-                cx,
-                move |this, _, cx| this.respond(&id, allow, cx),
-            ));
+        // A click already on its way must not answer a request that just appeared.
+        let armed = age >= ARMING;
+        let mut actions = row().justify_end().flex_wrap().gap(px(8.));
+        for (id, label, allow, kind) in [
+            ("decline", "Decline", false, ui::Kind::Secondary),
+            ("allow", "Allow and host", true, ui::Kind::Primary),
+        ] {
+            let request = r.id.clone();
+            actions =
+                actions.child(ui::button(id, label, kind).disabled(!armed).on_click(
+                    cx.listener(move |this, _, _, cx| this.respond(&request, allow, cx)),
+                ));
         }
-        view
+        Some(view.child(actions).into_any_element())
     }
 }
 
@@ -1293,7 +1442,7 @@ impl Render for Machines {
                 None => view.child("Opening Kernel…"),
                 Some(error) => view
                     .child("Kernel couldn’t start")
-                    .child(div().text_color(rgb(RED)).child(error))
+                    .child(notices::Problem::new("opening-error", &error))
                     .child(button("Try again", TX, cx, |this, _, cx| {
                         this.status_error = None;
                         call("", "mesh_status", json!({}), cx)
@@ -1302,9 +1451,7 @@ impl Render for Machines {
         }
         let mut header = row().min_h(px(32.)).gap(px(8.)).flex_none();
         let mut body = col().gap(px(12.)).flex_none();
-        let title = if !self.requests.is_empty() {
-            "Pairing request"
-        } else if matches!(self.page, Page::Invite { .. }) {
+        let title = if matches!(self.page, Page::Invite { .. }) {
             "Pair a device"
         } else if self.status.as_ref().is_some_and(|s| s.mobile && !s.joined) {
             "Connect a computer"
@@ -1319,9 +1466,7 @@ impl Render for Machines {
                 .font_weight(FontWeight::MEDIUM)
                 .child(title),
         );
-        if let Some(request) = self.requests.front() {
-            body = body.child(self.approval(request, cx));
-        } else if let Some(pending) = self.pending {
+        if let Some(pending) = self.pending {
             body = body.child(note(pending.progress()));
         } else {
             if !matches!(self.page, Page::List | Page::Host) {
@@ -1369,7 +1514,7 @@ impl Render for Machines {
                 }
             }
             for error in self.error.iter().chain(&self.status_error) {
-                body = body.child(div().text_color(rgb(RED)).child(error.clone()));
+                body = body.child(notices::Problem::new("machines-error", error));
             }
             if let Some(message) = &self.message {
                 body = body.child(div().text_color(rgb(GREEN)).child(message.clone()));
@@ -1380,9 +1525,7 @@ impl Render for Machines {
                 body = body.child(note("Checking mesh status…"));
             }
         }
-        let scroll_id = if !self.requests.is_empty() {
-            "pair-request"
-        } else if matches!(self.page, Page::List) {
+        let scroll_id = if matches!(self.page, Page::List) {
             "machine-list"
         } else {
             "machine-detail"
@@ -1417,7 +1560,17 @@ impl Render for Machines {
 
 #[cfg(test)]
 mod tests {
-    use super::{BTreeSet, Status, invitation_host, json};
+    use super::{APPROVAL, BTreeSet, Duration, Request, Status, invitation_host, json, remaining};
+
+    #[test]
+    fn countdowns_never_claim_zero_early_or_go_negative() {
+        assert_eq!(remaining(Duration::ZERO, APPROVAL), "1:30");
+        assert_eq!(remaining(Duration::from_millis(89_500), APPROVAL), "0:01");
+        assert_eq!(remaining(Duration::from_secs(500), APPROVAL), "0:00");
+        let r: Request =
+            serde_json::from_value(json!({"id":"a","name":"Linux","ip":"100.64.1.2"})).unwrap();
+        assert!(r.received.elapsed() < Duration::from_secs(5));
+    }
 
     #[test]
     fn only_pairing_starts_hosting_and_ssh_install_requires_a_check() {
