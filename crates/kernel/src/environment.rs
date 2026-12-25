@@ -58,7 +58,8 @@ impl Default for Environment {
             focus: None,
             list: ListState::new(0, ListAlignment::Top, px(400.)),
             names: UniformListScrollHandle::new(),
-            names_folded: false,
+            // A phone needs the room for the lines.
+            names_folded: cfg!(mobile),
             others: false,
             picking: false,
             transfer: None,
@@ -331,6 +332,7 @@ impl Kernel {
             };
         }
         self.environment.open = true;
+        self.find_editors();
         self.review_environment(cx);
         self.focus_review(w, cx);
     }
@@ -399,6 +401,10 @@ impl Kernel {
         let known = Known {
             folder: env.path.clone(),
             home: env.home.clone(),
+            remote: self
+                .catalog
+                .get(&env.key)
+                .is_some_and(|entry| !entry.host.is_empty()),
             edits: session.map(|s| s.state.edits()).unwrap_or_default(),
             viewed: self
                 .catalog
@@ -527,6 +533,7 @@ impl Kernel {
         if let Some(review) = &mut self.environment.review {
             review.pick = None;
         }
+        self.environment.names_folded |= cfg!(mobile);
         self.fold_change(file, false, cx);
         self.environment.reveal(false);
     }
@@ -555,6 +562,27 @@ impl Kernel {
         }
         editor.update(cx, |editor, cx| editor.quote(&text, w, cx));
         cx.notify();
+    }
+
+    /// Take the current file to the user's editor. Nothing here changes it.
+    fn edit_change(&mut self, cx: &mut Context<Self>) {
+        let env = &self.environment;
+        let Some((review, file)) = env.review.as_ref().zip(env.here()) else {
+            return;
+        };
+        let path = review
+            .target(file)
+            .and_then(|target| file_links::resolve(&env.path, &target));
+        let Some(path) = path else {
+            self.warn(
+                None,
+                "This file can’t be opened. It was deleted, or its place on disk is not known.",
+            );
+            cx.notify();
+            return;
+        };
+        let (key, line) = (env.key.clone(), review.line_in(file));
+        self.open_in_editor(&key, &path, line, cx);
     }
 
     /// Keys of a review that has the keyboard.
@@ -586,6 +614,10 @@ impl Kernel {
             }
             "enter" if review.pick.is_some() => {
                 self.quote_change(w, cx);
+                return true;
+            }
+            "e" => {
+                self.edit_change(cx);
                 return true;
             }
             "]" | "[" => {
@@ -1301,7 +1333,10 @@ impl Kernel {
     /// What is picked, and what can be done with it.
     fn picked_bar(&self, cx: &mut Context<Self>) -> Option<Div> {
         let review = self.environment.review.as_ref()?;
-        let file = &review.files[review.pick?.file];
+        let index = review.pick?.file;
+        let file = &review.files[index];
+        let edit = self.edit_label(&self.environment.key);
+        let edit = edit.filter(|_| review.target(index).is_some());
         let mut label = diff::visible(file.name());
         if let Some(lines) = review.lines_label() {
             label.push_str(&format!(", {lines}"));
@@ -1322,6 +1357,11 @@ impl Kernel {
                         .min_w(px(140.))
                         .child(LiveRegion::new("picked-lines", label)),
                 )
+                .children(edit.map(|label| {
+                    ui::button("edit-lines", label, ui::Kind::Secondary)
+                        .shortcut(shortcuts::format("e"))
+                        .on_click(cx.listener(|app, _, _, cx| app.edit_change(cx)))
+                }))
                 .child(
                     ui::button("quote-lines", "Add to message", ui::Kind::Primary)
                         .shortcut(shortcuts::format("enter"))

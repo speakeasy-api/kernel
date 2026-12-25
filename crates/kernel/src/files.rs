@@ -1,5 +1,5 @@
 //! Native file previews opened by explicit transcript links.
-use super::file_links::{external, html_preview, kind, resolve};
+use super::file_links::{external, external_only, html_preview, kind, resolve, viewable};
 use super::*;
 use gpui_kit::base::SelectableText;
 use gpui_kit::component::tooltip::Tooltip;
@@ -8,6 +8,8 @@ use std::{ops::Range, sync::Arc};
 #[derive(Default)]
 pub(super) struct Files {
     request: Uuid,
+    /// The session that the file belongs to.
+    key: String,
     path: String,
     local: bool,
     range: Option<Range<usize>>,
@@ -86,36 +88,6 @@ fn image_asset(media: &Value) -> Option<Arc<Image>> {
         )));
     }
     content::inline_image(&format!("data:{mime};base64,{data}"))
-}
-
-fn external_only(path: &str) -> bool {
-    kind(path) == "pdf"
-        || matches!(
-            path.rsplit_once('.')
-                .map(|(_, ext)| ext.to_ascii_lowercase())
-                .as_deref(),
-            Some(
-                "zip"
-                    | "gz"
-                    | "tar"
-                    | "dmg"
-                    | "mp3"
-                    | "mp4"
-                    | "wav"
-                    | "mov"
-                    | "webm"
-                    | "avi"
-                    | "doc"
-                    | "docx"
-                    | "xls"
-                    | "xlsx"
-                    | "ppt"
-                    | "pptx"
-                    | "woff"
-                    | "woff2"
-                    | "ttf"
-            )
-        )
 }
 
 struct Source {
@@ -293,18 +265,26 @@ impl Kernel {
             }
             return;
         }
+        let image = kind(&path) == "image";
+        self.find_editors();
+        // The click that skips the preview, as in other apps.
+        if local && !image && w.modifiers().secondary(cx) {
+            let line = line_range(target).map(|range| range.start + 1);
+            self.open_in_editor(key, &path, line, cx);
+            return;
+        }
         let request = Uuid::new_v4();
         let key = key.to_owned();
         self.close_file(cx);
         self.files = Files {
             request,
+            key: key.clone(),
             path: path.clone(),
             local,
             range: line_range(target),
             ..Default::default()
         };
         self.show(Panel::File, w, cx);
-        let image = kind(&path) == "image";
         let command = if image {
             "acp_read_media"
         } else {
@@ -472,8 +452,8 @@ impl Kernel {
         let narrow = width <= 600.;
         let file = &self.files;
         let name = file.path.rsplit('/').next().unwrap_or_default().to_owned();
-        let button = |id: &'static str, label: &'static str| {
-            ui::control(id, Role::Button, label)
+        let button = |id: &'static str, label: SharedString| {
+            ui::control(id, Role::Button, label.clone())
                 .flex_none()
                 .when(cfg!(mobile), |s| s.min_h(px(ui::TOUCH)))
                 .px(px(if narrow { 8. } else { 12. }))
@@ -486,7 +466,7 @@ impl Kernel {
                 .hover(|s| s.text_color(rgb(TX)).bg(rgb(HOVER)))
                 .child(label)
         };
-        let close = button("file-close", "Close")
+        let close = button("file-close", "Close".into())
             .on_click(cx.listener(|app, _, w, cx| app.leave_file(w, cx)));
         let backdrop = div()
             .absolute()
@@ -590,7 +570,7 @@ impl Kernel {
                 header = header.child(
                     button(
                         "file-mode",
-                        if file.rendered { "Source" } else { "Preview" },
+                        if file.rendered { "Source" } else { "Preview" }.into(),
                     )
                     .on_click(cx.listener(|app, _, w, cx| app.toggle_file(w, cx))),
                 );
@@ -602,18 +582,41 @@ impl Kernel {
                         "Copied"
                     } else {
                         "Copy"
-                    },
+                    }
+                    .into(),
                 )
                 .on_click(cx.listener(|app, _, _, cx| app.copy_file(cx))),
             );
         }
-        if file.local {
-            header = header.child(button("file-external", "Open externally").on_click(
+        let edit = self.edit_label(&file.key).filter(|_| file.source.is_some());
+        if let Some(label) = edit.clone() {
+            header = header.child(button("file-edit", label).on_click(cx.listener(
+                |app, _, _, cx| {
+                    let file = &app.files;
+                    let line = file.range.as_ref().map(|range| range.start + 1);
+                    let (key, path) = (file.key.clone(), file.path.clone());
+                    app.open_in_editor(&key, &path, line, cx);
+                },
+            )));
+        }
+        // A page is for a browser, and other files for whatever can show them.
+        // What could run instead has only its path to offer.
+        let external_too = kind(&file.path) == "html" || self.editor().is_none();
+        if file.local && viewable(&file.path) && (edit.is_none() || external_too) {
+            header = header.child(button("file-external", "Open externally".into()).on_click(
                 cx.listener(|app, _, _, cx| {
                     app.files.error = external(&app.files.path).err();
                     cx.notify();
                 }),
             ));
+        } else if file.local && edit.is_none() {
+            header = header.child(
+                button("file-path", "Copy path".into()).on_click(cx.listener(|app, _, _, cx| {
+                    cx.write_to_clipboard(ClipboardItem::new_string(app.files.path.clone()));
+                    app.inform(None, "Path copied.");
+                    cx.notify();
+                })),
+            );
         }
         let mut panel = col()
             .w(px(if narrow {
@@ -726,6 +729,24 @@ mod tests {
                 external_only(path),
                 "The label still opens the original file"
             );
+        }
+        for path in ["/dir/doc.html", "/dir/a.PNG", "/dir/a.pdf", "/dir/a.zip"] {
+            assert!(viewable(path), "{path}");
+        }
+        for path in [
+            "/dir/run.command",
+            "/dir/run.sh",
+            "/dir/run.bat",
+            "/dir/Setup.exe",
+            "/dir/a.desktop",
+            "/dir/a.app",
+            "/dir/a.pdf.command",
+            "/dir/a.workflow",
+            "/dir/configure",
+            "/dir/main.rs",
+            "/dir.pdf/configure",
+        ] {
+            assert!(!viewable(path) && !external_only(path), "{path}");
         }
         assert!(!external_only("/dir/archive.zip/file.rs"));
         assert!(!external_only("/dir/doc.html"));

@@ -1802,6 +1802,55 @@ pub(super) mod tests {
     }
 
     #[gpui_kit::test]
+    fn no_key_in_the_composer_approves_what_a_first_approval_showed(cx: &mut TestAppContext) {
+        let (app, cx) = open(cx);
+        let chord = if cfg!(target_vendor = "apple") {
+            "cmd-enter"
+        } else {
+            "ctrl-enter"
+        };
+        let a = app.update_in(cx, |app, w, cx| {
+            let a = add(app, "a", true, w, cx);
+            app.select(&a, w, cx);
+            work_on(app, &a);
+            let mut request = ask("1");
+            request["subject"]["command"] = "ls\n".repeat(150).into();
+            event(app, "a", "permission", request, w, cx);
+            let views = app.sessions[&a].views.as_ref().unwrap();
+            let editor = views.editor.clone();
+            editor.update(cx, |ed, cx| ed.set_draft("no".into(), w, cx));
+            app.execute(palette::Command::Answer, w, cx);
+            a
+        });
+        cx.run_until_parked();
+        let state = |cx: &mut VisualTestContext| {
+            app.read_with(cx, |app, cx| {
+                let q = app.questions.read(cx);
+                (q.scrolled(), q.filled().2, app.sessions[&a].queued.len())
+            })
+        };
+        settle_down();
+        cx.simulate_keystrokes("y");
+        cx.run_until_parked();
+        assert_eq!(state(cx), (true, false, 0), "shown, not approved");
+        // On the card the chord means nothing, neither yes nor no.
+        settle_down();
+        cx.simulate_keystrokes(chord);
+        assert_eq!(state(cx), (true, false, 0));
+        // In the composer it refuses, and Enter alone does not decide.
+        app.update_in(cx, |app, w, cx| app.focus(w, cx));
+        cx.run_until_parked();
+        cx.simulate_keystrokes("enter");
+        assert_eq!(state(cx), (true, false, 0));
+        cx.simulate_keystrokes(chord);
+        cx.run_until_parked();
+        assert_eq!(state(cx), (true, true, 1));
+        // Pressed once more, nothing is left to refuse or to send.
+        cx.simulate_keystrokes(chord);
+        assert_eq!(state(cx), (true, true, 1));
+    }
+
+    #[gpui_kit::test]
     fn page_keys_scroll_the_request_that_has_the_keyboard(cx: &mut TestAppContext) {
         let (app, cx) = open(cx);
         app.update_in(cx, |app, w, cx| {

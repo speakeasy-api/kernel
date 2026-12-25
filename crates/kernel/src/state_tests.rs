@@ -1356,6 +1356,81 @@ fn picked_lines_go_into_the_draft_and_nothing_is_sent(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn a_changed_line_opens_in_the_editor_of_this_computer(cx: &mut TestAppContext) {
+    let (app, cx) = open(cx);
+    let (key, mut jobs) = app.update_in(cx, |app, w, cx| {
+        let jobs = serve(app);
+        app.editors.found = editors::sample();
+        let key = open_session(app, "a", w, cx);
+        app.open_environment(w, cx);
+        (key, jobs)
+    });
+    review(&app, &mut jobs, reviewed(), cx);
+    let opened = |app: &Entity<Kernel>, cx: &mut gpui_kit::VisualTestContext| {
+        app.update(cx, |app, _| std::mem::take(&mut app.editors.opened))
+    };
+    // The removed line is picked first. The new one is where it was.
+    cx.simulate_keystrokes("n e");
+    let (cursor, zed) = (
+        "/Applications/Cursor.app/cursor",
+        "/Applications/Zed.app/cli",
+    );
+    let goto = vec!["-g".to_owned(), "/work/a/one.rs:1".into()];
+    assert_eq!(opened(&app, cx), [(cursor.into(), goto)]);
+    app.update_in(cx, |app, w, cx| {
+        assert!(app.reviewing(), "the review stays as it was");
+        app.catalog.settings.editor = "Zed".into();
+        assert_eq!(app.edit_label(&key).unwrap().as_ref(), "Open in Zed");
+        // An editor that is gone does not leave the user without one.
+        app.catalog.settings.editor = "Vim".into();
+        assert_eq!(app.edit_label(&key).unwrap().as_ref(), "Open in Cursor");
+        app.catalog.settings.editor = "Zed".into();
+        app.open_file(&key, "src/x.rs#L7-L9", None, w, cx);
+        let line = Some(7);
+        app.open_in_editor(&key, "/work/a/src/x.rs", line, cx);
+        app.show(Panel::None, w, cx);
+    });
+    let place = vec!["/work/a/src/x.rs:7".to_owned()];
+    assert_eq!(opened(&app, cx), [(zed.into(), place)]);
+    // A workspace file would open the project, and could get it trusted. Nothing
+    // is started, and the user gets the path.
+    app.update_in(cx, |app, _, cx| {
+        app.open_in_editor(&key, "/work/a/x.code-workspace", None, cx);
+        let copied = cx.read_from_clipboard().and_then(|item| item.text());
+        assert_eq!(copied.as_deref(), Some("/work/a/x.code-workspace"));
+    });
+    assert!(opened(&app, cx).is_empty());
+    // Without a known editor, a Mac has its text editor. Never the default app
+    // of the file, which could run it.
+    app.update_in(cx, |app, _, cx| {
+        let found = std::mem::take(&mut app.editors.found);
+        let label = app.edit_label(&key).unwrap();
+        app.open_in_editor(&key, "/work/a/run.command", Some(2), cx);
+        if cfg!(target_os = "macos") {
+            assert_eq!(label.as_ref(), "Open in text editor");
+            let args = vec!["-t".to_owned(), "/work/a/run.command".into()];
+            let started = std::mem::take(&mut app.editors.opened);
+            assert_eq!(started, [("/usr/bin/open".into(), args)]);
+        } else {
+            assert_eq!(label.as_ref(), "Copy path");
+            assert!(app.editors.opened.is_empty());
+        }
+        app.editors.found = found;
+    });
+    // An editor here cannot reach another machine, and nothing pretends it can.
+    app.update_in(cx, |app, w, cx| {
+        app.catalog.get_mut(&key).unwrap().host = "studio".into();
+        assert_eq!(app.edit_label(&key).unwrap().as_ref(), "Copy path");
+        app.open_in_editor(&key, "/work/a/one.rs", Some(1), cx);
+        let copied = cx.read_from_clipboard().and_then(|item| item.text());
+        assert_eq!(copied.as_deref(), Some("/work/a/one.rs:1"));
+        assert!(app.has_notices());
+        let _ = w;
+    });
+    assert!(opened(&app, cx).is_empty());
+}
+
+#[gpui_kit::test]
 fn a_viewed_file_is_new_again_when_the_agent_changes_it(cx: &mut TestAppContext) {
     let (app, cx) = open(cx);
     let (key, mut jobs) = app.update_in(cx, |app, w, cx| {

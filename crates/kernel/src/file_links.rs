@@ -61,6 +61,41 @@ pub(super) fn kind(path: &str) -> &'static str {
     }
 }
 
+/// Files that Kernel has no preview for, but another app has.
+pub(super) fn external_only(path: &str) -> bool {
+    matches!(kind(path), "pdf" | "audio")
+        || matches!(
+            path.rsplit_once('.')
+                .map(|(_, ext)| ext.to_ascii_lowercase())
+                .as_deref(),
+            Some(
+                "zip"
+                    | "gz"
+                    | "tar"
+                    | "dmg"
+                    | "mp4"
+                    | "mov"
+                    | "webm"
+                    | "avi"
+                    | "doc"
+                    | "docx"
+                    | "xls"
+                    | "xlsx"
+                    | "ppt"
+                    | "pptx"
+                    | "woff"
+                    | "woff2"
+                    | "ttf"
+            )
+        )
+}
+
+/// Whether the default app shows this file. A script or a program would run, so
+/// only what is known to be a document counts.
+pub(super) fn viewable(path: &str) -> bool {
+    external_only(path) || matches!(kind(path), "image" | "html")
+}
+
 pub(super) fn external(path: &str) -> Result<(), String> {
     #[cfg(desktop)]
     {
@@ -70,6 +105,11 @@ pub(super) fn external(path: &str) -> Result<(), String> {
         let path = std::path::Path::new(path);
         if !path.is_absolute() || !path.is_file() {
             return Err("Could not open file externally.".into());
+        }
+        // The system follows a link to what it stands for.
+        let real = path.canonicalize().map_err(|e| e.to_string())?;
+        if ![path, &real].iter().all(|p| viewable(&p.to_string_lossy())) {
+            return Err("Kernel doesn’t open this kind of file in other apps, because it could run instead.".into());
         }
         #[cfg(target_os = "macos")]
         let opener = "open";

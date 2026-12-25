@@ -357,6 +357,7 @@ fn reference() -> Vec<(&'static str, String, String)> {
     for (label, keys) in [
         ("Add the picked lines to your message", "enter"),
         ("Mark the file as viewed, and go on", "v"),
+        ("Open the file in your editor", "e"),
         ("Clear the picked lines, or close", "escape"),
     ] {
         rows.push((REVIEW, label.into(), format(keys)));
@@ -365,6 +366,11 @@ fn reference() -> Vec<(&'static str, String, String)> {
         "New session",
         "Start from any field".into(),
         format(workspace::START),
+    ));
+    rows.push((
+        "Conversation",
+        "Open a file link in your editor".into(),
+        format!("{}click", if APPLE { "⌘ " } else { "Ctrl+" }),
     ));
     rows.push(("Conversation", "Commands".into(), "/".into()));
     rows.push(("Conversation", "Mention a file".into(), "@".into()));

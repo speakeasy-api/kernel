@@ -168,6 +168,9 @@ impl Kernel {
         if self.dialog_open() && !covered {
             self.dialog.remember(w, cx);
         }
+        if self.panel == Panel::Settings {
+            self.find_editors();
+        }
         self.selected = 0;
         self.palette_scroll.scroll_to_item(0, ScrollStrategy::Top);
         self.modal_start = Instant::now();
@@ -784,10 +787,8 @@ impl Kernel {
         if agent.is_some() {
             return header;
         }
-        if !entry.workspace_draft
-            // On a phone the title needs this space. It is under session actions.
-            && w.viewport_size().width >= px(560.)
-        {
+        let changes = !entry.workspace_draft;
+        if changes && w.viewport_size().width >= px(560.) {
             header = header.child(
                 button("changes", "Changes")
                     .shortcut(shortcuts::keys(&Command::Changes))
@@ -798,9 +799,15 @@ impl Kernel {
             );
         }
         if narrow {
-            header = header.child(
-                control("search").on_click(cx.listener(|a, _, w, cx| a.show(Panel::Search, w, cx))),
-            );
+            // There is room for one. Search is also in the sidebar.
+            header = header.child(if changes && w.viewport_size().width < px(560.) {
+                control("changes")
+                    .shortcut(shortcuts::keys(&Command::Changes))
+                    .aria_expanded(self.reviewing())
+                    .on_click(cx.listener(|a, _, w, cx| a.toggle_environment(w, cx)))
+            } else {
+                control("search").on_click(cx.listener(|a, _, w, cx| a.show(Panel::Search, w, cx)))
+            });
         }
         // The inspector preference is in Settings. This opens and closes it.
         let inspector = session

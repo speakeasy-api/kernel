@@ -84,6 +84,10 @@ const SCENES: &[(&str, &str)] = &[
     ("agent-request", "One subagent that asks for approval"),
     ("permission", "Permission prompt"),
     ("question", "Three-step question"),
+    (
+        "answered",
+        "Questions with their answers in the conversation, one of them open",
+    ),
     ("failed", "Failed turn with provider retries and an error"),
     (
         "failed-prompt",
@@ -125,6 +129,11 @@ const SCENES: &[(&str, &str)] = &[
         "permission-long",
         "Long command in a deep folder, asked by a subagent",
     ),
+    (
+        "permission-cut",
+        "Command that does not fit, so a first approval shows the rest",
+    ),
+    ("permission-diff", "Permission request with a long diff"),
     ("paused", "Messages kept unsent, waiting for you"),
     ("notices", "Error, warning and note, one with an action"),
     ("notices-form", "Notices above the new session form"),
@@ -2408,6 +2417,80 @@ fn stage(app: &mut Kernel, scene: &str, w: &mut Window, cx: &mut Context<Kernel>
                 .and_then(|s| s.state.pending.first_mut())
             {
                 p["data"]["sessionId"] = json!("publisher");
+            }
+        }
+        "permission-cut" => {
+            let steps = (1..=40).map(|n| format!("psql ferry_dev -c 'reindex table sailings_{n}'"));
+            let steps: Vec<_> = steps.collect();
+            let command = format!("{} && \\\n  dropdb ferry_archive", steps.join(" && \\\n  "));
+            let data = json!({"requestId":"permission-9", "title":"Rebuild the indexes",
+                "subject":{"type":"command", "command":command, "cwd":FERRY}});
+            request(app, "refunds", data, w, cx);
+            app.sync(w, cx);
+            app.questions.update(cx, |q, cx| q.take_focus(w, cx));
+        }
+        "permission-diff" => {
+            let line = |n: usize, fare: usize| format!("    (\"route-{n}\", {fare}),\n");
+            let table = |raise: usize| {
+                (1..=90)
+                    .map(|n| line(n, 700 + n * 10 + raise))
+                    .collect::<String>()
+            };
+            let data = json!({"requestId":"permission-10", "title":"Raise every fare",
+                "toolCall":{"toolCallId":"edit-fares", "kind":"edit", "title":"Edit src/fares/table.rs",
+                    "content":[{"type":"diff", "path":"src/fares/table.rs", "oldText":table(0), "newText":table(50)}]}});
+            request(app, "refunds", data, w, cx);
+            app.sync(w, cx);
+            app.questions.update(cx, |q, cx| q.take_focus(w, cx));
+        }
+        "answered" => {
+            let one = json!({"requestId":"asked-1", "sessionId":"refunds", "message":"Which release should this go into?",
+                "requestedSchema":{"properties":{"release":{"type":"string", "title":"Release", "oneOf":[
+                    {"const":"next", "title":"2.4, on Thursday"}, {"const":"later", "title":"2.5"}]}}}});
+            let several = json!({"requestId":"asked-2", "sessionId":"refunds", "message":"Before I update the refund guide:",
+                "requestedSchema":{"properties":{
+                    "tone":{"type":"string", "title":"Tone", "description":"How formal should the guide be?", "oneOf":[
+                        {"const":"plain", "title":"Plain"}, {"const":"legal", "title":"As in the terms of carriage"}]},
+                    "tone_other":{"type":"string"},
+                    "where":{"type":"array", "title":"Where is it published?", "items":{"oneOf":[
+                        {"const":"site", "title":"Help pages"}, {"const":"desk", "title":"Ticket office handbook"}]}},
+                    "notes":{"type":"string", "title":"Anything else?"},
+                    "token":{"type":"string", "title":"Token for the help pages?", "writeOnly":true}},
+                    "_meta":{"kit/questions":{"order":["tone", "where", "notes", "token"],
+                        "require_answer":[{"selection":"tone", "custom":"tone_other"}]}}}});
+            for (data, answer) in [
+                (
+                    one,
+                    json!({"requestId":"asked-1", "by":"device", "action":"accept", "content":{"release":"next"}}),
+                ),
+                (
+                    several,
+                    json!({"requestId":"asked-2", "by":"you", "action":"accept", "content":{
+                        "tone_other":"Plain, but keep the sentence about compensation word for word. The office had it checked.",
+                        "where":["site", "desk"]}}),
+                ),
+            ] {
+                live(app, "refunds", "elicitation", data, w, cx);
+                live(app, "refunds", "action-resolved", answer, w, cx);
+            }
+            app.sync(w, cx);
+            if let Some(session) = app.sessions.get("refunds")
+                && let Some(views) = &session.views
+            {
+                let turns = session.state.turns.iter().enumerate();
+                let row = turns.flat_map(|(t, turn)| {
+                    let tools = turn.tools.iter().enumerate();
+                    tools
+                        .filter(|(_, tool)| tool.id == "asked-2")
+                        .map(move |(i, _)| (t, i))
+                });
+                let row = row.last();
+                views.timeline.update(cx, |timeline, cx| {
+                    if let Some((turn, tool)) = row {
+                        timeline.select(turn, tool, None, cx);
+                    }
+                    timeline.bottom(cx);
+                });
             }
         }
         "permission-armed" | "permission-force" | "permission-more" => {

@@ -36,6 +36,8 @@ pub struct Transcript {
     /// What the agent does between its tool calls.
     pub(super) doing: &'static str,
     pub(super) root: Option<String>,
+    /// The session runs on another machine.
+    remote: bool,
     connection: Option<String>,
     backlog: Vec<Value>,
     users: HashMap<String, usize>,
@@ -487,6 +489,7 @@ impl Transcript {
 
     pub fn connected(&mut self, wire: &Value) {
         self.root = Some(string(&wire["sessionId"]));
+        self.remote = wire["remote"] == true;
         self.connection = wire["connectionId"].as_str().map(str::to_owned);
         self.config = array(&wire["configOptions"]);
         self.truncated = wire["meshReplayTruncated"] == true;
@@ -672,6 +675,7 @@ impl Transcript {
             call.map_or(&Value::Null, |t| &t.metadata),
             agent,
             self.replay_at.is_some(),
+            self.remote,
         );
         self.note(request.to_owned(), title, body, Value::Null);
     }
@@ -698,7 +702,7 @@ impl Transcript {
         } else {
             format!("{count} requests in this turn")
         };
-        let rule = match super::questions::force_scope(scope) {
+        let rule = match super::questions::force_scope(scope, self.remote) {
             Some(scope) => format!(" ({scope})"),
             None => String::new(),
         };
@@ -1707,6 +1711,23 @@ mod tests {
             .filter(|t| t.category == "decision")
             .map(|t| t.title.as_str())
             .collect()
+    }
+
+    #[test]
+    fn a_rule_for_every_session_says_on_which_machine() {
+        for (remote, place) in [(false, "this computer"), (true, "that machine")] {
+            let mut t = Transcript::default();
+            t.connected(&json!({"sessionId":"root", "remote":remote}));
+            t.submit("go".into(), false);
+            t.event(&asked("1"));
+            let rule = json!({"by":"you","optionId":"once","forceScope":"global"});
+            t.event(&resolved("1", rule));
+            let line = decisions(&t)[0];
+            assert!(
+                line.contains(&format!("(all sessions on {place}, ")),
+                "{line}"
+            );
+        }
     }
 
     #[test]

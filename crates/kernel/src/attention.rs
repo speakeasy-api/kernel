@@ -38,10 +38,9 @@ const OUTCOMES: usize = 2;
 
 impl Toast {
     fn rank(&self) -> u8 {
-        match self.label.as_str() {
-            _ if self.request.is_some() => 2,
-            "Failed" | "Disconnected" => 1,
-            _ => 0,
+        match &self.request {
+            Some(_) => 2,
+            None => trouble(&self.label).into(),
         }
     }
 
@@ -98,6 +97,8 @@ pub(super) struct Attention {
     /// Sessions that were announced while part of their work went on, and since
     /// when nothing of it is left.
     unfinished: HashMap<String, Option<Instant>>,
+    /// The request that the last notification of each session was about.
+    notified: HashMap<String, Value>,
 }
 
 /// An agent often goes on as soon as its last helper is done.
@@ -121,6 +122,17 @@ fn request_notice(event: &Value) -> Option<(&'static str, String)> {
         _ => return None,
     };
     Some((sidebar::request_state(event), text))
+}
+
+/// An outcome that leaves the user with something to do.
+fn trouble(label: &str) -> bool {
+    matches!(label, "Failed" | "Disconnected")
+}
+
+/// Whether the user wants to hear about it outside Kernel. A reply and a finished
+/// session can wait, unlike what the sidebar lists under "Needs you".
+fn wanted(settings: &settings::Settings, needs_you: bool) -> bool {
+    settings.notifications && (settings.finished_alerts || needs_you)
 }
 
 fn outcome_notice(outcome: Outcome, state: &Transcript, rest: Background) -> (String, String) {
@@ -220,7 +232,7 @@ impl Kernel {
         let viewed = self.active() == Some(key);
         // A demo window always shows toasts and never posts to the system.
         let focused = demo::active() || w.is_window_active();
-        let notify = !focused && self.catalog.settings.notifications;
+        let notify = !focused && wanted(&self.catalog.settings, needs_you || trouble(&label));
         // A request keeps its toast even if it arrives in the background or in the
         // open session. The toast is hidden while its session is on screen.
         if !notify && !needs_you && (viewed || !focused) {
@@ -245,6 +257,10 @@ impl Kernel {
             if !self.attention.requested {
                 self.notification_setting(cx);
             }
+            match &request {
+                Some(id) => self.attention.notified.insert(key.into(), id.clone()),
+                None => self.attention.notified.remove(key),
+            };
             native::send(&format!("{label} · {title}"), &text, &target, cx);
             if !needs_you {
                 return;
@@ -296,6 +312,17 @@ impl Kernel {
         if self.catalog.visible().iter().any(|e| target.matches(e)) {
             self.show(Panel::None, w, cx);
             self.select(&target.key, w, cx);
+            // Several can wait. Show the one that the notification was about.
+            let asked = self.attention.notified.remove(&target.key);
+            let pending = self.sessions.get(&target.key).map(|s| &s.state.pending);
+            let place = asked.zip(pending).and_then(|(id, pending)| {
+                pending.iter().position(|p| p["data"]["requestId"] == id)
+            });
+            if let Some(place) = place {
+                self.show_request(&target.key, place, w, cx);
+            }
+            self.reaching = Some(target.key.clone());
+            self.reach_request(w, cx);
         } else {
             self.warn(None, "That notification’s session is no longer available.");
         }
@@ -554,10 +581,72 @@ impl Kernel {
 mod tests {
     use super::{
         Background, Entry, Outcome, Target, Toast, Transcript, admit, outcome_notice, preview,
-        request_notice,
+        request_notice, trouble,
     };
     use serde_json::{Value, json};
     use std::collections::VecDeque;
+
+    #[test]
+    fn finished_sessions_can_be_quiet_while_the_rest_is_heard() {
+        let settings = |notifications, finished_alerts| super::settings::Settings {
+            notifications,
+            finished_alerts,
+            ..Default::default()
+        };
+        for (settings, finished, other) in [
+            (settings(true, true), true, true),
+            (settings(true, false), false, true),
+            (settings(false, true), false, false),
+        ] {
+            for label in ["Finished", "Replied · 2 agents working"] {
+                assert_eq!(
+                    super::wanted(&settings, trouble(label)),
+                    finished,
+                    "{label}"
+                );
+            }
+            for label in ["Failed", "Disconnected"] {
+                assert_eq!(super::wanted(&settings, trouble(label)), other, "{label}");
+            }
+            // A request.
+            assert_eq!(super::wanted(&settings, true), other);
+        }
+    }
+
+    #[gpui_kit::test]
+    fn a_notification_opens_the_request_that_it_was_about(cx: &mut gpui_kit::TestAppContext) {
+        use crate::lifecycle::tests::{add, event, open};
+        let (app, cx) = open(cx);
+        // The review covers the conversation at this width.
+        cx.simulate_resize(gpui_kit::size(gpui_kit::px(800.), gpui_kit::px(800.)));
+        let a = app.update_in(cx, |app, w, cx| {
+            let a = add(app, "a", true, w, cx);
+            app.select(&a, w, cx);
+            for id in ["1", "2"] {
+                let data = json!({"requestId":id,"sessionId":"a","subject":{"command":"ls"},
+                    "options":[{"kind":"allow_once","optionId":"o"}]});
+                event(app, "a", "permission", data, w, cx);
+            }
+            app.open_environment(w, cx);
+            app.attention.notified.insert(a.clone(), json!("2"));
+            let target = Target {
+                host: String::new(),
+                network: String::new(),
+                key: a.clone(),
+            };
+            app.open_notice(&target, w, cx);
+            a
+        });
+        cx.run_until_parked();
+        app.update_in(cx, |app, w, cx| {
+            assert!(!app.reviewing());
+            let (key, shown) = app.question.as_ref().unwrap();
+            assert_eq!((key, &shown["data"]["requestId"]), (&a, &json!("2")));
+            assert!(app.questions.read(cx).focused(w, cx));
+            // Opening it answers nothing.
+            assert_eq!(app.sessions[&a].state.pending.len(), 2);
+        });
+    }
 
     fn toast(key: &str, label: &'static str, request: Option<&str>) -> Toast {
         Toast {

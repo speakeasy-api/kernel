@@ -100,6 +100,16 @@ void kernel_notification_send(const char *title, const char *body, const char *t
     [center() addNotificationRequest:request withCompletionHandler:nil];
 }
 
+#if TARGET_OS_OSX
+bool kernel_app_running(const char *bundle) {
+    NSString *path = @(bundle).stringByResolvingSymlinksInPath;
+    for (NSRunningApplication *app in NSWorkspace.sharedWorkspace.runningApplications) {
+        if ([app.bundleURL.path.stringByResolvingSymlinksInPath isEqualToString:path]) return true;
+    }
+    return false;
+}
+#endif
+
 #if !TARGET_OS_OSX
 bool kernel_reduce_motion(void) {
     return UIAccessibilityIsReduceMotionEnabled();

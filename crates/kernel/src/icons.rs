@@ -34,6 +34,7 @@ pub(super) fn svg(name: &str) -> Option<&'static [u8]> {
         "panel" | "panel-right" => {
             glyph!(r#"<rect x="2" y="3" width="12" height="10"/><path d="M10 3v10"/>"#)
         }
+        "changes" => glyph!(r#"<path d="M3 1.5h10v13H3zM8 4v4M6 6h4M6 11h4"/>"#),
         "pencil" => glyph!(r#"<path d="m3 13 1-3.5L10.5 3 13 5.5 6.5 12z"/>"#),
         "fork" => glyph!(
             r#"<circle cx="4.5" cy="4" r="1.5"/><circle cx="11.5" cy="4" r="1.5"/><circle cx="8" cy="12.5" r="1.5"/><path d="M4.5 5.5V7c0 1 .8 1.5 1.5 1.5h4c.7 0 1.5-.5 1.5-1.5V5.5M8 8.5V11"/>"#

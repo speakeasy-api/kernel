@@ -560,6 +560,7 @@ pub(super) fn record(
     earlier: &Value,
     agent: Option<&str>,
     replayed: bool,
+    remote: bool,
 ) -> (String, String) {
     let data = &event["data"];
     let permission = event["kind"] == "permission";
@@ -596,7 +597,7 @@ pub(super) fn record(
         None => match (chosen, decision["forceScope"].as_str()) {
             (Some(_), Some(scope)) => format!(
                 "{who} approved and turned on Force approve ({}, {})",
-                force_scope(scope).unwrap_or(scope),
+                force_scope(scope, remote).unwrap_or(scope),
                 match decision["forceMinutes"].as_u64() {
                     Some(60) => "1 hour".into(),
                     Some(n) => format!("{n} minutes"),
@@ -701,11 +702,12 @@ pub(super) fn record(
 }
 
 /// What Kernel's own rule covers.
-pub(super) fn force_scope(scope: &str) -> Option<&'static str> {
+pub(super) fn force_scope(scope: &str, remote: bool) -> Option<&'static str> {
     Some(match scope {
         "session" => "this session",
         "harness" => "all sessions of this harness",
-        "global" => "all sessions on this machine",
+        "global" if remote => "all sessions on that machine",
+        "global" => "all sessions on this computer",
         _ => return None,
     })
 }
@@ -2991,7 +2993,8 @@ mod tests {
             "_meta":{"kit/questions":{"order":["db","env","note","token"],"require_answer":[{"selection":"db","custom":"db_other"}]}}});
         let event =
             json!({"kind":"elicitation","data":{"message":"Two things.","requestedSchema":schema}});
-        let told = |decision: Value| super::record(&event, &decision, &Value::Null, None, false);
+        let told =
+            |decision: Value| super::record(&event, &decision, &Value::Null, None, false, false);
         let (line, body) = told(json!({"by":"device","action":"accept",
             "content":{"db":"pg","env":["s","p"],"token":"hunter2"}}));
         assert_eq!(
@@ -3022,7 +3025,7 @@ mod tests {
             "question_0_custom":{"type":"string","title":"Other"}}}}});
         let told = |content: Value| {
             let decision = json!({"by":"you","action":"accept","content":content});
-            super::record(&event, &decision, &Value::Null, Some("Load"), false)
+            super::record(&event, &decision, &Value::Null, Some("Load"), false, false)
         };
         let line = |text: &str| (text.to_owned(), String::new());
         assert_eq!(

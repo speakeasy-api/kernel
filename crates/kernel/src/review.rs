@@ -93,6 +93,8 @@ pub(super) struct Known {
     /// The reviewed folder, and the one that the session works in.
     pub folder: String,
     pub home: String,
+    /// The folder is on another machine.
+    pub remote: bool,
     /// Files that the agent says it edited.
     pub edits: HashSet<String>,
     pub viewed: BTreeMap<String, String>,
@@ -290,7 +292,7 @@ impl Review {
         let mut review = Self {
             git: reply.git,
             against: comparison(&reply),
-            limits: limits(&reply),
+            limits: limits(&reply, known.remote),
             cut: reply.changes_truncated || reply.untracked_truncated || reply.changes.is_none(),
             base: reply.changes.is_some().then_some(reply.against).flatten(),
             root: reply.root,
@@ -329,7 +331,11 @@ impl Review {
                 } else if review.base.is_some() {
                     Body::Missing
                 } else {
-                    Body::Nothing("Update Kernel on this machine to see new files here")
+                    Body::Nothing(if known.remote {
+                        "Update Kernel on that machine to see new files here"
+                    } else {
+                        "Update Kernel on this computer to see new files here"
+                    })
                 },
                 partial: change.partial,
                 folded: false,
@@ -402,6 +408,26 @@ impl Review {
             None => return None,
         };
         Some(escape(&path))
+    }
+
+    /// The line where an editor should open a file: the picked ones, or its first
+    /// change. Removed lines have no place any more, so the nearest one counts.
+    pub(super) fn line_in(&self, file: usize) -> Option<usize> {
+        let diff = self.files.get(file)?.lines()?;
+        let pick = self.pick.filter(|pick| pick.file == file);
+        let first = match pick {
+            Some(pick) => *pick.rows().start(),
+            None => (0..diff.len()).find(|&i| matches!(diff.line_at(i), Some(('+' | '-', ..))))?,
+        };
+        let now = |i: usize| match diff.line_at(i) {
+            Some(('-', ..)) | None => None,
+            Some((_, number, _)) => number,
+        };
+        let near = |i: &usize| diff.section_at(*i).is_none();
+        (first..diff.len())
+            .take_while(near)
+            .find_map(now)
+            .or_else(|| (0..first).rev().take_while(near).find_map(now))
     }
 
     /// Go on where the user was in an earlier state of the same folder.
@@ -915,11 +941,15 @@ fn comparison(reply: &Reply) -> String {
     }
 }
 
-fn limits(reply: &Reply) -> Vec<String> {
+fn limits(reply: &Reply, remote: bool) -> Vec<String> {
     let mut limits = Vec::new();
     if reply.changes.is_none() {
         if reply.git {
-            limits.push("Kernel on this machine is an older version. Update it to see new files here, and which edits this session made.");
+            limits.push(if remote {
+                "Kernel on that machine is an older version. Update it to see new files here, and which edits this session made."
+            } else {
+                "The Kernel service on this computer is an older version. Update it to see new files here, and which edits this session made."
+            });
         }
         if reply.truncated {
             limits.push("This is a large change. Only the first part is shown here.");
@@ -971,6 +1001,27 @@ mod tests {
         files
             .map(|f| (f.path.as_str(), f.origin, f.early))
             .collect()
+    }
+
+    #[test]
+    fn an_editor_opens_at_the_picked_line_or_the_first_change() {
+        let mut review = open(&[]);
+        let at = |review: &Review, path: &str| review.files.iter().position(|f| f.path == path);
+        let (a, b) = (at(&review, "src/a.rs"), at(&review, "src/b.rs"));
+        let (a, b) = (a.unwrap(), b.unwrap());
+        // “two” became “TWO” on line 2.
+        assert_eq!(review.line_in(a), Some(2));
+        let rows = review.files[a].lines().unwrap();
+        let row = |text: &str| {
+            (0..rows.len()).find(|&i| rows.line_at(i).is_some_and(|(_, _, line)| line == text))
+        };
+        let (four, more) = (row("four").unwrap(), row("more").unwrap());
+        review.pick_row(a, more, false);
+        assert_eq!(review.line_in(a), Some(21));
+        review.pick_row(a, four, false);
+        assert_eq!(review.line_in(a), Some(4));
+        // The place of lines that are gone is not in the file any more.
+        assert_eq!(review.line_in(b), None);
     }
 
     #[test]
@@ -1222,6 +1273,13 @@ mod tests {
         assert_eq!(review.target(0), None);
         assert_eq!(review.target(2).as_deref(), Some("notes.md"));
         assert_eq!(review.limits.len(), 2);
+        assert!(review.limits[0].contains("on this computer"));
+        let remote = Known {
+            remote: true,
+            ..Default::default()
+        };
+        let review = Review::read(json!({"git":true, "status":"?? a"}), &remote).unwrap();
+        assert!(review.limits[0].contains("on that machine"));
         assert!(
             Review::read(json!({"git":false}), &known(&[]))
                 .unwrap()

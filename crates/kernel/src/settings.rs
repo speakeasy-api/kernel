@@ -95,6 +95,10 @@ pub(super) struct Settings {
     pub motion: Motion,
     pub text_size: TextSize,
     pub notifications: bool,
+    /// Also when a session finishes. Requests and failures come regardless.
+    pub finished_alerts: bool,
+    /// The name of the editor for files. Empty means whichever is running.
+    pub editor: String,
     pub inline: bool,
     pub collapse_activity: bool,
     pub sidebar_hidden: bool,
@@ -112,6 +116,8 @@ impl Default for Settings {
             motion: Motion::System,
             text_size: TextSize::Default,
             notifications: true,
+            finished_alerts: true,
+            editor: String::new(),
             inline: false,
             collapse_activity: false,
             sidebar_hidden: false,
@@ -260,11 +266,19 @@ impl Kernel {
         );
         let notifications = segmented(
             "Notifications",
-            settings.notifications,
-            ON_OFF,
+            (
+                settings.notifications,
+                settings.notifications && settings.finished_alerts,
+            ),
+            [
+                ("All", (true, true)),
+                ("Needs you", (true, false)),
+                ("Off", (false, false)),
+            ],
             cx,
-            |app, value, _, cx| {
-                app.catalog.settings.notifications = value;
+            |app, (on, finished), _, cx| {
+                app.catalog.settings.notifications = on;
+                app.catalog.settings.finished_alerts = finished || !on;
                 app.notification_setting(cx);
             },
         );
@@ -311,14 +325,50 @@ impl Kernel {
             .child(notifications.mt(px(16.)))
             .child(
                 hint(if cfg!(mobile) {
-                    "Your phone stops Kernel soon after you leave it or lock the screen. No alerts \
+                    "“Needs you” leaves out replies and finished sessions. Your phone stops Kernel soon after you leave it or lock the screen. No alerts \
                      arrive after that. Agents keep working on your computer, and you see what \
                      needs you when you open Kernel again."
                 } else {
-                    "Sent when a session finishes or needs you and Kernel is in the background."
+                    "Sent while Kernel is in the background. “Needs you” covers requests, failures \
+                     and lost connections. “All” adds replies and finished sessions."
                 })
                 .mt(px(14.)),
             );
+
+        // With one editor there is nothing to choose.
+        if self.editors.found.len() > 1 {
+            let names = self.editors.found.iter().map(|e| e.name);
+            let mut names: Vec<_> = names.collect();
+            names.sort_unstable();
+            let chosen = names.iter().find(|name| **name == settings.editor).copied();
+            let options = std::iter::once(None).chain(names.into_iter().map(Some));
+            let options = options.enumerate().map(|(index, name)| {
+                let label = name.unwrap_or("Automatic");
+                ui::radio(("editor", index), label, name == chosen).on_click(cx.listener(
+                    move |app, _, _, cx| {
+                        app.catalog.settings.editor = name.unwrap_or_default().to_owned();
+                        app.dirty = true;
+                        cx.notify();
+                    },
+                ))
+            });
+            body = body.child(
+                section()
+                    .child(caption("Editor"))
+                    .child(
+                        ui::radio_group("editor", "Editor")
+                            .mt(px(8.))
+                            .flex()
+                            .flex_wrap()
+                            .gap(px(12.))
+                            .children(options),
+                    )
+                    .child(
+                        hint("Opens files from changes and links. Automatic takes the one that is running.")
+                            .mt(px(8.)),
+                    ),
+            );
+        }
 
         if cfg!(desktop) && self.host.is_empty() {
             let enabled = self.management.enabled;
@@ -911,6 +961,13 @@ mod tests {
                 assert_eq!(cx.reduce_motion(), reduced);
             }
         });
+    }
+    #[test]
+    fn saved_settings_without_the_newer_choices_keep_every_alert() {
+        let old: Settings = serde_json::from_value(json!({"notifications":true})).unwrap();
+        assert!(old.notifications && old.finished_alerts && old.editor.is_empty());
+        let off: Settings = serde_json::from_value(json!({"notifications":false})).unwrap();
+        assert!(!off.notifications);
     }
     #[test]
     fn imports_web_settings_without_granting_management() {

@@ -32,6 +32,7 @@ mod demo;
 mod diff;
 mod dispatch;
 mod editor;
+mod editors;
 mod file_links;
 mod files;
 mod history;
@@ -124,6 +125,7 @@ fn control(name: &'static str) -> ui::Control {
         "panel-left-open" => "Show sidebar",
         "panel-right" => "Inspector",
         "search" => "Search",
+        "changes" => "Changes",
         "copy" => "Copy",
         "pencil" => "Rename",
         "refresh" => "Refresh",
@@ -259,6 +261,7 @@ struct Kernel {
     audio: Option<audio::Track>,
     dock: dock::Dock,
     files: files::Files,
+    editors: editors::Editors,
     preparation: Option<execution::Preparation>,
     environment: environment::Environment,
     preferences: preferences::Preferences,
@@ -386,6 +389,7 @@ impl Kernel {
             attention: Default::default(),
             audio: None,
             dock: Default::default(),
+            editors: Default::default(),
             files: Default::default(),
             preparation: None,
             environment: Default::default(),
@@ -748,8 +752,16 @@ impl Kernel {
             return;
         }
         let next = (self.question_place as isize + by).rem_euclid(pending.len() as isize);
-        self.question = Some((key, pending[next as usize].clone()));
-        self.question_place = next as usize;
+        self.show_request(&key, next as usize, w, cx);
+    }
+    /// Put one of the waiting requests on screen.
+    fn show_request(&mut self, key: &str, place: usize, w: &mut Window, cx: &mut Context<Self>) {
+        let pending = self.sessions.get(key).map(|s| &s.state.pending);
+        let Some(event) = pending.and_then(|p| p.get(place)).cloned() else {
+            return;
+        };
+        self.question = Some((key.to_owned(), event));
+        self.question_place = place;
         self.sync(w, cx);
     }
     /// Take the keyboard to the request, or on to the next one when it is there.
