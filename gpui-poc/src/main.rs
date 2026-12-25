@@ -1,0 +1,603 @@
+use gpui_kit::component::{
+    Theme, ThemeMode,
+    input::{Input, InputEvent, InputState},
+};
+use gpui_kit::{prelude::*, *};
+use serde_json::{Value, json};
+use std::{
+    collections::{HashMap, HashSet, VecDeque},
+    path::PathBuf,
+    time::{Duration, Instant},
+};
+use uuid::Uuid;
+
+mod actions;
+mod palette;
+mod settings;
+use settings::{is_light, rgb};
+mod attention;
+mod branches;
+mod dock;
+mod environment;
+mod preferences;
+
+mod bench;
+mod content;
+mod dispatch;
+mod editor;
+mod file_links;
+mod files;
+mod history;
+#[cfg(target_os = "ios")]
+mod ios;
+mod machines;
+mod management;
+mod network;
+mod questions;
+mod runtime;
+mod sessions;
+mod sidebar;
+mod timeline;
+mod transcript;
+mod view;
+mod workspace;
+use editor::{Editor, EditorEvent};
+use history::{Catalog, Entry};
+use machines::{MachineEvent, Machines};
+use network::local_host;
+use questions::{Answer, Questions};
+use runtime::{Message, Response, Runtime};
+use timeline::{Timeline, TimelineEvent};
+use transcript::Transcript;
+use workspace::{Workspace, WorkspaceEvent};
+const BG: u32 = 0x0b0b0b;
+const PANEL: u32 = 0x111111;
+const HOVER: u32 = 0x181818;
+const LINE: u32 = 0x1f1f1f;
+const EDGE: u32 = 0x2b2b2b;
+const TX: u32 = 0xebebea;
+const MUTED: u32 = 0x9a9a97;
+const DIM: u32 = 0x5f5f5c;
+const AMBER: u32 = 0xf5b450;
+const GREEN: u32 = 0x8ed49e;
+const RED: u32 = 0xef8b8b;
+const SANS: &str = "Schibsted Grotesk";
+const MONO: &str = "Fragment Mono";
+fn row() -> Div {
+    div().flex().items_center()
+}
+fn col() -> Div {
+    div().flex().flex_col()
+}
+fn mono() -> Div {
+    div().font_family(MONO).text_size(px(11.))
+}
+fn approval_bolt(applied: bool) -> Svg {
+    svg().size(px(if applied {13.} else {16.})).flex_none().text_color(rgb(AMBER))
+        .data(br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="currentColor"><path d="M9 1 2 9h5l-1 6 8-9H9z"/></svg>"#)
+}
+mod icons;
+fn icon(name: &'static str, size: f32, color: u32) -> Svg {
+    let base = svg().size(px(size)).flex_none().text_color(rgb(color));
+    match icons::svg(name) {
+        Some(data) => base.data(data),
+        None => base.path(format!("icons/{name}.svg")),
+    }
+}
+
+// Monochrome marks from src/components/HarnessIcon.tsx, keyed by ACP preset.
+fn harness_icon(id: &str, size: f32, color: u32) -> Svg {
+    static MARKS: std::sync::LazyLock<HashMap<&str, String>> = std::sync::LazyLock::new(|| {
+        serde_json::from_str(include_str!("harness-marks.json")).unwrap()
+    });
+    let mark = MARKS.get(id).unwrap_or(&MARKS["unknown"]);
+    svg()
+        .size(px(size))
+        .flex_none()
+        .text_color(rgb(color))
+        .data(mark.as_bytes())
+}
+fn control(name: &'static str) -> Stateful<Div> {
+    row()
+        .id(name)
+        .size(px(if cfg!(mobile) { 44. } else { 30. }))
+        .justify_center()
+        .cursor_pointer()
+        .hover(|s| s.bg(rgb(EDGE)))
+        .child(icon(name, 16., MUTED))
+}
+// Keep the idle animation in the scene instead of redrawing the timeline.
+fn pulse(name: &str, size: f32) -> impl IntoElement + use<> {
+    harness_icon(name, size, TX).with_timed_transformation(
+        TimedTransformation::new(Duration::from_millis(1400))
+            .to(Transformation::alpha(0.25))
+            .alternate()
+            .with_easing(Easing::EaseInOut)
+            .with_max_fps(30.),
+    )
+}
+
+fn storage_root() -> Result<PathBuf, String> {
+    let home = std::env::home_dir().ok_or("Missing home directory")?;
+    let base = if cfg!(target_vendor = "apple") {
+        home.join("Library/Application Support")
+    } else if cfg!(windows) {
+        std::env::var_os("LOCALAPPDATA")
+            .map(PathBuf::from)
+            .unwrap_or(home)
+    } else {
+        std::env::var_os("XDG_DATA_HOME")
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+            .unwrap_or_else(|| home.join(".local/share"))
+    };
+    Ok(base.join("com.danielkov.kernel"))
+}
+
+#[derive(Default)]
+struct Session {
+    // A local catalog entry can be viewed through the other desktop’s mesh listener.
+    route: String,
+    alias: String,
+    wire: Value,
+    connecting: bool,
+    attaching: Vec<Value>,
+    state: Transcript,
+    unread: bool,
+    queued: VecDeque<(String, Vec<Value>)>,
+    views: Option<Views>,
+}
+struct Views {
+    inspector: Entity<timeline::Inspector>,
+    timeline: Entity<Timeline>,
+    editor: Entity<Editor>,
+}
+impl Views {
+    fn new(editor: Entity<Editor>, timeline: Entity<Timeline>, cx: &mut App) -> Self {
+        let inspector = cx.new(|cx| timeline::Inspector::new(timeline.clone(), cx));
+        Self {
+            editor,
+            timeline,
+            inspector,
+        }
+    }
+}
+impl Session {
+    fn connected(&self) -> bool {
+        !self.connecting && self.wire["sessionId"].is_string() && !self.alias.is_empty()
+    }
+}
+#[derive(Clone, Default, PartialEq)]
+enum Panel {
+    #[default]
+    None,
+    Search,
+    Actions,
+    Settings,
+    Rename(String),
+    Delete(String),
+    Dock,
+    File,
+    Environment,
+    Preferences,
+    Configuration,
+    Workspace,
+    Machines,
+    Archive,
+    Model(String, Value, Value),
+    Report(String, String),
+}
+struct Kernel {
+    palette_scroll: UniformListScrollHandle,
+    deleting: HashSet<String>,
+    attention: attention::Attention,
+    dock: dock::Dock,
+    files: files::Files,
+    environment: environment::Environment,
+    preferences: preferences::Preferences,
+    branches: branches::Branches,
+
+    service: Option<Runtime>,
+    catalog: Catalog,
+    sessions: HashMap<String, Session>,
+    aliases: HashMap<String, String>,
+    recovering: VecDeque<String>,
+    restore_key: Option<String>,
+    mesh: Value,
+    mesh_sync: network::MeshSync,
+    syncing: HashSet<String>,
+    hosts: HashMap<String, Value>,
+    network_epoch: u64,
+    host: String,
+    tick: u64,
+    machines: Entity<Machines>,
+    workspace: Entity<Workspace>,
+    questions: Entity<Questions>,
+    question: Option<(String, Value)>,
+    search: Entity<InputState>,
+    selected: usize,
+    panel: Panel,
+    sidebar: bool,
+    width: f32,
+    slide: Option<(Instant, f32)>,
+    drawer_drag: Option<f32>,
+    resizing: bool,
+    folded: HashSet<String>,
+    transition: Instant,
+    modal_start: Instant,
+    error: Option<String>,
+    dirty: bool,
+    can_save: bool,
+    search_sequence: u64,
+    benchmarking: bool,
+    reduced_motion: bool,
+    management: management::Management,
+    dispatch: dispatch::Dispatch,
+}
+impl Kernel {
+    fn new(w: &mut Window, cx: &mut Context<Self>) -> Self {
+        let benchmarking = std::env::args().any(|x| matches!(x.as_str(), "--bench" | "--replay"));
+        let machines = cx.new(|cx| Machines::new(w, cx));
+        let workspace = cx.new(|cx| Workspace::new(w, cx));
+        let questions = cx.new(|cx| Questions::new(w, cx));
+        let search = cx.new(|cx| InputState::new(w, cx).placeholder("Search sessions…"));
+        cx.subscribe(&search, |app, _, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change) {
+                app.selected = 0;
+                app.palette_scroll.scroll_to_item(0, ScrollStrategy::Top);
+                cx.notify()
+            }
+        })
+        .detach();
+        cx.subscribe_in(&machines, w, |app, _, evt: &MachineEvent, w, cx| {
+            app.machine_event(evt, w, cx)
+        })
+        .detach();
+        cx.subscribe_in(&workspace, w, |app, _, evt: &WorkspaceEvent, w, cx| {
+            app.workspace_event(evt, w, cx)
+        })
+        .detach();
+        cx.subscribe_in(&questions, w, |app, _, answer: &Answer, _, cx| {
+            app.answer(answer, cx)
+        })
+        .detach();
+        let loaded = if benchmarking {
+            Ok(Catalog::default())
+        } else {
+            storage_root().and_then(Catalog::load)
+        };
+        let error = loaded.as_ref().err().cloned();
+        let mut app = Self {
+            palette_scroll: UniformListScrollHandle::new(),
+            deleting: HashSet::new(),
+            attention: Default::default(),
+            dock: Default::default(),
+            files: Default::default(),
+            environment: Default::default(),
+            preferences: Default::default(),
+            branches: Default::default(),
+
+            service: None,
+            restore_key: loaded
+                .as_ref()
+                .ok()
+                .and_then(|catalog| catalog.active.clone()),
+            catalog: loaded.unwrap_or_default(),
+            sessions: HashMap::new(),
+            aliases: HashMap::new(),
+            recovering: VecDeque::new(),
+            mesh: Value::Null,
+            mesh_sync: Default::default(),
+            syncing: HashSet::new(),
+            hosts: HashMap::new(),
+            network_epoch: 0,
+            host: String::new(),
+            tick: 0,
+            machines,
+            workspace,
+            questions,
+            question: None,
+            search,
+            selected: 0,
+            panel: Panel::None,
+            sidebar: !cfg!(mobile) && !benchmarking,
+            width: 320.,
+            slide: None,
+            drawer_drag: None,
+            resizing: false,
+            folded: HashSet::new(),
+            transition: Instant::now(),
+            modal_start: Instant::now(),
+            can_save: error.is_none() && !benchmarking,
+            error,
+            dirty: false,
+            search_sequence: 0,
+            benchmarking,
+            reduced_motion: false,
+            management: Default::default(),
+            dispatch: Default::default(),
+        };
+        app.reduced_motion = app.catalog.reduced_motion;
+        app.management.enabled = cfg!(desktop) && app.catalog.management_enabled;
+        if !benchmarking {
+            app.sidebar = cfg!(desktop) && !app.catalog.settings.sidebar_hidden;
+            app.width = app.catalog.settings.sidebar_width.clamp(256., 520.);
+            app.apply_theme(w, cx);
+            cx.observe_window_appearance(w, |app, w, cx| app.apply_theme(w, cx))
+                .detach();
+            let (service, rx) = Runtime::start();
+            app.service = Some(service);
+            cx.spawn_in(w, async move |this, cx| {
+                while let Ok(first) = rx.recv().await {
+                    if this
+                        .update_in(cx, |app, w, cx| {
+                            for msg in std::iter::once(first)
+                                .chain(std::iter::from_fn(|| rx.try_recv().ok()).take(127))
+                            {
+                                match msg {
+                                    Message::Result(done, result) => done(app, result, w, cx),
+                                    Message::Event(name, data) => app.events(&name, data, w, cx),
+                                    Message::Error(error) => app.error = Some(error),
+                                }
+                            }
+                            app.sync(w, cx);
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            })
+            .detach();
+            cx.spawn_in(w, async move |this, cx| {
+                loop {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(500))
+                        .await;
+                    if this
+                        .update_in(cx, |app, w, cx| {
+                            app.attention_tick(w, cx);
+                            app.flush();
+                            app.tick += 1;
+                            // Discover an already-running desktop viewer promptly;
+                            // return to the normal polling cadence once connected.
+                            let starting = app.tick <= 12
+                                && app.restore_key.is_some()
+                                && app.session().is_none();
+                            if app.tick % 8 == 0 || (starting && app.tick % 2 == 0) {
+                                app.refresh_mesh()
+                            }
+                            if app.tick == 12 {
+                                cx.notify();
+                            }
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            })
+            .detach();
+            cx.on_app_quit(|app, _| {
+                app.flush();
+                let service = app.service.take();
+                async move { drop(service) }
+            })
+            .detach();
+            app.refresh_mesh();
+            #[cfg(desktop)]
+            app.recover();
+        }
+        app
+    }
+    fn active(&self) -> Option<&str> {
+        self.catalog.active.as_deref()
+    }
+    fn current(&self) -> Option<&Entry> {
+        self.catalog.get(self.active()?)
+    }
+    fn session(&self) -> Option<&Session> {
+        self.sessions.get(self.active()?)
+    }
+    fn flush(&mut self) {
+        if self.dirty
+            && self.can_save
+            && let Some(service) = &self.service
+        {
+            service.save(&self.catalog);
+            self.dirty = false;
+        }
+    }
+    fn call(
+        &self,
+        host: &str,
+        command: &str,
+        args: Value,
+        done: impl FnOnce(&mut Self, Response, &mut Window, &mut Context<Self>) + Send + 'static,
+    ) {
+        if let Some(service) = &self.service {
+            service.call(host.into(), command.into(), args, Box::new(done));
+        }
+    }
+    fn focus(&self, w: &mut Window, cx: &mut Context<Self>) {
+        if let Some(views) = self.session().and_then(|s| s.views.as_ref()) {
+            views.editor.update(cx, |ed, cx| ed.focus(w, cx));
+        }
+    }
+    fn mount(&mut self, key: &str, w: &mut Window, cx: &mut Context<Self>) {
+        let Some(entry) = self.catalog.get(key) else {
+            return;
+        };
+        if self.sessions.entry(key.into()).or_default().views.is_none() {
+            let editor = cx.new(|cx| Editor::new(w, cx));
+            editor.update(cx, |ed, cx| {
+                ed.seed_history(&self.catalog.history);
+                ed.set_draft(entry.draft.clone(), w, cx)
+            });
+            let timeline = cx.new(|_| Timeline::new());
+            let id = key.to_owned();
+            cx.subscribe_in(&editor, w, move |app, _, event: &EditorEvent, w, cx| {
+                app.edit(&id, event, w, cx)
+            })
+            .detach();
+            let id = key.to_owned();
+            cx.subscribe_in(&timeline, w, move |app, _, event: &TimelineEvent, w, cx| {
+                app.timeline_event(&id, event, w, cx)
+            })
+            .detach();
+            self.sessions.get_mut(key).unwrap().views = Some(Views::new(editor, timeline, cx));
+        }
+    }
+    fn sync(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.poll_management(w, cx);
+        let preview = self.sync_preview(w, cx);
+        if let Some((key, _)) = &self.preferences.resume_picker
+            && (self.active() != Some(key.as_str()) || self.panel != Panel::None)
+        {
+            self.preferences.resume_picker = None;
+        }
+        let mut question = None;
+        if let Some(key) = self.catalog.active.clone()
+            && let Some(session) = self.sessions.get(&key)
+            && let Some(views) = &session.views
+        {
+            let state = &session.state;
+            views.timeline.update(cx, |t, cx| {
+                t.cwd = session.wire["harness"]["cwd"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned();
+                t.harness = workspace::harness_id(&session.wire["harness"]);
+                t.agent = session.wire["info"]["title"]
+                    .as_str()
+                    .or_else(|| session.wire["info"]["name"].as_str())
+                    .unwrap_or("the harness")
+                    .to_owned();
+                t.file_search = editor::accepts(&session.wire, "fileSearch");
+                if !preview {
+                    t.sync(state, cx)
+                }
+            });
+            views.editor.update(cx, |ed, cx| {
+                ed.sync(
+                    &session.wire,
+                    state,
+                    false,
+                    !session.connected()
+                        || !state.pending.is_empty()
+                        || self.preferences_blocked(&key),
+                    cx,
+                )
+            });
+            if session.connected()
+                && !self.preferences_blocked(&key)
+                && let Some((_, query)) = self.preferences.resume_picker.take()
+            {
+                views
+                    .editor
+                    .update(cx, |ed, cx| ed.resume_model_picker(query, w, cx));
+            }
+            if session.connected()
+                && let Some(event) = state.pending.first()
+            {
+                question = Some((key, event.clone()));
+                if self.question != question {
+                    self.questions
+                        .update(cx, |q, cx| q.show(event, &session.wire, w, cx));
+                }
+            }
+        }
+        self.question = question;
+        cx.notify();
+    }
+}
+impl Drop for Kernel {
+    fn drop(&mut self) {
+        self.flush();
+    }
+}
+fn main() {
+    if kernel_core::bootstrap() {
+        return;
+    }
+    #[cfg(target_os = "ios")]
+    let application = gpui_platform::application();
+    #[cfg(not(target_os = "ios"))]
+    let application = gpui_kit::application();
+    application
+        .with_assets(gpui_kit::assets::AllAssets)
+        .run(|cx| {
+            cx.text_system()
+                .add_fonts(vec![
+                    // GPUI Kit probes desktop families at startup. On iOS, bundle
+                    // GPUI's .ZedMono fallback so missing families can resolve.
+                    #[cfg(target_os = "ios")]
+                    include_bytes!("../fonts/lilex.ttf").as_slice().into(),
+                    include_bytes!("../fonts/schibsted-grotesk.ttf")
+                        .as_slice()
+                        .into(),
+                    // GPUI matches registered faces rather than instancing variable weights.
+                    include_bytes!("../fonts/schibsted-grotesk-bold.ttf")
+                        .as_slice()
+                        .into(),
+                    include_bytes!("../fonts/fragment-mono.ttf")
+                        .as_slice()
+                        .into(),
+                ])
+                .unwrap();
+            gpui_kit::init(cx);
+            editor::init(cx);
+            Theme::change(ThemeMode::Dark, None, cx);
+            let theme = Theme::global_mut(cx);
+            theme.font_family = SANS.into();
+            theme.mono_font_family = MONO.into();
+            #[cfg(target_os = "ios")]
+            gpui_platform_ios::ios::set_status_bar_style(
+                gpui_platform_ios::StatusBarContentStyle::Light,
+            );
+            #[cfg(not(target_os = "ios"))]
+            let bounds = {
+                let mut bounds = Bounds::centered(None, size(px(1280.), px(820.)), cx);
+                // AppKit rounds fractional edges outwards on odd-sized displays.
+                bounds.origin.x = bounds.origin.x.floor();
+                bounds.origin.y = bounds.origin.y.floor();
+                bounds
+            };
+            gpui_kit::open_window(
+                #[cfg(target_os = "ios")]
+                WindowOptions::default(),
+                #[cfg(not(target_os = "ios"))]
+                WindowOptions {
+                    kind: if std::env::args().any(|a| a == "--bench") {
+                        WindowKind::PopUp
+                    } else {
+                        WindowKind::Normal
+                    },
+                    window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    window_min_size: Some(size(px(680.), px(600.))),
+                    titlebar: Some(TitlebarOptions {
+                        title: Some("Kernel".into()),
+                        appears_transparent: true,
+                        traffic_light_position: Some(point(px(9.), px(9.))),
+                    }),
+                    ..Default::default()
+                },
+                cx,
+                |w, cx| {
+                    let app = cx.new(|cx| Kernel::new(w, cx));
+                    if app.read(cx).benchmarking {
+                        bench::start(app.clone(), w, cx)
+                    }
+                    app
+                },
+            )
+            .detach_and_log_err(cx);
+            cx.on_window_closed(|cx, _| {
+                if cx.windows().is_empty() {
+                    cx.quit()
+                }
+            })
+            .detach();
+            cx.activate(true);
+        });
+}

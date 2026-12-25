@@ -1,7 +1,6 @@
 //! One approval at a time, over a direct Tailscale connection. No membership
 //! data travels on this socket: redeem the invitation via the normal host.
 use super::*;
-use tauri::Manager;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
@@ -53,8 +52,8 @@ async fn peer_name(ip: &str) -> Result<String, String> {
         .ok_or_else(|| "This machine isn't in your Tailscale device list.".into())
 }
 
-#[tauri::command]
-pub async fn mesh_request(client: tauri::State<'_, Client>, ip: String) -> Result<String, String> {
+#[cfg_attr(not(native_gpui), tauri::command)]
+pub async fn mesh_request(client: State<'_, Client>, ip: String) -> Result<String, String> {
     let target = address(&ip)?;
     let name = peer_name(&ip).await?;
     let mut stream = timeout(CONNECT, TcpStream::connect((target, REQUEST_PORT)))
@@ -91,12 +90,8 @@ pub async fn mesh_request(client: tauri::State<'_, Client>, ip: String) -> Resul
     Ok(format!("{name} is hosting."))
 }
 
-#[tauri::command]
-pub fn mesh_respond(
-    client: tauri::State<'_, Client>,
-    id: String,
-    allow: bool,
-) -> Result<(), String> {
+#[cfg_attr(not(native_gpui), tauri::command)]
+pub fn mesh_respond(client: State<'_, Client>, id: String, allow: bool) -> Result<(), String> {
     let (_, send) = client
         .approval
         .lock()
@@ -114,8 +109,8 @@ fn check_source(code: &str, source: &str) -> Result<(), String> {
     Ok(())
 }
 
-async fn accept(app: &tauri::AppHandle, mut stream: TcpStream, ip: String) -> Result<(), String> {
-    let client = app.state::<Client>();
+async fn accept(app: &AppHandle, mut stream: TcpStream, ip: String) -> Result<(), String> {
+    let client = client_state(app);
     address(&ip)?;
     let mut hello = [0; HELLO.len()];
     timeout(CONNECT, stream.read_exact(&mut hello))
@@ -130,7 +125,7 @@ async fn accept(app: &tauri::AppHandle, mut stream: TcpStream, ip: String) -> Re
     let (send, receive) = oneshot::channel();
     *client.approval.lock().unwrap() = Some((id.clone(), send));
     let event = serde_json::json!({"ip":ip,"name":name,"id":id});
-    let allowed = app.emit("mesh-request", event).is_ok()
+    let allowed = event_sink(app).emit("mesh-request", event).is_ok()
         && matches!(timeout(APPROVAL, receive).await, Ok(Ok(true)));
     client.approval.lock().unwrap().take();
     stream.write_u8(allowed as u8).await.map_err(|_| "Closed")?;
@@ -146,52 +141,50 @@ async fn accept(app: &tauri::AppHandle, mut stream: TcpStream, ip: String) -> Re
         return Err("Invalid invitation".into());
     }
     check_source(&code, &ip)?;
-    let hosted = join(app.clone(), app.state(), Some(code), true)
+    let hosted = join(app.clone(), client_state(app), Some(code), true)
         .await
         .is_ok();
     let _ = stream.write_u8(hosted as u8).await;
     Ok(())
 }
 
-pub fn listen(app: tauri::AppHandle) {
-    tauri::async_runtime::spawn(async move {
-        let mut listener: Option<TcpListener> = None;
-        loop {
-            let client = app.state::<Client>();
-            let available = {
-                let mut runtime = client.runtime.lock().await;
-                runtime.restore(&app).await.is_ok() && runtime.member.is_none()
-            };
-            let local = if available {
-                recovery::interface().await.ok().flatten()
-            } else {
-                None
-            };
-            let Some(addr) = local.and_then(|s| address(&s).ok()) else {
-                listener = None;
-                tokio::time::sleep(CONNECT).await;
-                continue;
-            };
-            if listener
-                .as_ref()
-                .and_then(|l| l.local_addr().ok())
-                .map(|a| a.ip())
-                != Some(addr.into())
-            {
-                listener = TcpListener::bind((addr, REQUEST_PORT)).await.ok();
-            }
-            let Some(socket) = &listener else {
-                tokio::time::sleep(CONNECT).await;
-                continue;
-            };
-            if let Ok(result) = timeout(CONNECT, socket.accept()).await {
-                if let Ok((stream, remote)) = result {
-                    let _ = accept(&app, stream, remote.ip().to_string()).await;
-                }
-                tokio::time::sleep(Duration::from_secs(2)).await;
-            }
+pub async fn listen(app: AppHandle) {
+    let mut listener: Option<TcpListener> = None;
+    loop {
+        let client = client_state(&app);
+        let available = {
+            let mut runtime = client.runtime.lock().await;
+            runtime.restore(&app).await.is_ok() && runtime.member.is_none()
+        };
+        let local = if available {
+            recovery::interface().await.ok().flatten()
+        } else {
+            None
+        };
+        let Some(addr) = local.and_then(|s| address(&s).ok()) else {
+            listener = None;
+            tokio::time::sleep(CONNECT).await;
+            continue;
+        };
+        if listener
+            .as_ref()
+            .and_then(|l| l.local_addr().ok())
+            .map(|a| a.ip())
+            != Some(addr.into())
+        {
+            listener = TcpListener::bind((addr, REQUEST_PORT)).await.ok();
         }
-    });
+        let Some(socket) = &listener else {
+            tokio::time::sleep(CONNECT).await;
+            continue;
+        };
+        if let Ok(result) = timeout(CONNECT, socket.accept()).await {
+            if let Ok((stream, remote)) = result {
+                let _ = accept(&app, stream, remote.ip().to_string()).await;
+            }
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        }
+    }
 }
 
 #[cfg(test)]

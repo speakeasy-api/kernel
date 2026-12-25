@@ -1,7 +1,7 @@
 //! Desktop-to-desktop installation over the user's existing OpenSSH trust.
 //! Only static scripts go on the command line. Archives and one-use invitations
 //! go over stdin; the remote Kernel stores its own membership in its keyring.
-use super::{address, Client};
+use super::{address, AppHandle, Client, State};
 use std::{env, process::Stdio, time::Duration};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -250,10 +250,10 @@ fi"#
     remote(cmd, &script, &bytes).await
 }
 
-#[tauri::command]
+#[cfg_attr(not(native_gpui), tauri::command)]
 pub async fn mesh_provision(
-    app: tauri::AppHandle,
-    client: tauri::State<'_, Client>,
+    app: AppHandle,
+    client: State<'_, Client>,
     ip: String,
     user: String,
     action: String,
@@ -263,7 +263,11 @@ pub async fn mesh_provision(
         match action.as_str() {
             "check" => {
                 let info = remote(cmd, CHECK, &[]).await?;
-                Ok(format!("{info}\nLocal Kernel {}", app.package_info().version))
+                #[cfg(not(native_gpui))]
+                let version = &app.package_info().version;
+                #[cfg(native_gpui)]
+                let version = app.version;
+                Ok(format!("{info}\nLocal Kernel {version}"))
             }
             "install" => install(cmd).await,
             "connect" => {

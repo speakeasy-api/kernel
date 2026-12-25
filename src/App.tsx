@@ -17,9 +17,10 @@ import { combineCatalogs, findDraft, useCatalog } from "./hooks/useCatalog";
 import { useSettings } from "./hooks/useSettings";
 import {
   emptySession,
-  forgetSession,
+  dropSession,
   readSessions,
   readArchive,
+  sessionGone,
   setArchived,
   saveSession,
   toolIsBackgrounded,
@@ -171,6 +172,8 @@ function App() {
   // until the replacement viewer has replayed the selected session.
   const [snapshot, setSnapshot] = useState<typeof liveKernel | null>(null);
   const [resumeError, setResumeError] = useState("");
+  // The transcript on screen is all that is left; its harness deleted the session.
+  const [deleted, setDeleted] = useState(false);
   const previous = useRef({ store, kernel: liveKernel });
   const replaced = !!host && previous.current.store !== store;
   const kernel = snapshot ?? (replaced ? previous.current.kernel : liveKernel);
@@ -255,7 +258,13 @@ function App() {
       setViewId(opened.id);
       setSnapshot(null);
     }).catch(reason => {
-      if (!cancelled && store === selectedStore) setResumeError(String(reason));
+      const gone = sessionGone(reason, active.sessionId);
+      if (gone) forget(active);
+      if (cancelled || store !== selectedStore) return;
+      setDeleted(gone);
+      setResumeError(gone
+        ? `${harnessName(active)} no longer has this session. You can still read it here until you leave.`
+        : String(reason));
     });
     return () => { cancelled = true; };
   }, [offline, snapshot, active, liveKernel.ready, store, resumeError]);
@@ -430,6 +439,7 @@ function App() {
   function resetView() {
     setSnapshot(null);
     setResumeError("");
+    setDeleted(false);
     setPickerSignal(undefined);
     setSwitchId(undefined);
     setInitialDraft(undefined);
@@ -567,6 +577,26 @@ function App() {
     );
   }
 
+  /** Storage is per host, so this is safe after the user switches machines. */
+  function forget(session: SessionReference) {
+    const { references, archive } = dropSession(session, host);
+    if (store !== selectedStore) return;
+    setReferences(references);
+    setArchive(archive);
+    catalog.drop(session);
+  }
+
+  /** Forgets a session only when its harness says it is gone. */
+  async function openStored<T>(session: SessionReference, action: () => Promise<T>) {
+    try {
+      return await action();
+    } catch (error) {
+      if (!sessionGone(error, session.sessionId)) throw error;
+      forget(session);
+      throw `${harnessName(session)} no longer has ${session.title ? `“${session.title}”` : "this session"}, so it was removed from the list.`;
+    }
+  }
+
   function resume(session: SessionReference) {
     if (route(session, "resume")) return;
     setSessionsOpen(false);
@@ -587,7 +617,7 @@ function App() {
       setError(`${harnessName(session)} cannot reopen closed sessions.`);
       return;
     }
-    void run(() => connect(session, "resume", session.sessionId));
+    void run(() => openStored(session, () => connect(session, "resume", session.sessionId)));
   }
 
   function fork(session: SessionReference) {
@@ -602,7 +632,7 @@ function App() {
         await store.disconnect(live.id);
       }
       checkMachine();
-      const forked = await store.open(session, "fork", session.sessionId).connection;
+      const forked = await openStored(session, () => store.open(session, "fork", session.sessionId).connection);
       // A fork opens with no replay; resuming it shows the inherited transcript.
       await store.disconnect(forked.connectionId);
       checkMachine();
@@ -630,7 +660,7 @@ function App() {
           checkMachine();
           if (inPlace && viewRef.current !== viewId) throw error;
           // Some harnesses advertise resume but don't persist empty sessions.
-          setReferences(forgetSession(draft));
+          if (sessionGone(error, draft.sessionId)) forget(draft);
         }
       }
     }
@@ -893,13 +923,7 @@ function App() {
     checkMachine();
     if (catalogFeatures(session).delete) await deleteRemote(session);
     checkMachine();
-    const remaining = forgetSession(session);
-    setReferences(remaining);
-    catalog.drop(session);
-    // Delete only the confirmed session. Keep its other versions archived.
-    const sibling = remaining.find((s) => conversationKey(s) === conversationKey(session));
-    const rest = setArchived(session, false);
-    setArchive(sibling ? setArchived(sibling, true) : rest);
+    forget(session);
   }
 
   async function respond(requestId: string, optionId?: string, scope?: "session" | "harness") {
@@ -1310,7 +1334,9 @@ function App() {
 
           {interrupted && <div className="mesh-outage" role="status">
             <span>{offline ? `${machines.label(host)} is offline. Reconnecting…` : resumeError || "Restoring session…"}</span>
-            {resumeError && !offline && active && catalogFeatures(active).resume
+            {deleted && !offline && active
+              ? <button onClick={() => newIn(active)}>New session</button>
+              : resumeError && !offline && active && catalogFeatures(active).resume
               ? <button onClick={() => setResumeError("")}>Retry</button>
               : <button onClick={() => machines.setOpen(true)}>Machines</button>}
           </div>}

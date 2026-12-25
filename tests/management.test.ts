@@ -7,7 +7,10 @@ import { SessionStore, sessionKey } from "../src/lib/store";
 
 const harness = { executable: "kit", cwd: "/w", args: ["acp"] };
 
-async function fixture(run: (store: SessionStore, manager: SessionManagement, id: string, events: unknown[]) => Promise<void>) {
+async function fixture(
+  run: (store: SessionStore, manager: SessionManagement, id: string, events: unknown[]) => Promise<void>,
+  refusals: Record<string, string> = {},
+) {
   const values = new Map<string, string>();
   const localStorage = {
     getItem: (key: string) => values.get(key) ?? null,
@@ -27,6 +30,8 @@ async function fixture(run: (store: SessionStore, manager: SessionManagement, id
     if (command === "discover_harnesses") return { kit: "/bin/kit", claude: "/bin/claude", "claude-agent-acp": "/bin/adapter", codex: "/bin/codex" };
     expect(command).toBe("local_session");
     if (call.command === "acp_management_notify") events.push(call.args);
+    const refusal = refusals[String(call.args.sessionId)];
+    if (call.command === "acp_connect" && refusal) throw refusal;
     if (call.command === "acp_connect") return {
       sessionId: call.args.sessionId ?? `s${++sequence}`,
       management: call.args.management,
@@ -403,3 +408,17 @@ test("invalid settings disconnect the child without saving or prompting", () =>
     }
     expect(prompt).not.toHaveBeenCalled();
   }));
+
+test("activating a session its harness deleted forgets it, but a locked one stays", async () => {
+  await fixture(async (store, manager, id) => {
+    for (const sessionId of ["gone", "locked"]) saveSession({ ...harness, sessionId, savedAt: "2026-01-01" }, "");
+    await expect(manager.execute(id, call("activate_session", { sessionId: "gone" }))).rejects.toThrow("no longer exists");
+    await expect(manager.execute(id, call("activate_session", { sessionId: "locked" }))).rejects.toThrow();
+    const ids = readSessions("").map(s => s.sessionId);
+    expect(ids).not.toContain("gone");
+    expect(ids).toContain("locked");
+  }, {
+    gone: 'Agent error: {"code":-32603,"message":"Internal error","data":"session not found: gone"}',
+    locked: 'Agent error: {"code":-32603,"message":"Internal error","data":"session is actively locked by another Kit instance"}',
+  });
+});

@@ -124,7 +124,7 @@ fn inventory(bytes: &[u8]) -> Result<Vec<Peer>, String> {
     Ok(peers)
 }
 
-#[tauri::command]
+#[cfg_attr(not(native_gpui), tauri::command)]
 pub async fn mesh_discover() -> Result<Vec<Peer>, String> {
     let path = cli().ok_or("Install the Tailscale CLI to discover machines.")?;
     let bytes = timeout(Duration::from_secs(4), status(path))

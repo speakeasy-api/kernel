@@ -1,0 +1,66 @@
+[package]
+name = "kernel-gpui"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lib]
+name = "kernel_core"
+path = "../src-tauri/src/native.rs"
+edition = "2021"
+
+[dependencies]
+base64 = "0.22"
+async-channel = "2"
+chrono = { version = "0.4", default-features=false, features=["clock"] }
+hmac = "0.12"
+sha2 = "0.10"
+if-addrs = "0.14"
+chacha20poly1305 = "0.10"
+keyring-core = "1"
+rusqlite = {version="0.37",features=["bundled"]}
+qrcode = { version = "0.14", default-features = false }
+gpui-kit = "=1.1.0"
+libc = "0.2"
+pulldown-cmark = "0.13"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+two-face = { version = "0.5.2", default-features = false, features = ["syntect-fancy"] }
+tokio = { version = "1", features = ["full"] }
+uuid = { version = "1", features = ["v4", "serde"] }
+
+[profile.dev]
+debug = 0
+incremental = false
+
+[target.'cfg(target_os = "ios")'.dependencies]
+apple-native-keyring-store = { version = "1", features = ["protected"] }
+gpui_platform = "=0.3.0"
+gpui_platform_ios = { version = "=0.3.0", features = ["runtime_shaders"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+apple-native-keyring-store = { version = "1", features = ["keychain"] }
+
+
+[target.'cfg(target_os = "android")'.dependencies]
+android-native-keyring-store = "2"
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows-native-keyring-store = "1"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+zbus-secret-service-keyring-store = { version = "1", features = ["crypto-rust"] }
+
+
+[target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
+
+
+tempfile = "3"
+reqwest = { version = "0.13.5", default-features = false }
+
+[dev-dependencies]
+# Conformance only: the wire stays raw JSON, but tests hold it to the patched schema.
+agent-client-protocol-schema = { package = "agentkit-acp-schema", version = "=1.14.0", features = ["unstable_protocol_v2", "unstable_session_fork", "unstable_session_inject", "unstable_subagents"] }
+
+[build-dependencies]
+cc = "1"

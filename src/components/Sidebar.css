@@ -31,7 +31,8 @@
 }
 .sidebar .sidebar-action { min-height: 40px; justify-content: center; }
 .sidebar .sidebar-action:first-child { justify-content: flex-start; padding-left: 10px; color: var(--tx); }
-.sidebar .sessions { padding-inline: 0; }
+.sidebar .sessions { padding-inline: 0; overflow-anchor: none; }
+.sidebar-list-row { position: absolute; inset-inline: 0; }
 .sidebar .sessions h2 { padding: 8px 10px 2px 6px; }
 .sidebar .sessions .workspace { color: var(--tx2); }
 .sidebar .session-open {

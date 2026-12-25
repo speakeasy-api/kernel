@@ -26,3 +26,4 @@ dist-ssr
 
 # Kernel local data
 .kernel/
+/target/native/

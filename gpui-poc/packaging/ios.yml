@@ -1,0 +1,17 @@
+name: Kernel
+# Xcode handles development provisioning and signs the Cargo-built executable.
+targets:
+  Kernel:
+    type: application
+    platform: iOS
+    deploymentTarget: '15.0'
+    sources:
+      - path: Icons
+        buildPhase: resources
+      - path: kernel-gpui
+        buildPhase: resources
+    settings:
+      base:
+        INFOPLIST_FILE: Info.plist
+        EXECUTABLE_NAME: kernel-gpui
+        CODE_SIGN_STYLE: Automatic

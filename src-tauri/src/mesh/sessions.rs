@@ -66,7 +66,7 @@ struct Live {
     launch: Value,
     wire: Option<Value>,
     viewers: HashMap<String, Viewer>,
-    replay: VecDeque<(usize, Value)>,
+    replay: VecDeque<(usize, Instant, Value)>,
     size: usize,
     truncated: bool,
 }
@@ -76,7 +76,18 @@ impl Live {
         let mut wire = self.wire.clone().ok_or("Session is still starting")?;
         wire["connectionId"] = json!(alias);
         wire["meshReplayTruncated"] = json!(self.truncated);
-        let mut replay: Vec<_> = self.replay.iter().map(|(_, event)| event.clone()).collect();
+        // Relative ages preserve turn and message timing across machines without
+        // assuming their wall clocks are synchronized.
+        let now = Instant::now();
+        let mut replay: Vec<_> = self
+            .replay
+            .iter()
+            .map(|(_, at, event)| {
+                let mut event = event.clone();
+                event["meshAgeMs"] = json!(now.duration_since(*at).as_millis() as u64);
+                event
+            })
+            .collect();
         // Truncating the transcript must not hide a running turn or lose an
         // unanswered permission. Rebuild those from the live snapshot.
         if self.truncated {
@@ -108,9 +119,9 @@ impl Live {
         }
         let size = serde_json::to_vec(event).map_or(0, |bytes| bytes.len());
         self.size += size;
-        self.replay.push_back((size, event.clone()));
+        self.replay.push_back((size, Instant::now(), event.clone()));
         while self.size > REPLAY_BYTES || self.replay.len() > 30000 {
-            if let Some((bytes, _)) = self.replay.pop_front() {
+            if let Some((bytes, _, _)) = self.replay.pop_front() {
                 self.size -= bytes;
             }
             self.truncated = true;
@@ -330,7 +341,7 @@ impl Sessions {
             Ok(mut wire) => {
                 let session = live.get_mut(&id).ok_or("Agent exited while starting")?;
                 // ACP can deliver updates before connect returns the root id.
-                for (_, event) in &session.replay {
+                for (_, _, event) in &session.replay {
                     session.activity.update(&wire["sessionId"], event);
                 }
                 session.wire = Some(wire.clone());

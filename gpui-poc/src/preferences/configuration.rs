@@ -1,0 +1,522 @@
+use super::*;
+
+#[derive(Default)]
+pub(crate) struct Sheet {
+    pub(crate) open: Option<String>,
+    filter: OnceCell<Entity<InputState>>,
+    save_default: bool,
+    profile: Option<ProfileForm>,
+    standalone: bool,
+}
+
+struct ProfileForm {
+    name: Entity<InputState>,
+    existing: Vec<String>,
+    replace: Option<String>,
+    error: Option<String>,
+}
+
+fn controls(config: &[Value]) -> Vec<&Value> {
+    let mut options = pickers(config);
+    options.retain(|o| o["type"] == "boolean" || !model(o));
+    options.sort_by_key(|o| o["type"] == "boolean");
+    options
+}
+
+fn enabled(o: &Value, running: bool, locked: bool) -> bool {
+    !locked && (!running || o["category"].as_str().unwrap_or(text(&o["configId"])) == "mode")
+}
+
+fn trigger(id: impl Into<ElementId>) -> Stateful<Div> {
+    row()
+        .id(id)
+        .min_h(px(44.))
+        .px(px(8.))
+        .gap(px(8.))
+        .justify_between()
+        .flex_none()
+}
+
+impl Kernel {
+    fn choose_setting(&mut self, id: &str, value: Value, w: &mut Window, cx: &mut Context<Self>) {
+        let save = self.preferences.sheet.save_default;
+        self.preferences.sheet = Sheet::default();
+        w.blur(cx);
+        cx.notify();
+        let Some(key) = self.active() else { return };
+        let Some(session) = self.sessions.get(key).filter(|s| s.connected()) else {
+            return;
+        };
+        let Some(o) = session.state.config.iter().find(|o| o["configId"] == id) else {
+            return;
+        };
+        if enabled(o, session.state.running, self.preferences_blocked(key))
+            && (save || o["currentValue"] != value)
+        {
+            self.configure_option(key, id, &value, None, save);
+        }
+    }
+
+    fn setting_choices(
+        &self,
+        o: &Value,
+        can_save: bool,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let sheet = &self.preferences.sheet;
+        let mut menu = col().border_1().border_color(rgb(EDGE)).bg(rgb(BG));
+        let options = choices(o);
+        let mut query = String::new();
+        if options.len() > 10 {
+            let input = sheet.filter.get_or_init(|| {
+                let field = cx.new(|cx| {
+                    InputState::new(w, cx).placeholder(format!(
+                        "Filter {} {}s",
+                        options.len(),
+                        text(&o["name"]).to_lowercase()
+                    ))
+                });
+                cx.subscribe(&field, |_, _, event: &InputEvent, cx| {
+                    if matches!(event, InputEvent::Change) {
+                        cx.notify()
+                    }
+                })
+                .detach();
+                field
+            });
+            query = input.read(cx).value().trim().to_lowercase();
+            menu = menu.child(Input::new(input));
+        }
+        let mut list = col()
+            .id("setting-choices")
+            .max_h(w.viewport_size().height * 0.4)
+            .overflow_y_scroll();
+        let mut last = None;
+        for (i, (group, item)) in options.into_iter().enumerate() {
+            let name = text(&item["name"]);
+            let value = item["value"].clone();
+            if !query.is_empty()
+                && !format!("{group} {name} {}", label(&value))
+                    .to_lowercase()
+                    .contains(&query)
+            {
+                continue;
+            }
+            if last != Some(group) && !group.is_empty() {
+                list = list.child(settings::caption(group).p(px(8.)));
+            }
+            last = Some(group);
+            let id = text(&o["configId"]).to_owned();
+            list = list.child(
+                trigger(("setting-choice", i))
+                    .cursor_pointer()
+                    .hover(|el| el.bg(rgb(HOVER)))
+                    .child(
+                        col()
+                            .min_w_0()
+                            .flex_1()
+                            .child(if name.is_empty() {
+                                label(&value)
+                            } else {
+                                name.to_owned()
+                            })
+                            .when_some(item["description"].as_str(), |el, d| {
+                                el.child(
+                                    div()
+                                        .text_size(px(11.))
+                                        .text_color(rgb(MUTED))
+                                        .child(d.to_owned()),
+                                )
+                            }),
+                    )
+                    .when(value == o["currentValue"], |el| {
+                        el.child(icon("check", 16., TX))
+                    })
+                    .on_click(cx.listener(move |app, _, w, cx| {
+                        app.choose_setting(&id, value.clone(), w, cx)
+                    })),
+            );
+        }
+        if last.is_none() {
+            list = list.child(div().p(px(8.)).child("No matches."));
+        }
+        menu.child(list).when(can_save, |el| {
+            el.child(
+                trigger("setting-default")
+                    .border_t_1()
+                    .border_color(rgb(LINE))
+                    .cursor_pointer()
+                    .child(
+                        div()
+                            .size(px(14.))
+                            .border_1()
+                            .border_color(rgb(MUTED))
+                            .when(sheet.save_default, |el| el.child(icon("check", 12., TX))),
+                    )
+                    .child(div().flex_1().child("Save as default"))
+                    .child(mono().text_color(rgb(MUTED)).child("tab"))
+                    .on_click(cx.listener(|app, _, _, cx| {
+                        app.preferences.sheet.save_default ^= true;
+                        cx.notify();
+                    })),
+            )
+        })
+    }
+
+    pub(crate) fn configuration_overlay(
+        &self,
+        width: f32,
+        height: f32,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        if self.preferences.sheet.standalone
+            && let Some(profile) = &self.preferences.sheet.profile
+        {
+            return self.profile_dialog(profile, width, height, cx);
+        }
+        let mut body = col()
+            .px(px(12.))
+            .pt(px(6.))
+            .pb(px(12.))
+            .font_family(MONO)
+            .text_size(px(13.))
+            .child(
+                trigger("configuration-heading")
+                    .pr_0()
+                    .border_b_1()
+                    .border_color(rgb(LINE))
+                    .child("Configuration")
+                    .child(view::dialog_close(cx)),
+            );
+        if let Some(s) = self.session() {
+            let locked = !s.connected()
+                || self
+                    .active()
+                    .is_none_or(|key| self.preferences_blocked(key));
+            for (i, o) in controls(&s.state.config).into_iter().enumerate() {
+                let id = text(&o["configId"]).to_owned();
+                let on = o["currentValue"] == true;
+                let boolean = o["type"] == "boolean";
+                let open = self.preferences.sheet.open.as_ref() == Some(&id);
+                let disabled = !enabled(o, s.state.running, locked);
+                let name = match text(&o["category"]) {
+                    "thought_level" if !boolean => "Effort",
+                    "mode" if !boolean => "Mode",
+                    _ => text(&o["name"]),
+                };
+                let mut row = trigger(("configuration", i)).child(
+                    div()
+                        .text_color(rgb(if boolean { TX } else { MUTED }))
+                        .child(name.to_owned()),
+                );
+                if boolean {
+                    row = row.child(
+                        div()
+                            .w(px(24.))
+                            .p(px(2.))
+                            .rounded_full()
+                            .bg(rgb(if on { TX } else { DIM }))
+                            .child(
+                                div()
+                                    .size(px(10.))
+                                    .when(on, |el| el.ml(px(10.)))
+                                    .rounded_full()
+                                    .bg(rgb(BG)),
+                            ),
+                    );
+                } else {
+                    row = row
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_right()
+                                .child(value_name(o)),
+                        )
+                        .child(icon("chevron-down", 14., MUTED));
+                }
+                body = body.child(row.when(disabled, |el| el.opacity(0.55)).when(
+                    !disabled,
+                    |el| {
+                        el.cursor_pointer()
+                            .on_click(cx.listener(move |a, _, w, cx| {
+                                a.preferences.sheet = Sheet::default();
+                                if boolean {
+                                    a.choose_setting(&id, json!(!on), w, cx);
+                                } else {
+                                    if !open {
+                                        a.preferences.sheet.open = Some(id.clone());
+                                    }
+                                    w.blur(cx);
+                                    cx.notify();
+                                }
+                            }))
+                    },
+                ));
+                if open && !disabled {
+                    body = body.child(self.setting_choices(o, kit_defaults(&s.wire), w, cx));
+                }
+            }
+            body = body.child(
+                trigger("save-as-profile")
+                    .justify_start()
+                    .border_t_1()
+                    .border_color(rgb(LINE))
+                    .child(icon("bookmark", 16., TX))
+                    .child("Save as profile")
+                    .when(locked, |el| el.opacity(0.55))
+                    .when(!locked, |el| {
+                        el.cursor_pointer()
+                            .on_click(cx.listener(|a, _, w, cx| a.open_profile_form(false, w, cx)))
+                    }),
+            );
+        }
+        div()
+            .absolute()
+            .inset_0()
+            .flex()
+            .items_end()
+            .justify_center()
+            .bg(rgba(0x00000080))
+            .occlude()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|a, _, w, cx| a.show(Panel::None, w, cx)),
+            )
+            .child(
+                div()
+                    .id("configuration-sheet")
+                    .w(px(width.min(480.)))
+                    .max_h(px(height.min(f32::from(w.viewport_size().height) * 0.8)))
+                    .overflow_y_scroll()
+                    .border_1()
+                    .border_color(rgb(EDGE))
+                    .bg(rgb(PANEL))
+                    .occlude()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(body),
+            )
+            .when_some(self.preferences.sheet.profile.as_ref(), |el, profile| {
+                el.child(self.profile_dialog(profile, width, height, cx))
+            })
+    }
+
+    pub(crate) fn open_profile_form(
+        &mut self,
+        standalone: bool,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(s) = self.session() else { return };
+        let existing = load_profiles(text(&s.wire["network"]), text(&s.wire["host"]))
+            .unwrap_or_default()
+            .into_iter()
+            .map(|p| p.name)
+            .collect();
+        let name = cx.new(|cx| InputState::new(w, cx).placeholder("e.g. Code review"));
+        cx.subscribe(&name, |app, _, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change)
+                && let Some(p) = app.preferences.sheet.profile.as_mut()
+            {
+                p.replace = None;
+                p.error = None;
+                cx.notify();
+            }
+        })
+        .detach();
+        self.preferences.sheet = Sheet {
+            standalone,
+            profile: Some(ProfileForm {
+                name,
+                existing,
+                replace: None,
+                error: None,
+            }),
+            ..Default::default()
+        };
+        cx.notify();
+    }
+
+    fn dismiss_profile(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if self.preferences.sheet.standalone {
+            self.show(Panel::None, w, cx);
+        } else {
+            self.preferences.sheet.profile = None;
+            w.blur(cx);
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn configuration_key(
+        &mut self,
+        key: &Keystroke,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.preferences.sheet.profile.is_some() {
+            if key.key == "escape" {
+                self.dismiss_profile(w, cx);
+                return true;
+            }
+            return false;
+        }
+        if self.preferences.sheet.open.is_some() {
+            if key.key == "escape" {
+                self.preferences.sheet = Sheet::default();
+                w.blur(cx);
+                cx.notify();
+                return true;
+            }
+            if key.key == "tab"
+                && !key.modifiers.shift
+                && self.session().is_some_and(|s| kit_defaults(&s.wire))
+            {
+                self.preferences.sheet.save_default ^= true;
+                cx.notify();
+                return true;
+            }
+        }
+        false
+    }
+
+    fn profile_dialog(
+        &self,
+        p: &ProfileForm,
+        width: f32,
+        height: f32,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let mut form = col()
+            .p(px(20.))
+            .gap(px(10.))
+            .text_size(px(14.))
+            .child(div().text_size(px(18.)).child("Save as profile"));
+        if let Some(s) = self.session() {
+            form = form.child(workspace::harness_name(&s.wire["harness"]).to_owned());
+            for o in pickers(&s.state.config) {
+                form = form.child(
+                    row()
+                        .justify_between()
+                        .child(text(&o["name"]).to_owned())
+                        .child(value_name(o)),
+                );
+            }
+        }
+        form = form
+            .child(settings::caption("New profile name"))
+            .child(Input::new(&p.name));
+        if !p.existing.is_empty() {
+            form = form.child(settings::caption("Or replace settings in"));
+        }
+        for (i, name) in p.existing.iter().cloned().enumerate() {
+            form = form.child(
+                button(
+                    ("existing-profile", i),
+                    name.clone(),
+                    p.replace.as_ref() == Some(&name),
+                )
+                .on_click(cx.listener(move |app, _, _, cx| {
+                    if let Some(p) = app.preferences.sheet.profile.as_mut() {
+                        p.replace = Some(name.clone());
+                        p.error = None;
+                        cx.notify();
+                    }
+                })),
+            );
+        }
+        let overwrite = p.replace.is_some();
+        let name = p
+            .replace
+            .clone()
+            .unwrap_or_else(|| p.name.read(cx).value().trim().to_owned());
+        let disabled = name.is_empty();
+        form = form
+            .when_some(p.error.as_ref(), |el, e| {
+                el.child(div().text_color(rgb(RED)).child(e.clone()))
+            })
+            .child(
+                row()
+                    .justify_end()
+                    .gap(px(8.))
+                    .child(
+                        button("cancel-profile", "Cancel", false).on_click(cx.listener(
+                            |a, _, w, cx| {
+                                a.dismiss_profile(w, cx);
+                            },
+                        )),
+                    )
+                    .child(
+                        button(
+                            "save-profile",
+                            if overwrite {
+                                "Update profile"
+                            } else {
+                                "Save profile"
+                            },
+                            true,
+                        )
+                        .when(disabled, |el| el.opacity(0.5))
+                        .when(!disabled, |el| {
+                            el.on_click(cx.listener(move |a, _, w, cx| {
+                                let Some(s) = a.session().filter(|s| s.connected()) else {
+                                    return;
+                                };
+                                match save_profile(s, &name, overwrite) {
+                                    Ok(()) => {
+                                        a.dismiss_profile(w, cx);
+                                    }
+                                    Err(e) => {
+                                        if let Some(p) = a.preferences.sheet.profile.as_mut() {
+                                            p.error = Some(e)
+                                        }
+                                    }
+                                }
+                                cx.notify();
+                            }))
+                        }),
+                    ),
+            );
+        div()
+            .absolute()
+            .inset_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(rgba(0x00000066))
+            .occlude()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(
+                div()
+                    .id("profile-form")
+                    .w(px((width - 32.).min(400.)))
+                    .max_h(px(height - 32.))
+                    .overflow_y_scroll()
+                    .border_1()
+                    .border_color(rgb(EDGE))
+                    .bg(rgb(PANEL))
+                    .child(form),
+            )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{controls, enabled, json};
+    #[::core::prelude::v1::test]
+    fn compact_controls_exclude_model_and_stack_switches_last() {
+        let options = [
+            json!({"configId":"fast","type":"boolean"}),
+            json!({"configId":"mode","type":"select"}),
+            json!({"configId":"engine","category":"model","type":"select"}),
+            json!({"configId":"effort","category":"thought_level","type":"select"}),
+        ];
+        let rows = controls(&options);
+        assert_eq!(rows, vec![&options[3], &options[1], &options[0]]);
+        assert!(enabled(rows[1], true, false));
+        assert!(!enabled(rows[1], true, true));
+        assert!(!enabled(rows[0], true, false));
+    }
+}

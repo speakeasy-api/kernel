@@ -3,9 +3,10 @@ import { catalogFeatures } from "../lib/kernel";
 import { harnessName } from "../lib/registry";
 import { machine } from "../lib/mesh";
 import { sessionKey, store as selectedStore } from "../lib/store";
-import { Fragment, useEffect, useRef, useState } from "react";
-import { workspaceKey, workspaceName } from "../lib/workspaceIdentity";
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { defaultRangeExtractor, useVirtualizer } from "@tanstack/react-virtual";
 import { sessionFamilies } from "../lib/branches";
+import { workspaceKey, workspaceName } from "../lib/workspaceIdentity";
 import type { ApprovalRules, SessionReference } from "../lib/acp";
 import type { Settings } from "../hooks/useSettings";
 import { HarnessIcon } from "./HarnessIcon";
@@ -338,6 +339,66 @@ function readFolded(): string[] {
   }
 }
 
+interface SidebarRow {
+  section: string;
+  key: string;
+  render: () => ReactNode;
+}
+
+function SessionList({ rows }: { rows: SidebarRow[] }) {
+  const viewport = useRef<HTMLElement>(null);
+  const [focused, setFocused] = useState<string | null>(null);
+  const focusedIndex = useMemo(
+    () => focused === null ? -1 : rows.findIndex((row) => row.key === focused),
+    [rows, focused],
+  );
+  const getItemKey = useCallback((index: number) => rows[index].key, [rows]);
+  const virtualizer = useVirtualizer({
+    count: rows.length,
+    getScrollElement: () => viewport.current,
+    getItemKey,
+    estimateSize: () => 38,
+    overscan: 6,
+    rangeExtractor(range) {
+      const indices = defaultRangeExtractor(range);
+      // Keep keyboard focus and in-progress renames intact when scrolling away.
+      if (focusedIndex >= 0 && !indices.includes(focusedIndex)) {
+        indices.push(focusedIndex);
+        indices.sort((a, b) => a - b);
+      }
+      return indices;
+    },
+  });
+
+  const sections = new Map<string, ReactNode[]>();
+  for (const item of virtualizer.getVirtualItems()) {
+    const row = rows[item.index];
+    const section = sections.get(row.section) ?? [];
+    section.push(
+      <div
+        key={row.key}
+        className="sidebar-list-row"
+        data-index={item.index}
+        ref={virtualizer.measureElement}
+        style={{ top: item.start }}
+        onFocus={() => setFocused(row.key)}
+        onBlur={() => setFocused(null)}
+      >
+        {row.render()}
+      </div>,
+    );
+    sections.set(row.section, section);
+  }
+  return (
+    <nav className="sessions" aria-label="Recent sessions" ref={viewport}>
+      {rows.length === 0 && <p className="hint pad">Sessions you start appear here.</p>}
+      <div style={{ height: virtualizer.getTotalSize(), position: "relative" }}>
+        {Array.from(sections, ([key, content]) => <section key={key}>{content}</section>)}
+      </div>
+    </nav>
+  );
+}
+
 export function Sidebar({
   sessions,
   workspaces,
@@ -395,7 +456,7 @@ export function Sidebar({
     workspaceOrder.compare(workspaceName(first), workspaceName(second)) || a.localeCompare(b),
   );
   const groups = new Map<string, SessionReference[][]>();
-  for (const cwd of workspaces.keys()) groups.set(cwd, []);
+  for (const key of workspaces.keys()) groups.set(key, []);
   for (const family of sessionFamilies(sessions)) groups.get(workspaceKey(family[0]))?.push(family);
   const isActive = (session: SessionReference) => !!active && rowId(session) === rowId(active);
   const visible = (family: SessionReference[], index: number) =>
@@ -422,9 +483,9 @@ export function Sidebar({
     />
   );
 
-  function fold(cwd: string) {
+  function fold(workspace: string) {
     setFolded((previous) => {
-      const next = previous.includes(cwd) ? previous.filter((c) => c !== cwd) : [...previous, cwd];
+      const next = previous.includes(workspace) ? previous.filter((c) => c !== workspace) : [...previous, workspace];
       try {
         localStorage.setItem(foldedKey, JSON.stringify(next));
       } catch {
@@ -432,6 +493,95 @@ export function Sidebar({
       }
       return next;
     });
+  }
+
+  const rows: SidebarRow[] = [];
+  if (busy.length) {
+    rows.push({
+      section: "active",
+      key: "active",
+      render: () => (
+        <h2 className="cap">
+          <span className="workspace-label">Active</span>
+          <span className="count">{busy.length}</span>
+        </h2>
+      ),
+    });
+    for (const session of busy) {
+      rows.push({ section: "active", key: rowId(session), render: () => row(session) });
+    }
+  }
+  for (const [workspace, template] of sortedWorkspaces) {
+    const families = groups.get(workspace) ?? [];
+    const closed = folded.includes(workspace);
+    const section = `workspace:${workspace}`;
+    rows.push({
+      section,
+      key: section,
+      render: () => {
+        const list = closed ? families.flat() : [];
+        const hasActive = list.some(isActive);
+        const live = list.find((session) => stateOf(session) !== "idle");
+        return (
+          <h2 className="cap" title={template.cwd}>
+            <button
+              className={closed ? "workspace" : "workspace open"}
+              aria-expanded={!closed}
+              onClick={() => fold(workspace)}
+            >
+              <Icon name="chevron" size={10} />
+              <span>{workspaceName(template)}</span>
+              {closed && (hasActive || live) && (
+                <HarnessIcon harness={live ?? list[0]} state={stateOf(live ?? list[0])} size={12} />
+              )}
+            </button>
+            <button
+              className="tool"
+              title={`New session in ${workspaceName(template)}`}
+              aria-label={`New session in ${workspaceName(template)}`}
+              disabled={disabled}
+              onClick={() => onNewIn(template)}
+            >
+              <Icon name="plus" size={14} />
+            </button>
+          </h2>
+        );
+      },
+    });
+    if (closed) continue;
+    let hiddenCount = 0;
+    families.forEach((family, index) => {
+      if (!visible(family, index)) {
+        hiddenCount += family.length;
+        return;
+      }
+      const [parent] = family;
+      for (const session of family) {
+        rows.push({
+          section,
+          key: rowId(session),
+          render: () => session === parent ? row(session) : (
+            <div className="session-children" role="group" aria-label={`Subagents of ${parent.title ?? parent.sessionId}`}>
+              {row(session)}
+            </div>
+          ),
+        });
+      }
+    });
+    if (hiddenCount) {
+      rows.push({
+        section,
+        key: `more:${workspace}`,
+        render: () => (
+          <button
+            className="quiet show-more"
+            onClick={() => setExpanded((previous) => [...previous, workspace])}
+          >
+            Show {hiddenCount} more
+          </button>
+        ),
+      });
+    }
   }
 
   return (
@@ -481,75 +631,7 @@ export function Sidebar({
           <Icon name="archive" size={14} />
         </button>
       </div>
-      <nav className="sessions" aria-label="Recent sessions">
-        {workspaces.size === 0 && (
-          <p className="hint pad">
-            Sessions you start appear here.
-          </p>
-        )}
-        {busy.length > 0 && (
-          <section>
-            <h2 className="cap">
-              <span className="workspace-label">Active</span>
-              <span className="count">{busy.length}</span>
-            </h2>
-            {busy.map(row)}
-          </section>
-        )}
-        {sortedWorkspaces.map(([cwd, template]) => {
-          const families = groups.get(cwd) ?? [];
-          const list = families.flat();
-          const closed = folded.includes(cwd);
-          const hasActive = list.some(isActive);
-          const live = list.find((session) => stateOf(session) !== "idle");
-          const shown = families.filter(visible);
-          const hiddenCount = list.length - shown.flat().length;
-          return (
-            <section key={cwd}>
-              <h2 className="cap" title={template.cwd}>
-                <button
-                  className={closed ? "workspace" : "workspace open"}
-                  aria-expanded={!closed}
-                  onClick={() => fold(cwd)}
-                >
-                  <Icon name="chevron" size={10} />
-                  <span>{workspaceName(template)}</span>
-                  {closed && (hasActive || live) && (
-                    <HarnessIcon harness={live ?? list[0]} state={stateOf(live ?? list[0])} size={12} />
-                  )}
-                </button>
-                <button
-                  className="tool"
-                  title={`New session in ${workspaceName(template)}`}
-                  aria-label={`New session in ${workspaceName(template)}`}
-                  disabled={disabled}
-                  onClick={() => onNewIn(template)}
-                >
-                  <Icon name="plus" size={14} />
-                </button>
-              </h2>
-              {!closed && shown.map(([parent, ...children]) => (
-                <Fragment key={rowId(parent)}>
-                  {row(parent)}
-                  {children.length > 0 && (
-                    <div className="session-children" role="group" aria-label={`Subagents of ${parent.title ?? parent.sessionId}`}>
-                      {children.map(row)}
-                    </div>
-                  )}
-                </Fragment>
-              ))}
-              {!closed && hiddenCount > 0 && (
-                <button
-                  className="quiet show-more"
-                  onClick={() => setExpanded((previous) => [...previous, cwd])}
-                >
-                  Show {hiddenCount} more
-                </button>
-              )}
-            </section>
-          );
-        })}
-      </nav>
+      <SessionList rows={rows} />
       <footer className="sidebar-foot">
         <span title={footer}>{sessions.length} {sessions.length === 1 ? "session" : "sessions"}</span>
         <SettingsMenu

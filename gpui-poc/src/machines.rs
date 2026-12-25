@@ -1,0 +1,1444 @@
+use super::*;
+use qrcode::{Color, QrCode};
+use serde::Deserialize;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::rc::Rc;
+
+pub(super) enum MachineEvent {
+    Call {
+        host: String,
+        command: String,
+        args: Value,
+    },
+    Select(String),
+    All,
+    Close,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct Status {
+    mobile: bool,
+    joined: bool,
+    hosting: Option<String>,
+    inviting: bool,
+    network: Option<String>,
+    local: Option<String>,
+    known: BTreeSet<String>,
+    hosts: BTreeMap<String, Vec<String>>,
+    reconnecting: bool,
+    warning: Option<String>,
+}
+
+impl Status {
+    fn hosted_elsewhere(&self) -> bool {
+        !self.mobile
+            && self.hosting.is_none()
+            && self
+                .local
+                .as_ref()
+                .is_some_and(|ip| self.hosts.contains_key(ip))
+    }
+    fn remotes(&self) -> BTreeSet<String> {
+        let mut peers = self.known.clone();
+        peers.extend(self.hosts.keys().cloned());
+        if let Some(host) = self.hosting.as_ref().or(self.local.as_ref()) {
+            peers.remove(host);
+        }
+        peers
+    }
+}
+
+#[derive(Clone, Deserialize)]
+struct Peer {
+    name: String,
+    ip: String,
+    os: String,
+    online: bool,
+}
+
+#[derive(Deserialize)]
+struct Request {
+    id: String,
+    name: String,
+    ip: String,
+}
+
+#[derive(Default)]
+enum Page {
+    #[default]
+    List,
+    Host,
+    Leave,
+    Invite {
+        code: String,
+        qr: Rc<QrCode>,
+        copied: bool,
+    },
+    Name {
+        host: String,
+        code: Option<String>,
+        select: bool,
+    },
+    Connect {
+        peer: Peer,
+        ssh: bool,
+        checked: bool,
+        done: bool,
+    },
+}
+
+#[derive(Clone, Copy)]
+enum Operation {
+    Host,
+    Show,
+    Hide,
+    Join,
+    Rename,
+    Leave,
+    Request,
+    Check,
+    Install,
+    Connect,
+}
+
+impl Operation {
+    fn peer_command(
+        self,
+        ip: &str,
+        user: &str,
+        checked: bool,
+        hosting: bool,
+    ) -> Result<(&'static str, Value), &'static str> {
+        use Operation::*;
+        let user = user.trim();
+        if matches!(self, Check | Install | Connect) && user.is_empty() {
+            return Err("Enter an SSH username.");
+        }
+        if matches!(self, Install | Connect) && !checked {
+            return Err("Check the SSH connection first.");
+        }
+        let action = match self {
+            Request | Connect if !hosting => return Ok(("mesh_join", json!({"code":null}))),
+            Request => return Ok(("mesh_request", json!({"ip":ip}))),
+            Check => "check",
+            Install => "install",
+            Connect => "connect",
+            _ => unreachable!(),
+        };
+        Ok((
+            "mesh_provision",
+            json!({"ip":ip,"user":user,"action":action}),
+        ))
+    }
+
+    fn progress(self) -> &'static str {
+        match self {
+            Self::Host => "Starting host…",
+            Self::Show => "Creating invitation…",
+            Self::Hide => "Closing invitation…",
+            Self::Join | Self::Connect => "Pairing with host…",
+            Self::Rename => "Saving name…",
+            Self::Leave => "Leaving mesh…",
+            Self::Request => "Waiting for approval on the other computer…",
+            Self::Check => "Checking Kernel and harnesses…",
+            Self::Install => "Installing Kernel…",
+        }
+    }
+}
+
+pub(super) struct Machines {
+    status: Option<Status>,
+    status_error: Option<String>,
+    page: Page,
+    pending: Option<Operation>,
+    error: Option<String>,
+    message: Option<String>,
+    invitation: Entity<InputState>,
+    name: Entity<InputState>,
+    user: Entity<InputState>,
+    requests: VecDeque<Request>,
+    responding: Option<String>,
+    response_error: Option<(String, String)>,
+    peers: Vec<Peer>,
+    active: bool,
+    discovering: bool,
+    cancel_invitation: bool,
+    discovery_error: Option<String>,
+    offline: bool,
+    paste_open: bool,
+    filter: Option<String>,
+    names: BTreeMap<String, String>,
+}
+
+impl EventEmitter<MachineEvent> for Machines {}
+
+fn invitation_host(code: &str) -> Option<&str> {
+    let (host, key) = code.strip_prefix("kernel:pair:v1:")?.split_once(':')?;
+    if !matches!(
+        host.parse::<std::net::Ipv4Addr>().ok()?.octets(),
+        [100, 64..=127, _, _]
+    ) {
+        return None;
+    }
+    (key.len() == 64 && key.bytes().all(|c| c.is_ascii_hexdigit())).then_some(host)
+}
+
+fn call(host: &str, command: &str, args: Value, cx: &mut Context<Machines>) {
+    cx.emit(MachineEvent::Call {
+        host: host.into(),
+        command: command.into(),
+        args,
+    });
+}
+
+impl Machines {
+    pub(super) fn new(w: &mut Window, cx: &mut Context<Self>) -> Self {
+        let user = cx.new(|cx| InputState::new(w, cx).placeholder("SSH username"));
+        cx.subscribe(&user, |this, _, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change)
+                && let Page::Connect { checked, .. } = &mut this.page
+            {
+                *checked = false;
+                this.message = None;
+                this.error = None;
+                cx.notify();
+            }
+        })
+        .detach();
+        Self {
+            status: None,
+            status_error: None,
+            page: Page::List,
+            pending: None,
+            error: None,
+            message: None,
+            invitation: cx.new(|cx| {
+                InputState::new(w, cx)
+                    .masked(true)
+                    .placeholder("Invitation")
+            }),
+            name: cx.new(|cx| {
+                InputState::new(w, cx)
+                    .placeholder("Device name")
+                    .validate(|s, _| s.chars().count() <= 64 && !s.chars().any(char::is_control))
+            }),
+            user,
+            requests: VecDeque::new(),
+            responding: None,
+            response_error: None,
+            peers: vec![],
+            active: false,
+            discovering: false,
+            cancel_invitation: false,
+            discovery_error: None,
+            offline: false,
+            paste_open: false,
+            filter: None,
+            names: BTreeMap::new(),
+        }
+    }
+
+    pub(super) fn request(&mut self, data: Value, cx: &mut Context<Self>) {
+        let Ok(req) = serde_json::from_value::<Request>(data) else {
+            return;
+        };
+        let id = req.id.clone();
+        if self.requests.iter().any(|r| r.id == id) {
+            return;
+        }
+        self.requests.push_back(req);
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_secs(90))
+                .await;
+            _ = this.update(cx, |this, cx| {
+                this.requests.retain(|r| r.id != id);
+                if this
+                    .response_error
+                    .as_ref()
+                    .is_some_and(|(failed, _)| failed == &id)
+                {
+                    this.response_error = None;
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn discover(&mut self, cx: &mut Context<Self>) {
+        if !self.discovering {
+            self.discovering = true;
+            self.discovery_error = None;
+            call("", "mesh_discover", json!({}), cx);
+        }
+    }
+
+    fn refresh(&mut self, status: Status, cx: &mut Context<Self>) {
+        self.status_error = None;
+        let old = self.status.as_ref();
+        let discover = !status.mobile
+            && status.local.is_some()
+            && old.is_none_or(|s| s.local != status.local || s.network != status.network);
+        if old.is_some_and(|s| s.network != status.network || s.joined != status.joined) {
+            self.names.clear();
+            self.filter = None;
+        }
+        if matches!(self.page, Page::Invite { .. }) && (!status.inviting || status.local.is_none())
+        {
+            self.page = Page::List;
+            if status.inviting {
+                self.start(Operation::Hide, cx);
+            }
+        }
+        self.status = Some(status);
+        if discover && self.active {
+            self.discover(cx);
+        }
+    }
+
+    fn start(&mut self, op: Operation, cx: &mut Context<Self>) {
+        use Operation::*;
+        if self.pending.is_some() {
+            return;
+        }
+        self.error = None;
+        self.message = None;
+        self.pending = Some(op);
+        if matches!(op, Host | Show) {
+            self.cancel_invitation = false;
+        }
+        match op {
+            Host => call("", "mesh_join", json!({"code":null}), cx),
+            Show | Hide => call("", "mesh_invite", json!({"show":matches!(op,Show)}), cx),
+            Leave => call("", "mesh_leave", json!({}), cx),
+            Join | Rename => {
+                let Page::Name { host, code, .. } = &self.page else {
+                    unreachable!()
+                };
+                if let Some(code) = code {
+                    call("", "mesh_join", json!({"code":code}), cx);
+                } else {
+                    call(
+                        host,
+                        "mesh_info",
+                        json!({"name":self.name.read(cx).value().trim()}),
+                        cx,
+                    );
+                }
+            }
+            Request | Check | Install | Connect => {
+                let Page::Connect { peer, checked, .. } = &mut self.page else {
+                    unreachable!()
+                };
+                if matches!(op, Check) {
+                    *checked = false;
+                }
+                let hosting = self.status.as_ref().is_some_and(|s| s.hosting.is_some());
+                match op.peer_command(&peer.ip, &self.user.read(cx).value(), *checked, hosting) {
+                    Ok((command, args)) => call("", command, args, cx),
+                    Err(error) => {
+                        self.pending = None;
+                        self.error = Some(error.into());
+                    }
+                }
+            }
+        }
+    }
+
+    pub(super) fn result(
+        &mut self,
+        command: &str,
+        result: Result<Value, String>,
+        cx: &mut Context<Self>,
+    ) {
+        cx.notify();
+        match command {
+            "mesh_status" => {
+                match result.and_then(|v| serde_json::from_value(v).map_err(|e| e.to_string())) {
+                    Ok(s) => self.refresh(s, cx),
+                    Err(e) => self.status_error = Some(e),
+                }
+            }
+            "mesh_discover" => {
+                self.discovering = false;
+                self.peers.clear();
+                match result
+                    .and_then(|v| serde_json::from_value::<Vec<Peer>>(v).map_err(|e| e.to_string()))
+                {
+                    Ok(mut peers) => {
+                        peers.sort_by_key(|p| (!p.online, p.name.to_lowercase()));
+                        self.peers = peers;
+                    }
+                    Err(e) => self.discovery_error = Some(e),
+                }
+            }
+            "mesh_respond" => {
+                if let Some(id) = self.responding.take() {
+                    match result {
+                        Ok(_) => self.requests.retain(|r| r.id != id),
+                        Err(error) if self.requests.front().is_some_and(|r| r.id == id) => {
+                            self.response_error = Some((id, error))
+                        }
+                        Err(error) => self.error = Some(error),
+                    }
+                }
+            }
+            _ => {
+                let Some(op) = self.pending.take() else {
+                    return;
+                };
+                if let Err(e) = result.and_then(|value| self.finish(op, command, value, cx)) {
+                    self.error = Some(e);
+                }
+                if self.pending.is_none() {
+                    call("", "mesh_status", json!({}), cx);
+                }
+            }
+        }
+    }
+
+    pub(super) fn cache_name(&mut self, host: String, info: &Value) {
+        if let Some(name) = info["name"].as_str() {
+            self.names.insert(host, name.into());
+        }
+    }
+
+    fn finish(
+        &mut self,
+        op: Operation,
+        command: &str,
+        value: Value,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        use Operation::*;
+        match op {
+            Host if self.cancel_invitation => self.navigate(Page::List),
+            Show if self.cancel_invitation => self.start(Hide, cx),
+            Host => self.start(Show, cx),
+            Show => {
+                let code = value.as_str().ok_or("Missing invitation")?.to_string();
+                let qr = QrCode::new(&code).map_err(|e| e.to_string())?;
+                self.page = Page::Invite {
+                    code,
+                    qr: Rc::new(qr),
+                    copied: false,
+                };
+            }
+            Hide => {}
+            Leave => {
+                self.active = false;
+                self.page = Page::List;
+                self.names.clear();
+                self.filter = None;
+                self.status = None;
+                cx.emit(MachineEvent::Select(String::new()));
+            }
+            Join => {
+                let host = value.as_str().ok_or("Missing paired host")?.to_string();
+                if self.name.read(cx).value().trim().is_empty() {
+                    self.select(host, cx);
+                } else {
+                    self.page = Page::Name {
+                        host,
+                        code: None,
+                        select: true,
+                    };
+                    self.start(Rename, cx);
+                }
+            }
+            Rename => {
+                if let Page::Name { host, select, .. } = std::mem::take(&mut self.page) {
+                    self.cache_name(host.clone(), &value);
+                    if select {
+                        self.select(host, cx);
+                    }
+                }
+            }
+            Request | Connect if command == "mesh_join" => {
+                if let Some(s) = &mut self.status {
+                    s.hosting = Some(value.as_str().ok_or("Missing host address")?.into());
+                }
+                self.start(op, cx);
+            }
+            Request | Connect | Install | Check => {
+                self.message = value.as_str().map(str::to_string);
+                if let Page::Connect { checked, done, .. } = &mut self.page {
+                    if matches!(op, Check) {
+                        *checked = true;
+                    }
+                    *done = matches!(op, Request | Connect);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn navigate(&mut self, page: Page) {
+        self.page = page;
+        self.error = None;
+        self.message = None;
+    }
+
+    pub(super) fn dismiss(&mut self, cx: &mut Context<Self>) {
+        if self.active
+            && let Some(request) = self.requests.front()
+        {
+            let id = request.id.clone();
+            self.respond(&id, false, cx);
+        }
+        self.active = false;
+        self.paste_open = false;
+        self.back(cx);
+    }
+
+    fn back(&mut self, cx: &mut Context<Self>) {
+        if matches!(self.pending, Some(Operation::Host | Operation::Show)) {
+            self.cancel_invitation = true;
+        }
+        if matches!(self.page, Page::Invite { .. }) {
+            self.start(Operation::Hide, cx);
+        }
+        if self.pending.is_none() || matches!(self.pending, Some(Operation::Hide)) {
+            self.navigate(Page::List);
+        }
+        cx.notify();
+    }
+
+    fn select(&mut self, host: String, cx: &mut Context<Self>) {
+        self.dismiss(cx);
+        self.filter = Some(host.clone());
+        cx.emit(MachineEvent::Select(host));
+    }
+
+    #[cfg(target_os = "ios")]
+    fn scan(&mut self, photo: bool, w: &mut Window, cx: &mut Context<Self>) {
+        self.error = None;
+        w.blur(cx);
+        cx.spawn_in(w, async move |this, cx| {
+            let result = ios::scan(photo).await;
+            let _ = this.update_in(cx, |machines, w, cx| {
+                if !machines.active
+                    || !matches!(machines.page, Page::List)
+                    || machines
+                        .status
+                        .as_ref()
+                        .is_none_or(|s| s.joined || s.local.is_none())
+                {
+                    return;
+                }
+                match result {
+                    Ok(Some(code)) => machines.review(&code, w, cx),
+                    Ok(None) => {}
+                    Err(error) => machines.error = Some(error),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn review(&mut self, code: &str, w: &mut Window, cx: &mut Context<Self>) {
+        let code = code.trim();
+        let Some(host) = invitation_host(code) else {
+            self.error = Some("Use a complete Kernel pairing code or invitation.".into());
+            return;
+        };
+        self.invitation.update(cx, |s, cx| s.set_value("", w, cx));
+        self.name.update(cx, |s, cx| s.set_value("", w, cx));
+        self.navigate(Page::Name {
+            host: host.into(),
+            code: Some(code.into()),
+            select: true,
+        });
+    }
+}
+fn note(text: impl Into<SharedString>) -> Div {
+    div().text_color(rgb(MUTED)).child(text.into())
+}
+
+fn button(
+    label: &'static str,
+    color: u32,
+    cx: &Context<Machines>,
+    action: impl Fn(&mut Machines, &mut Window, &mut Context<Machines>) + 'static,
+) -> Stateful<Div> {
+    row()
+        .id(label)
+        .justify_center()
+        .px(px(12.))
+        .min_h(px(if cfg!(mobile) { 44. } else { 34. }))
+        .flex_none()
+        .border_1()
+        .border_color(rgb(EDGE))
+        .text_color(rgb(color))
+        .cursor_pointer()
+        .hover(|s| s.border_color(rgb(MUTED)))
+        .child(label)
+        .on_click(cx.listener(move |this, _, w, cx| {
+            action(this, w, cx);
+            cx.notify();
+        }))
+}
+
+fn run(label: &'static str, op: Operation, cx: &Context<Machines>) -> Stateful<Div> {
+    button(
+        label,
+        if matches!(op, Operation::Leave) {
+            RED
+        } else {
+            TX
+        },
+        cx,
+        move |this, _, cx| this.start(op, cx),
+    )
+}
+
+fn field(input: &Entity<InputState>) -> Div {
+    div()
+        .w_full()
+        .rounded_md()
+        .border_1()
+        .border_color(rgb(EDGE))
+        .bg(rgb(BG))
+        .px(px(8.))
+        .py(px(5.))
+        .child(Input::new(input).appearance(false))
+}
+
+fn qr_image(qr: Rc<QrCode>) -> impl IntoElement {
+    let step = (250 / (qr.width() + 8)) as f32;
+    let side = step * (qr.width() + 8) as f32;
+    canvas(
+        |_, _, _| (),
+        move |bounds, _, window, _| {
+            window.paint_quad(fill(bounds, rgb(0xffffff)));
+            for y in 0..qr.width() {
+                for x in 0..qr.width() {
+                    if qr[(x, y)] == Color::Dark {
+                        let origin = bounds.origin
+                            + point(px((x + 4) as f32 * step), px((y + 4) as f32 * step));
+                        window.paint_quad(fill(
+                            Bounds::new(origin, size(px(step), px(step))),
+                            rgb(0),
+                        ));
+                    }
+                }
+            }
+        },
+    )
+    .size(px(side))
+    .flex_none()
+}
+
+impl Machines {
+    fn label(&self, host: &str) -> String {
+        self.names
+            .get(host)
+            .filter(|s| !s.is_empty())
+            .cloned()
+            .unwrap_or_else(|| host.into())
+    }
+
+    fn host_row(&self, host: &str, s: &Status, cx: &Context<Self>) -> impl IntoElement {
+        let local = host.is_empty();
+        let target = if local {
+            s.hosting.clone()
+        } else {
+            Some(host.to_string())
+        };
+        let name = if local {
+            "This computer".to_string()
+        } else {
+            self.label(host)
+        };
+        let online = local || s.hosts.contains_key(host);
+        let detail = if local {
+            s.hosting
+                .as_ref()
+                .map(|h| format!("Hosting · {}", self.label(h)))
+                .unwrap_or_else(|| {
+                    if s.hosted_elsewhere() {
+                        "Hosted by another Kernel window".into()
+                    } else {
+                        "Local".into()
+                    }
+                })
+        } else {
+            match s.hosts.get(host) {
+                None => "Offline".into(),
+                Some(path) if path.len() > 1 => format!("Via {}", self.label(&path[0])),
+                _ => "Direct".into(),
+            }
+        };
+        let id = host.to_string();
+        let selected = self.filter.as_deref() == Some(host);
+        row()
+            .id(SharedString::from(format!("machine:{host}")))
+            .border_t_1()
+            .border_color(rgb(LINE))
+            .when(selected, |el| el.bg(rgb(HOVER)))
+            .child(
+                row()
+                    .id("select")
+                    .h(px(55.))
+                    .min_w_0()
+                    .flex_1()
+                    .gap(px(12.))
+                    .px(px(8.))
+                    .when(online, |el| {
+                        el.cursor_pointer().hover(|s| s.bg(rgb(HOVER))).on_click(
+                            cx.listener(move |this, _, _, cx| this.select(id.clone(), cx)),
+                        )
+                    })
+                    .child(icon("monitor", 16., MUTED))
+                    .child(
+                        col()
+                            .flex_1()
+                            .min_w_0()
+                            .gap(px(2.))
+                            .child(div().truncate().child(name.clone()))
+                            .child(
+                                note(detail)
+                                    .truncate()
+                                    .text_size(px(12.))
+                                    .line_height(px(18.)),
+                            ),
+                    )
+                    .when(selected, |el| el.child(icon("check", 16., TX))),
+            )
+            .when(!s.mobile && !local && s.local.is_some(), |el| {
+                let peer = Peer {
+                    name,
+                    ip: host.into(),
+                    os: String::new(),
+                    online,
+                };
+                el.child(
+                    button("SSH", MUTED, cx, move |this, w, cx| {
+                        this.connect(peer.clone(), true, w, cx)
+                    })
+                    .border_0()
+                    .px(px(8.))
+                    .min_h(px(42.)),
+                )
+            })
+            .when_some(target.filter(|_| online), |el, id| {
+                el.child(
+                    control("pencil")
+                        .w(px(if cfg!(mobile) { 44. } else { 32. }))
+                        .h(px(44.))
+                        .on_click(cx.listener(move |this, _, w, cx| {
+                            let name = this.names.get(&id).cloned().unwrap_or_default();
+                            this.name
+                                .update(cx, |input, cx| input.set_value(name, w, cx));
+                            this.navigate(Page::Name {
+                                host: id.clone(),
+                                code: None,
+                                select: false,
+                            });
+                            cx.notify();
+                        })),
+                )
+            })
+    }
+
+    fn connect(&mut self, peer: Peer, ssh: bool, w: &mut Window, cx: &mut Context<Self>) {
+        self.user.update(cx, |s, cx| s.set_value("", w, cx));
+        self.navigate(Page::Connect {
+            peer,
+            ssh,
+            checked: false,
+            done: false,
+        });
+    }
+
+    fn discovery(
+        &self,
+        w: &Window,
+        s: &Status,
+        hosts: &BTreeSet<String>,
+        cx: &Context<Self>,
+    ) -> Div {
+        let view = col().mt(px(14.)).child(
+            row()
+                .h(px(44.))
+                .justify_between()
+                .child(settings::caption("Discovered on Tailscale").text_color(rgb(MUTED)))
+                .child(
+                    control("refresh")
+                        .size(px(20.))
+                        .when(!self.discovering, |el| {
+                            el.on_click(cx.listener(|this, _, _, cx| this.discover(cx)))
+                        }),
+                ),
+        );
+        if self.discovering {
+            return view.child(note("Checking Tailscale…"));
+        }
+        if let Some(e) = &self.discovery_error {
+            return view.child(div().text_color(rgb(RED)).child(e.clone()));
+        }
+        let (online, offline): (Vec<_>, Vec<_>) = self
+            .peers
+            .iter()
+            .filter(|p| !hosts.contains(&p.ip) && Some(&p.ip) != s.local.as_ref())
+            .partition(|p| p.online);
+        if online.is_empty() && offline.is_empty() {
+            return view.child(note("No other machines found."));
+        }
+        let mut peers = col()
+            .id("discovery-peers")
+            .overflow_y_scroll()
+            .max_h(px((f32::from(w.viewport_size().height) * 0.38).min(300.)));
+        for (i, peer) in online.iter().enumerate() {
+            peers = peers.child(
+                self.peer_row(peer, s, cx)
+                    .when(i > 0, |el| el.border_t_1().border_color(rgb(LINE))),
+            );
+        }
+        if !offline.is_empty() {
+            peers = peers.child(
+                row()
+                    .id("offline")
+                    .flex_none()
+                    .h(px(38.))
+                    .px(px(8.))
+                    .gap(px(14.))
+                    .when(!online.is_empty(), |el| {
+                        el.border_t_1().border_color(rgb(LINE))
+                    })
+                    .text_size(px(12.))
+                    .text_color(rgb(MUTED))
+                    .cursor_pointer()
+                    .hover(|el| el.text_color(rgb(TX)))
+                    .child(icon(
+                        if self.offline {
+                            "chevron-down"
+                        } else {
+                            "chevron"
+                        },
+                        14.,
+                        MUTED,
+                    ))
+                    .child(format!("Offline ({})", offline.len()))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.offline = !this.offline;
+                        cx.notify();
+                    })),
+            );
+            if self.offline {
+                for peer in offline {
+                    peers = peers.child(self.peer_row(peer, s, cx));
+                }
+            }
+        }
+        view.child(peers)
+    }
+
+    fn peer_row(&self, peer: &Peer, s: &Status, cx: &Context<Self>) -> Stateful<Div> {
+        let os = peer.os.to_lowercase();
+        let phone = os.contains("ios") || os.contains("android");
+        let hosting = s.hosting.is_some();
+        row()
+            .id(SharedString::from(format!("peer:{}", peer.ip)))
+            .flex_none()
+            .h(px(56.))
+            .px(px(8.))
+            .gap(px(12.))
+            .when(!peer.online, |el| el.text_color(rgb(MUTED)))
+            .child(icon(if phone { "phone" } else { "monitor" }, 16., MUTED))
+            .child(
+                col()
+                    .flex_1()
+                    .min_w_0()
+                    .gap(px(2.))
+                    .child(div().truncate().child(peer.name.clone()))
+                    .child(
+                        mono()
+                            .truncate()
+                            .line_height(px(17.))
+                            .text_color(rgb(MUTED))
+                            .child(format!("{} · {}", peer.os, peer.ip)),
+                    ),
+            )
+            .when(peer.online, |el| {
+                let peer = peer.clone();
+                el.child(
+                    row()
+                        .gap(px(4.))
+                        .text_size(px(12.))
+                        .text_color(rgb(MUTED))
+                        .child("Connect")
+                        .child(icon("chevron", 13., MUTED)),
+                )
+                .cursor_pointer()
+                .hover(|s| s.bg(rgb(HOVER)))
+                .on_click(cx.listener(move |this, _, w, cx| {
+                    if !phone {
+                        this.connect(peer.clone(), false, w, cx);
+                    } else if hosting {
+                        this.start(Operation::Show, cx);
+                    } else {
+                        this.navigate(Page::Host);
+                    }
+                    cx.notify();
+                }))
+            })
+    }
+
+    fn list(&self, w: &Window, s: &Status, cx: &Context<Self>) -> Div {
+        let confirming = matches!(self.page, Page::Host);
+        let hosts = s.remotes();
+        let mut view = col();
+        if !s.mobile || !hosts.is_empty() {
+            let mut rows = col().border_y_1().border_color(rgb(EDGE)).child(
+                row()
+                    .id("all-machines")
+                    .h(px(42.))
+                    .px(px(8.))
+                    .gap(px(12.))
+                    .cursor_pointer()
+                    .hover(|el| el.bg(rgb(HOVER)))
+                    .when(self.filter.is_none(), |el| el.bg(rgb(HOVER)))
+                    .child(icon("grid", 16., MUTED))
+                    .child(div().flex_1().child("All machines"))
+                    .when(self.filter.is_none(), |el| el.child(icon("check", 16., TX)))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.filter = None;
+                        this.dismiss(cx);
+                        cx.emit(MachineEvent::All);
+                    })),
+            );
+            if !s.mobile {
+                rows = rows.child(self.host_row("", s, cx));
+            }
+            for host in &hosts {
+                rows = rows.child(self.host_row(host, s, cx));
+            }
+            view = view.child(rows);
+        }
+        if !s.mobile && s.local.is_some() && !confirming {
+            view = view.child(self.discovery(w, s, &hosts, cx));
+        }
+        let reconnecting = s.joined && (s.reconnecting || s.hosts.is_empty());
+        let can_host = !s.mobile && s.hosting.is_none() && !s.hosted_elsewhere();
+        let mut actions = col().mt(px(18.)).mb(px(8.)).gap(px(12.));
+        if s.local.is_none() {
+            actions = actions.child("Tailscale isn’t connected");
+            if s.joined {
+                actions =
+                    actions.child(note("Kernel will reconnect when Tailscale is back online."));
+            } else {
+                actions = actions
+                    .child(note(
+                        "Connect both devices to the same tailnet to use the device mesh.",
+                    ))
+                    .child(button("Get Tailscale ↗", TX, cx, |_, _, cx| {
+                        cx.open_url("https://tailscale.com/download")
+                    }));
+            }
+            actions = actions.child(button("Check again", TX, cx, |_, _, cx| {
+                call("", "mesh_status", json!({}), cx)
+            }));
+        } else {
+            if reconnecting {
+                actions = actions.child(note("Reconnecting to your machines…"));
+            }
+            if can_host {
+                if confirming {
+                    let warning = "Paired devices can run commands as you on this computer. Only pair devices you trust.";
+                    actions = actions
+                        .child(note(warning))
+                        .child(
+                            run("Start hosting and show QR code", Operation::Host, cx)
+                                .bg(rgb(TX))
+                                .text_color(rgb(BG))
+                                .min_h(px(46.)),
+                        )
+                        .child(
+                            button("Cancel", MUTED, cx, |this, _, cx| this.back(cx)).min_h(px(46.)),
+                        );
+                } else {
+                    actions = actions.child(
+                        button("Host this computer", TX, cx, |this, _, _| {
+                            this.navigate(Page::Host)
+                        })
+                        .min_h(px(46.)),
+                    );
+                }
+            }
+            if !s.joined && !confirming {
+                actions = actions.child(note("On the computer you want to connect to, open All machines → Host this computer to show its pairing code."));
+                #[cfg(target_os = "ios")]
+                {
+                    actions = actions
+                        .child(
+                            button("Scan QR code", TX, cx, |this, w, cx| {
+                                this.scan(false, w, cx)
+                            })
+                            .bg(rgb(TX))
+                            .text_color(rgb(BG))
+                            .min_h(px(46.))
+                            .font_weight(FontWeight::SEMIBOLD),
+                        )
+                        .child(button("Choose a QR image", TX, cx, |this, w, cx| {
+                            this.scan(true, w, cx)
+                        }));
+                }
+                actions = actions.child(
+                    row()
+                        .id("paste-invitation")
+                        .h(px(42.))
+                        .justify_center()
+                        .gap(px(6.))
+                        .cursor_pointer()
+                        .child(icon(
+                            if self.paste_open {
+                                "chevron-down"
+                            } else {
+                                "chevron"
+                            },
+                            14.,
+                            MUTED,
+                        ))
+                        .child("Paste invitation")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.paste_open = !this.paste_open;
+                            cx.notify();
+                        })),
+                );
+                if self.paste_open {
+                    actions = actions
+                        .child(note("Invitation"))
+                        .child(field(&self.invitation))
+                        .child(
+                            button("Review invitation", TX, cx, |this, w, cx| {
+                                let text = this.invitation.read(cx).value();
+                                this.review(&text, w, cx);
+                            })
+                            .min_h(px(42.)),
+                        );
+                }
+            }
+        }
+        if s.local.is_none() || reconnecting || can_host || !s.joined {
+            view = view.child(actions);
+        }
+        if s.joined && !confirming {
+            view = view.child(
+                row()
+                    .mt(px(14.))
+                    .pt(px(16.))
+                    .border_t_1()
+                    .border_color(rgb(EDGE))
+                    .flex_wrap()
+                    .justify_between()
+                    .gap(px(8.))
+                    .child(
+                        row()
+                            .id("leave-mesh")
+                            .h(px(36.))
+                            .text_color(rgb(MUTED))
+                            .cursor_pointer()
+                            .hover(|el| el.text_color(rgb(RED)))
+                            .child("Leave mesh")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.navigate(Page::Leave);
+                                cx.notify();
+                            })),
+                    )
+                    .when(s.local.is_some() && s.hosting.is_some(), |el| {
+                        el.child(
+                            row()
+                                .id("pair-qr")
+                                .h(px(36.))
+                                .border_1()
+                                .border_color(rgb(EDGE))
+                                .px(px(12.))
+                                .gap(px(8.))
+                                .cursor_pointer()
+                                .hover(|el| el.bg(rgb(HOVER)))
+                                .child(icon("qr", 16., TX))
+                                .child("Pair with QR code")
+                                .on_click(
+                                    cx.listener(|this, _, _, cx| this.start(Operation::Show, cx)),
+                                ),
+                        )
+                    }),
+            );
+        }
+        view
+    }
+
+    fn page(&self, w: &Window, s: &Status, cx: &Context<Self>) -> Div {
+        let mut body = col().gap(px(14.));
+        match &self.page {
+            Page::List | Page::Host => self.list(w, s, cx),
+            Page::Leave => body
+                .child(if s.hosting.is_some() {
+                    "Stop hosting and leave?"
+                } else {
+                    "Leave this mesh?"
+                })
+                .when(s.hosting.is_some(), |el| {
+                    el.child(note("Other devices will lose access to this computer."))
+                })
+                .child(note("You’ll need a new invitation to rejoin."))
+                .child(run("Leave mesh", Operation::Leave, cx)),
+            Page::Invite { qr, copied, .. } => body
+                .child(row().justify_center().child(qr_image(qr.clone())))
+                .child(note(
+                    "Scan this code or paste the invitation on your other device. \
+                    Keep this window open. The invitation works once and expires in two minutes.",
+                ))
+                .child(button(
+                    if *copied {
+                        "Invitation copied"
+                    } else {
+                        "Copy invitation"
+                    },
+                    TX,
+                    cx,
+                    |this, _, cx| {
+                        if let Page::Invite { code, copied, .. } = &mut this.page {
+                            cx.write_to_clipboard(ClipboardItem::new_string(code.clone()));
+                            *copied = true;
+                        }
+                    },
+                ))
+                .child(button("Open this host", TX, cx, |this, _, cx| {
+                    this.select(String::new(), cx)
+                })),
+            Page::Name { host, code, .. } => body
+                .child(if code.is_some() {
+                    format!("Pair with {host}?")
+                } else {
+                    format!("Rename {host}")
+                })
+                .child(note(
+                    "This name appears beside sessions on every paired device. \
+                    Leave it blank to use the address. Maximum 64 characters.",
+                ))
+                .child(field(&self.name))
+                .child(if code.is_some() {
+                    run("Pair device", Operation::Join, cx)
+                } else {
+                    run("Save name", Operation::Rename, cx)
+                }),
+            Page::Connect {
+                peer,
+                ssh,
+                checked,
+                done,
+            } => {
+                body = body.child(peer.name.clone()).child(
+                    mono()
+                        .text_color(rgb(MUTED))
+                        .child(format!("{} {}", peer.os, peer.ip)),
+                );
+                if *done {
+                    return body.child("Paired successfully.");
+                }
+                let paired = s.remotes().contains(&peer.ip);
+                let ssh = *ssh || paired;
+                if !paired {
+                    body = body.child(button(
+                        if ssh {
+                            "Use Kernel instead"
+                        } else {
+                            "Use SSH instead"
+                        },
+                        MUTED,
+                        cx,
+                        |this, _, _| {
+                            if let Page::Connect { ssh, .. } = &mut this.page {
+                                *ssh = !*ssh;
+                            }
+                            this.error = None;
+                            this.message = None;
+                        },
+                    ));
+                }
+                if ssh {
+                    body = body
+                        .child(note(
+                            "Use an existing SSH login that works without a password prompt.",
+                        ))
+                        .child(field(&self.user))
+                        .child(run("Check connection", Operation::Check, cx));
+                    if !checked {
+                        return body;
+                    }
+                    body = body
+                        .child(note(
+                            "Copy this build to the remote computer. \
+                            Updating Kernel restarts its login service.",
+                        ))
+                        .child(run("Install or update Kernel", Operation::Install, cx));
+                } else {
+                    body = body.child(note(
+                        "Approve in Kernel on the other computer within 90 seconds.",
+                    ));
+                }
+                if !paired {
+                    if s.hosting.is_none() {
+                        body = body.child(note("This computer will start hosting."));
+                    }
+                    body = body.child(note(
+                        "All mesh devices can run commands and access files on both hosts.",
+                    ));
+                    if ssh {
+                        body = body
+                            .child(note("The remote host starts automatically at login."))
+                            .child(run("Pair installed host", Operation::Connect, cx));
+                    } else {
+                        body = body.child(run("Send pairing request", Operation::Request, cx));
+                    }
+                }
+                body
+            }
+        }
+    }
+
+    fn respond(&mut self, id: &str, allow: bool, cx: &mut Context<Self>) {
+        // A timed-out request may still have a queued click when a newer
+        // request arrives. Responses must never migrate to another requester.
+        if self.responding.is_some()
+            || self.response_error.is_some()
+            || self.requests.front().is_none_or(|r| r.id != id)
+        {
+            return;
+        }
+        self.responding = Some(id.into());
+        call("", "mesh_respond", json!({"id":id,"allow":allow}), cx);
+    }
+
+    fn approval(&self, r: &Request, cx: &Context<Self>) -> Div {
+        let mut view = col()
+            .gap(px(12.))
+            .child(format!("Allow {} to connect?", r.name))
+            .child(mono().child(format!("Tailscale address: {}", r.ip)))
+            .child(note(
+                "This computer will start hosting. Every device in the requesting mesh \
+                    can run commands as you and access your files.",
+            ));
+        if let Some((id, error)) = &self.response_error
+            && id == &r.id
+        {
+            return view
+                .child(div().text_color(rgb(RED)).child(error.clone()))
+                .child(button("Close", TX, cx, |this, _, _| {
+                    if let Some((id, _)) = this.response_error.take() {
+                        this.requests.retain(|r| r.id != id);
+                    }
+                }));
+        }
+        if self.responding.is_some() {
+            return view.child(note("Responding…"));
+        }
+        for (label, allow) in [("Decline", false), ("Allow and host", true)] {
+            let id = r.id.clone();
+            view = view.child(button(
+                label,
+                if allow { AMBER } else { TX },
+                cx,
+                move |this, _, cx| this.respond(&id, allow, cx),
+            ));
+        }
+        view
+    }
+}
+
+impl Render for Machines {
+    fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if !self.active {
+            self.active = true;
+            if self
+                .status
+                .as_ref()
+                .is_some_and(|s| !s.mobile && s.local.is_some())
+            {
+                self.discover(cx);
+            }
+        }
+        let setup = cfg!(mobile)
+            && self
+                .status
+                .as_ref()
+                .is_none_or(|s| s.hosts.is_empty() && s.known.is_empty());
+        if setup && self.status.is_none() {
+            return div().id("opening").text_color(rgb(TX)).child(
+                self.status_error
+                    .clone()
+                    .unwrap_or_else(|| "Opening Kernel…".into()),
+            );
+        }
+        let mut header = row().min_h(px(32.)).gap(px(8.)).flex_none();
+        let mut body = col().gap(px(12.)).flex_none();
+        let title = if !self.requests.is_empty() {
+            "Pairing request"
+        } else if matches!(self.page, Page::Invite { .. }) {
+            "Pair a device"
+        } else if self.status.as_ref().is_some_and(|s| s.mobile && !s.joined) {
+            "Connect a computer"
+        } else {
+            "Machines"
+        };
+        header = header.child(
+            div()
+                .flex_1()
+                .text_size(px(21.))
+                .line_height(px(32.))
+                .font_weight(FontWeight::MEDIUM)
+                .child(title),
+        );
+        if let Some(request) = self.requests.front() {
+            body = body.child(self.approval(request, cx));
+        } else if let Some(pending) = self.pending {
+            body = body.child(note(pending.progress()));
+        } else {
+            if !matches!(self.page, Page::List | Page::Host) {
+                let label = if matches!(self.page, Page::Invite { .. }) {
+                    "Hide code"
+                } else {
+                    "Back"
+                };
+                header = header.child(button(label, MUTED, cx, |this, _, cx| this.back(cx)));
+            }
+            if !setup {
+                header = header.child(
+                    row()
+                        .id("close-machines")
+                        .size(px(if cfg!(mobile) { 44. } else { 20. }))
+                        .justify_center()
+                        .child(icon("x", 19., MUTED))
+                        .cursor_pointer()
+                        .hover(|el| el.bg(rgb(HOVER)))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.dismiss(cx);
+                            cx.emit(MachineEvent::Close);
+                        })),
+                );
+            }
+            if let Some(s) = &self.status {
+                if let Some(ip) = &s.local {
+                    header = header.mb(px(4.));
+                    body = body.child(
+                        row()
+                            .gap(px(8.))
+                            .mb(px(4.))
+                            .line_height(px(18.))
+                            .text_size(px(12.))
+                            .text_color(rgb(MUTED))
+                            .child(div().size(px(6.)).bg(rgb(GREEN)))
+                            .child("Tailscale")
+                            .child(mono().ml(px(2.)).child(ip.clone())),
+                    );
+                }
+                if let Some(warning) = &s.warning
+                    && !(s.hosted_elsewhere() && warning.contains("Address already in use"))
+                {
+                    body = body.child(div().text_color(rgb(AMBER)).child(warning.clone()));
+                }
+            }
+            for error in self.error.iter().chain(&self.status_error) {
+                body = body.child(div().text_color(rgb(RED)).child(error.clone()));
+            }
+            if let Some(message) = &self.message {
+                body = body.child(div().text_color(rgb(GREEN)).child(message.clone()));
+            }
+            if let Some(status) = &self.status {
+                body = body.child(self.page(w, status, cx));
+            } else {
+                body = body.child(note("Checking mesh status…"));
+            }
+        }
+        let scroll_id = if !self.requests.is_empty() {
+            "pair-request"
+        } else if matches!(self.page, Page::List) {
+            "machine-list"
+        } else {
+            "machine-detail"
+        };
+        div()
+            .id(scroll_id)
+            .min_h_0()
+            .overflow_y_scroll()
+            .bg(rgb(if setup { BG } else { PANEL }))
+            .text_color(rgb(TX))
+            .text_size(px(if cfg!(mobile) { 14. } else { 13. }))
+            .line_height(px(if cfg!(mobile) { 21. } else { 19. }))
+            .child(
+                col()
+                    .when_else(
+                        setup,
+                        |el| el.child(settings::caption("Kernel")),
+                        |el| el.p(px(20.)),
+                    )
+                    .child(header)
+                    .child(body),
+            )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{BTreeSet, Status, invitation_host, json};
+
+    #[test]
+    fn only_pairing_starts_hosting_and_ssh_install_requires_a_check() {
+        use super::Operation::*;
+        let ip = "100.64.1.1";
+        assert!(Install.peer_command(ip, "user", false, false).is_err());
+        assert!(Connect.peer_command(ip, "user", false, false).is_err());
+        assert!(Check.peer_command(ip, "  ", false, false).is_err());
+        for (op, action) in [(Check, "check"), (Install, "install"), (Connect, "connect")] {
+            let (name, args) = op
+                .peer_command(ip, " alice ", true, action == "connect")
+                .unwrap();
+            assert_eq!(name, "mesh_provision");
+            assert_eq!(args, json!({"ip":ip,"user":"alice","action":action}));
+        }
+        for op in [Request, Connect] {
+            assert_eq!(
+                op.peer_command(ip, "user", true, false).unwrap(),
+                ("mesh_join", json!({"code":null}))
+            );
+        }
+        assert_eq!(
+            Request.peer_command(ip, "", false, true).unwrap(),
+            ("mesh_request", json!({"ip":ip}))
+        );
+    }
+
+    #[test]
+    fn review_requires_a_complete_tailnet_invitation() {
+        let code = format!("kernel:pair:v1:100.64.1.2:{}", "fe".repeat(32));
+        assert_eq!(invitation_host(&code), Some("100.64.1.2"));
+        assert_eq!(invitation_host(&code[..code.len() - 1]), None);
+        assert_eq!(invitation_host(&code.replace("100.64", "100.128")), None);
+        assert_eq!(invitation_host(&code.replace("fe", "zz")), None);
+        assert_eq!(invitation_host(&code.replace("v1", "v2")), None);
+    }
+
+    #[test]
+    fn remotes_include_known_offline_and_routed_peers_without_the_embedded_host() {
+        let s: Status = serde_json::from_value(json!({
+            "hosting": "100.64.1.1",
+            "known": ["100.64.1.1", "100.64.1.2", "100.64.1.3"],
+            "hosts": {"100.64.1.2": ["100.64.1.2"], "100.64.1.4": ["100.64.1.2", "100.64.1.4"]}
+        }))
+        .unwrap();
+        assert_eq!(
+            s.remotes(),
+            BTreeSet::from([
+                "100.64.1.2".into(),
+                "100.64.1.3".into(),
+                "100.64.1.4".into()
+            ])
+        );
+    }
+}

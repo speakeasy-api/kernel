@@ -22,6 +22,8 @@ mod wire;
 #[cfg(desktop)]
 mod workspaces;
 
+#[cfg(native_gpui)]
+use crate::AppHandle;
 use serde::Serialize;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -31,7 +33,10 @@ use std::{
     sync::{Arc, Mutex},
     time::Duration,
 };
-use tauri::Emitter;
+#[cfg(not(native_gpui))]
+use tauri::{AppHandle, Emitter, Manager, State};
+#[cfg(native_gpui)]
+type State<'a, T> = &'a T;
 use tokio::{
     net::TcpStream,
     sync::{mpsc, oneshot, watch},
@@ -39,6 +44,30 @@ use tokio::{
 };
 use uuid::Uuid;
 use wire::{address, Body, Frame, Routes, PORT};
+
+fn client_state(app: &AppHandle) -> State<'_, Client> {
+    #[cfg(native_gpui)]
+    return &app.client;
+    #[cfg(not(native_gpui))]
+    app.state()
+}
+
+fn identifier(app: &AppHandle) -> &str {
+    #[cfg(native_gpui)]
+    return app.identifier;
+    #[cfg(not(native_gpui))]
+    &app.config().identifier
+}
+
+#[cfg(not(native_gpui))]
+fn event_sink(app: &AppHandle) -> AppHandle {
+    app.clone()
+}
+
+#[cfg(native_gpui)]
+fn event_sink(app: &AppHandle) -> crate::Events {
+    app.events.clone()
+}
 
 const DEPTH: usize = 12;
 const CONNECT: Duration = Duration::from_secs(5);
@@ -386,10 +415,10 @@ pub struct Client {
 
 #[cfg(desktop)]
 impl Client {
-    fn sessions(&self, app: &tauri::AppHandle) -> Arc<sessions::Sessions> {
+    fn sessions(&self, app: &AppHandle) -> Arc<sessions::Sessions> {
         self.sessions
             .get_or_init(|| {
-                let app = app.clone();
+                let app = event_sink(app);
                 #[cfg(unix)]
                 let start = sessions::Sessions::desktop;
                 #[cfg(not(unix))]
@@ -409,10 +438,10 @@ impl Client {
 }
 
 #[cfg(desktop)]
-#[tauri::command]
+#[cfg_attr(not(native_gpui), tauri::command)]
 pub async fn local_session(
-    app: tauri::AppHandle,
-    client: tauri::State<'_, Client>,
+    app: AppHandle,
+    client: State<'_, Client>,
     command: String,
     args: Value,
 ) -> Response {
@@ -436,11 +465,8 @@ pub struct Status {
     inviting: bool,
 }
 
-#[tauri::command]
-pub async fn mesh_status(
-    app: tauri::AppHandle,
-    client: tauri::State<'_, Client>,
-) -> Result<Status, String> {
+#[cfg_attr(not(native_gpui), tauri::command)]
+pub async fn mesh_status(app: AppHandle, client: State<'_, Client>) -> Result<Status, String> {
     let local = recovery::interface().await?;
     let mut runtime = client.runtime.lock().await;
     runtime.reconcile(&app, &client, local.as_deref()).await;
@@ -455,11 +481,8 @@ pub async fn mesh_status(
     Ok(status)
 }
 #[cfg(desktop)]
-#[tauri::command]
-pub async fn mesh_invite(
-    client: tauri::State<'_, Client>,
-    show: bool,
-) -> Result<Option<String>, String> {
+#[cfg_attr(not(native_gpui), tauri::command)]
+pub async fn mesh_invite(client: State<'_, Client>, show: bool) -> Result<Option<String>, String> {
     let current = client.runtime.lock().await;
     let (ip, invites) = current
         .node
@@ -474,18 +497,18 @@ pub async fn mesh_invite(
     }
 }
 
-#[tauri::command]
+#[cfg_attr(not(native_gpui), tauri::command)]
 pub async fn mesh_join(
-    app: tauri::AppHandle,
-    client: tauri::State<'_, Client>,
+    app: AppHandle,
+    client: State<'_, Client>,
     code: Option<String>,
 ) -> Result<String, String> {
     join(app, client, code, false).await
 }
 
 async fn join(
-    app: tauri::AppHandle,
-    client: tauri::State<'_, Client>,
+    app: AppHandle,
+    client: State<'_, Client>,
     code: Option<String>,
     host_after_pairing: bool,
 ) -> Result<String, String> {
@@ -545,11 +568,8 @@ async fn join(
     }
     Ok(host)
 }
-#[tauri::command]
-pub async fn mesh_leave(
-    app: tauri::AppHandle,
-    client: tauri::State<'_, Client>,
-) -> Result<(), String> {
+#[cfg_attr(not(native_gpui), tauri::command)]
+pub async fn mesh_leave(app: AppHandle, client: State<'_, Client>) -> Result<(), String> {
     let mut runtime = client.runtime.lock().await;
     #[cfg(desktop)]
     {
@@ -564,7 +584,7 @@ pub async fn mesh_leave(
             workspaces::leave(&key).await?;
         }
     }
-    membership::clear(&app.config().identifier).await?;
+    membership::clear(identifier(&app)).await?;
     runtime.forget();
     #[cfg(desktop)]
     if let Some(sessions) = client.sessions.get() {
@@ -572,9 +592,9 @@ pub async fn mesh_leave(
     }
     Ok(())
 }
-#[tauri::command]
+#[cfg_attr(not(native_gpui), tauri::command)]
 pub async fn mesh_call(
-    client: tauri::State<'_, Client>,
+    client: State<'_, Client>,
     host: String,
     command: String,
     args: Value,
@@ -588,6 +608,15 @@ pub async fn mesh_call(
         .clone()
         .ok_or("Join a mesh first")?;
     node.call(host, command, args).await
+}
+
+#[cfg(native_gpui)]
+impl Client {
+    pub(crate) async fn stop(&self) {
+        self.runtime.lock().await.disconnect();
+        #[cfg(desktop)]
+        self.shutdown().await;
+    }
 }
 
 #[cfg(test)]

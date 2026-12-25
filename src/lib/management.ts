@@ -1,4 +1,4 @@
-import { readArchive, readSessions, saveSession, setArchived, type ConfigOption, type Connection, type Harness, type ManagementCall, type SessionReference } from "./acp";
+import { dropSession, readArchive, readSessions, saveSession, sessionGone, setArchived, type ConfigOption, type Connection, type Harness, type ManagementCall, type SessionReference } from "./acp";
 import { agentMessage } from "./agentMessage";
 import { answer, question, resourceUri, shouldNotify, snapshot, type Member } from "./collaboration";
 import { conversationKey } from "./branches";
@@ -427,7 +427,14 @@ export class SessionManagement {
       case "activate_session": {
         if (!live) {
           if (!catalogFeatures(session).resume) throw new Error("This session cannot be resumed.");
-          await this.store.open(session, "resume", session.sessionId).connection;
+          try {
+            await this.store.open(session, "resume", session.sessionId).connection;
+          } catch (error) {
+            if (!sessionGone(error, session.sessionId)) throw error;
+            dropSession(session, "");
+            this.onChange?.();
+            throw new Error("This session no longer exists. Its harness deleted it.");
+          }
         } else if (!live.connection) throw new Error("Session is still connecting.");
         return { sessionId, status: "active" };
       }

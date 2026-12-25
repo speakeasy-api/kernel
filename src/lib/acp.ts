@@ -662,6 +662,30 @@ export function parseAgentError(error: unknown) {
   }
 }
 
+/**
+ * Whether an agent explicitly said it no longer has this stored session. Any
+ * harness may clean up its own history. ACP reserves -32002 for this, but Kit
+ * reports an internal error naming the session. Everything else, including
+ * locks, timeouts and launch failures, may succeed later and must not match.
+ */
+export function sessionGone(error: unknown, sessionId: string) {
+  const agent = parseAgentError(error);
+  if (!agent || !sessionId) return false;
+  const data = agent.data && typeof agent.data === "object" ? agent.data as Record<string, unknown> : {};
+  if (agent.code === -32002) {
+    if (data.sessionId !== undefined) return data.sessionId === sessionId;
+    if (typeof agent.message === "string" && /^session not found\.?$/i.test(agent.message.trim()) && agent.data == null) return true;
+  }
+  const id = `${sessionId.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?![\\w-])`;
+  const gone = new RegExp([
+    `^(?:loop error: )?session ${id} (?:was )?(?:not found|does not exist)`,
+    `^(?:session|resource) not found: ${id}`,
+    `\\bno conversation found with session id: ${id}`,
+  ].join("|"), "i");
+  return [agent.message, agent.data, data.message, data.details]
+    .some(text => typeof text === "string" && gone.test(text.trim().replace(/["'`]/g, "")));
+}
+
 export function modelSwitchWarning(error: unknown): ModelSwitchWarning | null {
   const data = parseAgentError(error)?.data as Record<string, unknown> | null | undefined;
   const warning = data && typeof data === "object" ? data["kit.model_switch"] : null;
@@ -790,8 +814,20 @@ export function saveSession(session: SessionReference, host = machine): SessionR
   // The catalog needs every reference to identify sessions started in Kernel.
   return writeSessions([next, ...remaining], host);
 }
-export function forgetSession(session: SessionReference): SessionReference[] {
-  return writeSessions(readSessions().filter((s) => !sameSession(s, session)));
+export function forgetSession(session: SessionReference, host = machine): SessionReference[] {
+  return writeSessions(readSessions(host).filter((s) => !sameSession(s, session)), host);
+}
+
+/** Forgets one deleted session. Its other versions stay, archived if they were. */
+export function dropSession(session: SessionReference, host = machine) {
+  const root = archiveRoot(session);
+  const references = forgetSession(session, host);
+  let archive = readArchive(host);
+  if (archive.some(s => archiveRoot(s) === root)) {
+    const sibling = references.find(s => archiveRoot(s) === root);
+    archive = setArchived(sibling ?? session, !!sibling, host);
+  }
+  return { references, archive };
 }
 
 function referenceKey(s: SessionReference) {

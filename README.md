@@ -11,6 +11,33 @@ Compatible desktop updates reuse the same session host for your user account. Af
 
 ## Run locally
 
+### Native GPUI preview
+
+Use Bun, Rust and Xcode on macOS. The native client is under development; some features described below are available only in the Tauri client.
+
+```sh
+bun run native:build  # Build target/native/Kernel Native.app without installing it
+bun run native        # Build and open the app
+```
+
+Kernel Native has its own bundle identifier and leaves `/Applications/Kernel.app` in place. Both clients use the same local Kernel data, so quit one before opening the other. The build uses the configured Kernel signing identity when available and ad hoc signing otherwise. Set `APPLE_SIGNING_IDENTITY` to select another identity or `-` for local signing.
+
+For iOS on Apple silicon, boot an iPhone simulator in Xcode, then run:
+
+```sh
+rustup target add aarch64-apple-ios-sim
+bun run native:ios  # Append the simulator UDID if several are booted
+```
+
+For a physical iPhone, install XcodeGen (`brew install xcodegen`), sign in to Xcode and enable Developer Mode on the paired phone. This command allows Xcode to update provisioning profiles and installs and launches the native app on the specified device:
+
+```sh
+rustup target add aarch64-apple-ios
+APPLE_DEVELOPMENT_TEAM=YOUR_TEAM_ID bun run native:ios:device YOUR_DEVICE_UDID
+```
+
+### Tauri client
+
 Requires Bun, Rust, the [Tauri prerequisites](https://v2.tauri.app/start/prerequisites/), and at least one configured harness.
 
 ```sh

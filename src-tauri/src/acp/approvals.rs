@@ -85,11 +85,15 @@ pub(super) struct Approvals(Arc<Mutex<Policy>>);
 
 impl Default for Approvals {
     fn default() -> Self {
-        #[cfg(not(test))]
+        #[cfg(all(not(test), desktop))]
         {
             static HOST: std::sync::OnceLock<Approvals> = std::sync::OnceLock::new();
             HOST.get_or_init(|| Self::open(crate::data_dir().map(|dir| dir.join("approvals.json"))))
                 .clone()
+        }
+        #[cfg(all(not(test), not(desktop)))]
+        {
+            Self::open(Err("Persistent approvals are disabled".into()))
         }
         #[cfg(test)]
         Self::open(Ok(

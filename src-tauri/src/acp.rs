@@ -1,7 +1,10 @@
 //! Newline-delimited ACP JSON-RPC. Negotiate once per child and expose a
 //! common session contract regardless of the peer's protocol version.
+#[path = "acp/approvals.rs"]
 mod approvals;
+#[path = "acp/management.rs"]
 pub(crate) mod management;
+#[path = "acp/v1.rs"]
 mod v1;
 use serde_json::{json, Value};
 use std::{
@@ -13,6 +16,7 @@ use std::{
     },
     time::Duration,
 };
+#[cfg(all(desktop, not(native_gpui)))]
 use tauri::Emitter;
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
@@ -52,11 +56,19 @@ const FLUSH_INTERVAL: Duration = Duration::from_millis(16);
 #[derive(Default)]
 struct Outbox {
     queue: Mutex<Vec<Value>>,
+    #[cfg(all(desktop, not(native_gpui)))]
     app: OnceLock<tauri::AppHandle>,
+    #[cfg(not(desktop))]
+    local: Option<tokio::sync::mpsc::UnboundedSender<Value>>,
     remote: OnceLock<broadcast::Sender<Value>>,
 }
 impl Outbox {
     fn push(self: &Arc<Self>, event: Value) {
+        #[cfg(not(desktop))]
+        if let Some(local) = &self.local {
+            let _ = local.send(event);
+            return;
+        }
         let mut queue = self.queue.lock().unwrap();
         queue.push(event);
         if queue.len() != 1 {
@@ -68,6 +80,7 @@ impl Outbox {
         tokio::spawn(async move {
             tokio::time::sleep(FLUSH_INTERVAL).await;
             let batch = std::mem::take(&mut *outbox.queue.lock().unwrap());
+            #[cfg(all(desktop, not(native_gpui)))]
             if let Some(app) = outbox.app.get() {
                 let _ = app.emit("acp-events", &batch);
             }
@@ -87,6 +100,18 @@ pub struct Backend {
     outbox: Arc<Outbox>,
 }
 impl Backend {
+    /// Native consumers need ordered delivery before prompt completion, without
+    /// the WebView's batching delay or an intermediate JSON serialization.
+    #[cfg(not(desktop))]
+    pub fn native(events: tokio::sync::mpsc::UnboundedSender<Value>) -> Self {
+        Self {
+            outbox: Arc::new(Outbox {
+                local: Some(events),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    }
     pub async fn shutdown(&self) {
         self.closing.store(true, Ordering::SeqCst);
         let all: Vec<_> = self
@@ -662,6 +687,7 @@ pub enum Attach {
     Fork,
     Rewind(String),
 }
+#[cfg(all(desktop, not(native_gpui)))]
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
 pub async fn acp_connect(
@@ -691,6 +717,7 @@ pub async fn acp_connect(
     .await
 }
 
+#[cfg(all(desktop, not(native_gpui)))]
 #[tauri::command]
 pub fn acp_management_reply(
     state: tauri::State<'_, Backend>,
@@ -908,7 +935,7 @@ async fn attach_v2(
                 json!({"sessionId":id,"cwd":cwd,"additionalDirectories":additional_directories,"replayFrom":{"type":"start"}}),
             )
         }
-        Attach::Rewind(ref cursor) => {
+        Attach::Rewind(cursor) => {
             if cursor.is_empty()
                 || !session["fork"].is_object()
                 || !init["capabilities"]["_meta"]["kit/fork/replay"].is_object()
@@ -1046,6 +1073,7 @@ fn validate_request(c: &Connection, method: &str, params: &Value) -> Result<(), 
     }
     Ok(())
 }
+#[cfg(all(desktop, not(native_gpui)))]
 #[tauri::command]
 pub async fn acp_request(
     state: tauri::State<'_, Backend>,
@@ -1138,7 +1166,7 @@ async fn session_request(c: &Connection, method: &str, mut params: Value) -> Res
     c.request(method, params, timeout).await
 }
 /// Lists a workspace's sessions without disturbing the active connection.
-#[tauri::command]
+#[cfg_attr(all(desktop, not(native_gpui)), tauri::command)]
 pub async fn acp_list_sessions(
     executable: String,
     args: Vec<String>,
@@ -1210,7 +1238,7 @@ fn base64(bytes: &[u8]) -> String {
 }
 /// Read only on an explicit preview request. Limit the actual read as well as
 /// checking metadata: a file can grow between the two operations.
-#[tauri::command]
+#[cfg_attr(all(desktop, not(native_gpui)), tauri::command)]
 pub async fn acp_read_text(path: String) -> Result<String, String> {
     const LIMIT: u64 = 1024 * 1024;
     const LARGE: &str = "Preview is limited to files up to 1 MiB.";
@@ -1241,7 +1269,7 @@ pub async fn acp_read_text(path: String) -> Result<String, String> {
 }
 
 /// Reads a local image or audio file so it can be sent or previewed.
-#[tauri::command]
+#[cfg_attr(all(desktop, not(native_gpui)), tauri::command)]
 pub async fn acp_read_media(path: String) -> Result<Value, String> {
     let path = std::path::PathBuf::from(path);
     let mime = media_mime(&path)
@@ -1260,7 +1288,7 @@ pub async fn acp_read_media(path: String) -> Result<Value, String> {
 }
 /// Deletes a catalog session from its own short-lived connection, so it works
 /// whether or not a session is open. Kit refuses to delete a locked session.
-#[tauri::command]
+#[cfg_attr(all(desktop, not(native_gpui)), tauri::command)]
 pub async fn acp_delete_session(
     executable: String,
     args: Vec<String>,
@@ -1300,7 +1328,7 @@ fn cli_command_allowed(args: &[String]) -> bool {
         _ => false,
     }
 }
-#[tauri::command]
+#[cfg_attr(all(desktop, not(native_gpui)), tauri::command)]
 pub async fn kit_cli(executable: String, args: Vec<String>) -> Result<String, String> {
     if !cli_command_allowed(&args) {
         return Err("Unsupported Kit command".into());
@@ -1327,6 +1355,7 @@ pub async fn kit_cli(executable: String, args: Vec<String>) -> Result<String, St
         Err(format!("{stdout}{stderr}").trim().to_owned())
     }
 }
+#[cfg(all(desktop, not(native_gpui)))]
 #[tauri::command]
 pub async fn acp_cancel(
     state: tauri::State<'_, Backend>,
@@ -1348,6 +1377,7 @@ pub async fn cancel(
     c.cancel_elicitations().await?;
     c.cancel_permissions().await
 }
+#[cfg(all(desktop, not(native_gpui)))]
 #[tauri::command]
 pub async fn acp_elicitation(
     state: tauri::State<'_, Backend>,
@@ -1369,6 +1399,7 @@ pub async fn elicitation(
         .elicitation(&request_id, response)
         .await
 }
+#[cfg(all(desktop, not(native_gpui)))]
 #[tauri::command]
 pub async fn acp_disconnect(
     state: tauri::State<'_, Backend>,
@@ -1382,6 +1413,7 @@ pub async fn disconnect(state: &Backend, connection_id: String) -> Result<(), St
     c.stop_and_wait().await;
     Ok(())
 }
+#[cfg(all(desktop, not(native_gpui)))]
 #[tauri::command]
 pub async fn acp_approvals(
     state: tauri::State<'_, Backend>,
@@ -1390,6 +1422,7 @@ pub async fn acp_approvals(
     state.approvals(connection_id)
 }
 
+#[cfg(all(desktop, not(native_gpui)))]
 #[tauri::command]
 pub async fn acp_set_approval(
     state: tauri::State<'_, Backend>,
@@ -1401,6 +1434,7 @@ pub async fn acp_set_approval(
     state.set_approval(scope, enabled, connection_id, harness_key)
 }
 
+#[cfg(all(desktop, not(native_gpui)))]
 #[tauri::command]
 pub async fn acp_permission(
     state: tauri::State<'_, Backend>,
@@ -1499,7 +1533,7 @@ mod prompt_tests {
 
 /// The frames Kernel sends must parse as the patched schema's own types, so a
 /// shape drift fails here rather than as a runtime agent error.
-#[cfg(test)]
+#[cfg(all(test, desktop))]
 mod schema_tests {
     use agent_client_protocol_schema::v2::{
         ForkSessionRequest, InitializeRequest, InjectSessionRequest, NewSessionRequest,

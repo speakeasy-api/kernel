@@ -1,5 +1,5 @@
 import { invoke, machine, transport } from "./mesh";
-import type { Harness, SessionReference } from "./acp";
+import { sessionGone, type Harness, type SessionReference } from "./acp";
 import { defaultCommand, type Picker } from "./config";
 import { supportsKitCli } from "./kernel";
 
@@ -39,6 +39,11 @@ export function renameRemote(session: SessionReference, title: string) {
   return kitCommand(session, ["sessions", "rename", session.sessionId, title || "--clear", "--root", session.cwd]);
 }
 
-export function deleteRemote({ executable, args, cwd, sessionId }: SessionReference) {
-  return invoke("acp_delete_session", { executable, args, cwd, sessionId });
+export async function deleteRemote({ executable, args, cwd, sessionId }: SessionReference) {
+  try {
+    await invoke("acp_delete_session", { executable, args, cwd, sessionId });
+  } catch (error) {
+    // The harness already cleaned it up, which is what the user asked for.
+    if (!sessionGone(error, sessionId)) throw error;
+  }
 }

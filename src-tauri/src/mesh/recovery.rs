@@ -1,7 +1,6 @@
 //! Membership outlives individual listeners, TCP links and interface changes.
 use super::*;
 use std::time::Instant;
-use tauri::Manager;
 
 #[derive(Default)]
 pub(super) struct Retry {
@@ -48,20 +47,18 @@ pub(super) async fn interface() -> Result<Option<String>, String> {
 }
 
 // Desktop recovery continues even when the webview is hidden or throttled.
-pub(crate) fn supervise(app: tauri::AppHandle) {
-    tauri::async_runtime::spawn(async move {
-        let mut tick = interval(Duration::from_secs(5));
-        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        loop {
-            tick.tick().await;
-            let client = app.state::<Client>();
-            let Ok(local) = interface().await else {
-                continue;
-            };
-            let mut runtime = client.runtime.lock().await;
-            runtime.reconcile(&app, &client, local.as_deref()).await;
-        }
-    });
+pub(crate) async fn supervise(app: AppHandle) {
+    let mut tick = interval(Duration::from_secs(5));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        tick.tick().await;
+        let client = client_state(&app);
+        let Ok(local) = interface().await else {
+            continue;
+        };
+        let mut runtime = client.runtime.lock().await;
+        runtime.reconcile(&app, &client, local.as_deref()).await;
+    }
 }
 
 #[derive(Default)]
@@ -76,9 +73,9 @@ pub(super) struct Runtime {
 }
 
 impl Runtime {
-    pub(super) async fn restore(&mut self, app: &tauri::AppHandle) -> Result<(), String> {
+    pub(super) async fn restore(&mut self, app: &AppHandle) -> Result<(), String> {
         if !self.loaded {
-            let stored = membership::load(&app.config().identifier).await?;
+            let stored = membership::load(identifier(app)).await?;
             self.saved = stored.clone();
             self.member = stored;
             self.loaded = true;
@@ -127,7 +124,7 @@ impl Runtime {
 
     pub(super) async fn reconcile(
         &mut self,
-        app: &tauri::AppHandle,
+        app: &AppHandle,
         client: &Client,
         local: Option<&str>,
     ) {
@@ -148,7 +145,7 @@ impl Runtime {
             member.peers.remove(local);
         }
         if self.saved.as_ref() != Some(member) {
-            match membership::save(&app.config().identifier, member).await {
+            match membership::save(identifier(app), member).await {
                 Ok(()) => self.saved = Some(member.clone()),
                 Err(e) => self.warning = Some(format!("Could not remember this mesh: {e}")),
             }
@@ -161,7 +158,7 @@ impl Runtime {
 
     async fn connect(
         &mut self,
-        app: &tauri::AppHandle,
+        app: &AppHandle,
         _client: &Client,
         _local: &str,
     ) -> Result<(), String> {
@@ -170,7 +167,7 @@ impl Runtime {
             let (tx, mut rx) = mpsc::channel(128);
             let node = Node::new(Uuid::new_v4().to_string(), member.key.clone(), tx)?;
             node.graph.lock().unwrap().seeds.clone_from(&member.peers);
-            let app = app.clone();
+            let app = event_sink(app);
             tokio::spawn(async move {
                 while let Some((from, body)) = rx.recv().await {
                     if let Body::Events(batch) = body {

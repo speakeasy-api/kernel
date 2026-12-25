@@ -4,6 +4,10 @@
   "version": "0.1.0",
   "type": "module",
   "scripts": {
+    "native": "bash scripts/native-macos.sh run",
+    "native:build": "bash scripts/native-macos.sh build",
+    "native:ios": "bash gpui-poc/ios/run.sh",
+    "native:ios:device": "bash gpui-poc/ios/run.sh --device",
     "dev": "vite",
     "build": "tsc && vite build",
     "preview": "vite preview",

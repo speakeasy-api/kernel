@@ -121,7 +121,7 @@ pub(crate) fn claude_for_adapter(adapter: &str, path: &std::ffi::OsStr) -> Optio
 }
 
 /// Only inspect files; refreshing the picker never runs any of the candidates.
-#[tauri::command]
+#[cfg_attr(all(desktop, not(native_gpui)), tauri::command)]
 pub async fn discover_harnesses(names: Vec<String>) -> Result<HashMap<String, String>, String> {
     tokio::task::spawn_blocking(move || {
         let dirs: Vec<_> = env::split_paths(&search_path())
