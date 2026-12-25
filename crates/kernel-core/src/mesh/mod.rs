@@ -238,7 +238,7 @@ impl Node {
     async fn dial(self: &Arc<Self>, host: &str) -> Result<(), String> {
         let ip = address(host)?;
         if host == self.id {
-            return Err("Already on this host".into());
+            return Err("The session is already on this machine".into());
         }
         let mut stream = timeout(CONNECT, TcpStream::connect((ip, PORT)))
             .await
@@ -274,7 +274,7 @@ impl Node {
                 .next()
                 .ok_or(io::Error::other("Missing peer ID"))
         })
-        .await.map_err(|_| io::Error::new(io::ErrorKind::TimedOut,"No handshake from Kernel. Check the host firewall and Tailscale access to TCP 47631."))??;
+        .await.map_err(|_| io::Error::new(io::ErrorKind::TimedOut,"No handshake from Kernel. Check that machine’s firewall and Tailscale access to TCP 47631."))??;
         if peer == self.id
             || expected.is_some_and(|id| peer != id)
             || (address(&peer).is_err() && Uuid::parse_str(&peer).is_err())

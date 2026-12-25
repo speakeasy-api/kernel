@@ -10,7 +10,8 @@ const PREFIX: &str = "kernel:pair:v1:";
 pub const JOIN: u8 = 1;
 pub const LINK: u8 = 2;
 const INVALID: &str = "Not a Kernel pairing code. Scan the QR code in Machines.";
-const EXPIRED: &str = "This pairing code expired or was already used. Show a new code on the host.";
+const EXPIRED: &str =
+    "This pairing code expired or was already used. Show a new code on the other computer.";
 
 #[cfg(desktop)]
 pub(crate) fn random_key() -> String {
@@ -124,7 +125,7 @@ pub(super) async fn join(code: &str) -> Result<(String, String), String> {
     let ip = address(host)?;
     let key = timeout(CONNECT, async {
         let mut stream = TcpStream::connect((ip, PORT)).await.map_err(|_| {
-            "Cannot reach the host. Check Tailscale and make sure Kernel is hosting."
+            "Cannot reach the other computer. Check Tailscale and make sure Kernel is hosting there."
         })?;
         stream
             .write_u8(JOIN)
@@ -133,7 +134,7 @@ pub(super) async fn join(code: &str) -> Result<(String, String), String> {
         receive(&mut stream, token).await
     })
     .await
-    .map_err(|_| "Pairing timed out. Check Tailscale and the host firewall.")??;
+    .map_err(|_| "Pairing timed out. Check Tailscale and the other computer’s firewall.")??;
     Ok((host.into(), key))
 }
 

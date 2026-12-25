@@ -410,7 +410,7 @@ impl Store {
                 let source = args["host"].as_str().ok_or("Missing source host")?;
                 address(source)?;
                 if source == self.node.id {
-                    return Err("Select a different execution host.".into());
+                    return Err("Choose a different machine.".into());
                 }
                 self.jobs
                     .lock()

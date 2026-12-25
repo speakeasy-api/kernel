@@ -278,7 +278,7 @@ pub async fn mesh_provision(
                     }
                     tokio::time::sleep(Duration::from_millis(200)).await;
                 }
-                Err("Enrolled, but the host is not online yet. Check the remote service and Tailscale connection.".into())
+                Err("Paired, but the machine is not online yet. Check its Kernel service and Tailscale connection.".into())
             }
             _ => Err("Unknown SSH action.".into()),
         }
