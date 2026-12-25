@@ -456,7 +456,7 @@ impl Kernel {
                 .detach();
             let (service, rx) = Runtime::start();
             app.service = Some(service);
-            app.open_unsent(cx);
+            app.open_unsent(w, cx);
             let kernel = cx.weak_entity();
             w.on_window_should_close(cx, move |w, cx| {
                 kernel

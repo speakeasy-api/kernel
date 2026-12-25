@@ -921,6 +921,23 @@ impl Workspace {
         cx.notify();
     }
 
+    pub(super) fn task(&self, cx: &App) -> String {
+        self.task.read(cx).value().to_string()
+    }
+    /// Put back what an earlier run left here, before anything typed since.
+    pub(super) fn restore_task(&mut self, saved: String, w: &mut Window, cx: &mut Context<Self>) {
+        let typed = self.task(cx);
+        if saved.is_empty() {
+            return;
+        }
+        let text = if typed.trim().is_empty() {
+            saved
+        } else {
+            format!("{saved}\n\n{typed}")
+        };
+        self.set_task(&text, w, cx);
+    }
+
     /// The task now belongs to a session.
     pub(super) fn clear_task(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         self.set_task("", w, cx);

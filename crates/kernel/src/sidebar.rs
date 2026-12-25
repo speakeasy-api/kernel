@@ -752,7 +752,20 @@ impl Kernel {
         } else {
             status
         };
-        // The title comes first. Its workspace or machine never shares the line.
+        // The title comes first. A state such as "Disconnected" is long, so it sits
+        // beside the workspace or machine when there is a second line.
+        let state = (!status.is_empty()).then(|| {
+            mono()
+                .when(cfg!(mobile), |el| el.text_size(scaled(12.)))
+                .flex_none()
+                .text_color(rgb(color))
+                .child(status)
+        });
+        let (state, state_below) = if two_lines && color != DIM {
+            (None, state)
+        } else {
+            (state, None)
+        };
         let line = row()
             .w_full()
             .gap(px(10.))
@@ -790,15 +803,7 @@ impl Kernel {
                     }),
             )
             .when(e.pinned && !search, |s| s.child(icon("pin", 11., MUTED)))
-            .when(!status.is_empty(), |s| {
-                s.child(
-                    mono()
-                        .when(cfg!(mobile), |el| el.text_size(scaled(12.)))
-                        .flex_none()
-                        .text_color(rgb(color))
-                        .child(status),
-                )
-            })
+            .children(state)
             .when(tools && !two_lines, |el| {
                 el.child(self.session_tools(e, cx))
             });
@@ -815,6 +820,7 @@ impl Kernel {
                         .text_color(rgb(MUTED))
                         .child(label),
                 )
+                .children(state_below)
                 .when(tools, |el| el.child(self.session_tools(e, cx)))
         });
         ui::control(("session", i), Role::Button, spoken.join(", "))

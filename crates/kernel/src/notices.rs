@@ -5,6 +5,57 @@ use gpui_kit::{base::SelectableText, component::live_region::LiveRegion};
 use lifecycle::Offer;
 
 const SHOWN: usize = 2;
+
+/// Something in the stack that goes away by itself.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(super) enum Timed {
+    Notice(usize),
+    Toast(usize),
+}
+
+/// What the user could read when the window was last drawn.
+#[derive(Default)]
+pub(super) struct Screen {
+    pub shown: HashSet<Timed>,
+    /// The whole list is open to be read.
+    pub reading: bool,
+}
+
+/// Time left to read a message. It runs only while the message is on screen, and
+/// starts again when it comes back.
+#[derive(Default)]
+pub(super) struct Clock {
+    lifetime: Option<Duration>,
+    seen: Option<Instant>,
+    running: Option<Instant>,
+    /// The pointer is on it.
+    pub held: bool,
+}
+impl Clock {
+    /// `None` stays until it is dismissed or no longer applies.
+    pub(super) fn new(lifetime: Option<Duration>) -> Self {
+        Self {
+            lifetime,
+            ..Self::default()
+        }
+    }
+    /// Whether the time is up.
+    pub(super) fn tick(&mut self, now: Instant, id: Timed, screen: &Screen) -> bool {
+        if !screen.shown.contains(&id) {
+            self.running = None;
+            self.held = false;
+            return false;
+        }
+        self.seen.get_or_insert(now);
+        if self.held || screen.reading {
+            self.running = None;
+            return false;
+        }
+        let since = *self.running.get_or_insert(now);
+        self.lifetime
+            .is_some_and(|t| now.saturating_duration_since(since) >= t)
+    }
+}
 const KEPT: usize = 12;
 // A click that opens another view also acknowledges what was already on screen.
 const SEEN: Duration = Duration::from_secs(5);
@@ -179,9 +230,7 @@ struct Notice {
     explained: Explained,
     // One button that follows up on the message.
     offer: Option<Offer>,
-    at: Instant,
-    lifetime: Option<Duration>,
-    expires: Option<Instant>,
+    clock: Clock,
 }
 
 #[derive(Default)]
@@ -191,16 +240,12 @@ pub(super) struct Notices {
     next: usize,
     /// The user asked to see all of them.
     open: std::cell::Cell<bool>,
+    /// The cards in the current frame.
+    drawn: std::cell::RefCell<HashSet<Timed>>,
 }
 
 impl Notices {
-    fn push(
-        &mut self,
-        severity: Severity,
-        scope: Option<&str>,
-        explained: Explained,
-        now: Instant,
-    ) {
+    fn push(&mut self, severity: Severity, scope: Option<&str>, explained: Explained) {
         // A repeat refreshes the notice instead of stacking another one.
         let same = self
             .items
@@ -224,9 +269,7 @@ impl Notices {
             scope: scope.map(str::to_owned),
             explained,
             offer: None,
-            at: now,
-            lifetime: severity.lifetime(),
-            expires: severity.lifetime().map(|t| now + t),
+            clock: Clock::new(severity.lifetime()),
         });
     }
 
@@ -255,7 +298,6 @@ impl Notices {
             self.items
                 .retain(|n| n.offer.is_none() || n.explained.text != text);
         }
-        let now = Instant::now();
         self.next += 1;
         self.add(Notice {
             id: self.next,
@@ -267,9 +309,7 @@ impl Notices {
                 machines: false,
             },
             offer: Some(offer),
-            at: now,
-            lifetime,
-            expires: lifetime.map(|t| now + t),
+            clock: Clock::new(lifetime),
         });
     }
     /// Drop offers that no longer apply.
@@ -313,29 +353,23 @@ impl Notices {
 
     pub(super) fn navigated(&mut self, now: Instant) {
         self.items.retain(|n| {
-            n.scope.is_some() || n.offer.is_some() || now.saturating_duration_since(n.at) < SEEN
+            let unread = |at| now.saturating_duration_since(at) < SEEN;
+            n.scope.is_some() || n.offer.is_some() || n.clock.seen.is_none_or(unread)
         });
     }
 
-    // Time runs only while a notice can be read, so a background session's
-    // messages are still there when it is opened.
+    // Time runs only while a notice can be read, so messages behind "Show more"
+    // or of a background session are still there later.
     pub(super) fn tick(
         &mut self,
         now: Instant,
-        active: Option<&str>,
+        screen: &Screen,
         exists: impl Fn(&str) -> bool,
     ) -> bool {
         let count = self.items.len();
-        for n in &mut self.items {
-            if n.scope.is_some()
-                && n.scope.as_deref() != active
-                && let Some(lifetime) = n.lifetime
-            {
-                n.expires = Some(now + lifetime);
-            }
-        }
-        self.items.retain(|n| {
-            n.expires.is_none_or(|at| at > now) && n.scope.as_deref().is_none_or(&exists)
+        self.items.retain_mut(|n| {
+            !n.clock.tick(now, Timed::Notice(n.id), screen)
+                && n.scope.as_deref().is_none_or(&exists)
         });
         self.items.len() != count
     }
@@ -344,10 +378,15 @@ impl Notices {
         self.items.retain(|n| n.id != id);
     }
 
-    fn hold(&mut self, id: usize, held: bool, now: Instant) {
+    fn hold(&mut self, id: usize, held: bool) {
         if let Some(n) = self.items.iter_mut().find(|n| n.id == id) {
-            n.expires = n.lifetime.filter(|_| !held).map(|t| now + t);
+            n.clock.held = held;
         }
+    }
+
+    /// A new frame is about to say what it shows.
+    pub(super) fn redraw(&self) {
+        self.drawn.borrow_mut().clear();
     }
 }
 
@@ -503,8 +542,7 @@ impl Kernel {
         {
             session.flagged = true;
         }
-        self.notices
-            .push(Severity::Error, scope, explained, Instant::now());
+        self.notices.push(Severity::Error, scope, explained);
     }
     /// An action was refused. Say what to do instead.
     pub(super) fn warn(&mut self, scope: Option<&str>, text: impl Into<String>) {
@@ -520,13 +558,25 @@ impl Kernel {
             details: None,
             machines: false,
         };
-        self.notices
-            .push(severity, scope, explained, Instant::now());
+        self.notices.push(severity, scope, explained);
+    }
+
+    pub(super) fn screen(&self) -> Screen {
+        // An open sidebar covers the strip in a narrow window.
+        let covered = self.compact && self.sidebar && !self.dialog_open();
+        Screen {
+            shown: if covered {
+                HashSet::new()
+            } else {
+                self.notices.drawn.borrow().clone()
+            },
+            reading: self.notices.open.get(),
+        }
     }
 
     pub(super) fn feedback_tick(&mut self, cx: &mut Context<Self>) {
-        let active = self.catalog.active.as_deref();
-        let changed = self.notices.tick(Instant::now(), active, |key| {
+        let screen = self.screen();
+        let changed = self.notices.tick(Instant::now(), &screen, |key| {
             self.catalog.sessions.iter().any(|e| e.key == key)
         });
         // Countdowns and slow-connection messages change without an event.
@@ -546,25 +596,26 @@ impl Kernel {
     }
 
     /// The most urgent first: a pairing request, then what is stopping, then the rest.
-    fn notice_cards(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+    fn notice_cards(&self, cx: &mut Context<Self>) -> Vec<Card> {
         let request = self
             .machines
             .update(cx, |machines, cx| machines.approval(cx));
-        let mut cards: Vec<_> = request.into_iter().collect();
+        let mut cards: Vec<Card> = request.into_iter().map(|card| (None, card)).collect();
         cards.extend(self.stopping().enumerate().map(|(i, title)| {
             let text = format!("Stopping “{title}”…");
-            card(("stopping", i))
+            let card = card(("stopping", i))
                 .role(Role::Status)
                 .aria_label(text.clone())
                 .p(px(12.))
-                .child(LiveRegion::new("message", text))
-                .into_any_element()
+                .child(LiveRegion::new("message", text));
+            (None, card.into_any_element())
         }));
         for notice in self.notices.visible(self.active()) {
             let id = notice.id;
             let (mark, color) = notice.severity.mark();
             let text = &notice.explained.text;
-            cards.push(
+            cards.push((
+                Some(Timed::Notice(id)),
                 card(("notice", id))
                     .role(if notice.severity == Severity::Error {
                         Role::Alert
@@ -577,7 +628,7 @@ impl Kernel {
                     .gap(px(10.))
                     .pl(px(12.))
                     .on_hover(cx.listener(move |app, held: &bool, _, _| {
-                        app.notices.hold(id, *held, Instant::now());
+                        app.notices.hold(id, *held);
                     }))
                     .child(
                         div()
@@ -646,35 +697,32 @@ impl Kernel {
                             })),
                     )
                     .into_any_element(),
-            );
+            ));
         }
         cards
     }
 
     /// The first few cards, and a button for the others.
-    fn stack(
-        &self,
-        mut cards: Vec<AnyElement>,
-        limit: usize,
-        cx: &mut Context<Self>,
-    ) -> Option<Div> {
-        if cards.is_empty() {
-            return None;
-        }
+    fn stack(&self, mut cards: Vec<Card>, limit: usize, cx: &mut Context<Self>) -> Option<Div> {
         let hidden = cards.len().saturating_sub(limit);
         if hidden == 0 {
             self.notices.open.set(false);
+        }
+        if cards.is_empty() {
+            return None;
         }
         let open = self.notices.open.get();
         if !open {
             cards.truncate(limit);
         }
+        let drawn = cards.iter().filter_map(|(id, _)| *id);
+        self.notices.drawn.borrow_mut().extend(drawn);
         Some(
             col()
                 .items_center()
                 .gap(px(8.))
                 .px(px(12.))
-                .children(cards)
+                .children(cards.into_iter().map(|(_, card)| card))
                 .when(hidden > 0, |stack| {
                     let label = if open {
                         "Show fewer".to_owned()
@@ -717,13 +765,12 @@ impl Kernel {
     /// Notices and alerts about other sessions, in a strip of their own above the
     /// page. It takes space, so nothing being read or answered is ever covered.
     pub(super) fn alerts(&self, w: &Window, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
+        // A dialog shows the notices itself. The rest waits until it closes.
+        if self.dialog_open() {
+            return None;
+        }
         let (requests, outcomes) = self.toasts(cx);
-        // A dialog shows the notices itself.
-        let mut cards = if self.dialog_open() {
-            Vec::new()
-        } else {
-            self.notice_cards(cx)
-        };
+        let mut cards = self.notice_cards(cx);
         let first = usize::from(!cards.is_empty()).min(cards.len());
         cards.splice(first..first, requests);
         cards.extend(outcomes);
@@ -742,6 +789,9 @@ impl Kernel {
         )
     }
 }
+
+/// A card in the stack, and its clock if it has one.
+pub(super) type Card = (Option<Timed>, AnyElement);
 
 /// The shared frame of notices and pairing requests.
 pub(super) fn card(id: impl Into<ElementId>) -> Stateful<Div> {
@@ -779,17 +829,27 @@ mod tests {
             .collect()
     }
 
+    fn screen(n: &Notices, shown: &[&str], reading: bool) -> Screen {
+        let items = n.items.iter();
+        Screen {
+            shown: items
+                .filter(|n| shown.contains(&n.explained.text.as_str()))
+                .map(|n| Timed::Notice(n.id))
+                .collect(),
+            reading,
+        }
+    }
+
     #[::core::prelude::v1::test]
     fn a_later_notice_does_not_replace_an_earlier_one_and_repeats_do_not_stack() {
         let mut n = Notices::default();
-        let now = Instant::now();
-        n.push(Severity::Error, None, said("one"), now);
-        n.push(Severity::Error, None, said("two"), now);
+        n.push(Severity::Error, None, said("one"));
+        n.push(Severity::Error, None, said("two"));
         let id = n.items[0].id;
-        n.push(Severity::Error, None, said("one"), now);
+        n.push(Severity::Error, None, said("one"));
         assert_eq!(texts(&n, None), ["one", "two"]);
         assert_eq!(n.items[1].id, id, "an expanded notice keeps its identity");
-        n.push(Severity::Error, Some("a"), said("one"), now);
+        n.push(Severity::Error, Some("a"), said("one"));
         assert_eq!(texts(&n, Some("a")).len(), 3);
     }
 
@@ -797,20 +857,22 @@ mod tests {
     fn session_notices_appear_only_over_their_session_and_wait_for_it() {
         let mut n = Notices::default();
         let now = Instant::now();
-        n.push(Severity::Error, Some("a"), said("a failed"), now);
-        n.push(Severity::Info, Some("a"), said("a note"), now);
+        n.push(Severity::Error, Some("a"), said("a failed"));
+        n.push(Severity::Info, Some("a"), said("a note"));
         assert!(texts(&n, Some("b")).is_empty());
         let later = now + Duration::from_secs(60);
-        assert!(!n.tick(later, Some("b"), |_| true));
+        let all = screen(&n, &["a failed", "a note"], false);
+        assert!(!n.tick(now, &Screen::default(), |_| true));
+        assert!(!n.tick(later, &all, |_| true), "it only just appeared");
         assert_eq!(texts(&n, Some("a")), ["a failed", "a note"]);
-        assert!(n.tick(later + Duration::from_secs(7), Some("a"), |_| true));
+        assert!(n.tick(later + Duration::from_secs(7), &all, |_| true));
         assert_eq!(texts(&n, Some("a")), ["a failed"]);
-        n.push(Severity::Info, Some("a"), said("sent as new"), now);
+        n.push(Severity::Info, Some("a"), said("sent as new"));
         n.clear("a");
         assert_eq!(texts(&n, Some("a")), ["sent as new"]);
         n.dismiss(n.items[0].id);
-        n.push(Severity::Error, Some("gone"), said("x"), now);
-        assert!(n.tick(now, None, |key| key != "gone"));
+        n.push(Severity::Error, Some("gone"), said("x"));
+        assert!(n.tick(now, &Screen::default(), |key| key != "gone"));
     }
 
     #[::core::prelude::v1::test]
@@ -822,14 +884,18 @@ mod tests {
             (Severity::Warning, "warning"),
             (Severity::Error, "error"),
         ] {
-            n.push(s, None, said(text), now);
+            n.push(s, None, said(text));
         }
+        let all = screen(&n, &["info", "warning", "error"], false);
+        n.tick(now, &all, |_| true);
         let info = n.items[0].id;
-        n.hold(info, true, now);
-        n.tick(now + Duration::from_secs(20), None, |_| true);
+        n.hold(info, true);
+        n.tick(now + Duration::from_secs(20), &all, |_| true);
         assert_eq!(texts(&n, None), ["error", "info"]);
-        n.hold(info, false, now);
-        n.tick(now + Duration::from_secs(20), None, |_| true);
+        n.hold(info, false);
+        n.tick(now + Duration::from_secs(20), &all, |_| true);
+        assert_eq!(texts(&n, None), ["error", "info"], "a full turn again");
+        n.tick(now + Duration::from_secs(26), &all, |_| true);
         assert_eq!(texts(&n, None), ["error"]);
         // Moving on clears what was read, not what appeared under the click.
         n.navigated(now + Duration::from_secs(1));
@@ -839,16 +905,37 @@ mod tests {
     }
 
     #[::core::prelude::v1::test]
+    fn a_notice_behind_show_more_waits_until_it_was_on_screen() {
+        let mut n = Notices::default();
+        let at = |s| Instant::now() + Duration::from_secs(s);
+        n.push(Severity::Info, None, said("hidden"));
+        n.push(Severity::Info, None, said("shown"));
+        let first = screen(&n, &["shown"], false);
+        n.tick(at(0), &first, |_| true);
+        n.tick(at(60), &first, |_| true);
+        assert_eq!(texts(&n, None), ["hidden"]);
+        n.navigated(at(60));
+        assert_eq!(texts(&n, None), ["hidden"], "nobody could read it yet");
+        // The open list holds still. The time starts when it closes.
+        let open = screen(&n, &["hidden"], true);
+        n.tick(at(100), &open, |_| true);
+        n.tick(at(200), &open, |_| true);
+        assert_eq!(texts(&n, None), ["hidden"]);
+        let closed = screen(&n, &["hidden"], false);
+        assert!(!n.tick(at(201), &closed, |_| true));
+        assert!(n.tick(at(210), &closed, |_| true));
+    }
+
+    #[::core::prelude::v1::test]
     fn a_flood_keeps_the_newest_and_drops_notes_before_errors() {
         let mut n = Notices::default();
-        let now = Instant::now();
-        n.push(Severity::Error, None, said("first error"), now);
+        n.push(Severity::Error, None, said("first error"));
         for i in 0..KEPT {
-            n.push(Severity::Warning, None, said(&i.to_string()), now);
+            n.push(Severity::Warning, None, said(&i.to_string()));
         }
         assert_eq!(n.items.len(), KEPT);
         assert_eq!(n.items[0].explained.text, "first error");
-        n.push(Severity::Info, None, said("note"), now);
+        n.push(Severity::Info, None, said("note"));
         assert_eq!(texts(&n, None)[..2], ["first error", "11"]);
         assert_eq!(texts(&n, None).last().unwrap(), "note");
     }

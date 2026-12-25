@@ -632,6 +632,8 @@ impl Kernel {
                     || !self.unsent.saves(&e.key) && files()
             })
             .count();
+        let task = self.workspace.read(cx).task(cx);
+        losses.drafts += usize::from(self.unsent.loses_task(&task));
         losses.reports = self.dispatch.undelivered();
         losses
     }
@@ -656,7 +658,7 @@ impl Kernel {
             return;
         }
         if self.tick % 4 == 0 {
-            self.open_unsent(cx);
+            self.open_unsent(w, cx);
         }
         self.check_offers(cx);
         self.advance_stops(w, cx);
@@ -1209,7 +1211,10 @@ pub(super) mod tests {
             entry.session_id = None;
             entry.title = "New session".into();
             let alias = std::mem::take(&mut app.sessions.get_mut(&key).unwrap().alias);
-            app.first_message(&key, "Fix the login page".into(), cx);
+            app.workspace
+                .update(cx, |form, cx| form.set_task("Fix the login page", w, cx));
+            app.first_message(&key, "Fix the login page".into(), w, cx);
+            assert!(app.workspace.read(cx).task(cx).is_empty());
             // The agent has not started, and may never start.
             let entry = app.catalog.get(&key).unwrap();
             assert!(sidebar::listed(entry));
@@ -1477,6 +1482,9 @@ pub(super) mod tests {
             assert!(!app.may_quit(w, cx), "a held shortcut does not answer");
             app.unsent.take_all(&key);
             assert!(app.may_quit(w, cx));
+            app.workspace
+                .update(cx, |form, cx| form.set_task("Fix it", w, cx));
+            assert!(!app.may_quit(w, cx), "nor is the task saved");
         });
     }
 

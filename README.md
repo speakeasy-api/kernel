@@ -47,7 +47,7 @@ APPLE_DEVELOPMENT_TEAM=YOUR_TEAM_ID bash crates/kernel/ios/run.sh --device YOUR_
 
 ## Start a session
 
-Describe the task, check the project folder and harness, and choose **Start session** (Enter in the task field, or ⌘↵; Ctrl+Enter elsewhere). Kernel suggests the folder, harness and profile you used last. The task becomes the first message, and you can leave it empty. If a harness is missing, selecting it shows the commands to install it and sign in. Kernel copies these commands but never runs them. Choose **Check again** afterwards, or return to the window. Use **Manage harnesses** to change which choices appear. Examples:
+Describe the task, check the project folder and harness, and choose **Start session** (Enter in the task field, or ⌘↵; Ctrl+Enter elsewhere). Kernel suggests the folder, harness and profile you used last. The task becomes the first message, and you can leave it empty. A task you have not started yet is kept when Kernel restarts. If a harness is missing, selecting it shows the commands to install it and sign in. Kernel copies these commands but never runs them. Choose **Check again** afterwards, or return to the window. Use **Manage harnesses** to change which choices appear. Examples:
 
 | Harness | Required commands |
 | --- | --- |

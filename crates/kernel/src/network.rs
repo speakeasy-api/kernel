@@ -272,8 +272,7 @@ impl Kernel {
                 if !task.is_empty()
                     && let Some(key) = self.active().map(str::to_owned)
                 {
-                    self.first_message(&key, task.clone(), cx);
-                    self.workspace.update(cx, |form, cx| form.clear_task(w, cx));
+                    self.first_message(&key, task.clone(), w, cx);
                     self.sync(w, cx);
                 }
             }

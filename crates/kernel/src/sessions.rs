@@ -776,17 +776,34 @@ impl Kernel {
         self.save_unsent(cx);
     }
 
-    /// Send the task from the new-session form. It waits in the queue until the
-    /// agent is ready. The session is named now, so that it stays in the sidebar
-    /// with its message even if the agent never starts.
-    pub(super) fn first_message(&mut self, key: &str, text: String, cx: &mut Context<Self>) {
+    /// Move the task from the new-session form into the session's queue, where it
+    /// waits until the agent is ready. The session is named now, so that it stays
+    /// in the sidebar with its message even if the agent never starts.
+    pub(super) fn first_message(
+        &mut self,
+        key: &str,
+        text: String,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(session) = self.sessions.get_mut(key) else {
+            return;
+        };
+        let blocks = vec![json!({"type":"text", "text":text})];
+        session.queued.push_back((text.clone(), blocks));
+        session.halted = false;
         if let Some(entry) = self.catalog.get_mut(key).filter(|e| e.workspace_draft) {
             entry.workspace_draft = false;
             entry.title = prompt_title(&text);
             self.dirty = true;
         }
-        let blocks = vec![json!({"type":"text", "text":text})];
-        self.send(key, text, blocks, cx);
+        self.workspace.update(cx, |form, cx| form.clear_task(w, cx));
+        // The stored session comes first, then one write moves the task into it.
+        // A crash can neither lose the task nor leave two copies.
+        self.flush();
+        self.save_unsent(cx);
+        self.dequeue(key, cx);
+        cx.notify();
     }
 
     pub(super) fn send_managed(&mut self, key: &str, text: String, cx: &mut Context<Self>) {

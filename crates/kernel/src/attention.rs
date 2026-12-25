@@ -26,7 +26,7 @@ struct Toast {
     label: &'static str,
     title: String,
     text: String,
-    expires: Option<Instant>,
+    clock: notices::Clock,
     /// The request to resolve. These toasts stay until it is.
     request: Option<Value>,
     waiting: usize,
@@ -228,8 +228,9 @@ impl Kernel {
             label,
             title,
             text,
-            expires: (!needs_you && !demo::active())
-                .then(|| Instant::now() + Duration::from_secs(8)),
+            clock: notices::Clock::new(
+                (!needs_you && !demo::active()).then_some(Duration::from_secs(8)),
+            ),
             request,
             waiting: 1,
         };
@@ -300,6 +301,7 @@ impl Kernel {
         }
         // Counts exactly what the sidebar lists under Needs you.
         let count = self.waiting(&self.catalog_rows()).len();
+        let screen = self.screen();
         let a = &mut self.attention;
         let now = Instant::now();
         let state = |a: &Attention| -> Vec<_> {
@@ -315,7 +317,7 @@ impl Kernel {
                 .get(&t.target.key)
                 .map_or(&[][..], |s| s.state.pending.as_slice());
             (t.request.is_none() || t.follow(pending))
-                && t.expires.is_none_or(|time| time > now)
+                && !t.clock.tick(now, notices::Timed::Toast(t.id), &screen)
                 && self
                     .catalog
                     .get(&t.target.key)
@@ -331,7 +333,10 @@ impl Kernel {
     }
 
     /// Alerts about other sessions: requests, then what finished or failed.
-    pub(super) fn toasts(&self, cx: &mut Context<Self>) -> (Vec<AnyElement>, Vec<AnyElement>) {
+    pub(super) fn toasts(
+        &self,
+        cx: &mut Context<Self>,
+    ) -> (Vec<notices::Card>, Vec<notices::Card>) {
         // A sidebar beside the page already lists the requests.
         let listed = self.sidebar && !self.compact;
         let (mut requests, mut outcomes) = (Vec::new(), Vec::new());
@@ -362,13 +367,8 @@ impl Kernel {
                 .border_color(rgb(if color == AMBER { AMBER } else { EDGE }))
                 .shadow_md()
                 .on_hover(cx.listener(move |app, hovered: &bool, _, _| {
-                    if let Some(t) = app
-                        .attention
-                        .toasts
-                        .iter_mut()
-                        .find(|t| t.id == id && t.request.is_none())
-                    {
-                        t.expires = (!*hovered).then(|| Instant::now() + Duration::from_secs(8));
+                    if let Some(t) = app.attention.toasts.iter_mut().find(|t| t.id == id) {
+                        t.clock.held = *hovered;
                     }
                 }))
                 .child(
@@ -421,6 +421,7 @@ impl Kernel {
                         })),
                 )
                 .into_any_element();
+            let card = (Some(notices::Timed::Toast(id)), card);
             if t.request.is_some() {
                 requests.push(card);
             } else {
@@ -450,7 +451,7 @@ mod tests {
             label,
             title: key.into(),
             text: String::new(),
-            expires: None,
+            clock: Default::default(),
             request: request.map(|id| json!(id)),
             waiting: 1,
         }

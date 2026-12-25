@@ -2061,7 +2061,7 @@ impl Editor {
             cx.emit(EditorEvent::Draft(String::new()));
             if let Some(value) = pick {
                 cx.emit(EditorEvent::Config { id, value });
-            } else if kind != "model" && self.toolbar_width <= px(740.) {
+            } else if kind != "model" && self.compact(w) {
                 cx.emit(EditorEvent::Configuration(Some(id)));
             } else {
                 self.show(
@@ -2872,10 +2872,14 @@ impl Editor {
         )
     }
 
+    /// The settings are in one sheet. Larger text needs more room to show them.
+    fn compact(&self, w: &Window) -> bool {
+        self.toolbar_width <= scaled(740.).to_pixels(w.rem_size())
+    }
+
     fn toolbar(&self, w: &Window, cx: &Context<Self>) -> Div {
         let width = self.toolbar_width;
-        // Larger text needs more room for the same settings.
-        let compact = width <= scaled(740.).to_pixels(w.rem_size());
+        let compact = self.compact(w);
         let narrow = narrow_composer(w);
         let (model, settings) = toolbar_pickers(&self.config);
         // The Mode control shows the rule in force, so it needs no second one.

@@ -21,6 +21,8 @@ pub(super) type Message = (String, Vec<Value>);
 
 const FILE: &str = "unsent.sqlite";
 const LOCK: &str = "unsent.lock";
+// The new-session form in place of a session key.
+const FORM: &str = "";
 
 // Comparing payloads to detect changes would touch megabytes twice a second.
 #[derive(Default)]
@@ -72,12 +74,15 @@ impl IntoIterator for Queue {
 enum Kind {
     Messages,
     Draft,
+    /// What is typed in the new-session form. It belongs to no session yet.
+    Task,
 }
 impl Kind {
     fn name(self) -> &'static str {
         match self {
             Kind::Messages => "messages",
             Kind::Draft => "draft",
+            Kind::Task => "task",
         }
     }
 }
@@ -113,6 +118,7 @@ fn unpack(data: Value) -> Option<Vec<Message>> {
 struct Loaded {
     messages: Vec<(String, Vec<Message>)>,
     drafts: Vec<(String, DraftFiles)>,
+    task: String,
 }
 
 struct Store {
@@ -166,6 +172,8 @@ impl Store {
                     if let Some(messages) = serde_json::from_str(&data).ok().and_then(unpack) {
                         loaded.messages.push((session, messages));
                     }
+                } else if kind == Kind::Task.name() {
+                    loaded.task = serde_json::from_str(&data).unwrap_or_default();
                 } else if let Ok(files) = serde_json::from_str(&data) {
                     loaded.drafts.push((session, files));
                 }
@@ -209,6 +217,8 @@ pub(super) struct Unsent {
     /// Attachments for composers that are not mounted.
     drafts: HashMap<String, DraftFiles>,
     saved: HashMap<(String, Kind), Stamp>,
+    /// The stored task. `None` when that is not known.
+    task: Option<String>,
     failed: HashSet<String>,
     retry: Option<Instant>,
 }
@@ -255,6 +265,11 @@ impl Unsent {
         self.store.is_some() && !self.failed.contains(key)
     }
 
+    /// Whether the task in the form would disappear if Kernel quit now.
+    pub(super) fn loses_task(&self, task: &str) -> bool {
+        !task.is_empty() && !self.saves(FORM)
+    }
+
     /// Messages that would disappear if Kernel quit now.
     pub(super) fn unsaved(&self, sessions: &HashMap<String, Session>) -> usize {
         self.held
@@ -267,6 +282,7 @@ impl Unsent {
     }
 
     fn adopt(&mut self, loaded: Loaded) {
+        self.task = Some(loaded.task);
         for (key, messages) in loaded.messages {
             // Messages held since launch follow the ones from last time.
             let recent = self.take_all(&key);
@@ -309,8 +325,17 @@ impl Unsent {
         known: impl Fn(&str) -> bool,
         sessions: &HashMap<String, Session>,
         composers: Vec<(String, DraftFiles)>,
+        task: &str,
     ) -> Vec<Change> {
         let mut changes = Vec::new();
+        if self.task.as_deref() != Some(task) {
+            self.task = Some(task.to_owned());
+            changes.push(Change {
+                session: FORM.into(),
+                kind: Kind::Task,
+                data: (!task.is_empty()).then(|| json!(task)),
+            });
+        }
         // The user deleted these sessions, or they never started.
         self.held
             .retain(|key, queue| known(key) && !queue.is_empty());
@@ -379,7 +404,7 @@ impl Unsent {
 impl Kernel {
     /// Restore what an earlier run could not send. Retried while a previous
     /// copy of Kernel is still closing.
-    pub(super) fn open_unsent(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn open_unsent(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         if self.unsent.store.is_some() || self.unsent.broken || self.benchmarking || !self.can_save
         {
             return;
@@ -419,6 +444,10 @@ impl Kernel {
                 self.dirty = true;
             }
         }
+        // The task only goes back into the form. Starting a session sends it.
+        let task = loaded.task.clone();
+        self.workspace
+            .update(cx, |form, cx| form.restore_task(task, w, cx));
         self.unsent.adopt(loaded);
         self.unsent.store = Some(Arc::new(store));
         for key in self.sessions.keys().cloned().collect::<Vec<_>>() {
@@ -477,9 +506,13 @@ impl Kernel {
             }
         }
         let catalog = &self.catalog;
-        let changes =
-            self.unsent
-                .changes(|key| catalog.get(key).is_some(), &self.sessions, composers);
+        let task = self.workspace.read(cx).task(cx);
+        let changes = self.unsent.changes(
+            |key| key == FORM || catalog.get(key).is_some(),
+            &self.sessions,
+            composers,
+            &task,
+        );
         if changes.is_empty() {
             return;
         }
@@ -500,6 +533,13 @@ impl Kernel {
                 Err(e) => {
                     app.unsent.retry = Some(Instant::now() + Duration::from_secs(10));
                     for (key, kind) in ids {
+                        if kind == Kind::Task {
+                            app.unsent.task = None;
+                            if app.unsent.failed.insert(key) {
+                                app.fail(None, "Could not save the task you typed.", &e);
+                            }
+                            continue;
+                        }
                         app.unsent.saved.insert((key.clone(), kind), STALE);
                         if app.unsent.failed.insert(key.clone()) {
                             app.fail(Some(&key), "Could not save your unsent messages.", &e);
@@ -549,14 +589,17 @@ mod tests {
         unsent: Unsent,
         sessions: HashMap<String, Session>,
         known: HashSet<String>,
+        task: String,
     }
     impl Run {
         fn start(root: &Path) -> Self {
             let (store, loaded) = Store::open(root).unwrap().unwrap();
             let mut unsent = Unsent::default();
+            let task = loaded.task.clone();
             unsent.adopt(loaded);
             Self {
                 store,
+                task,
                 unsent,
                 sessions: HashMap::new(),
                 known: ["a", "b"].map(String::from).into(),
@@ -568,9 +611,12 @@ mod tests {
         }
         fn save(&mut self) -> usize {
             let known = self.known.clone();
-            let changes = self
-                .unsent
-                .changes(|key| known.contains(key), &self.sessions, vec![]);
+            let changes = self.unsent.changes(
+                |key| known.contains(key),
+                &self.sessions,
+                vec![],
+                &self.task,
+            );
             self.store.write(&changes).unwrap();
             changes.len()
         }
@@ -624,6 +670,34 @@ mod tests {
         run.save();
         drop(run);
         assert!(Run::start(root.path()).held("a").is_empty());
+    }
+
+    #[test]
+    fn a_typed_task_comes_back_until_it_is_queued_or_emptied() {
+        let root = temp();
+        let mut run = Run::start(root.path());
+        run.task = "Fix the “login” page\nand its test".into();
+        assert_eq!(run.save(), 1);
+        assert_eq!(run.save(), 0, "an unchanged task is not rewritten");
+        drop(run);
+        let mut run = Run::start(root.path());
+        assert_eq!(run.task, "Fix the “login” page\nand its test");
+        assert!(run.held("a").is_empty(), "it is not a message");
+        assert_eq!(run.save(), 0);
+        // Its session takes it over in the same write, so there is only one copy.
+        let task = std::mem::take(&mut run.task);
+        run.queue("a", &task);
+        assert_eq!(run.save(), 2);
+        drop(run);
+        let mut run = Run::start(root.path());
+        assert!(run.task.is_empty());
+        assert_eq!(texts(&run.held("a")), [task.as_str()]);
+        run.task = "x".into();
+        run.save();
+        run.task.clear();
+        run.save();
+        drop(run);
+        assert!(Run::start(root.path()).task.is_empty());
     }
 
     #[test]
@@ -682,7 +756,7 @@ mod tests {
             "no file means not saved"
         );
         unsent.adopt(loaded);
-        let changes = unsent.changes(|_| true, &HashMap::new(), vec![]);
+        let changes = unsent.changes(|_| true, &HashMap::new(), vec![], "");
         store.write(&changes).unwrap();
         drop(store);
         assert_eq!(texts(&Run::start(root.path()).held("a")), ["one", "two"]);
