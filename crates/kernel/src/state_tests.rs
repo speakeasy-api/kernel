@@ -1929,3 +1929,70 @@ fn a_route_lost_during_a_settings_change_does_not_lock_the_composer(cx: &mut Tes
         assert!(!app.preferences_blocked(&key));
     });
 }
+
+#[gpui_kit::test]
+fn an_unconfirmed_message_survives_a_lost_connection_and_is_never_resent(cx: &mut TestAppContext) {
+    let (app, cx) = open(cx);
+    app.update_in(cx, |app, w, cx| {
+        let mut jobs = serve(app);
+        let key = remote(app, w, cx);
+        for crash in [true, false] {
+            kit(app, &key);
+            work_on(app, &key);
+            say(app, &key, "keep me", cx);
+            let (_, done) = take(&mut jobs, "kernel/steer").remove(0);
+            if crash {
+                app.sessions.get_mut(&key).unwrap().route.clear();
+                event(
+                    app,
+                    "a",
+                    "exit",
+                    json!({"message":"Agent exited: 9"}),
+                    w,
+                    cx,
+                );
+            } else {
+                route(app, false, w, cx);
+            }
+            done(app, Err("Agent connection ended".into()), w, cx);
+            assert_eq!(held(app, &key), ["keep me"]);
+            let kept = app.unsent.take_all(&key).take_batch().unwrap();
+            assert!(unsent::doubted(&kept.1), "it may have been delivered");
+
+            // Only the user sends it again, and without the mark.
+            let s = app.sessions.get_mut(&key).unwrap();
+            s.alias = "alias-a".into();
+            s.route = "peer".into();
+            s.state = Transcript::default();
+            app.aliases.insert("alias-a".into(), key.clone());
+            app.unsent.hold(&key, [kept]);
+            app.dequeue(&key, cx);
+            assert!(calls(&mut jobs).iter().all(|c| c.0 != "session/prompt"));
+            let kept = app.unsent.take(&key, 0, "keep me").unwrap();
+            app.send(&key, kept.0, kept.1, cx);
+            let (sent, _) = take(&mut jobs, "session/prompt").remove(0);
+            let text = json!([{"type":"text","text":"keep me"}]);
+            assert_eq!(sent["params"]["prompt"], text);
+            app.sessions.get_mut(&key).unwrap().state = Transcript::default();
+            route(app, true, w, cx);
+            app.sessions.get_mut(&key).unwrap().alias = "alias-a".into();
+            app.aliases.insert("alias-a".into(), key.clone());
+        }
+    });
+}
+
+#[gpui_kit::test]
+fn a_machine_that_goes_offline_is_not_a_stopped_agent(cx: &mut TestAppContext) {
+    let (app, cx) = open(cx);
+    app.update_in(cx, |app, w, cx| {
+        let mut jobs = serve(app);
+        let key = remote(app, w, cx);
+        work_on(app, &key);
+        app.begin_stop(&key, vec![key.clone()], true, cx);
+        assert_eq!(take(&mut jobs, "acp_cancel").len(), 1);
+        route(app, false, w, cx);
+        app.advance_stops(w, cx);
+        assert!(!app.catalog.get(&key).unwrap().archived);
+        assert!(!app.is_stopping(&key) && app.has_notices());
+    });
+}

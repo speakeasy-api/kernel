@@ -90,6 +90,8 @@ struct Stop {
     waiting: HashSet<String>,
     ending: HashSet<String>,
     archive: bool,
+    // The machine went offline before the agent confirmed that it stopped.
+    lost: bool,
     // The user was looking at one of these sessions.
     reopen: bool,
     deadline: Instant,
@@ -519,7 +521,13 @@ impl Kernel {
 
     // Stop first, then close or archive
 
-    fn begin_stop(&mut self, key: &str, busy: Vec<String>, archive: bool, cx: &mut Context<Self>) {
+    pub(super) fn begin_stop(
+        &mut self,
+        key: &str,
+        busy: Vec<String>,
+        archive: bool,
+        cx: &mut Context<Self>,
+    ) {
         if self.lifecycle.stops.contains_key(key) {
             return;
         }
@@ -546,9 +554,17 @@ impl Kernel {
                 waiting: busy.into_iter().collect(),
                 ending: HashSet::new(),
                 archive,
+                lost: false,
                 deadline: Instant::now() + STOP_GRACE,
             },
         );
+    }
+
+    /// A session that is out of reach did not necessarily stop.
+    pub(super) fn lose_stop(&mut self, key: &str) {
+        for stop in self.lifecycle.stops.values_mut() {
+            stop.lost |= stop.waiting.contains(key);
+        }
     }
 
     pub(super) fn advance_stops(&mut self, w: &mut Window, cx: &mut Context<Self>) {
@@ -556,6 +572,19 @@ impl Kernel {
         let mut end = Vec::new();
         let mut stopped = Vec::new();
         for (origin, mut stop) in std::mem::take(&mut self.lifecycle.stops) {
+            if stop.lost {
+                let title = self.named(&origin);
+                let but = if stop.archive {
+                    ", so it was not archived"
+                } else {
+                    ""
+                };
+                self.warn(
+                    None,
+                    format!("The machine of “{title}” went offline before the agent stopped{but}. It may still be running."),
+                );
+                continue;
+            }
             let mut failed = false;
             for key in stop.waiting.clone() {
                 let session = self.sessions.get(&key).filter(|s| s.connected());
@@ -904,6 +933,7 @@ impl Kernel {
             self.waits_for(self.current()?, session)
         };
         let all = key.clone();
+        let certain = held.iter().filter(|m| !unsent::doubted(&m.1)).count();
         let mut list = col()
             .id("held")
             .role(Role::Group)
@@ -957,11 +987,16 @@ impl Kernel {
                             .text_color(rgb(MUTED))
                             .child(says),
                     )
-                    .when(ready && held.len() > 1, |el| {
+                    .when(ready && certain > 1, |el| {
                         el.child(ui::button("send-all", "Send all", Kind::Quiet).on_click(
                             cx.listener(move |app, _, _, cx| {
-                                for (text, blocks) in app.unsent.take_all(&all) {
-                                    app.send(&all, text, blocks, cx);
+                                for message in app.unsent.take_all(&all) {
+                                    // Each of these needs a decision of its own.
+                                    if unsent::doubted(&message.1) {
+                                        app.unsent.hold(&all, [message]);
+                                    } else {
+                                        app.send(&all, message.0, message.1, cx);
+                                    }
                                 }
                                 cx.notify();
                             }),
@@ -984,10 +1019,21 @@ impl Kernel {
                     cx.notify();
                 }))
             };
-            let note = (!files.is_empty()).then(|| {
-                mono()
-                    .text_color(rgb(MUTED))
-                    .child(files)
+            let doubted = unsent::doubted(blocks);
+            let note = (doubted || !files.is_empty()).then(|| {
+                row()
+                    .flex_wrap()
+                    .gap_x(px(8.))
+                    .when(doubted, |el| {
+                        el.child(
+                            div()
+                                .text_color(rgb(AMBER))
+                                .child("May have reached the agent"),
+                        )
+                    })
+                    .when(!files.is_empty(), |el| {
+                        el.child(mono().text_color(rgb(MUTED)).child(files))
+                    })
                     .into_any_element()
             });
             let mut tools = Vec::new();
@@ -1012,10 +1058,12 @@ impl Kernel {
         _: &mut Window,
         _: &mut Context<Self>,
     ) {
-        let text = format!(
-            "Removed “{}”. It was not sent.",
-            sessions::prompt_title(&message.0)
-        );
+        let title = sessions::prompt_title(&message.0);
+        let text = if unsent::doubted(&message.1) {
+            format!("Removed “{title}”.")
+        } else {
+            format!("Removed “{title}”. It was not sent.")
+        };
         let offer = Offer::Restore(key.into(), index, message);
         self.notices
             .offer(Severity::Info, text, offer, Some(NOTICE_TIME));
@@ -1029,7 +1077,8 @@ impl Kernel {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let (text, blocks) = message.clone();
+        let (text, mut blocks) = message.clone();
+        unsent::settle(&mut blocks);
         let views = self.sessions.get(key).and_then(|s| s.views.as_ref());
         let restored = views.and_then(|views| {
             views

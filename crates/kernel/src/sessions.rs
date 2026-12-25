@@ -719,6 +719,7 @@ impl Kernel {
             }
             if exited {
                 // Reconnecting must not resend anything by itself.
+                self.hold_undelivered(&key);
                 self.hold_queue(&key);
             }
             self.dock_event(&key, event);
@@ -869,13 +870,14 @@ impl Kernel {
         &mut self,
         key: &str,
         text: String,
-        blocks: Vec<Value>,
+        mut blocks: Vec<Value>,
         cx: &mut Context<Self>,
     ) {
         if self.is_stopping(key) {
             self.unsent.hold(key, [(text, blocks)]);
             return;
         }
+        unsent::settle(&mut blocks);
         if let Some(s) = self.sessions.get_mut(key) {
             s.halted = false;
             // Written after Stop, so it is meant for the next turn. Or a refusal
@@ -1017,7 +1019,14 @@ impl Kernel {
                     app.dirty = true;
                 } else {
                     // The composer holds something newer. Keep both.
-                    app.unsent.hold(&key, [(text, blocks)]);
+                    let answered = result.as_ref().is_err_and(|e| dock::answered(e));
+                    let message = (text, blocks);
+                    let message = if answered {
+                        message
+                    } else {
+                        unsent::doubt(message)
+                    };
+                    app.unsent.hold(&key, [message]);
                 }
             }
             s.state.finish(result);

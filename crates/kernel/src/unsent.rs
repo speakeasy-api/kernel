@@ -20,6 +20,32 @@ use std::{
 
 pub(super) type Message = (String, Vec<Value>);
 
+// In the metadata of a block, so that it is saved with the message and every
+// version can still read it. It never goes to an agent.
+const DOUBT: &str = "kernel/maybeDelivered";
+
+/// The connection ended before the agent confirmed this message. Only the user
+/// can tell whether to send it again.
+pub(super) fn doubt(mut message: Message) -> Message {
+    if let Some(block) = message.1.first_mut() {
+        block["_meta"][DOUBT] = json!(true);
+    }
+    message
+}
+pub(super) fn doubted(blocks: &[Value]) -> bool {
+    blocks.iter().any(|b| b["_meta"][DOUBT] == true)
+}
+/// The user decided about it.
+pub(super) fn settle(blocks: &mut [Value]) {
+    for block in blocks.iter_mut().filter(|b| b["_meta"][DOUBT] == true) {
+        let meta = block["_meta"].as_object_mut().unwrap();
+        meta.remove(DOUBT);
+        if meta.is_empty() {
+            block.as_object_mut().unwrap().remove("_meta");
+        }
+    }
+}
+
 const FILE: &str = "unsent.sqlite";
 const LOCK: &str = "unsent.lock";
 // The new-session form in place of a session key.

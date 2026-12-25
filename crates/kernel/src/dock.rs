@@ -605,6 +605,10 @@ fn replacement(blocks: &[Value], text: &str) -> Vec<Value> {
     next.extend(blocks.iter().filter(|b| b["type"] != "text").cloned());
     next
 }
+/// The agent itself refused, so it did not take the message.
+pub(super) fn answered(error: &str) -> bool {
+    error.contains("Agent error:")
+}
 pub(super) fn cancelled(result: &Response) -> bool {
     let Err(error) = result else { return false };
     error
@@ -836,10 +840,14 @@ impl Kernel {
                     (_, Err(error)) => {
                         // The transport may have lost a reply after delivery,
                         // so only the user can decide to send it again.
+                        let mut message = p.message();
+                        if !answered(&error) {
+                            message = unsent::doubt(message);
+                        }
                         if !cancelled(&Err(error.clone())) {
                             live.problem = Some(error);
                         }
-                        app.unsent.hold(&key, [p.message()]);
+                        app.unsent.hold(&key, [message]);
                     }
                     (Some(Withdrawal::Remove | Withdrawal::Replace(_)), Ok(_)) => {
                         live.problem =
@@ -905,6 +913,24 @@ impl Kernel {
     /// Nothing that waits for the agent may start by itself any more.
     pub(super) fn hold_all(&mut self, key: &str, cx: &mut Context<Self>) {
         self.hold_all_then(key, |_, _| (), cx);
+    }
+
+    /// The connection ended. The agent may or may not have read these.
+    pub(super) fn hold_undelivered(&mut self, key: &str) {
+        let Some(live) = self.dock.live.get_mut(key) else {
+            return;
+        };
+        for mut p in std::mem::take(&mut live.pending) {
+            match p.withdrawal.take() {
+                Some(Withdrawal::Remove) => continue,
+                Some(Withdrawal::Replace(text)) => {
+                    p.blocks = replacement(&p.blocks, &text);
+                    p.text = text;
+                }
+                Some(Withdrawal::Hold(_)) | None => (),
+            }
+            self.unsent.hold(key, [unsent::doubt(p.message())]);
+        }
     }
 
     /// Also takes back messages that the agent has not read, then runs `done`.

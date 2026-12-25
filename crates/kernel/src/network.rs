@@ -426,6 +426,7 @@ impl Kernel {
             .get_mut()
             .retain(|id, _| !invalid(id));
         self.hosts.retain(|id, _| !invalid(id));
+        let mut lost = Vec::new();
         for (key, s) in &mut self.sessions {
             if s.route.is_empty() || !invalid(&s.route) {
                 continue;
@@ -435,8 +436,7 @@ impl Kernel {
             s.connecting = false;
             s.stopping = None;
             s.attaching.clear();
-            // Replaying a remote transcript must not submit an old queue.
-            self.unsent.hold(key, std::mem::take(&mut s.queued));
+            lost.push(key.clone());
             if self.catalog.active.as_ref() == Some(key)
                 && self.catalog.get(key).is_some_and(|e| e.host.is_empty())
             {
@@ -455,6 +455,12 @@ impl Kernel {
                     .recovery
                     .insert(id.clone(), RemoteRecovery::default());
             }
+        }
+        for key in lost {
+            // Replaying a remote transcript must not submit an old queue.
+            self.hold_undelivered(&key);
+            self.hold_queue(&key);
+            self.lose_stop(&key);
         }
         if cfg!(mobile) && self.host.is_empty() {
             self.host = ids

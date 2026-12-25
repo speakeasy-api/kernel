@@ -2622,10 +2622,9 @@ fn stage(app: &mut Kernel, scene: &str, w: &mut Window, cx: &mut Context<Kernel>
                 "Also update the refund guide for support staff",
                 "Then check whether the island pass needs the same change. It has no legs, so the per-leg rule may not apply, and I want to know before Friday.",
             ];
-            app.unsent.hold(
-                "refunds",
-                messages.map(|text| (text.to_owned(), vec![json!({"type":"text", "text":text})])),
-            );
+            let [first, second] =
+                messages.map(|text| (text.to_owned(), vec![json!({"type":"text", "text":text})]));
+            app.unsent.hold("refunds", [unsent::doubt(first), second]);
         }
         "notices" => {
             app.fail(
