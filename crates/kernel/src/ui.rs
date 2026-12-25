@@ -8,6 +8,7 @@ use gpui_kit::{base::A11yDisabledExt, component::tooltip::Tooltip};
 use std::rc::Rc;
 
 const CONTEXT: &str = "KernelControl";
+const RADIOS: &str = "radios";
 /// Smallest comfortable touch target on mobile.
 pub(super) const TOUCH: f32 = 44.;
 
@@ -39,6 +40,120 @@ pub(super) struct Control {
     shortcut: Option<SharedString>,
     disabled: bool,
     reason: Option<SharedString>,
+    /// Set for a radio button. In a [`radio_group`], only one is a tab stop and
+    /// arrow keys move between them.
+    radio: Option<Radio>,
+}
+
+struct Radio {
+    id: ElementId,
+    selected: bool,
+}
+
+/// The radio buttons of one [`radio_group`], in render order.
+#[derive(Default)]
+struct Group {
+    options: Vec<GroupOption>,
+    collecting: bool,
+    /// The option that Tab reaches: the selected one, or else the first.
+    stop: Option<ElementId>,
+}
+
+struct GroupOption {
+    id: ElementId,
+    focus: FocusHandle,
+    clicks: Vec<Click>,
+    selected: bool,
+}
+
+/// A radio button's place in its group while it renders.
+struct Member {
+    focus: FocusHandle,
+    stop: bool,
+    group: Entity<Group>,
+    id: ElementId,
+}
+
+/// The step an unmodified arrow key takes through a list of choices.
+pub(super) fn arrow(key: &Keystroke) -> Option<isize> {
+    match key.key.as_str() {
+        _ if key.modifiers.modified() => None,
+        "up" | "left" => Some(-1),
+        "down" | "right" => Some(1),
+        _ => None,
+    }
+}
+
+impl Radio {
+    fn join(self, clicks: &[Click], skip: bool, w: &mut Window, cx: &mut App) -> Option<Member> {
+        // GPUI may add an ID for this component between the option and its group.
+        let grouped =
+            w.with_global_id("radio-group".into(), |path, _| {
+                path.iter().rev().skip(1).take(2).any(
+                    |id| matches!(id, ElementId::NamedChild(_, name) if name.as_ref() == RADIOS),
+                )
+            });
+        if !grouped {
+            return None;
+        }
+        // Keyed by the group's ID, so every option of a group finds the same state.
+        let group = w.use_keyed_state("radio-group", cx, |_, _| Group::default());
+        let key = ElementId::NamedChild(Box::new(self.id.clone()).into(), "focus".into());
+        let focus = w.use_keyed_state(key, cx, |_, cx| cx.focus_handle());
+        let focus = focus.read(cx).clone();
+        let start = group.update(cx, |g, _| {
+            let start = !std::mem::replace(&mut g.collecting, true);
+            if start {
+                g.options.clear();
+            }
+            if !skip {
+                g.options.push(GroupOption {
+                    id: self.id.clone(),
+                    focus: focus.clone(),
+                    clicks: clicks.to_vec(),
+                    selected: self.selected,
+                });
+            }
+            start
+        });
+        if start {
+            // Runs once the whole group has rendered.
+            let group = group.downgrade();
+            cx.defer(move |cx| {
+                let _ = group.update(cx, |g, cx| {
+                    g.collecting = false;
+                    let stop = g.options.iter().find(|o| o.selected);
+                    let stop = stop.or(g.options.first()).map(|o| o.id.clone());
+                    if g.stop != stop {
+                        g.stop = stop;
+                        cx.notify();
+                    }
+                });
+            });
+        }
+        Some(Member {
+            focus,
+            stop: group.read(cx).stop.as_ref() == Some(&self.id),
+            group,
+            id: self.id,
+        })
+    }
+}
+
+impl Member {
+    /// Focus the neighbouring option and choose it, wrapping at the ends.
+    fn step(&self, by: isize, w: &mut Window, cx: &mut App) {
+        let options = &self.group.read(cx).options;
+        let Some(i) = options.iter().position(|o| o.id == self.id) else {
+            return;
+        };
+        let next = &options[(i as isize + by).rem_euclid(options.len() as isize) as usize];
+        let (focus, clicks) = (next.focus.clone(), next.clicks.clone());
+        focus.focus(w, cx);
+        for click in clicks {
+            click(&ClickEvent::Keyboard(Default::default()), w, cx);
+        }
+    }
 }
 
 /// An unstyled control for rows, cards and other bespoke shapes.
@@ -47,8 +162,12 @@ pub(super) fn control(
     role: Role,
     label: impl Into<SharedString>,
 ) -> Control {
-    let label = label.into();
+    let (id, label) = (id.into(), label.into());
     Control {
+        radio: (role == Role::RadioButton).then(|| Radio {
+            id: id.clone(),
+            selected: false,
+        }),
         base: row().id(id).role(role).aria_label(label.clone()),
         hover: StyleRefinement::default(),
         clicks: Vec::new(),
@@ -163,12 +282,21 @@ pub(super) fn radio_mark(selected: bool) -> Div {
         })
 }
 
-/// Names a set of [`radio`]s or [`segment`]s.
+/// The ID of an element that acts as a [`radio_group`].
+pub(super) fn radios(id: impl Into<ElementId>) -> ElementId {
+    ElementId::NamedChild(id.into().into(), RADIOS.into())
+}
+
+/// Names a set of [`radio`]s or [`segment`]s and makes them one tab stop with
+/// arrow keys. Give no element between the group and its options an ID.
 pub(super) fn radio_group(
     id: impl Into<ElementId>,
     label: impl Into<SharedString>,
 ) -> Stateful<Div> {
-    div().id(id).role(Role::RadioGroup).aria_label(label)
+    div()
+        .id(radios(id))
+        .role(Role::RadioGroup)
+        .aria_label(label)
 }
 
 /// One cell of a segmented control. Lay cells out in a bordered [`radio_group`].
@@ -222,6 +350,9 @@ impl Control {
     }
     /// Expose on/off state. A button becomes a toggle button.
     pub(super) fn toggled(mut self, on: bool) -> Self {
+        if let Some(radio) = &mut self.radio {
+            radio.selected = on;
+        }
         self.base = self.base.aria_toggled(if on {
             accesskit::Toggled::True
         } else {
@@ -291,7 +422,12 @@ impl StatefulInteractiveElement for Control {
     }
 }
 impl RenderOnce for Control {
-    fn render(self, _: &mut Window, _: &mut App) -> impl IntoElement {
+    fn render(mut self, w: &mut Window, cx: &mut App) -> impl IntoElement {
+        let member = self.radio.take().and_then(|radio| {
+            // A blocked option takes focus to explain itself, but cannot be chosen.
+            let clicks = if self.disabled { &[][..] } else { &self.clicks };
+            radio.join(clicks, self.disabled && self.reason.is_none(), w, cx)
+        });
         let hint = self.hint();
         let disabled = self.disabled;
         let custom = self.tooltip.filter(|_| !disabled || self.reason.is_none());
@@ -304,8 +440,17 @@ impl RenderOnce for Control {
         let mut base = self
             .base
             .key_context(CONTEXT)
-            .tab_index(0)
-            .tab_stop(!disabled || self.reason.is_some())
+            .map(|s| match member {
+                Some(member) => s
+                    .track_focus(&member.focus.clone().tab_index(0).tab_stop(member.stop))
+                    .on_key_down(move |event, w, cx| {
+                        if let Some(by) = arrow(&event.keystroke) {
+                            member.step(by, w, cx);
+                            cx.stop_propagation();
+                        }
+                    }),
+                None => s.tab_index(0).tab_stop(!disabled || self.reason.is_some()),
+            })
             .focus_visible(focus_ring)
             .when_some(tooltip.filter(|_| cfg!(desktop)), |s, tip| {
                 s.tooltip(move |w, cx| tip(w, cx))
@@ -334,7 +479,9 @@ impl RenderOnce for Control {
 #[cfg(test)]
 mod tests {
     // A glob would shadow the standard #[test] with GPUI's.
-    use super::{Control, Kind, activates, button, checkbox, col, icon_button, radio, segment};
+    use super::{
+        Control, Kind, activates, button, checkbox, col, icon_button, radio, radio_group, segment,
+    };
     use gpui_kit::{
         App, ClickEvent, Context, Element as _, FocusHandle, KeyDownEvent, KeyUpEvent, Keystroke,
         Modifiers, Role, TestAppContext, VisualTestContext, Window, accesskit, div, point,
@@ -496,5 +643,96 @@ mod tests {
         });
         let hint = icon_button("s", "search", "Search").shortcut("⌘K").hint();
         assert_eq!(hint.as_deref(), Some("Search (⌘K)"));
+    }
+
+    struct Choices {
+        selected: Option<usize>,
+        blocked: Option<usize>,
+        explained: Option<usize>,
+        before: FocusHandle,
+    }
+    impl Render for Choices {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            col()
+                .child(div().track_focus(&self.before))
+                .child(radio_group("size", "Size").children((0..3).map(|i| {
+                    radio(("size", i), "Size", self.selected == Some(i))
+                        .disabled(self.blocked == Some(i))
+                        .when(self.explained == Some(i), |s| s.blocked(Some("Not yet.")))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.selected = Some(i);
+                            cx.notify();
+                        }))
+                })))
+                .child(
+                    button("after", "After", Kind::Secondary).on_click(cx.listener(
+                        |this, _, _, cx| {
+                            this.selected = None;
+                            cx.notify();
+                        },
+                    )),
+                )
+        }
+    }
+
+    #[gpui_kit::test]
+    fn a_radio_group_is_one_tab_stop_with_arrow_keys(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let slot = Rc::new(RefCell::new(None));
+        let out = slot.clone();
+        let window = cx.add_window(move |w, cx| {
+            let before = cx.focus_handle();
+            w.focus(&before, cx);
+            let view = cx.new(|_| Choices {
+                selected: Some(1),
+                blocked: None,
+                explained: None,
+                before,
+            });
+            out.replace(Some(view.clone()));
+            gpui_kit::component::Root::new(view, w, cx)
+        });
+        let view = slot.take().unwrap();
+        let cx = VisualTestContext::from_window(window.into(), cx).into_mut();
+        cx.run_until_parked();
+        let selected = |cx: &mut VisualTestContext| view.read_with(cx, |v, _| v.selected);
+
+        // Tab enters at the selected option. Arrows move, choose and wrap.
+        press(cx, "tab");
+        press(cx, "down");
+        assert_eq!(selected(cx), Some(2));
+        press(cx, "right");
+        assert_eq!(selected(cx), Some(0));
+        press(cx, "up");
+        assert_eq!(selected(cx), Some(2));
+        // The next Tab leaves the group.
+        press(cx, "tab");
+        press(cx, "enter");
+        assert_eq!(selected(cx), None);
+
+        // With no selection, Tab enters at the first option that works.
+        view.update(cx, |v, cx| {
+            v.blocked = Some(0);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        press(cx, "shift-tab");
+        press(cx, "space");
+        assert_eq!(selected(cx), Some(1));
+        press(cx, "up");
+        assert_eq!(selected(cx), Some(2));
+
+        // An option that explains why it is blocked takes focus, not selection.
+        view.update(cx, |v, cx| {
+            v.blocked = None;
+            v.explained = Some(1);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        press(cx, "up");
+        press(cx, "space");
+        assert_eq!(selected(cx), Some(2));
+        press(cx, "up");
+        assert_eq!(selected(cx), Some(0));
     }
 }

@@ -1715,8 +1715,9 @@ impl Workspace {
                 this.page = Page::Profiles;
             },
         );
+        let rail = ui::radios("profile-rail");
         let choices = row()
-            .id("profile-rail")
+            .id(rail)
             .children(self.profiles.iter().enumerate().map(|(i, p)| {
                 let selected = self.selection == Choice::Profile(i);
                 let unavailable =
@@ -2101,7 +2102,7 @@ impl Workspace {
             );
         let current = registered(&self.template);
         let mut choices = group()
-            .id("harness-choices")
+            .id(ui::radios("harness-choices"))
             .gap(px(8.))
             .role(Role::RadioGroup)
             .aria_label("Harness");
