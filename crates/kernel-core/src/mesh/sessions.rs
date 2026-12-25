@@ -495,7 +495,7 @@ impl Sessions {
         }
         let prompt = command == "acp_request" && args["method"] == "session/prompt";
         // Stopping one subagent settles only its own requests.
-        let mut child_cancel = false;
+        let child_cancel;
         let id = {
             let mut live = self.live.lock().unwrap();
             let (id, session) = live

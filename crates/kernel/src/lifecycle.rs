@@ -922,6 +922,8 @@ impl Kernel {
                 row()
                     .flex_none()
                     .min_h(px(28.))
+                    // The explanation gets its own line where there is no room beside it.
+                    .flex_wrap()
                     .gap(px(8.))
                     .child(
                         mono()
@@ -929,7 +931,13 @@ impl Kernel {
                             .text_color(rgb(AMBER))
                             .child(format!("{} · paused", unsent_label(held.len()))),
                     )
-                    .child(div().flex_1().min_w_0().text_color(rgb(MUTED)).child(says))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(200.))
+                            .text_color(rgb(MUTED))
+                            .child(says),
+                    )
                     .when(ready && held.len() > 1, |el| {
                         el.child(ui::button("send-all", "Send all", Kind::Quiet).on_click(
                             cx.listener(move |app, _, _, cx| {

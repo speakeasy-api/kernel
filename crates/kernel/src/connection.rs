@@ -83,7 +83,12 @@ impl Kernel {
         entry: &Entry,
         session: &Session,
     ) -> Option<timeline::Missing> {
-        if entry.session_id.is_none() || entry.workspace_draft || !session.state.turns.is_empty() {
+        // A first message can still wait for the settings of a new session.
+        if entry.session_id.is_none()
+            || entry.workspace_draft
+            || !session.queued.is_empty()
+            || !session.state.turns.is_empty()
+        {
             return None;
         }
         let agent = workspace::harness_name(&entry.harness);
