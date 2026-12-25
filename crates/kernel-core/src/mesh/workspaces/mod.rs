@@ -183,10 +183,12 @@ fn readable(args: &Value) -> Result<PathBuf, String> {
         .map_err(|_| "The session folder is unavailable.".into())
 }
 /// Review a checkout on this machine without a mesh.
-pub(crate) async fn review_local(args: Value) -> Response {
-    tokio::task::spawn_blocking(move || review::review(&readable(&args)?, None))
-        .await
-        .map_err(|e| e.to_string())?
+pub(crate) async fn review_local(command: String, args: Value) -> Response {
+    tokio::task::spawn_blocking(move || {
+        review::command(&command, &args, |args| Ok((readable(args)?, None)))
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 fn private_dir(path: &Path) -> Result<(), String> {
     let mut builder = fs::DirBuilder::new();
@@ -405,11 +407,14 @@ impl Store {
         Ok(())
     }
     pub(super) async fn command(self: Arc<Self>, command: &str, args: Value) -> Response {
-        if command == "workspace_review" {
+        if review::handles(command) {
+            let command = command.to_owned();
             return tokio::task::spawn_blocking(move || {
-                let path = readable(&args)?;
-                let record = self.project(&path).1;
-                review::review(&path, record.as_ref().and_then(|r| r.base.as_deref()))
+                review::command(&command, &args, |args| {
+                    let path = readable(args)?;
+                    let base = self.project(&path).1.and_then(|record| record.base);
+                    Ok((path, base))
+                })
             })
             .await
             .map_err(|e| e.to_string())?;

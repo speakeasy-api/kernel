@@ -187,6 +187,7 @@ impl Node {
             | "mesh_catalog"
             | "workspace_progress"
             | "workspace_cancel"
+            | "workspace_review_cancel"
             | "workspace_export_info" => 12,
             "acp_request" | "acp_request_with_files" => 3600,
             _ => 360,

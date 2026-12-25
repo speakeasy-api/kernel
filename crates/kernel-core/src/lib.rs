@@ -213,7 +213,9 @@ impl Service {
             "session_search" => recall::search(args).await,
             // Reading this machine's own checkouts needs no mesh.
             #[cfg(desktop)]
-            "workspace_review" => mesh::workspace_review(args).await,
+            "workspace_review" | "workspace_review_cancel" | "workspace_start" => {
+                mesh::workspace_review(command.into(), args).await
+            }
             #[cfg(desktop)]
             "kit_cli" => acp::kit_cli(take(&mut args, "executable")?, take(&mut args, "args")?)
                 .await

@@ -1,25 +1,110 @@
 //! Read-only, bounded previews. Review never applies a patch or updates a checkout.
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
+use sha2::{Digest, Sha256};
 use std::{
+    collections::{HashMap, HashSet},
+    fs,
     io::Read,
-    path::Path,
-    process::{Command, Stdio},
+    path::{Component, Path, PathBuf},
+    process::{Child, Command, Stdio},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, LazyLock, Mutex,
+    },
 };
 
 const STATUS_LIMIT: usize = 256 * 1024;
 const PATCH_LIMIT: usize = 1024 * 1024;
+/// How much of one new file, and of all of them, the first reply carries.
+const NEW_FILE_LIMIT: usize = 256 * 1024;
+const NEW_FILES_LIMIT: usize = 1024 * 1024;
+/// How much is read to tell whether files changed. Others go by size and time.
+const STAMP_LIMIT: u64 = 1024 * 1024;
+const STAMPS_LIMIT: u64 = 64 * 1024 * 1024;
+/// Files that a session remembers as changed before it started.
+const START_LIMIT: usize = 200;
+/// A session that started before the first commit, or before the repository.
+const UNBORN: &str = "unborn";
+const CANCELLED: &str = "Review cancelled.";
+
+/// A review in progress. Cancelling it ends the Git process that it waits for.
+#[derive(Default)]
+pub(super) struct Job {
+    cancelled: AtomicBool,
+    child: Mutex<Option<Child>>,
+}
+
+static JOBS: LazyLock<Mutex<HashMap<String, Arc<Job>>>> = LazyLock::new(Default::default);
+
+impl Job {
+    fn cancel(&self) {
+        self.cancelled.store(true, Ordering::SeqCst);
+        if let Some(child) = self.child.lock().unwrap().as_mut() {
+            let _ = child.kill();
+        }
+    }
+
+    fn check(&self) -> Result<(), String> {
+        if self.cancelled.load(Ordering::SeqCst) {
+            Err(CANCELLED.into())
+        } else {
+            Ok(())
+        }
+    }
+}
+
+/// Whether [`command`] answers this, rather than the workspace transfers.
+pub(super) fn handles(name: &str) -> bool {
+    matches!(
+        name,
+        "workspace_review" | "workspace_review_cancel" | "workspace_start"
+    )
+}
+
+/// Runs on a thread that may block. `base` is where a copied workspace began.
+pub(super) fn command(
+    name: &str,
+    args: &Value,
+    root: impl FnOnce(&Value) -> Result<(PathBuf, Option<String>), String>,
+) -> Result<Value, String> {
+    let id = args["id"].as_str();
+    if name == "workspace_review_cancel" {
+        let job = id.and_then(|id| JOBS.lock().unwrap().get(id).cloned());
+        if let Some(job) = job {
+            job.cancel();
+        }
+        return Ok(Value::Null);
+    }
+    let (root, base) = root(args)?;
+    let job = Arc::<Job>::default();
+    if let Some(id) = id {
+        JOBS.lock().unwrap().insert(id.into(), job.clone());
+    }
+    let result = if name == "workspace_start" {
+        start(&root, &job)
+    } else if let Some(file) = args["file"].as_str() {
+        one(&root, args, file, &job)
+    } else {
+        review(&root, base.as_deref(), args["start"].as_str(), &job)
+    };
+    if let Some(id) = id {
+        JOBS.lock().unwrap().remove(id);
+    }
+    result
+}
 
 /// Git, unable to run anything the repository configures or to write to it.
-/// Untracked files are listed by path and never opened.
 struct Git<'a> {
     root: &'a Path,
+    job: &'a Job,
     overrides: Vec<String>,
 }
 
 impl<'a> Git<'a> {
-    fn new(root: &'a Path) -> Result<Self, String> {
+    fn new(root: &'a Path, job: &'a Job) -> Result<Self, String> {
         let mut git = Self {
             root,
+            job,
             overrides: [
                 "core.fsmonitor=false",
                 "core.hooksPath=/dev/null",
@@ -90,21 +175,51 @@ impl<'a> Git<'a> {
             .spawn()
             .map_err(|_| "Couldn't start Git on the session machine.")?;
         let mut bytes = Vec::new();
-        let read = child
-            .stdout
-            .take()
-            .unwrap()
-            .take(limit as u64 + 1)
-            .read_to_end(&mut bytes);
+        let stdout = child.stdout.take().unwrap();
+        *self.job.child.lock().unwrap() = Some(child);
+        // A cancellation from before the process was there to be ended.
+        if self.job.check().is_err() {
+            self.job.cancel();
+        }
+        let read = stdout.take(limit as u64 + 1).read_to_end(&mut bytes);
+        let mut child = self.job.child.lock().unwrap().take().unwrap();
         let truncated = bytes.len() > limit;
         if truncated || read.is_err() {
             let _ = child.kill();
         }
         let status = child.wait().map_err(|e| e.to_string())?;
+        self.job.check()?;
         read.map_err(|e| e.to_string())?;
         bytes.truncate(limit);
         let text = String::from_utf8_lossy(&bytes).into_owned();
         Ok((text, truncated, status.code()))
+    }
+
+    /// A read-only `git diff` in a form that settings can't change.
+    fn diff(&self, form: &[&str], paths: &[&str], limit: usize) -> Result<(String, bool), String> {
+        let mut args = vec![
+            "diff",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-color",
+            "--no-relative",
+            "--src-prefix=a/",
+            "--dst-prefix=b/",
+            "--ignore-submodules=all",
+        ];
+        args.extend(form);
+        args.push("--");
+        args.extend(paths);
+        self.run(&args, limit)
+    }
+
+    fn commit(&self, name: &str) -> Option<String> {
+        let name = format!("{name}^{{commit}}");
+        self.line(&["rev-parse", "--verify", "--quiet", &name]).ok()
+    }
+
+    fn empty_tree(&self) -> Result<String, String> {
+        self.line(&["hash-object", "-t", "tree", "--stdin"])
     }
 
     fn line(&self, args: &[&str]) -> Result<String, String> {
@@ -113,14 +228,19 @@ impl<'a> Git<'a> {
     }
 }
 
-/// The records of `status -z`, and the untracked paths relative to `prefix`.
-fn status_lines(records: &str, truncated: bool, prefix: &str) -> (String, Vec<String>) {
+/// The records of `status -z`, the untracked paths relative to `prefix`, and all
+/// paths relative to the repository.
+fn status_lines(
+    records: &str,
+    truncated: bool,
+    prefix: &str,
+) -> (String, Vec<String>, Vec<String>) {
     let mut fields: Vec<_> = records.split('\0').collect();
     // What follows the last separator is empty, or a path that was cut short.
     debug_assert!(truncated || fields.last() == Some(&""));
     fields.pop();
     let mut fields = fields.into_iter();
-    let (mut lines, mut untracked) = (Vec::new(), Vec::new());
+    let (mut lines, mut untracked, mut paths) = (Vec::new(), Vec::new(), Vec::new());
     while let Some(field) = fields.next() {
         let Some((state, path)) = field.split_at_checked(3) else {
             continue;
@@ -128,30 +248,268 @@ fn status_lines(records: &str, truncated: bool, prefix: &str) -> (String, Vec<St
         if state == "?? " {
             untracked.push(path.strip_prefix(prefix).unwrap_or(path).to_owned());
         }
+        paths.push(path.to_owned());
         if state.starts_with(['R', 'C']) {
             let from = fields.next().unwrap_or_default();
             lines.push(format!("{state}{from} -> {path}"));
+            paths.push(from.to_owned());
         } else {
             lines.push(field.to_owned());
         }
     }
-    (lines.join("\n"), untracked)
+    (lines.join("\n"), untracked, paths)
 }
 
-pub(super) fn review(root: &Path, base: Option<&str>) -> Result<Value, String> {
+fn oid(id: &str) -> bool {
+    matches!(id.len(), 40 | 64) && id.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Read a file without following a link or waiting for a pipe.
+fn read(path: &Path, limit: usize) -> Option<(Vec<u8>, bool)> {
+    let meta = path.symlink_metadata().ok()?;
+    if meta.is_symlink() {
+        let target = fs::read_link(path).ok()?;
+        return Some((target.to_string_lossy().into_owned().into_bytes(), false));
+    }
+    if !meta.is_file() {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    let file = fs::File::open(path).ok()?;
+    file.take(limit as u64 + 1).read_to_end(&mut bytes).ok()?;
+    let truncated = bytes.len() > limit;
+    bytes.truncate(limit);
+    Some((bytes, truncated))
+}
+
+/// Changes whenever the content of a file does. A large file also changes it by
+/// being written again, which is the safe mistake.
+fn stamp(path: &Path, budget: &mut u64) -> String {
+    let Ok(meta) = path.symlink_metadata() else {
+        return "gone".into();
+    };
+    if meta.is_dir() {
+        return "folder".into();
+    }
+    let size = meta.len();
+    #[cfg(unix)]
+    let run = {
+        use std::os::unix::fs::PermissionsExt;
+        meta.is_file() && meta.permissions().mode() & 0o111 != 0
+    };
+    #[cfg(not(unix))]
+    let run = false;
+    let mark = if run { "x" } else { "" };
+    if size <= STAMP_LIMIT && size <= *budget {
+        if let Some((bytes, false)) = read(path, STAMP_LIMIT as usize) {
+            *budget -= size;
+            let digest = Sha256::digest(&bytes);
+            let hex: String = digest[..10].iter().map(|b| format!("{b:02x}")).collect();
+            return hex + mark;
+        }
+    }
+    let time = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |t| t.as_nanos());
+    format!("{size}@{time}{mark}")
+}
+
+/// Records of `diff --raw --numstat -z`, which lists all files twice: how each
+/// changed, then how many lines. A cut list ends with its last whole record.
+fn changed(records: &str, truncated: bool) -> Vec<Map<String, Value>> {
+    let mut fields: Vec<_> = records.split('\0').collect();
+    fields.pop();
+    let mut fields = fields.into_iter();
+    let mut files: Vec<Map<String, Value>> = Vec::new();
+    let mut index: HashMap<String, usize> = HashMap::new();
+    // Files that Git names only because something touched them.
+    let mut touched = HashSet::new();
+    while let Some(field) = fields.next() {
+        if let Some(raw) = field.strip_prefix(':') {
+            let parts: Vec<_> = raw.split(' ').collect();
+            let [old, new, _, _, status] = parts[..] else {
+                continue;
+            };
+            let status = &status[..status.len().min(1)];
+            let Some(mut path) = fields.next() else { break };
+            let mut file = Map::new();
+            if matches!(status, "R" | "C") {
+                let Some(to) = fields.next() else { break };
+                file.insert("from".into(), json!(path));
+                path = to;
+            }
+            // A conflict comes with a second record for the file on disk.
+            if let Some(&at) = index.get(path) {
+                if status == "U" {
+                    files[at].insert("status".into(), json!("U"));
+                }
+                touched.remove(path);
+                continue;
+            }
+            if status == "M" && old == new {
+                touched.insert(path.to_owned());
+            }
+            file.insert("path".into(), json!(path));
+            file.insert("status".into(), json!(status));
+            index.insert(path.to_owned(), files.len());
+            files.push(file);
+            continue;
+        }
+        let mut parts = field.splitn(3, '\t');
+        let (Some(added), Some(removed), Some(mut path)) =
+            (parts.next(), parts.next(), parts.next())
+        else {
+            continue;
+        };
+        if path.is_empty() {
+            fields.next();
+            let Some(to) = fields.next() else { break };
+            path = to;
+        }
+        let Some(&at) = index.get(path) else { continue };
+        let counts = added.parse::<u64>().ok().zip(removed.parse::<u64>().ok());
+        if counts != Some((0, 0)) {
+            touched.remove(path);
+        }
+        match counts {
+            Some((added, removed)) => {
+                files[at].insert("added".into(), json!(added));
+                files[at].insert("removed".into(), json!(removed));
+            }
+            None => {
+                files[at].insert("binary".into(), json!(true));
+            }
+        }
+    }
+    // Without the second half, nothing says which files were only touched.
+    if !truncated {
+        files.retain(|f| !touched.contains(f["path"].as_str().unwrap_or_default()));
+    }
+    files
+}
+
+/// The text of a file that Git doesn't track, for a view of all its lines.
+fn new_file(file: &mut Map<String, Value>, path: &Path, limit: usize) -> usize {
+    let Some((bytes, truncated)) = read(path, limit) else {
+        return 0;
+    };
+    // Git calls a file binary for the same reason.
+    if bytes[..bytes.len().min(8000)].contains(&0) {
+        file.insert("binary".into(), json!(true));
+        return 0;
+    }
+    let text = String::from_utf8_lossy(&bytes);
+    if truncated {
+        file.insert("partial".into(), json!(true));
+    } else {
+        file.insert("added".into(), json!(text.lines().count()));
+        file.insert("removed".into(), json!(0));
+    }
+    file.insert("content".into(), json!(text));
+    bytes.len()
+}
+
+fn in_repository(root: &Path) -> bool {
+    // A session can start in a folder inside a checkout.
+    root.ancestors().any(|dir| dir.join(".git").exists())
+}
+
+/// Where the repository is, seen from a folder inside it.
+fn top(root: &Path, prefix: &str) -> PathBuf {
+    let depth = prefix.split('/').filter(|part| !part.is_empty()).count();
+    root.ancestors().nth(depth).unwrap_or(root).to_owned()
+}
+
+/// What a session needs to remember to tell its own work from what was there.
+fn start(root: &Path, job: &Job) -> Result<Value, String> {
     if !root.is_dir() {
         return Err("The session folder is unavailable.".into());
     }
-    // A session can start in a folder inside a checkout.
-    if !root.ancestors().any(|dir| dir.join(".git").exists()) {
+    if !in_repository(root) {
+        return Ok(json!({"commit":UNBORN}));
+    }
+    let git = Git::new(root, job)?;
+    let top = top(root, &git.line(&["rev-parse", "--show-prefix"])?);
+    let commit = git.commit("HEAD").unwrap_or_else(|| UNBORN.into());
+    let (records, truncated) = git.run(&STATUS, STATUS_LIMIT)?;
+    let (_, _, paths) = status_lines(&records, truncated, "");
+    let mut budget = STAMPS_LIMIT;
+    let mut dirty = Map::new();
+    for path in paths.iter().take(START_LIMIT) {
+        job.check()?;
+        dirty.insert(path.clone(), json!(stamp(&top.join(path), &mut budget)));
+    }
+    let more = truncated || paths.len() > START_LIMIT;
+    Ok(json!({"commit":commit, "dirty":dirty, "more":more}))
+}
+
+const STATUS: [&str; 7] = [
+    "status",
+    "--porcelain=v1",
+    "-z",
+    "--untracked-files=all",
+    "--ignore-submodules=all",
+    "--",
+    ".",
+];
+
+/// One file that the review of everything had no room for.
+fn one(root: &Path, args: &Value, file: &str, job: &Job) -> Result<Value, String> {
+    let inside = |path: &str| {
+        let mut parts = Path::new(path).components();
+        !path.is_empty() && parts.all(|part| matches!(part, Component::Normal(_)))
+    };
+    let from = args["from"].as_str();
+    let against = args["against"].as_str().unwrap_or_default();
+    if !inside(file) || !from.is_none_or(inside) || !oid(against) {
+        return Err("This file can’t be shown.".into());
+    }
+    if !root.is_dir() || !in_repository(root) {
+        return Err("The session folder is unavailable.".into());
+    }
+    let git = Git::new(root, job)?;
+    let path = top(root, &git.line(&["rev-parse", "--show-prefix"])?).join(file);
+    let mut reply = Map::new();
+    reply.insert("stamp".into(), json!(stamp(&path, &mut { STAMPS_LIMIT })));
+    if args["untracked"] == true {
+        new_file(&mut reply, &path, PATCH_LIMIT);
+    } else {
+        let paths: Vec<_> = [Some(file), from]
+            .into_iter()
+            .flatten()
+            .map(|path| format!(":(top,literal){path}"))
+            .collect();
+        let paths: Vec<_> = paths.iter().map(String::as_str).collect();
+        let form = ["--patch", "--find-renames", against];
+        let (patch, truncated) = git.diff(&form, &paths, PATCH_LIMIT)?;
+        reply.insert("patch".into(), json!(patch));
+        reply.insert("partial".into(), json!(truncated));
+    }
+    Ok(Value::Object(reply))
+}
+
+/// Everything that differs from where the session started, or else from where a
+/// copied workspace did, or else from the last commit.
+fn review(
+    root: &Path,
+    base: Option<&str>,
+    start: Option<&str>,
+    job: &Job,
+) -> Result<Value, String> {
+    if !root.is_dir() {
+        return Err("The session folder is unavailable.".into());
+    }
+    if !in_repository(root) {
         return Ok(json!({"git":false}));
     }
-    if let Some(id) = base {
-        if !matches!(id.len(), 40 | 64) || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
+    for id in base.iter().chain(start.iter().filter(|id| **id != UNBORN)) {
+        if !oid(id) {
             return Err("Invalid starting revision.".into());
         }
     }
-    let git = Git::new(root)?;
+    let git = Git::new(root, job)?;
     // NUL-separated records preserve spaces, tabs and newlines in paths.
     let worktrees = git
         .run(&["worktree", "list", "--porcelain", "-z"], STATUS_LIMIT)
@@ -167,66 +525,131 @@ pub(super) fn review(root: &Path, base: Option<&str>) -> Result<Value, String> {
         })
         .unwrap_or_default();
     let prefix = git.line(&["rev-parse", "--show-prefix"])?;
-    let (records, status_truncated) = git.run(
-        &[
-            "status",
-            "--porcelain=v1",
-            "-z",
-            "--untracked-files=all",
-            "--ignore-submodules=all",
-            "--",
-            ".",
-        ],
-        STATUS_LIMIT,
-    )?;
-    let (status, untracked) = status_lines(&records, status_truncated, &prefix);
-    // Before the first commit, everything added so far is new.
-    let unborn = git
-        .line(&["rev-parse", "--verify", "--quiet", "HEAD^{commit}"])
-        .is_err();
-    let against = match base {
-        Some(base) => base.to_owned(),
-        None if unborn => git.line(&["hash-object", "-t", "tree", "--stdin"])?,
-        None => "HEAD".to_owned(),
+    let top = top(root, &prefix);
+    let (records, status_truncated) = git.run(&STATUS, STATUS_LIMIT)?;
+    let (status, untracked, _) = status_lines(&records, status_truncated, &prefix);
+    // `git diff` shows a conflict as an ordinary change.
+    let conflicts: HashSet<_> = records
+        .split_terminator('\0')
+        .filter_map(|field| field.split_at_checked(3))
+        .filter(|(state, _)| {
+            matches!(
+                *state,
+                "UU " | "AA " | "DD " | "AU " | "UA " | "DU " | "UD "
+            )
+        })
+        .map(|(_, path)| path)
+        .collect();
+    let head = git.commit("HEAD");
+    // "since" compares with the start itself. "diverged" compares with the last
+    // commit that the start and the branch share. "lost" can only use HEAD.
+    let (against, since) = match (start.or(base), &head) {
+        (Some(UNBORN), _) => (git.empty_tree()?, "since"),
+        (Some(id), Some(head)) => match git.commit(id) {
+            Some(id) => match git.line(&["merge-base", &id, head]) {
+                Ok(shared) if shared == id => (id, "since"),
+                Ok(shared) => (shared, "diverged"),
+                Err(_) => (head.clone(), "lost"),
+            },
+            None => (head.clone(), "lost"),
+        },
+        (Some(_), None) => (git.empty_tree()?, "lost"),
+        (None, Some(head)) => (head.clone(), "head"),
+        // Before the first commit, everything added so far is new.
+        (None, None) => (git.empty_tree()?, "head"),
     };
+    job.check()?;
+    // What the branch already holds, which `status` no longer mentions.
+    let (mut committed, mut commits) = (HashSet::new(), 0);
+    if let Some(head) = head.as_ref().filter(|head| **head != against) {
+        let form = ["--name-only", "-z", "--no-renames", &against, head];
+        let (names, _) = git.diff(&form, &["."], STATUS_LIMIT * 4)?;
+        committed = names.split_terminator('\0').map(str::to_owned).collect();
+        let range = if start == Some(UNBORN) {
+            head.clone()
+        } else {
+            format!("{against}..{head}")
+        };
+        let count = git.line(&["rev-list", "--count", &range, "--", "."])?;
+        commits = count.parse().unwrap_or(0);
+    }
     // Git's diff includes committed, staged and unstaged tracked changes
-    // against the same tree. Settings of the repository can't change its form.
-    let diff = |form: &[&str], limit| {
-        let mut args = vec!["diff"];
-        args.extend(form);
-        args.extend([
-            "--no-ext-diff",
-            "--no-textconv",
-            "--no-color",
-            "--no-relative",
-            "--find-renames",
-            "--src-prefix=a/",
-            "--dst-prefix=b/",
-            "--ignore-submodules=all",
-            &against,
-            "--",
-            ".",
-        ]);
-        git.run(&args, limit)
-    };
-    let (patch, patch_truncated) = diff(&["--patch"], PATCH_LIMIT)?;
-    // "12 files changed, 3 insertions(+)". Says what a cut preview leaves out.
-    let files = patch_truncated
-        .then(|| diff(&["--shortstat"], STATUS_LIMIT).ok())
-        .flatten()
-        .and_then(|(line, _)| line.split_whitespace().next()?.parse::<usize>().ok());
+    // against the same tree.
+    let form = ["--raw", "--numstat", "-z", "--find-renames", &against];
+    let (list, list_truncated) = git.diff(&form, &["."], STATUS_LIMIT * 4)?;
+    let mut changes = changed(&list, list_truncated);
+    let form = ["--patch", "--find-renames", &against];
+    let (mut patch, patch_truncated) = git.diff(&form, &["."], PATCH_LIMIT)?;
+    let files = patch_truncated.then_some(changes.len());
+    if patch_truncated {
+        // Whole files only. The viewer asks for the others one by one.
+        let cut = patch.rfind("\ndiff --git ").map_or(0, |at| at + 1);
+        patch.truncate(cut);
+    }
+    let mut budget = STAMPS_LIMIT;
+    let mut room = NEW_FILES_LIMIT;
+    let tracked = changes.len();
+    for path in &untracked {
+        let mut file = Map::new();
+        file.insert("path".into(), json!(format!("{prefix}{path}")));
+        file.insert("status".into(), json!("A"));
+        file.insert("untracked".into(), json!(true));
+        changes.push(file);
+    }
+    for (index, file) in changes.iter_mut().enumerate() {
+        job.check()?;
+        let name = file["path"].as_str().unwrap_or_default().to_owned();
+        let path = top.join(&name);
+        file.insert("stamp".into(), json!(stamp(&path, &mut budget)));
+        if index >= tracked {
+            // Git lists a repository inside this one as a folder.
+            if !name.ends_with('/') && room > 0 {
+                room -= new_file(file, &path, NEW_FILE_LIMIT.min(room));
+                // Better all of it on request than an arbitrary piece now.
+                if file.get("partial").is_some() && room == 0 {
+                    file.remove("content");
+                    file.remove("partial");
+                }
+            }
+        } else {
+            if committed.contains(&name) {
+                file.insert("committed".into(), json!(true));
+            }
+            if conflicts.contains(name.as_str()) {
+                file.insert("status".into(), json!("U"));
+            }
+        }
+    }
     Ok(json!({
-        "git":true, "worktrees":worktrees, "base":base, "unborn":unborn && base.is_none(),
+        "git":true, "worktrees":worktrees, "base":base,
+        "unborn":head.is_none() && base.is_none(),
         "status":status, "untracked":untracked, "patch":patch, "files":files,
         "truncated": status_truncated || patch_truncated,
         "untrackedTruncated": status_truncated,
+        "changes":changes, "changesTruncated":status_truncated || list_truncated,
+        "against":against, "since":since, "commits":commits,
+        "root":top, "prefix":prefix,
     }))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{fs, path::PathBuf};
+
+    fn review(root: &Path, base: Option<&str>) -> Result<Value, String> {
+        super::review(root, base, None, &Job::default())
+    }
+
+    fn since(root: &Path, start: &str) -> Value {
+        super::review(root, None, Some(start), &Job::default()).unwrap()
+    }
+
+    /// One listed file, by its path in the repository.
+    fn file<'a>(result: &'a Value, path: &str) -> &'a Value {
+        let files = result["changes"].as_array().unwrap();
+        let found = files.iter().find(|f| f["path"] == path);
+        found.unwrap_or_else(|| panic!("{path} is not in {files:?}"))
+    }
 
     fn repository() -> (tempfile::TempDir, PathBuf) {
         let fixture = tempfile::tempdir().unwrap();
@@ -274,14 +697,21 @@ mod tests {
         assert_eq!(result["untracked"], json!(["new file"]));
         assert_eq!(result["status"], "?? new file");
         assert_eq!(result["files"], Value::Null);
-        assert!(!result.to_string().contains("not for preview"));
+        assert_eq!(file(&result, "new file")["content"], "not for preview");
+        assert_eq!(file(&result, "tracked")["committed"], true);
         assert!(review(&dir, Some("--stat")).is_err());
         assert_eq!(review(&dir, None).unwrap()["patch"], "");
         fs::write(dir.join("tracked"), "x".repeat(PATCH_LIMIT + 1)).unwrap();
         let result = review(&dir, None).unwrap();
         assert_eq!(result["truncated"], true);
         assert_eq!(result["files"], 1);
-        assert_eq!(text(&result, "patch").len(), PATCH_LIMIT);
+        // A file that doesn't fit is listed, and shown when asked for.
+        assert_eq!(text(&result, "patch"), "");
+        assert_eq!(file(&result, "tracked")["added"], 1);
+        let args = json!({"against":result["against"]});
+        let one = one(&dir, &args, "tracked", &Job::default()).unwrap();
+        assert_eq!(one["partial"], true);
+        assert_eq!(text(&one, "patch").len(), PATCH_LIMIT);
     }
 
     #[test]
@@ -328,10 +758,11 @@ mod tests {
     #[test]
     fn status_records_survive_odd_paths_and_truncation() {
         let records = " M in/a b\0R  in/new\0in/old\0?? in/line\nbreak\0?? in/cu";
-        let (lines, untracked) = status_lines(records, true, "in/");
+        let (lines, untracked, paths) = status_lines(records, true, "in/");
         assert_eq!(lines, " M in/a b\nR  in/old -> in/new\n?? in/line\nbreak");
         assert_eq!(untracked, ["line\nbreak"]);
-        assert_eq!(status_lines("", false, ""), (String::new(), vec![]));
+        assert_eq!(paths, ["in/a b", "in/new", "in/old", "in/line\nbreak"]);
+        assert_eq!(status_lines("", false, ""), (String::new(), vec![], vec![]));
     }
 
     #[cfg(unix)]
@@ -371,6 +802,12 @@ mod tests {
         );
         run(&dir, &["add", "."]);
         run(&dir, &["commit", "-qm", "initial"]);
+        // Work that is committed since the start, and a new file.
+        let first = run(&dir, &["rev-parse", "HEAD"]);
+        fs::write(dir.join("later"), "later\n").unwrap();
+        run(&dir, &["add", "later"]);
+        run(&dir, &["commit", "-qm", "later", "--", "later"]);
+        fs::write(dir.join("loose"), "loose\n").unwrap();
         let program = |name: &str| format!("sh -c 'echo {name} >> \"{}\"; cat'", ran.display());
         for key in [
             "filter.evil.clean",
@@ -381,11 +818,13 @@ mod tests {
             "core.fsmonitor",
             "core.pager",
             "core.sshCommand",
+            "gpg.program",
         ] {
             run(&dir, &["config", key, &program(key)]);
         }
         run(&dir, &["config", "filter.evil.required", "true"]);
         run(&dir, &["config", "filter.evil.two.required", "true"]);
+        run(&dir, &["config", "log.showSignature", "true"]);
         run(&dir, &["config", "color.diff", "always"]);
         run(&dir, &["config", "diff.noprefix", "true"]);
         // Settings that live outside the repository's own file.
@@ -415,7 +854,8 @@ mod tests {
         for key in ["filter.inner.clean", "core.fsmonitor", "diff.external"] {
             run(&module, &["config", key, &program("submodule")]);
         }
-        fs::write(module.join("code"), "after\n").unwrap();
+        // As long as before, so Git has to read it, and filter it, to compare.
+        fs::write(module.join("code"), "behind\n").unwrap();
         let hook = dir.join(".git/hooks/post-index-change");
         fs::create_dir_all(hook.parent().unwrap()).unwrap();
         fs::write(
@@ -458,12 +898,157 @@ mod tests {
         // Setting up may have run some of these. Only the review counts.
         let _ = fs::remove_file(&ran);
         let result = review(&dir, None).unwrap();
+        let started = start(&dir, &Job::default()).unwrap();
+        let all = since(&dir, first.trim());
+        // Compares with an empty tree, which Git must not store to name it.
+        let unborn = since(&dir, UNBORN);
+        let args = json!({"against":all["against"]});
+        let single = one(&dir, &args, "converted", &Job::default()).unwrap();
+        let loose = json!({"against":all["against"], "untracked":true});
+        let loose = one(&dir, &loose, "loose", &Job::default()).unwrap();
         assert!(!ran.exists(), "{}", fs::read_to_string(&ran).unwrap());
         assert_eq!(before, snapshot());
+        assert!(started["dirty"]["filtered"].is_string());
+        assert_eq!(all["commits"], 1);
+        assert_eq!(unborn["commits"], 2);
+        assert_eq!(file(&all, "later")["committed"], true);
+        assert!(text(&single, "patch").contains("+after\n"));
+        assert_eq!(loose["content"], "loose\n");
+        let names = result["changes"].as_array().unwrap();
+        assert!(!names.iter().any(|f| f["path"] == "touched"), "{names:?}");
         let patch = text(&result, "patch");
         for name in FILES {
             assert!(patch.contains(&format!("+++ b/{name}\n")), "{patch}");
         }
         assert_eq!(patch.matches("+after\n").count(), FILES.len());
+    }
+
+    #[test]
+    fn committed_work_stays_in_view_and_a_changed_branch_is_reported() {
+        let (_fixture, dir) = repository();
+        assert_eq!(start(&dir, &Job::default()).unwrap()["commit"], UNBORN);
+        fs::write(dir.join("first"), "one\n").unwrap();
+        fs::write(dir.join("mine"), "mine\n").unwrap();
+        run(&dir, &["add", "."]);
+        run(&dir, &["commit", "-qm", "initial"]);
+        // A session that began before the first commit sees everything.
+        let result = since(&dir, UNBORN);
+        assert_eq!(result["commits"], 1);
+        assert_eq!(file(&result, "first")["committed"], true);
+
+        fs::write(dir.join("mine"), "edited\n").unwrap();
+        fs::write(dir.join("note"), "note\n").unwrap();
+        let begun = start(&dir, &Job::default()).unwrap();
+        let commit = text(&begun, "commit").to_owned();
+        assert_eq!(begun["more"], false);
+        assert_eq!(begun["dirty"].as_object().unwrap().len(), 2);
+        fs::write(dir.join("first"), "two\n").unwrap();
+        run(&dir, &["commit", "-qm", "work", "--", "first"]);
+        let result = since(&dir, &commit);
+        assert_eq!(result["since"], "since");
+        assert_eq!(file(&result, "first")["committed"], true);
+        assert_eq!(file(&result, "mine")["committed"], Value::Null);
+        assert!(text(&result, "patch").contains("+two"));
+        // Untouched since the start, and later not.
+        for name in ["mine", "note"] {
+            assert_eq!(file(&result, name)["stamp"], begun["dirty"][name]);
+        }
+        fs::write(dir.join("note"), "other\n").unwrap();
+        let result = since(&dir, &commit);
+        assert_ne!(file(&result, "note")["stamp"], begun["dirty"]["note"]);
+
+        run(&dir, &["commit", "-qam", "more"]);
+        run(&dir, &["checkout", "-q", "-b", "side", "HEAD~2"]);
+        fs::write(dir.join("side"), "side\n").unwrap();
+        run(&dir, &["add", "side"]);
+        run(&dir, &["commit", "-qm", "side"]);
+        let tip = run(&dir, &["rev-parse", "HEAD"]);
+        run(&dir, &["checkout", "-q", "-"]);
+        let result = since(&dir, tip.trim());
+        assert_eq!(result["since"], "diverged");
+        assert_eq!(result["against"], commit.as_str());
+        assert_eq!(since(&dir, &"0".repeat(40))["since"], "lost");
+
+        run(&dir, &["checkout", "-qf", "side"]);
+        fs::write(dir.join("first"), "three\n").unwrap();
+        run(&dir, &["commit", "-qam", "clash"]);
+        let merge = Command::new("git")
+            .current_dir(&dir)
+            .args([
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.invalid",
+            ])
+            .args(["merge", "-q", "-"])
+            .output();
+        assert!(!merge.unwrap().status.success());
+        let result = review(&dir, None).unwrap();
+        assert_eq!(file(&result, "first")["status"], "U");
+    }
+
+    #[test]
+    fn new_files_show_their_text_but_never_what_a_link_points_to() {
+        let (outside, elsewhere) = repository();
+        fs::write(elsewhere.join("secret"), "secret\n").unwrap();
+        let (_fixture, dir) = repository();
+        fs::write(dir.join("text"), "a\nb").unwrap();
+        fs::write(dir.join("empty"), "").unwrap();
+        fs::write(dir.join("binary"), b"a\0b").unwrap();
+        fs::write(dir.join("large"), "line\n".repeat(NEW_FILE_LIMIT)).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(elsewhere.join("secret"), dir.join("link")).unwrap();
+        let result = review(&dir, None).unwrap();
+        assert_eq!(file(&result, "text")["content"], "a\nb");
+        assert_eq!(file(&result, "text")["added"], 2);
+        assert_eq!(file(&result, "empty")["added"], 0);
+        assert_eq!(file(&result, "binary")["binary"], true);
+        assert_eq!(file(&result, "binary")["content"], Value::Null);
+        assert_eq!(file(&result, "large")["partial"], true);
+        #[cfg(unix)]
+        {
+            let link = text(file(&result, "link"), "content");
+            assert!(link.ends_with("/secret"), "{link}");
+        }
+        for path in ["../secret", "/etc/hosts", "", "a/../../b"] {
+            let args = json!({"against":result["against"], "untracked":true});
+            assert!(one(&dir, &args, path, &Job::default()).is_err(), "{path}");
+        }
+        drop(outside);
+    }
+
+    #[test]
+    fn lists_conflicts_renames_and_modes_once() {
+        let zero = "0".repeat(40);
+        let records = format!(
+            ":000000 000000 {zero} {zero} U\0both\0:100644 100644 {zero} {zero} M\0both\0\
+             :100644 100644 {zero} {zero} M\0touched\0:100644 100755 {zero} {zero} M\0mode\0\
+             :100644 100644 {zero} {zero} R090\0old\0new\0:100644 100644 {zero} {zero} M\0logo\0\
+             3\t1\tboth\x000\t0\tmode\x002\t0\t\0old\0new\0-\t-\tlogo\0"
+        );
+        let files = changed(&records, false);
+        let names: Vec<_> = files.iter().map(|f| f["path"].as_str().unwrap()).collect();
+        assert_eq!(names, ["both", "mode", "new", "logo"]);
+        assert_eq!(
+            (&files[0]["status"], &files[0]["added"]),
+            (&json!("U"), &json!(3))
+        );
+        assert_eq!(files[2]["from"], "old");
+        assert_eq!(files[3]["binary"], true);
+        for end in 0..records.len() {
+            changed(&records[..end], true);
+        }
+    }
+
+    #[test]
+    fn a_cancelled_review_stops_before_it_reads_more() {
+        let (_fixture, dir) = repository();
+        let job = Job::default();
+        job.cancel();
+        let result = super::review(&dir, None, None, &job);
+        assert_eq!(result.unwrap_err(), CANCELLED);
+        let none = |_: &Value| -> Result<(PathBuf, Option<String>), String> { unreachable!() };
+        let args = json!({"id":"gone"});
+        assert!(command("workspace_review_cancel", &args, none).is_ok());
     }
 }
