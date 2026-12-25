@@ -593,8 +593,49 @@ struct Rules {
     global_until: Option<u64>,
     #[serde(default)]
     harnesses_until: HashMap<String, u64>,
+    #[serde(default)]
+    older: Vec<OlderRules>,
 }
+
+/// Rules of a session host that an earlier version started. Its sessions keep
+/// approving by these, whatever the current rules say.
+#[derive(serde::Deserialize)]
+struct OlderRules {
+    global: bool,
+    harnesses: Vec<String>,
+    sessions: Vec<String>,
+    /// The host did not answer, so its rules may still be on.
+    #[serde(default)]
+    unknown: bool,
+}
+impl OlderRules {
+    fn notice(&self, title: impl Fn(&str) -> Option<String>) -> String {
+        let names: Vec<_> = self.sessions.iter().filter_map(|id| title(id)).collect();
+        let mut text = if self.unknown {
+            "Sessions from an older version of Kernel don’t answer and may still approve by themselves"
+        } else {
+            "Still on for sessions from an older version of Kernel"
+        }
+        .to_owned();
+        if !names.is_empty() {
+            text += &format!(": {}", names.join(", "));
+        }
+        text + "."
+    }
+}
+
 impl Rules {
+    /// Never plain "Off" while a session may still approve by itself.
+    fn status(&self) -> String {
+        match self.global_until {
+            _ if !self.global && self.older.iter().any(|o| o.global || o.unknown) => {
+                "Off for new sessions only".into()
+            }
+            _ if !self.global => "Off".into(),
+            Some(until) => format!("On until {} · Turn off", clock(until)),
+            None => "On · Turn off".into(),
+        }
+    }
     fn next_end(&self) -> Option<u64> {
         let ends = self.harnesses_until.values().copied();
         ends.chain(self.global_until).min()
@@ -692,13 +733,14 @@ impl ApprovalSettings {
             "acp_set_approval",
             args,
             move |app, result, _, cx| {
-                if let Err(error) = result {
-                    let _ = state.update(cx, |s, cx| {
-                        s.busy = false;
-                        s.error = Some(error);
-                        cx.notify();
-                    });
-                } else if state.upgrade().is_some() && app.approval_host() == host {
+                // Part of a change can succeed, so read the rules again either way.
+                let reload = state.upgrade().is_some() && app.approval_host() == host;
+                let _ = state.update(cx, |s, cx| {
+                    s.busy = reload;
+                    s.error = result.err();
+                    cx.notify();
+                });
+                if reload {
                     Self::load(app, &host, state);
                 }
             },
@@ -791,11 +833,7 @@ impl RenderOnce for ApprovalSettings {
                 );
             } else {
                 let state = state.clone();
-                let status = match rules.global_until {
-                    _ if !rules.global => "Off".to_owned(),
-                    Some(until) => format!("On until {} · Turn off", clock(until)),
-                    None => "On · Turn off".into(),
-                };
+                let status = rules.status();
                 let on = rules.global;
                 let label = format!("Force approve all sessions on {machine}: {status}");
                 let toggle = if on {
@@ -850,6 +888,49 @@ impl RenderOnce for ApprovalSettings {
                     .child(div().flex_1().min_w_0().child(name))
                     .child(off),
                 );
+            }
+            let mut index = rules.harnesses.len() + 1;
+            for older in rules.older.iter().filter(|_| !rules.global) {
+                let app = self.kernel.read(cx);
+                let notice = older.notice(|id| {
+                    let mut all = app.catalog.sessions.iter();
+                    let e =
+                        all.find(|e| e.host == self.host && e.session_id.as_deref() == Some(id));
+                    e.map(|e| e.title.clone())
+                });
+                body = body.child(
+                    hint(notice.clone())
+                        .id(("approval-older", index))
+                        .role(Role::Status)
+                        .aria_label(notice)
+                        .text_color(rgb(AMBER)),
+                );
+                let global = json!({"scope":"global","enabled":false});
+                let mut rows = vec![];
+                if older.unknown {
+                    rows.push(("All older sessions".into(), "Try again", global));
+                } else if older.global {
+                    rows.push(("All older sessions".into(), "On · Turn off", global));
+                }
+                for key in older
+                    .harnesses
+                    .iter()
+                    .filter(|k| !rules.harnesses.contains(k))
+                {
+                    rows.push((
+                        format!("Older {} sessions", rule_name(key)),
+                        "On · Turn off",
+                        json!({"scope":"harness","harnessKey":key,"enabled":false}),
+                    ));
+                }
+                for (name, action, args) in rows {
+                    body = body.child(
+                        button(index, format!("{name}: {action}"), args)
+                            .child(div().flex_1().min_w_0().child(name))
+                            .child(action),
+                    );
+                    index += 1;
+                }
             }
         }
         body.when_some(current.error.clone(), |b, error| {
@@ -975,6 +1056,33 @@ mod tests {
         let new = rules(json!({"global":true,"harnesses":[],"timed":true,"globalUntil":1}));
         assert_eq!(new.grants()[0].1, Some(60));
         assert_eq!(new.global_until, Some(1));
+    }
+    #[test]
+    fn approval_never_reads_as_off_while_older_sessions_may_approve() {
+        let rules = |v| serde_json::from_value::<Rules>(v).unwrap();
+        let title = |id: &str| (id == "s").then(|| "Fix the login".to_owned());
+        assert_eq!(
+            rules(json!({"global":false,"harnesses":[]})).status(),
+            "Off"
+        );
+        for (older, says) in [
+            (
+                json!({"global":true,"harnesses":[],"sessions":["s"]}),
+                "Still on",
+            ),
+            (
+                json!({"unknown":true,"global":false,"harnesses":[],"sessions":["s"]}),
+                "may still approve",
+            ),
+        ] {
+            let rules = rules(json!({"global":false,"harnesses":[],"older":[older]}));
+            assert_eq!(rules.status(), "Off for new sessions only");
+            let notice = rules.older[0].notice(title);
+            assert!(
+                notice.contains(says) && notice.ends_with(": Fix the login."),
+                "{notice}"
+            );
+        }
     }
     #[test]
     fn rule_labels_match_known_harnesses_and_keep_invalid_rules_removable() {

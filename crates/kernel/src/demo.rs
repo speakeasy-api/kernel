@@ -128,6 +128,10 @@ const SCENES: &[(&str, &str)] = &[
         "force-timed",
         "Force approval on for the machine until a set time",
     ),
+    (
+        "force-older",
+        "Settings while older sessions still approve by themselves",
+    ),
     ("permission-edit", "Permission request that changes files"),
     ("permission-armed", "“Always allow” asking for confirmation"),
     ("permission-force", "Force approve asking for confirmation"),
@@ -778,6 +782,10 @@ impl World {
         if scene == "force-timed" {
             world.approvals["global"] = json!(true);
             world.approvals["until"] = json!(unix_ms(-2700) / 1000);
+        }
+        if scene == "force-older" {
+            world.approvals["older"] =
+                json!([{"global":true, "harnesses":[], "sessions":["refunds"]}]);
         }
         if scene == "settings" {
             world.approvals["harnesses"] =
@@ -1724,6 +1732,9 @@ impl Demo {
         });
         let mut state = json!({"global":rules["global"], "harnesses":rules["harnesses"],
             "session":session, "seen":true, "timed":true, "timedScopes":true});
+        if alias.is_empty() && rules["older"].is_array() {
+            state["older"] = rules["older"].clone();
+        }
         if rules["until"].is_number() {
             state["globalUntil"] = rules["until"].clone();
         }
@@ -1762,6 +1773,7 @@ impl Demo {
         };
         let list = match scope.as_str() {
             Some("global") => {
+                self.world.approvals["older"] = Value::Null;
                 self.world.approvals["global"] = json!(enabled);
                 self.world.approvals["until"] = json!(minutes.map(|m| unix_ms(-60 * m) / 1000));
                 None
@@ -2473,7 +2485,7 @@ fn stage(app: &mut Kernel, scene: &str, w: &mut Window, cx: &mut Context<Kernel>
             request(app, "refunds", data, w, cx);
             app.open_environment(w, cx);
         }
-        "settings" => app.show(Panel::Settings, w, cx),
+        "settings" | "force-older" => app.show(Panel::Settings, w, cx),
         "machines" => app.show(Panel::Machines, w, cx),
         "pairing" => {
             app.show(Panel::Machines, w, cx);

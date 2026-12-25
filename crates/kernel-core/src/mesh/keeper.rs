@@ -155,13 +155,183 @@ fn decode<T: DeserializeOwned>(line: Option<String>) -> io::Result<T> {
     )?)
 }
 
-type Request = (Call, oneshot::Sender<Response>);
-// Old hosts may still own live pipes. They accept reattachments only; all
-// launches (including a resume after disconnect) belong to this build.
+/// Why a host gave no answer of its own.
+#[derive(Debug)]
+enum Lost {
+    /// Nothing listens there any more, so its sessions ended too.
+    Gone,
+    Unreachable(String),
+}
+type Reply = Result<Response, Lost>;
+type Request = (Call, oneshot::Sender<Reply>);
+
+/// How long an old host may take to answer about approval.
+const ANSWER: Duration = Duration::from_secs(4);
+const RETRY: Duration = Duration::from_millis(if cfg!(test) { 50 } else { 5000 });
+
+/// A host of an earlier version. It may still own live pipes, but accepts
+/// reattachments only; all launches (including a resume after disconnect)
+/// belong to this build.
+struct Older {
+    channel: Channel,
+    known: Mutex<Known>,
+}
+
+#[derive(Default)]
+struct Known {
+    /// The sessions it last reported, with their harness and folder if known.
+    sessions: BTreeMap<String, (Option<String>, String)>,
+    /// Rules that were turned off here, but that this host has not confirmed.
+    ending: Vec<Value>,
+}
+
+fn harness_key(args: &Value) -> String {
+    serde_json::json!([args["executable"], args["args"]]).to_string()
+}
+
+fn approves(rules: &Value, scope: &str, key: &Value) -> bool {
+    match scope {
+        "global" => rules["global"] == true,
+        _ => rules["harnesses"]
+            .as_array()
+            .is_some_and(|keys| keys.contains(key)),
+    }
+}
+
+impl Older {
+    fn new(channel: Channel) -> Arc<Self> {
+        Arc::new(Self {
+            channel,
+            known: Mutex::default(),
+        })
+    }
+
+    async fn ask(&self, command: &str, args: Value) -> Reply {
+        let call = Call::Dispatch(LOCAL.into(), command.into(), args);
+        timeout(ANSWER, self.channel.ask(call))
+            .await
+            .unwrap_or_else(|_| Err(Lost::Unreachable("Kernel session host is busy".into())))
+    }
+
+    fn learn(&self, running: &[Value]) {
+        let mut known = self.known.lock().unwrap();
+        known.sessions = running
+            .iter()
+            .filter_map(|s| {
+                let folder = s["cwd"].as_str().unwrap_or_default().to_owned();
+                Some((
+                    s["sessionId"].as_str()?.to_owned(),
+                    (Some(harness_key(s)), folder),
+                ))
+            })
+            .collect();
+    }
+
+    /// End one rule on this host. Returns whether it is certain that the host no
+    /// longer approves by it. An old host saves all its rules with each change,
+    /// so it is only asked to change one that it still has.
+    async fn end(&self, rule: &Value) -> bool {
+        let (scope, key) = (
+            rule["scope"].as_str().unwrap_or_default(),
+            &rule["harnessKey"],
+        );
+        let off = match self.ask("acp_approvals", Value::Null).await {
+            Ok(Ok(rules)) if approves(&rules, scope, key) => {
+                match self.ask("acp_set_approval", rule.clone()).await {
+                    Ok(result) => result.is_ok(),
+                    Err(lost) => matches!(lost, Lost::Gone),
+                }
+            }
+            // A host without rules, or without readable ones, always asks.
+            Ok(_) | Err(Lost::Gone) => true,
+            Err(Lost::Unreachable(_)) => false,
+        };
+        let mut known = self.known.lock().unwrap();
+        known.ending.retain(|r| r != rule);
+        if !off {
+            known.ending.push(rule.clone());
+        }
+        off
+    }
+
+    fn reopen(&self, scope: &Value) {
+        let mut known = self.known.lock().unwrap();
+        known.ending.retain(|rule| rule["scope"] != *scope);
+    }
+
+    /// Try again until the host confirms, is gone or this app closes.
+    fn keep_ending(self: &Arc<Self>) {
+        let weak = Arc::downgrade(self);
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(RETRY).await;
+                let Some(old) = weak.upgrade() else { return };
+                let ending = old.known.lock().unwrap().ending.clone();
+                if ending.is_empty() {
+                    return;
+                }
+                for rule in ending {
+                    old.end(&rule).await;
+                }
+            }
+        });
+    }
+
+    /// Which of its sessions approve by themselves because of a rule for all
+    /// sessions or for a harness. None when no session does.
+    async fn unattended(&self) -> Option<Value> {
+        let rules = match self.ask("acp_approvals", Value::Null).await {
+            Ok(Ok(rules)) => rules,
+            Ok(Err(_)) | Err(Lost::Gone) => return None,
+            Err(Lost::Unreachable(_)) => {
+                return Some(
+                    serde_json::json!({"unknown":true, "global":false, "harnesses":[],
+                    "sessions":self.known.lock().unwrap().sessions.keys().collect::<Vec<_>>()}),
+                );
+            }
+        };
+        if rules["global"] != true && rules["harnesses"].as_array().is_none_or(Vec::is_empty) {
+            return None;
+        }
+        if matches!(
+            timeout(ANSWER, self.channel.ask(Call::Empty)).await,
+            Ok(Ok(Ok(Value::Bool(true))))
+        ) {
+            return None;
+        }
+        if let Ok(Ok(Value::Array(running))) = self.ask("acp_running", Value::Null).await {
+            self.learn(&running);
+        }
+        let known = self.known.lock().unwrap();
+        let sessions: Vec<_> = known
+            .sessions
+            .iter()
+            .filter(|(_, (key, _))| {
+                key.as_ref().is_none_or(|key| {
+                    approves(&rules, "global", &Value::Null)
+                        || approves(&rules, "harness", &Value::String(key.clone()))
+                })
+            })
+            .map(|(id, _)| id)
+            .collect();
+        // It has sessions for other devices that it does not list.
+        (!sessions.is_empty() || known.sessions.is_empty()).then(|| {
+            serde_json::json!({"global":rules["global"] == true,
+                "harnesses":rules["harnesses"], "sessions":sessions})
+        })
+    }
+}
+
+struct Attached {
+    /// Index of the old host that owns the session.
+    older: Option<usize>,
+    harness: String,
+}
+
 pub(super) struct Proxy {
     current: Channel,
-    legacy: Vec<Channel>,
-    legacy_viewers: Mutex<HashMap<(String, String), usize>>,
+    legacy: Vec<Arc<Older>>,
+    viewers: Mutex<HashMap<(String, String), Attached>>,
 }
 
 impl Proxy {
@@ -177,12 +347,12 @@ impl Proxy {
             .and_then(|p| previous_hosts(p).ok())
             .unwrap_or_default()
             .into_iter()
-            .map(|p| Channel::start(sessions.clone(), emit.clone(), Ok(p), true))
+            .map(|p| Older::new(Channel::start(sessions.clone(), emit.clone(), Ok(p), true)))
             .collect();
         Self {
             current: Channel::start(sessions, emit, path, false),
             legacy,
-            legacy_viewers: Mutex::default(),
+            viewers: Mutex::default(),
         }
     }
 
@@ -195,8 +365,12 @@ impl Proxy {
                 let mut states = self.current.call(call).await?;
                 for old in &self.legacy {
                     if let (Some(all), Ok(Value::Object(previous))) =
-                        (states.as_object_mut(), old.call(Call::States).await)
+                        (states.as_object_mut(), old.channel.call(Call::States).await)
                     {
+                        let mut known = old.known.lock().unwrap();
+                        for id in previous.keys() {
+                            known.sessions.entry(id.clone()).or_default();
+                        }
                         all.extend(previous);
                     }
                 }
@@ -207,18 +381,63 @@ impl Proxy {
                 for old in &self.legacy {
                     let query = Call::Dispatch(LOCAL.into(), "acp_running".into(), Value::Null);
                     if let (Some(all), Ok(Value::Array(previous))) =
-                        (running.as_array_mut(), old.call(query).await)
+                        (running.as_array_mut(), old.channel.call(query).await)
                     {
+                        old.learn(&previous);
                         all.extend(previous);
                     }
                 }
                 return Ok(running);
             }
+            // Each host applies its own copy of the rules. New sessions belong to
+            // the current one, so its answer comes first.
+            Call::Dispatch(_, command, args)
+                if command == "acp_approvals" && args["connectionId"].is_null() =>
+            {
+                let mut rules = self.current.call(call).await?;
+                let mut older = Vec::new();
+                for old in &self.legacy {
+                    older.extend(old.unattended().await);
+                }
+                if !older.is_empty() {
+                    rules["older"] = Value::Array(older);
+                }
+                return Ok(rules);
+            }
+            Call::Dispatch(client, command, args)
+                if command == "acp_set_approval"
+                    && args["enabled"] == false
+                    && matches!(args["scope"].as_str(), Some("global" | "harness")) =>
+            {
+                let mut rule = serde_json::json!({"scope":args["scope"], "enabled":false});
+                if args["scope"] == "harness" {
+                    rule["harnessKey"] = match args["connectionId"].as_str() {
+                        Some(alias) if args["harnessKey"].is_null() => {
+                            let viewers = self.viewers.lock().unwrap();
+                            let viewer = viewers.get(&(client.clone(), alias.to_owned()));
+                            viewer
+                                .ok_or("Session is not attached on this device")?
+                                .harness
+                                .clone()
+                                .into()
+                        }
+                        _ => args["harnessKey"].clone(),
+                    };
+                }
+                return self.end(rule).await;
+            }
             Call::Dispatch(client, command, args) => {
                 if let Some(alias) = args["connectionId"].as_str() {
                     let key = (client.clone(), alias.to_owned());
                     if command == "acp_connect" {
-                        self.legacy_viewers.lock().unwrap().remove(&key);
+                        let attached = |older| Attached {
+                            older,
+                            harness: harness_key(args),
+                        };
+                        self.viewers
+                            .lock()
+                            .unwrap()
+                            .insert(key.clone(), attached(None));
                         if args["attach"] != "resume" {
                             return self.current.call(call).await;
                         }
@@ -226,6 +445,7 @@ impl Proxy {
                         probe["reattachOnly"] = Value::Bool(true);
                         for (index, old) in self.legacy.iter().enumerate() {
                             if let Ok(mut wire) = old
+                                .channel
                                 .call(Call::Dispatch(
                                     client.clone(),
                                     command.clone(),
@@ -236,21 +456,32 @@ impl Proxy {
                                 if client == LOCAL {
                                     wire["legacyHost"] = Value::Bool(true);
                                 }
-                                self.legacy_viewers.lock().unwrap().insert(key, index);
+                                self.viewers
+                                    .lock()
+                                    .unwrap()
+                                    .insert(key, attached(Some(index)));
                                 return Ok(wire);
                             }
                         }
                     } else {
                         let index = {
-                            let mut viewers = self.legacy_viewers.lock().unwrap();
+                            let mut viewers = self.viewers.lock().unwrap();
                             if command == "acp_disconnect" {
-                                viewers.remove(&key)
+                                viewers.remove(&key).and_then(|v| v.older)
                             } else {
-                                viewers.get(&key).copied()
+                                viewers.get(&key).and_then(|v| v.older)
                             }
                         };
                         if let Some(index) = index {
-                            return self.legacy[index].call(call).await;
+                            let old = &self.legacy[index];
+                            // The user turned a rule on again there. Do not end it later.
+                            let on = if command == "acp_set_approval" {
+                                &args["scope"]
+                            } else {
+                                &args["forceScope"]
+                            };
+                            old.reopen(on);
+                            return old.channel.call(call).await;
                         }
                     }
                 }
@@ -260,9 +491,43 @@ impl Proxy {
         self.current.call(call).await
     }
 
+    /// Turn a rule off on every host. A host that does not confirm is named in the
+    /// error and asked again later.
+    async fn end(&self, rule: Value) -> Response {
+        let call = Call::Dispatch(LOCAL.into(), "acp_set_approval".into(), rule.clone());
+        let current = self.current.call(call).await;
+        let mut unsure = false;
+        let mut folders = BTreeSet::new();
+        for old in &self.legacy {
+            if old.end(&rule).await {
+                continue;
+            }
+            unsure = true;
+            old.keep_ending();
+            for (key, folder) in old.known.lock().unwrap().sessions.values() {
+                let applies = rule["scope"] == "global"
+                    || key.as_ref().is_none_or(|key| rule["harnessKey"] == **key);
+                if let Some(name) = Path::new(folder).file_name().filter(|_| applies) {
+                    folders.insert(name.to_string_lossy().into_owned());
+                }
+            }
+        }
+        current?;
+        if !unsure {
+            return Ok(Value::Null);
+        }
+        let folders = folders.into_iter().collect::<Vec<_>>().join(", ");
+        let which = if folders.is_empty() {
+            String::new()
+        } else {
+            format!(" in {folders}")
+        };
+        Err(format!("Off for new sessions, but sessions{which} from an older version of Kernel did not confirm and may still approve by themselves."))
+    }
+
     pub fn prune(&self, routes: Option<Routes>) {
         for old in &self.legacy {
-            old.prune(routes.clone());
+            old.channel.prune(routes.clone());
         }
         self.current.prune(routes);
     }
@@ -284,22 +549,28 @@ impl Channel {
                 let path = match &path {
                     Ok(path) => path,
                     Err(error) => {
-                        let _ = first.1.send(Err(error.to_string()));
+                        let _ = first.1.send(Err(Lost::Unreachable(error.to_string())));
                         continue;
                     }
                 };
                 let mut stream = match connect(path, legacy).await {
                     Ok(stream) => stream,
                     Err(e) => {
-                        let _ = first.1.send(Err(e.to_string()));
+                        use io::ErrorKind::{ConnectionRefused, NotFound};
+                        let gone = legacy && matches!(e.kind(), ConnectionRefused | NotFound);
+                        let _ = first.1.send(Err(if gone {
+                            Lost::Gone
+                        } else {
+                            Lost::Unreachable(e.to_string())
+                        }));
                         continue;
                     }
                 };
                 // A second desktop must not wait indefinitely behind the first.
                 if !matches!(timeout(CONNECT, stream.read_u8()).await, Ok(Ok(1))) {
-                    let _ = first
-                        .1
-                        .send(Err("Kernel session host is already in use".into()));
+                    let _ = first.1.send(Err(Lost::Unreachable(
+                        "Kernel session host is already in use".into(),
+                    )));
                     continue;
                 }
                 let (reader, mut writer) = stream.into_split();
@@ -366,7 +637,7 @@ impl Channel {
                                         continue;
                                     }
                                 }
-                                if let Some(reply) = pending.remove(&request) { let _ = reply.send(result); }
+                                if let Some(reply) = pending.remove(&request) { let _ = reply.send(Ok(result)); }
                             }
                             Ok(Message::Events(client, events)) => {
                                 if client == LOCAL { emit(events); }
@@ -385,10 +656,26 @@ impl Channel {
         Self(tx)
     }
 
-    pub async fn call(&self, call: Call) -> Response {
+    async fn ask(&self, call: Call) -> Reply {
         let (tx, rx) = oneshot::channel();
         let _ = self.0.send((call, tx));
-        rx.await.map_err(|_| "Kernel session host disconnected")?
+        // The task ends only after its host reported that no session is left.
+        rx.await.unwrap_or_else(|_| {
+            Err(if self.0.is_closed() {
+                Lost::Gone
+            } else {
+                Lost::Unreachable("Kernel session host disconnected".into())
+            })
+        })
+    }
+
+    pub async fn call(&self, call: Call) -> Response {
+        self.ask(call).await.unwrap_or_else(|lost| {
+            Err(match lost {
+                Lost::Gone => "Kernel session host stopped".into(),
+                Lost::Unreachable(error) => error,
+            })
+        })
     }
 
     pub fn prune(&self, routes: Option<Routes>) {
@@ -568,6 +855,103 @@ mod tests {
         .unwrap();
     }
 
+    /// A host with its own rules, like the ones before protocol 9.
+    fn old_host(rules: Value, running: Value, stuck: Arc<Mutex<bool>>) -> Channel {
+        let (tx, mut rx) = mpsc::unbounded_channel::<Request>();
+        tokio::spawn(async move {
+            let mut rules = rules;
+            while let Some((call, reply)) = rx.recv().await {
+                if *stuck.lock().unwrap() {
+                    let _ = reply.send(Err(Lost::Unreachable("busy".into())));
+                    continue;
+                }
+                let result = match call {
+                    Call::Empty => json!(running == json!([])),
+                    Call::Dispatch(_, command, args) => match command.as_str() {
+                        "acp_running" => running.clone(),
+                        "acp_approvals" => rules.clone(),
+                        "acp_connect" if args["sessionId"] == running[0]["sessionId"] => json!({}),
+                        "acp_connect" => {
+                            let _ = reply.send(Ok(Err("absent".into())));
+                            continue;
+                        }
+                        // It would not know a connection of another host.
+                        "acp_set_approval" => {
+                            assert!(args["connectionId"].is_null());
+                            assert_eq!(args["enabled"], false);
+                            if args["scope"] == "global" {
+                                rules["global"] = json!(false);
+                            } else {
+                                let keys = rules["harnesses"].as_array_mut().unwrap();
+                                keys.retain(|key| *key != args["harnessKey"]);
+                            }
+                            Value::Null
+                        }
+                        _ => panic!("{command}"),
+                    },
+                    _ => panic!(),
+                };
+                let _ = reply.send(Ok(Ok(result)));
+            }
+        });
+        Channel(tx)
+    }
+
+    #[tokio::test]
+    async fn turning_approval_off_reaches_old_hosts_or_says_which_sessions_remain() {
+        let kit = json!(["kit", ["acp"]]).to_string();
+        let on = json!({"global":true, "harnesses":[kit]});
+        let running = |id: &str| json!([{"sessionId":id, "executable":"kit", "args":["acp"], "cwd":format!("/code/{id}")}]);
+        let stuck = Arc::new(Mutex::new(false));
+        let free = || Arc::new(Mutex::new(false));
+        let (gone, _) = mpsc::unbounded_channel::<Request>();
+        let proxy = Proxy {
+            current: old_host(on.clone(), json!([]), free()),
+            legacy: vec![
+                Older::new(old_host(on.clone(), running("site"), free())),
+                Older::new(old_host(on, running("shop"), stuck.clone())),
+                Older::new(Channel(gone)),
+            ],
+            viewers: Mutex::default(),
+        };
+        let call =
+            |command: &str, args| proxy.call(Call::Dispatch(LOCAL.into(), command.into(), args));
+        call("acp_running", Value::Null).await.unwrap();
+        let rules = call("acp_approvals", json!({})).await.unwrap();
+        assert_eq!(rules["older"][0]["sessions"], json!(["site"]));
+        assert_eq!(rules["older"][1]["global"], true);
+
+        // From a session, for its harness. Every host has to hear about it.
+        let args = json!({"connectionId":"a", "sessionId":"site", "attach":"resume", "executable":"kit", "args":["acp"]});
+        call("acp_connect", args).await.unwrap();
+        let args = json!({"connectionId":"a", "scope":"harness", "enabled":false});
+        call("acp_set_approval", args).await.unwrap();
+        let rules = call("acp_approvals", json!({})).await.unwrap();
+        for rules in [&rules, &rules["older"][0], &rules["older"][1]] {
+            assert_eq!(
+                (&rules["global"], &rules["harnesses"]),
+                (&json!(true), &json!([]))
+            );
+        }
+
+        *stuck.lock().unwrap() = true;
+        let off = json!({"scope":"global", "enabled":false});
+        let error = call("acp_set_approval", off).await.unwrap_err();
+        assert!(error.contains("shop") && !error.contains("site"), "{error}");
+        let rules = call("acp_approvals", json!({})).await.unwrap();
+        assert_eq!(rules["global"], false);
+        assert_eq!(
+            rules["older"],
+            json!([{"unknown":true, "global":false, "harnesses":[], "sessions":["shop"]}])
+        );
+
+        // It is asked again as soon as it answers.
+        *stuck.lock().unwrap() = false;
+        tokio::time::sleep(RETRY * 6).await;
+        let rules = call("acp_approvals", json!({})).await.unwrap();
+        assert!(rules["older"].is_null(), "{rules}");
+    }
+
     #[tokio::test]
     async fn upgrade_reattaches_existing_sessions_and_only_launches_on_current_host() {
         fn channel(build: &'static str) -> Channel {
@@ -595,15 +979,15 @@ mod tests {
                         }
                         _ => Ok(json!(build)),
                     };
-                    let _ = reply.send(result);
+                    let _ = reply.send(Ok(result));
                 }
             });
             Channel(tx)
         }
         let proxy = Proxy {
             current: channel("current"),
-            legacy: vec![channel("first"), channel("second")],
-            legacy_viewers: Mutex::default(),
+            legacy: vec![Older::new(channel("first")), Older::new(channel("second"))],
+            viewers: Mutex::default(),
         };
         let request =
             |command: &str, args| proxy.call(Call::Dispatch(LOCAL.into(), command.into(), args));
@@ -632,7 +1016,7 @@ mod tests {
                 );
             }
         }
-        assert!(proxy.legacy_viewers.lock().unwrap().is_empty());
+        assert!(proxy.viewers.lock().unwrap().is_empty());
     }
 
     async fn viewer(sessions: Arc<Sessions>, relay: Relay) -> UnixStream {

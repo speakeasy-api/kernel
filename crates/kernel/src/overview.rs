@@ -91,9 +91,17 @@ impl Kernel {
         }
         !self.offline(e)
             && matches!(self.reported(e), Some("working" | "attention" | "waiting"))
-            && self
-                .machine_rules(&e.host)
-                .is_some_and(|rules| force(rules, &e.harness).is_some())
+            && self.machine_rules(&e.host).is_some_and(|rules| {
+                // An older session host applies rules of its own.
+                let older = rules["older"].as_array().into_iter().flatten();
+                force(rules, &e.harness).is_some()
+                    || older
+                        .filter(|o| {
+                            let mut ids = o["sessions"].as_array().into_iter().flatten();
+                            ids.any(|id| id.as_str() == e.session_id.as_deref())
+                        })
+                        .any(|o| force(o, &e.harness).is_some())
+            })
     }
 
     // Updates

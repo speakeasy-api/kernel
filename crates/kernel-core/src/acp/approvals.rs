@@ -40,7 +40,7 @@ impl SessionKey {
     }
 }
 
-#[derive(Clone, Default, Deserialize, Serialize)]
+#[derive(Clone, Default, Deserialize, PartialEq, Serialize)]
 struct Rules {
     global: bool,
     // Unix seconds. Kept apart from `global` so that a Kernel version that does
@@ -111,11 +111,53 @@ impl Rules {
         self.harnesses.contains(key) || self.harness_deadline(key, now()).is_some()
     }
 
-    fn load(path: &Path) -> io::Result<Self> {
+    fn load(path: &Path) -> io::Result<Option<Self>> {
         match fs::read(path) {
-            Ok(bytes) => Ok(serde_json::from_slice(&bytes)?),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Self::default()),
+            Ok(bytes) => Ok(Some(serde_json::from_slice(&bytes)?)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
             Err(e) => Err(e),
+        }
+    }
+
+    /// Only what both allow.
+    fn and(mut self, other: &Self) -> Self {
+        self.global &= other.global;
+        self.global_until = self.global_until.filter(|_| other.global_until.is_some());
+        self.harnesses.retain(|key| other.harnesses.contains(key));
+        self.sessions.retain(|key| other.sessions.contains(key));
+        self.harnesses_until
+            .retain(|key, _| other.harnesses_until.contains_key(key));
+        self.sessions_until
+            .retain(|(key, _)| other.sessions_until.iter().any(|(k, _)| k == key));
+        self
+    }
+
+    /// Replace one rule. The latest choice replaces any earlier one, lasting or not.
+    fn change(&mut self, rule: &Rule, enabled: bool, until: Option<u64>) {
+        let lasting = enabled && until.is_none();
+        match rule {
+            Rule::Global => {
+                self.global = lasting;
+                self.global_until = until;
+            }
+            Rule::Harness(key) => {
+                self.harnesses.remove(key);
+                self.harnesses_until.remove(key);
+                if let Some(until) = until {
+                    self.harnesses_until.insert(key.clone(), until);
+                } else if lasting {
+                    self.harnesses.insert(key.clone());
+                }
+            }
+            Rule::Session(key) => {
+                self.sessions.remove(key);
+                self.sessions_until.retain(|(k, _)| k != key);
+                if let Some(until) = until {
+                    self.sessions_until.push((key.clone(), until));
+                } else if lasting {
+                    self.sessions.insert(key.clone());
+                }
+            }
         }
     }
 
@@ -140,8 +182,66 @@ impl Rules {
     }
 }
 
+enum Rule {
+    Global,
+    Harness(String),
+    Session(SessionKey),
+}
+
+/// Several hosts can run at once, and those before protocol 9 write back all the
+/// rules that they read when they started. So a rule counts only while two files
+/// agree: `path`, which every version uses, and `own`, which old hosts never
+/// touch. An old host can then end a rule but never bring one back.
+struct Store {
+    path: PathBuf,
+    own: PathBuf,
+}
+
+impl Store {
+    fn open(path: PathBuf) -> io::Result<Self> {
+        let own = path.with_extension("v2.json");
+        let store = Self { path, own };
+        let _lock = store.lock()?;
+        // Taken over once. From then on, only a choice made here can add a rule.
+        if !store.own.try_exists()? {
+            Rules::load(&store.path)?
+                .unwrap_or_default()
+                .save(&store.own)?;
+        }
+        Ok(store)
+    }
+
+    fn lock(&self) -> io::Result<fs::File> {
+        fs::create_dir_all(self.path.parent().unwrap())?;
+        let lock = fs::File::create(self.path.with_extension("lock"))?;
+        lock.lock()?;
+        Ok(lock)
+    }
+
+    fn load(&self) -> io::Result<Rules> {
+        let own = Rules::load(&self.own)?.unwrap_or_default();
+        Ok(own.and(&Rules::load(&self.path)?.unwrap_or_default()))
+    }
+
+    /// Change one rule in the files as they are now, not as they were read once.
+    fn change(&self, rule: &Rule, enabled: bool, until: Option<u64>) -> io::Result<Rules> {
+        let _lock = self.lock()?;
+        let mut rules = self.load()?;
+        rules.change(rule, enabled, until);
+        // The private file comes first when a rule ends, so that a failure in
+        // between leaves it off.
+        let mut shared = Rules::load(&self.path)?.unwrap_or_default();
+        shared.change(rule, enabled, until);
+        rules.save(&self.own)?;
+        shared.save(&self.path)?;
+        self.load()
+    }
+}
+
 struct Policy {
-    path: Result<PathBuf, String>,
+    #[cfg(test)]
+    dir: Option<tempfile::TempDir>,
+    store: Result<Store, String>,
     rules: Rules,
     listeners: Vec<Weak<Connection>>,
     watching: bool,
@@ -164,25 +264,29 @@ impl Default for Approvals {
             Self::open(Err("Persistent approvals are disabled".into()))
         }
         #[cfg(test)]
-        Self::open(Ok(
-            std::env::temp_dir().join(format!("kernel-{}.json", uuid::Uuid::new_v4()))
-        ))
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let approvals = Self::open(Ok(dir.path().join("approvals.json")));
+            approvals.0.lock().unwrap().dir = Some(dir);
+            approvals
+        }
     }
 }
 
 impl Approvals {
     fn open(path: Result<PathBuf, String>) -> Self {
-        let mut rules = Rules::default();
-        let path = path.and_then(|path| {
-            rules = Rules::load(&path).map_err(|e| format!("Cannot read approval rules: {e}"))?;
-            Ok(path)
-        });
-        let approvals = Self(Arc::new(Mutex::new(Policy {
-            path,
-            rules,
+        let mut policy = Policy {
+            #[cfg(test)]
+            dir: None,
+            store: path.and_then(|path| {
+                Store::open(path).map_err(|e| format!("Cannot read approval rules: {e}"))
+            }),
+            rules: Rules::default(),
             listeners: vec![],
             watching: false,
-        })));
+        };
+        policy.refresh();
+        let approvals = Self(Arc::new(Mutex::new(policy)));
         approvals.watch(&mut approvals.0.lock().unwrap());
         approvals
     }
@@ -198,17 +302,17 @@ impl Approvals {
         std::thread::spawn(move || loop {
             let Some(shared) = weak.upgrade() else { return };
             let mut policy = shared.lock().unwrap();
-            let now = now();
-            if policy.rules.expire(now) {
+            if policy.refresh() {
                 policy.broadcast();
             }
+            let now = now();
             let Some(until) = policy.rules.deadlines().min() else {
                 policy.watching = false;
                 return;
             };
             drop(policy);
             drop(shared);
-            std::thread::sleep(Duration::from_secs((until - now).min(5)));
+            std::thread::sleep(Duration::from_secs((until.saturating_sub(now)).clamp(1, 5)));
         });
     }
 
@@ -226,7 +330,11 @@ impl Approvals {
 
     /// The widest rule that approves this connection's requests, if any does.
     pub(super) fn approving(&self, c: &Connection) -> Option<&'static str> {
-        let policy = self.0.lock().unwrap();
+        let mut policy = self.0.lock().unwrap();
+        // Another host or another version may have ended a rule since.
+        if policy.refresh() {
+            policy.broadcast();
+        }
         if !c.seen_permission.swap(true, Ordering::Relaxed) {
             policy.emit(c);
         }
@@ -251,25 +359,12 @@ impl Approvals {
             return Err("Invalid approval time limit".into());
         }
         let until = minutes.map(|m| now() + m * 60);
-        let mut policy = self.0.lock().unwrap();
-        let mut rules = policy.rules.clone();
-        match scope {
+        let rule = match scope {
             "session" => {
                 let c = c.ok_or("Missing connection for session approval")?;
-                let key = SessionKey::from_connection(c).ok_or("Missing session identity")?;
-                // The latest choice replaces any earlier one, lasting or not.
-                rules.sessions.remove(&key);
-                rules.sessions_until.retain(|(k, _)| *k != key);
-                if let Some(until) = until {
-                    rules.sessions_until.push((key, until));
-                } else if enabled {
-                    rules.sessions.insert(key);
-                }
+                Rule::Session(SessionKey::from_connection(c).ok_or("Missing session identity")?)
             }
-            "global" => {
-                rules.global = enabled && minutes.is_none();
-                rules.global_until = until;
-            }
+            "global" => Rule::Global,
             "harness" => {
                 let key = key
                     .or_else(|| c.map(|c| c.harness_key.clone()))
@@ -278,20 +373,15 @@ impl Approvals {
                     serde_json::from_str::<(String, Vec<String>)>(&key)
                         .map_err(|_| "Invalid harness key")?;
                 }
-                rules.harnesses.remove(&key);
-                rules.harnesses_until.remove(&key);
-                if let Some(until) = until {
-                    rules.harnesses_until.insert(key, until);
-                } else if enabled {
-                    rules.harnesses.insert(key);
-                }
+                Rule::Harness(key)
             }
             _ => return Err("Unknown approval scope".into()),
-        }
-        rules
-            .save(policy.path.as_ref().map_err(Clone::clone)?)
+        };
+        let mut policy = self.0.lock().unwrap();
+        let store = policy.store.as_ref().map_err(Clone::clone)?;
+        policy.rules = store
+            .change(&rule, enabled, until)
             .map_err(|e| format!("Cannot save approval rules: {e}"))?;
-        policy.rules = rules;
         policy.broadcast();
         self.watch(&mut policy);
         Ok(())
@@ -299,6 +389,19 @@ impl Approvals {
 }
 
 impl Policy {
+    /// Read the rules again. Returns whether they changed. Without readable rules
+    /// nothing is approved.
+    fn refresh(&mut self) -> bool {
+        let mut rules = match &self.store {
+            Ok(store) => store.load().unwrap_or_default(),
+            Err(_) => self.rules.clone(),
+        };
+        rules.expire(now());
+        let changed = rules != self.rules;
+        self.rules = rules;
+        changed
+    }
+
     fn snapshot(&self, c: Option<&Connection>) -> Value {
         let now = now();
         let mut ends = self.rules.harnesses_until.clone();
@@ -347,8 +450,13 @@ impl Policy {
 impl Backend {
     pub fn approvals(&self, id: Option<String>) -> Result<Value, String> {
         let c = id.map(|id| self.get(&id)).transpose()?;
-        let policy = self.approvals.0.lock().unwrap();
-        policy.path.as_ref().map_err(Clone::clone)?;
+        let mut policy = self.approvals.0.lock().unwrap();
+        if let Err(error) = &policy.store {
+            return Err(error.clone());
+        }
+        if policy.refresh() {
+            policy.broadcast();
+        }
         Ok(policy.snapshot(c.as_deref()))
     }
 
@@ -384,6 +492,12 @@ pub(super) fn allow_once(options: &Value) -> Option<&str> {
 mod tests {
     use super::*;
 
+    impl Policy {
+        fn file(&self) -> PathBuf {
+            self.store.as_ref().unwrap().path.clone()
+        }
+    }
+
     #[test]
     fn ambiguous_options_cannot_enable_force_approval() {
         let once = json!({"optionId":"yes", "kind":"allow_once"});
@@ -395,6 +509,102 @@ mod tests {
         ] {
             assert!(allow_once(&options).is_none());
         }
+    }
+
+    fn allowed(rules: &Approvals) -> Value {
+        let mut policy = rules.0.lock().unwrap();
+        policy.refresh();
+        json!([
+            policy.rules.global_enabled(),
+            policy.snapshot(None)["harnesses"]
+        ])
+    }
+
+    #[test]
+    fn a_copy_saved_by_an_old_host_ends_rules_but_never_brings_one_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("approvals.json");
+        let [a, b] = ["a", "b"].map(|name| json!([name, []]).to_string());
+        // Old hosts read the rules once and save all of them with each change.
+        let mut old = Rules {
+            global: true,
+            ..Default::default()
+        };
+        old.save(&path).unwrap();
+        let new = Approvals::open(Ok(path.clone()));
+        let other = Approvals::open(Ok(path.clone()));
+        assert_eq!(allowed(&new), json!([true, []]));
+        new.set("harness", true, None, Some(a.clone()), None)
+            .unwrap();
+        new.set("global", false, None, None, None).unwrap();
+        assert_eq!(allowed(&other), json!([false, [a]]));
+
+        old.harnesses.insert(b.clone());
+        old.save(&path).unwrap();
+        for host in [&new, &other, &Approvals::open(Ok(path.clone()))] {
+            assert_eq!(allowed(host), json!([false, []]));
+        }
+        // A new choice still counts, and does not take the copy's rules along.
+        new.set("harness", true, None, Some(a.clone()), None)
+            .unwrap();
+        assert_eq!(allowed(&other), json!([false, [a]]));
+
+        // An earlier version reads what is chosen here, and may turn it off.
+        let shared = Rules::load(&path).unwrap().unwrap();
+        assert!(shared.harnesses.contains(&a));
+        Rules::default().save(&path).unwrap();
+        assert_eq!(allowed(&other), json!([false, []]));
+    }
+
+    #[test]
+    fn hosts_that_write_at_once_keep_each_others_choices() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("approvals.json");
+        Rules {
+            global: true,
+            ..Default::default()
+        }
+        .save(&path)
+        .unwrap();
+        std::thread::scope(|threads| {
+            for host in 0..4 {
+                let path = path.clone();
+                threads.spawn(move || {
+                    let rules = Approvals::open(Ok(path));
+                    if host == 0 {
+                        rules.set("global", false, None, None, None).unwrap();
+                    }
+                    for n in 0..10 {
+                        let key = json!([format!("{host}-{n}"), []]).to_string();
+                        rules.set("harness", true, None, Some(key), None).unwrap();
+                    }
+                });
+            }
+        });
+        let state = allowed(&Approvals::open(Ok(path)));
+        assert_eq!(state[0], false);
+        assert_eq!(state[1].as_array().unwrap().len(), 40);
+    }
+
+    #[test]
+    fn nothing_is_approved_without_readable_rules() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("approvals.json");
+        let rules = Approvals::open(Ok(path.clone()));
+        rules.set("global", true, None, None, None).unwrap();
+        assert_eq!(allowed(&rules), json!([true, []]));
+        for file in [path.with_extension("v2.json"), path.clone()] {
+            let saved = fs::read(&file).unwrap();
+            fs::write(&file, "{").unwrap();
+            assert_eq!(allowed(&rules), json!([false, []]));
+            assert!(rules
+                .set("harness", true, None, Some(r#"["a",[]]"#.into()), None)
+                .is_err());
+            fs::remove_file(&file).unwrap();
+            assert_eq!(allowed(&rules), json!([false, []]));
+            fs::write(&file, saved).unwrap();
+        }
+        assert_eq!(allowed(&rules), json!([true, []]));
     }
 
     #[test]
@@ -433,7 +643,7 @@ mod tests {
         let state = backend.approvals(None).unwrap();
         assert_eq!(state["global"], true);
         assert!(state["globalUntil"].as_u64().unwrap() > now());
-        let path = backend.approvals.0.lock().unwrap().path.clone().unwrap();
+        let path = backend.approvals.0.lock().unwrap().file();
         let saved: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
         assert_eq!(saved["global"], false);
         assert!(Approvals::open(Ok(path.clone()))
@@ -454,7 +664,6 @@ mod tests {
             .set_approval("global".into(), false, None, None, None)
             .unwrap();
         assert_eq!(backend.approvals(None).unwrap()["global"], false);
-        fs::remove_file(path).unwrap();
     }
 
     #[cfg(unix)]
@@ -517,8 +726,7 @@ mod tests {
             };
             assert!(until.as_u64().unwrap() > now());
             // Versions without these limits must read the file as no grant.
-            let saved: Value =
-                serde_json::from_slice(&fs::read(policy.path.as_ref().unwrap()).unwrap()).unwrap();
+            let saved: Value = serde_json::from_slice(&fs::read(policy.file()).unwrap()).unwrap();
             assert_eq!(
                 (&saved["harnesses"], &saved["sessions"]),
                 (&json!([]), &json!([]))
@@ -526,18 +734,21 @@ mod tests {
             let end = now() + 60 * 60 + 1;
             assert!(policy.rules.expire(end));
             assert!(!policy.rules.expire(end));
+            assert!(
+                !policy.rules.session_enabled(&c) && !policy.rules.harness_enabled(&c.harness_key)
+            );
             drop(policy);
+            rules.set(scope, false, Some(&c), None, None).unwrap();
             assert!(!rules.should_approve(&c));
         }
         c.stop();
-        let path = rules.0.lock().unwrap().path.clone().unwrap();
-        fs::remove_file(path).unwrap();
     }
 
     #[cfg(unix)]
     #[tokio::test]
     async fn session_approval_survives_reconnect_and_restart_only_for_the_same_identity() {
-        let path = std::env::temp_dir().join(format!("kernel-{}.json", uuid::Uuid::new_v4()));
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("approvals.json");
         fs::write(&path, br#"{"global":false,"harnesses":[]}"#).unwrap();
         let open = || Approvals::open(Ok(path.clone()));
         let connect = |policy: &Approvals, cwd: &str, script: &str, session: &str| {
@@ -582,7 +793,6 @@ mod tests {
             .unwrap();
         assert!(!open().should_approve(&resumed));
         resumed.stop();
-        fs::remove_file(path).unwrap();
     }
 
     #[test]
@@ -595,7 +805,7 @@ mod tests {
         backend
             .set_approval("global".into(), true, None, None, None)
             .unwrap();
-        let path = backend.approvals.0.lock().unwrap().path.clone().unwrap();
+        let path = backend.approvals.0.lock().unwrap().file();
         let reloaded = Backend {
             approvals: Approvals::open(Ok(path.clone())),
             ..Default::default()
@@ -618,6 +828,5 @@ mod tests {
             reloaded.approvals(None).unwrap(),
             json!({"global":false,"harnesses":[],"timed":true,"timedScopes":true})
         );
-        fs::remove_file(path).unwrap();
     }
 }
