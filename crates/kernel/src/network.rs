@@ -404,6 +404,7 @@ impl Kernel {
             self.aliases.remove(&s.alias);
             s.alias.clear();
             s.connecting = false;
+            s.stopping = None;
             s.attaching.clear();
             // Replaying a remote transcript must not submit an old queue.
             self.unsent.hold(key, std::mem::take(&mut s.queued));

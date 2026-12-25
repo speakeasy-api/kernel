@@ -473,6 +473,7 @@ impl Lock {
 pub(super) struct Gate {
     lock: Option<Lock>,
     tool_running: bool,
+    stopping: Option<Instant>,
 }
 
 impl Gate {
@@ -489,20 +490,22 @@ impl Gate {
         Self {
             lock,
             tool_running: session.state.running && dock::foreground(session),
+            stopping: session.stopping,
         }
     }
 }
 
 // Where a message sent during a turn goes. Mirrors the decision in dock_submit.
 #[derive(Clone, Copy, PartialEq, Debug)]
-enum Delivery {
+pub(super) enum Delivery {
     Steer,
     AfterTool,
     AfterTurn,
+    AfterStop,
 }
 
 impl Delivery {
-    fn new(wire: &Value, tool_running: bool, text_only: bool) -> Self {
+    pub(super) fn new(wire: &Value, tool_running: bool, text_only: bool) -> Self {
         let caps = &wire["capabilities"]["session"];
         let modern = caps["prompt"]["delivery"]["steer"].is_object();
         if !modern && !dock::legacy_steer(caps) {
@@ -537,12 +540,20 @@ impl Delivery {
                 format!(" · {} stops", shortcuts::format("escape")),
             )
         };
-        let what = match self {
-            Self::Steer => "steers this turn now",
-            Self::AfterTool => "queues until the current tool finishes",
-            Self::AfterTurn => "queues until this turn ends",
-        };
-        format!("{key} {what}{stop}")
+        if self == Self::AfterStop {
+            return format!("{key} {}", self.promise());
+        }
+        format!("{key} {}{stop}", self.promise())
+    }
+
+    /// When the agent gets the message. Waiting messages repeat these words.
+    pub(super) fn promise(self) -> &'static str {
+        match self {
+            Self::Steer => "joins at the next step",
+            Self::AfterTool => "sends after this tool",
+            Self::AfterTurn => "sends after this turn",
+            Self::AfterStop => "sends after it stops",
+        }
     }
 }
 
@@ -904,7 +915,6 @@ pub(super) struct Editor {
     gate: Gate,
     notice: Option<Notice>,
     refused: bool,
-    stopping: Option<Instant>,
     fresh: bool,
     picture: Option<Arc<RenderImage>>,
     files: Vec<String>,
@@ -1002,10 +1012,10 @@ impl Editor {
             gate: Gate {
                 lock: Some(Lock::Connecting),
                 tool_running: false,
+                stopping: None,
             },
             notice: None,
             refused: false,
-            stopping: None,
             fresh: true,
             picture: None,
             files: vec![],
@@ -1288,6 +1298,9 @@ impl Editor {
 
     fn delivery(&self) -> Option<Delivery> {
         self.running.then(|| {
+            if self.gate.stopping.is_some() {
+                return Delivery::AfterStop;
+            }
             Delivery::new(
                 &self.wire,
                 self.gate.tool_running,
@@ -1297,7 +1310,6 @@ impl Editor {
     }
 
     fn stop(&mut self, cx: &mut Context<Self>) {
-        self.stopping = Some(Instant::now());
         cx.emit(EditorEvent::Cancel);
         cx.notify();
     }
@@ -1385,7 +1397,8 @@ impl Editor {
         let config = state.config.as_slice();
         let commands = state.commands.as_slice();
         let usage = &state.usage;
-        let running = !preview && state.running;
+        // Without a connection nobody can say whether the turn goes on.
+        let running = !preview && state.running && gate.lock != Some(Lock::Offline);
         let force = if preview {
             None
         } else {
@@ -1446,7 +1459,6 @@ impl Editor {
         self.force = force;
         self.usage = usage.clone();
         if self.running != running {
-            self.stopping = None;
             self.turn_clock = running.then(|| {
                 let start = state.started.unwrap_or_else(Instant::now);
                 let task = cx.spawn(async move |editor, cx| {
@@ -2391,18 +2403,24 @@ impl Editor {
             text.clone()
         } else if let Some(reason) = blocked {
             reason
-        } else if self
-            .stopping
-            .is_some_and(|at| at.elapsed() < Duration::from_secs(10))
-        {
-            "Stopping…".into()
+        } else if let Some(at) = self.gate.stopping.filter(|_| !self.has_input(cx)) {
+            if at.elapsed() < Duration::from_secs(10) {
+                "Stopping…".into()
+            } else if MOBILE {
+                "The agent hasn’t stopped yet. Press Stop to try again.".into()
+            } else {
+                format!(
+                    "The agent hasn’t stopped yet · {} tries again",
+                    shortcuts::format("escape")
+                )
+            }
         } else {
             self.delivery()?.explain(MOBILE)
         };
-        let clock = self.turn_clock.as_ref().map(|(start, _)| {
-            let seconds = start.elapsed().as_secs();
-            format!("{}:{:02}", seconds / 60, seconds % 60)
-        });
+        let clock = self
+            .turn_clock
+            .as_ref()
+            .map(|(start, _)| timeline::elapsed_label(start.elapsed()));
         Some(
             row()
                 .id("composer-status")
@@ -3032,8 +3050,8 @@ impl Editor {
 
 fn composer_placeholder(wire: &Value, delivery: Option<Delivery>, touch: bool) -> String {
     match delivery {
-        Some(Delivery::Steer) => return "Steer this turn".into(),
-        Some(_) => return "Queue a follow-up".into(),
+        Some(Delivery::Steer) => return "Add to this turn".into(),
+        Some(_) => return "Write the next message".into(),
         None if touch => return "Ask anything".into(),
         None => {}
     }

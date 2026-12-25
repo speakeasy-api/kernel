@@ -1,5 +1,9 @@
 use super::*;
 use gpui_kit::component::input::{Textarea, TextareaState};
+use std::sync::{
+    Arc,
+    atomic::{AtomicUsize, Ordering},
+};
 
 #[derive(Default)]
 pub(super) struct Dock {
@@ -20,7 +24,6 @@ struct Live {
     selected_background: Option<String>,
     busy: HashSet<String>,
     problem: Option<String>,
-    paused: bool,
 }
 
 #[derive(Default)]
@@ -386,15 +389,6 @@ pub(super) fn force(approvals: &Value, harness: &Value) -> Option<&'static str> 
         None
     }
 }
-fn background(t: &transcript::Tool) -> bool {
-    const MARKER: &str = "is now running in the background";
-    t.metadata["rawInput"]["background"] == true
-        || if !t.metadata["rawOutput"].is_null() {
-            t.metadata["rawOutput"].to_string().contains(MARKER)
-        } else {
-            t.body.contains(MARKER)
-        }
-}
 pub(super) fn legacy_steer(caps: &Value) -> bool {
     let inject = &caps["inject"];
     inject["modes"]
@@ -409,8 +403,8 @@ pub(super) fn foreground(s: &Session) -> bool {
         turn.tools.iter().any(|t| {
             t.session_id == s.wire["sessionId"]
                 && t.category == "tool_call"
-                && matches!(t.status.as_str(), "" | "pending" | "in_progress")
-                && !background(t)
+                && t.active()
+                && !t.background()
         })
     })
 }
@@ -422,10 +416,8 @@ fn running(s: &Session) -> impl DoubleEndedIterator<Item = &transcript::Tool> {
         .filter(|t| {
             t.session_id == s.wire["sessionId"]
                 && t.metadata["toolCallId"].is_string()
-                && t.metadata["_meta"]["kit/parentToolCallId"]
-                    .as_str()
-                    .is_none_or(str::is_empty)
-                && matches!(t.status.as_str(), "" | "pending" | "in_progress")
+                && t.parent().is_none()
+                && t.active()
         })
 }
 
@@ -448,7 +440,33 @@ struct Pending {
     native: bool,
     sending: bool,
     editable: bool,
-    withdrawal: Option<Option<String>>,
+    withdrawal: Option<Withdrawal>,
+}
+/// What becomes of a message once the agent has given it back.
+#[derive(Clone)]
+enum Withdrawal {
+    Remove,
+    Replace(String),
+    /// Keep it for the user, at this place among the unsent messages.
+    Hold(usize),
+}
+
+impl Pending {
+    fn message(self) -> unsent::Message {
+        let blocks = if self.blocks.is_empty() {
+            vec![json!({"type":"text","text":self.text})]
+        } else {
+            self.blocks
+        };
+        (self.text, blocks)
+    }
+}
+
+fn capital(text: &str) -> String {
+    let mut chars = text.chars();
+    chars.next().map_or_else(String::new, |first| {
+        first.to_uppercase().collect::<String>() + chars.as_str()
+    })
 }
 
 fn replacement(blocks: &[Value], text: &str) -> Vec<Value> {
@@ -456,7 +474,7 @@ fn replacement(blocks: &[Value], text: &str) -> Vec<Value> {
     next.extend(blocks.iter().filter(|b| b["type"] != "text").cloned());
     next
 }
-fn cancelled(result: &Response) -> bool {
+pub(super) fn cancelled(result: &Response) -> bool {
     let Err(error) = result else { return false };
     error
         .split_once("Agent error:")
@@ -634,27 +652,33 @@ impl Kernel {
                     let p = &mut live.pending[i];
                     p.id = server_id.into();
                     p.sending = false;
-                    p.blocks.clear();
                     cx.notify();
                     return;
                 }
-                let p = live.pending.remove(i);
+                let mut p = live.pending.remove(i);
                 // A successful withdraw RPC only dispatched cancellation. Wait for
                 // the original request to confirm it before sending a replacement.
-                if p.withdrawal.is_some() && cancelled(&result) {
-                    if let Some(Some(text)) = p.withdrawal {
+                match (p.withdrawal.take(), result) {
+                    (Some(Withdrawal::Remove), r) if cancelled(&r) => (),
+                    (Some(Withdrawal::Replace(text)), r) if cancelled(&r) => {
                         app.send(&key, text.clone(), replacement(&p.blocks, &text), cx);
                     }
-                } else if let Err(error) = result {
-                    live.problem = Some(error);
-                    // Restore failed input without an automatic retry (the
-                    // transport may have lost a reply after delivery).
-                    if let Some(s) = app.sessions.get_mut(&key) {
-                        live.paused = true;
-                        s.queued.push_back((p.text, p.blocks));
+                    (Some(Withdrawal::Hold(place)), r) if cancelled(&r) => {
+                        app.unsent.insert(&key, place, p.message());
                     }
-                } else if p.withdrawal.is_some() {
-                    live.problem = Some("Message already delivered. No replacement sent.".into());
+                    (_, Err(error)) => {
+                        // The transport may have lost a reply after delivery,
+                        // so only the user can decide to send it again.
+                        if !cancelled(&Err(error.clone())) {
+                            live.problem = Some(error);
+                        }
+                        app.unsent.hold(&key, [p.message()]);
+                    }
+                    (Some(Withdrawal::Remove | Withdrawal::Replace(_)), Ok(_)) => {
+                        live.problem =
+                            Some("Message already delivered. No replacement sent.".into());
+                    }
+                    _ => (),
                 }
                 cx.notify();
             },
@@ -668,10 +692,11 @@ impl Kernel {
             return false;
         };
         if s.queued.is_empty() {
-            if let Some(live) = self.dock.live.get_mut(key) {
-                live.paused = false;
-            }
             return false;
+        }
+        // These were written after Stop. They wait for the turn to end.
+        if s.stopping.is_some() {
+            return true;
         }
         if self.panel == Panel::Dock
             && self
@@ -690,13 +715,7 @@ impl Kernel {
         {
             return true;
         }
-        let Some(live) = self.dock.live.get_mut(key) else {
-            return false;
-        };
-        if live.paused {
-            return true;
-        }
-        if !s.state.running {
+        if !self.dock.live.contains_key(key) || !s.state.running {
             return false;
         }
         // A gap between tool calls is not permission to cancel a turn.
@@ -717,6 +736,66 @@ impl Kernel {
         self.send(key, text, blocks, cx);
         true
     }
+    /// Nothing that waits for the agent may start by itself any more.
+    pub(super) fn hold_all(&mut self, key: &str, cx: &mut Context<Self>) {
+        self.hold_all_then(key, |_, _| (), cx);
+    }
+
+    /// Also takes back messages that the agent has not read, then runs `done`.
+    pub(super) fn hold_all_then(
+        &mut self,
+        key: &str,
+        done: impl Fn(&mut Self, &str) + Send + Sync + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        let first = self.unsent.count(key);
+        self.hold_queue(key);
+        let mut ids = Vec::new();
+        for p in self
+            .dock
+            .live
+            .get_mut(key)
+            .into_iter()
+            .flat_map(|live| &mut live.pending)
+        {
+            let place = Withdrawal::Hold(first + ids.len());
+            match p.withdrawal.replace(place.clone()) {
+                None if p.native || !p.sending => {
+                    p.withdrawal = None;
+                    ids.push((p.id.clone(), place));
+                }
+                // Not withdrawn yet by the agent. Keep the edited text instead.
+                Some(Withdrawal::Replace(text)) => {
+                    p.blocks = replacement(&p.blocks, &text);
+                    p.text = text;
+                }
+                Some(Withdrawal::Remove) => p.withdrawal = Some(Withdrawal::Remove),
+                Some(Withdrawal::Hold(old)) => p.withdrawal = Some(Withdrawal::Hold(old)),
+                // This agent offers no way to take it back.
+                None => p.withdrawal = None,
+            }
+        }
+        if ids.is_empty() {
+            return done(self, key);
+        }
+        let left = Arc::new(AtomicUsize::new(ids.len()));
+        let done = Arc::new(done);
+        for (id, place) in ids {
+            let (left, done) = (left.clone(), done.clone());
+            self.withdraw(
+                key,
+                &id,
+                place,
+                move |app, key| {
+                    if left.fetch_sub(1, Ordering::Relaxed) == 1 {
+                        done(app, key);
+                    }
+                },
+                cx,
+            );
+        }
+    }
+
     /// Subagents and background tools that outlive the visible turn.
     pub(super) fn background_work(&self, key: &str) -> usize {
         let agents = self.dock.live.get(key).map_or(0, |live| {
@@ -725,7 +804,7 @@ impl Kernel {
         let tools = self
             .sessions
             .get(key)
-            .map_or(0, |s| running(s).filter(|t| background(t)).count());
+            .map_or(0, |s| running(s).filter(|t| t.background()).count());
         agents + tools
     }
     pub(super) fn close_roster(&mut self) -> bool {
@@ -764,7 +843,7 @@ impl Kernel {
                 else {
                     return false;
                 };
-                if !running(s).any(|t| t.id == id && background(t)) {
+                if !running(s).any(|t| t.id == id && t.background()) {
                     return false;
                 }
                 self.tool_action(&key, &id, true, cx);
@@ -778,7 +857,7 @@ impl Kernel {
             }
             "b" if k.modifiers.platform && kit(&s.wire) => {
                 let Some(t) = running(s).rev().find(|t| {
-                    (t.title == "compose" || t.metadata["name"] == "compose") && !background(t)
+                    (t.title == "compose" || t.metadata["name"] == "compose") && !t.background()
                 }) else {
                     return false;
                 };
@@ -970,12 +1049,17 @@ impl Kernel {
                     *item = (text.clone(), replacement(&blocks, &text));
                 } else {
                     s.queued.remove(index);
-                    if s.queued.is_empty()
-                        && let Some(l) = self.dock.live.get_mut(key)
-                    {
-                        l.paused = false;
-                    }
                 }
+            } else if let Some(text) = new
+                && let Some(place) = self
+                    .unsent
+                    .held(key)
+                    .and_then(|held| held.iter().position(|m| m.0 == original && m.1 == blocks))
+                && self.unsent.take(key, place, &original).is_some()
+            {
+                // The session stopped while this was being edited.
+                let blocks = replacement(&blocks, &text);
+                self.unsent.insert(key, place, (text, blocks));
             } else {
                 self.warn(Some(key), "This message is no longer queued.");
             }
@@ -983,23 +1067,40 @@ impl Kernel {
             return;
         }
         let Target::Remote(id) = target else { return };
+        let how = new.map_or(Withdrawal::Remove, Withdrawal::Replace);
+        self.withdraw(key, &id, how, |_, _| (), cx);
+    }
+
+    /// Ask the agent for a message that it has not read yet.
+    fn withdraw(
+        &mut self,
+        key: &str,
+        id: &str,
+        how: Withdrawal,
+        done: impl FnOnce(&mut Self, &str) + Send + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(s) = self.sessions.get(key) else {
+            return;
+        };
         let Some(live) = self.dock.live.get_mut(key).filter(|_| s.connected()) else {
             return;
         };
+        let replaces = matches!(how, Withdrawal::Replace(_));
         let Some(p) = live.pending.iter_mut().find(|p| p.id == id) else {
             return;
         };
-        if p.withdrawal.is_some() || (new.is_some() && !p.editable) {
+        if p.withdrawal.is_some() || (replaces && !p.editable) {
             return;
         }
         let native = p.native;
-        p.withdrawal = Some(new.clone());
+        p.withdrawal = Some(how.clone());
         let (method, params) = if native {
             (
                 "kernel/withdraw_steer",
                 json!({"sessionId":live.root,"steerId":id}),
             )
-        } else if let Some(text) = &new {
+        } else if let Withdrawal::Replace(text) = &how {
             (
                 "session/replace_inject",
                 json!({"sessionId":live.root,"messageId":id,"content":[{"type":"text","text":text}]}),
@@ -1010,35 +1111,61 @@ impl Kernel {
                 json!({"sessionId":live.root,"messageId":id}),
             )
         };
+        let id = id.to_owned();
         self.rpc(
             key,
             "acp_request",
             json!({"method":method,"params":params}),
             move |app, key, result, _, cx| {
-                let Some(live) = app.dock.live.get_mut(&key) else {
-                    return;
-                };
-                let Some(i) = live.pending.iter().position(|p| p.id == id) else {
-                    return;
-                };
-                if let Err(error) = &result {
-                    live.problem = Some(error.clone());
-                    live.pending[i].withdrawal = None;
-                }
-                if !native {
-                    if let Some(text) = new {
-                        if result.is_ok() {
-                            live.pending[i].text = text;
-                            live.pending[i].withdrawal = None;
-                        }
-                    } else {
-                        live.pending.remove(i);
-                    }
-                }
+                app.withdrawn(&key, &id, native, how, result, cx);
+                done(app, &key);
                 cx.notify();
             },
         );
         cx.notify();
+    }
+
+    fn withdrawn(
+        &mut self,
+        key: &str,
+        id: &str,
+        native: bool,
+        how: Withdrawal,
+        result: Response,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(live) = self.dock.live.get_mut(key) else {
+            return;
+        };
+        let Some(i) = live.pending.iter().position(|p| p.id == id) else {
+            return;
+        };
+        if let Err(error) = result {
+            live.problem = Some(error);
+            live.pending[i].withdrawal = None;
+            return;
+        }
+        if native {
+            return;
+        }
+        match how {
+            Withdrawal::Replace(text) => {
+                // Stop can have asked to keep it since.
+                let p = &mut live.pending[i];
+                p.blocks = replacement(&p.blocks, &text);
+                p.text = text;
+                if let Some(hold @ Withdrawal::Hold(_)) = p.withdrawal.take() {
+                    self.withdraw(key, id, hold, |_, _| (), cx);
+                }
+            }
+            Withdrawal::Remove => {
+                live.pending.remove(i);
+            }
+            Withdrawal::Hold(place) => {
+                let message = live.pending.remove(i).message();
+                self.unsent.insert(key, place, message);
+            }
+        }
     }
     pub(super) fn disable_force(&mut self, key: &str, scope: &str, cx: &mut Context<Self>) {
         let Some(session) = self.sessions.get(key) else {
@@ -1087,7 +1214,7 @@ impl Kernel {
         let Some(s) = self.sessions.get(key).filter(|s| kit(&s.wire)) else {
             return;
         };
-        if !running(s).any(|t| t.id == id && background(t) == stop) {
+        if !running(s).any(|t| t.id == id && t.background() == stop) {
             return;
         }
         let method = if stop {
@@ -1111,6 +1238,7 @@ impl Kernel {
         target: Target,
         text: &str,
         editable: bool,
+        label: &str,
         busy: bool,
         cx: &Context<Self>,
     ) -> Stateful<Div> {
@@ -1120,11 +1248,12 @@ impl Kernel {
             .min_h(px(if cfg!(mobile) { 44. } else { 28. }))
             .text_color(rgb(MUTED))
             .flex_none()
-            .child(mono().text_color(rgb(DIM)).child(if busy {
-                "⇥ Sending"
-            } else {
-                "⇥ Queued"
-            }))
+            .child(
+                mono()
+                    .flex_none()
+                    .text_color(rgb(DIM))
+                    .child(format!("⇥ {}", capital(label))),
+            )
             .child(summary(if text.is_empty() {
                 "(attachments)"
             } else {
@@ -1167,21 +1296,6 @@ impl Kernel {
         let live = self.dock.live.get(key);
         let mut rows = Vec::<AnyElement>::new();
         if let Some(live) = live {
-            if live.paused && !s.queued.is_empty() {
-                let key = key.to_owned();
-                rows.push(
-                    action("Retry queued messages")
-                        .on_click(cx.listener(move |app, _, _, cx| {
-                            if let Some(l) = app.dock.live.get_mut(&key) {
-                                l.paused = false;
-                                l.problem = None;
-                            }
-                            app.dequeue(&key, cx);
-                            cx.notify();
-                        }))
-                        .into_any_element(),
-                );
-            }
             if let Some(error) = &live.problem {
                 let key = key.to_string();
                 rows.push(
@@ -1225,7 +1339,7 @@ impl Kernel {
                 );
             }
             if !live.tools.is_empty() {
-                for (i, t) in running(s).filter(|t| background(t)).enumerate() {
+                for (i, t) in running(s).filter(|t| t.background()).enumerate() {
                     let id = t.id.clone();
                     let key = key.to_owned();
                     let selected = live.selected_background.as_ref() == Some(&id);
@@ -1296,6 +1410,13 @@ impl Kernel {
                         Target::Remote(p.id.clone()),
                         &p.text,
                         p.editable,
+                        if p.withdrawal.is_some() {
+                            "taking back"
+                        } else if p.sending {
+                            "sending"
+                        } else {
+                            editor::Delivery::Steer.promise()
+                        },
                         p.sending || p.withdrawal.is_some(),
                         cx,
                     )
@@ -1304,6 +1425,14 @@ impl Kernel {
             }
         }
         for (i, (text, blocks)) in s.queued.iter().enumerate() {
+            let text_only = blocks.iter().all(|b| b["type"] == "text");
+            let label = if s.stopping.is_some() {
+                editor::Delivery::AfterStop.promise()
+            } else if s.state.running {
+                editor::Delivery::new(&s.wire, foreground(s), text_only).promise()
+            } else {
+                "queued"
+            };
             rows.push(
                 self.queue_row(
                     key,
@@ -1311,6 +1440,7 @@ impl Kernel {
                     Target::Local(i, text.clone(), blocks.clone()),
                     text,
                     true,
+                    label,
                     false,
                     cx,
                 )
@@ -1760,10 +1890,7 @@ mod tests {
         for session in ["child", "main"] {
             s.state.event(&json!({"kind":"update","data":{"sessionId":session,"update":{"sessionUpdate":"tool_call","toolCallId":"a","status":"in_progress","rawInput":{"background":true}}}}));
         }
-        assert_eq!(
-            super::running(&s).filter(|t| super::background(t)).count(),
-            1
-        );
+        assert_eq!(super::running(&s).filter(|t| t.background()).count(), 1);
         assert!(!super::foreground(&s));
         s.state.event(&json!({"kind":"update","data":{"sessionId":"main","update":{"sessionUpdate":"tool_call_update","toolCallId":"a","status":"completed"}}}));
         assert_eq!(super::running(&s).count(), 0);

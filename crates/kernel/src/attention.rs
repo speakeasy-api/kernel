@@ -102,7 +102,6 @@ pub(super) struct Attention {
     requested: bool,
     badge: Option<usize>,
     pending_open: Option<(Target, Instant)>,
-    running: HashSet<String>,
 }
 
 fn preview(text: &str) -> String {
@@ -126,44 +125,25 @@ fn request_notice(event: &Value) -> Option<(&'static str, String)> {
     }
 }
 
-fn notice<'a>(
-    event: &'a Value,
-    s: &'a Session,
-    was_running: bool,
-) -> Option<(&'static str, &'a str)> {
-    let d = &event["data"];
-    let u = &d["update"];
-    match event["kind"].as_str()? {
-        "exit" => Some((
-            "Stopped",
-            d["message"].as_str().unwrap_or("The agent stopped."),
-        )),
-        "update"
-            if was_running
-                && !s.state.running
-                && u["sessionUpdate"] == "state_update"
-                && u["state"] == "idle"
-                && u["stopReason"] != "cancelled"
-                && (d["sessionId"].is_null() || d["sessionId"] == s.wire["sessionId"]) =>
-        {
-            if let Some(error) = s.state.error.as_deref() {
-                Some(("Failed", error))
-            } else {
-                Some((
-                    "Finished",
-                    s.state
-                        .turns
-                        .last()
-                        .and_then(|t| t.parts.last().map(String::as_str))
-                        .unwrap_or_default(),
-                ))
-            }
+fn outcome_notice(outcome: Outcome, state: &Transcript) -> (&'static str, String) {
+    let reason = state.error.as_deref().unwrap_or("The agent stopped.");
+    match outcome {
+        // Backend errors can be raw protocol text.
+        Outcome::Failed => ("Failed", notices::explain(reason).text),
+        Outcome::Disconnected => ("Disconnected", notices::explain(reason).text),
+        Outcome::Finished => {
+            let reply = state.turns.last().and_then(|t| t.parts.last());
+            ("Finished", reply.cloned().unwrap_or_default())
         }
-        _ => None,
     }
 }
 
 impl Kernel {
+    #[cfg(test)]
+    pub(super) fn badge_count(&self) -> Option<usize> {
+        self.attention.badge
+    }
+
     pub(super) fn notification_setting(&mut self, _cx: &mut Context<Self>) {
         if self.catalog.settings.notifications {
             self.attention.requested = true;
@@ -171,10 +151,38 @@ impl Kernel {
         }
     }
 
+    /// Announce a request that the agent just made.
     pub(super) fn attend(
         &mut self,
         key: &str,
         event: &Value,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(notice) = request_notice(event) {
+            let request = event["data"]["requestId"].clone();
+            self.alert(key, notice, Some(request), w, cx);
+        }
+    }
+
+    pub(super) fn announce(
+        &mut self,
+        key: &str,
+        outcome: Outcome,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(s) = self.sessions.get(key) {
+            let notice = outcome_notice(outcome, &s.state);
+            self.alert(key, notice, None, w, cx);
+        }
+    }
+
+    fn alert(
+        &mut self,
+        key: &str,
+        (label, text): (&'static str, String),
+        request: Option<Value>,
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -184,29 +192,10 @@ impl Kernel {
         if s.connecting || self.benchmarking {
             return;
         }
-        let Some(alias) = event["connectionId"].as_str() else {
-            return;
-        };
-        if s.state.running && !self.attention.running.contains(alias) {
-            self.attention.running.insert(alias.to_owned());
-        }
-        let stopped = !s.state.running && self.attention.running.remove(alias);
-        let request = request_notice(event);
         let needs_you = request.is_some();
         let pending = s.state.pending.clone();
-        let Some((label, text)) =
-            request.or_else(|| notice(event, s, stopped).map(|(label, text)| (label, text.into())))
-        else {
-            return;
-        };
         let Some(e) = self.catalog.get(key).filter(|e| !e.archived) else {
             return;
-        };
-        // Backend errors can be raw protocol text.
-        let text = if matches!(label, "Stopped" | "Failed") {
-            notices::explain(&text).text
-        } else {
-            text
         };
         // The connection bar explains a stopped session that is already open.
         let viewed = self.active() == Some(key);
@@ -252,7 +241,7 @@ impl Kernel {
             text,
             expires: (!needs_you && !demo::active())
                 .then(|| Instant::now() + Duration::from_secs(8)),
-            request: needs_you.then(|| event["data"]["requestId"].clone()),
+            request,
             waiting: 1,
         };
         if needs_you {
@@ -320,15 +309,9 @@ impl Kernel {
         {
             self.notification_setting(cx);
         }
+        // Counts exactly what the sidebar lists under Needs you.
+        let count = self.waiting(&self.catalog_rows()).len();
         let a = &mut self.attention;
-        // A recovered or locally submitted turn can already be running
-        // before its first live update arrives.
-        a.running.retain(|id| self.aliases.contains_key(id));
-        for s in self.sessions.values() {
-            if s.connected() && s.state.running && !a.running.contains(&s.alias) {
-                a.running.insert(s.alias.clone());
-            }
-        }
         let now = Instant::now();
         let state = |a: &Attention| -> Vec<_> {
             a.toasts
@@ -352,17 +335,6 @@ impl Kernel {
         if before != state(a) {
             cx.notify();
         }
-        let count = self
-            .catalog
-            .visible()
-            .iter()
-            .filter(|e| {
-                !e.archived
-                    && self.sessions.get(&e.key).is_some_and(|s| {
-                        !s.state.pending.is_empty() || (s.unread && !s.state.running)
-                    })
-            })
-            .count();
         if a.badge != Some(count) {
             native::badge(count, w);
             a.badge = Some(count);
@@ -505,7 +477,10 @@ impl Kernel {
 
 #[cfg(test)]
 mod tests {
-    use super::{Entry, Session, Target, Toast, admit, notice, preview, request_notice, shown};
+    use super::{
+        Entry, Outcome, Target, Toast, Transcript, admit, outcome_notice, preview, request_notice,
+        shown,
+    };
     use serde_json::{Value, json};
     use std::collections::VecDeque;
 
@@ -557,23 +532,26 @@ mod tests {
         assert!(!t.follow(&none));
     }
     #[test]
-    fn only_root_turn_transitions_finish() {
-        let mut s = Session::default();
-        s.wire = json!({"sessionId":"root"});
-        let mut event = json!({"kind":"update","data":{"sessionId":"root","update":{"sessionUpdate":"state_update","state":"idle"}}});
-        assert_eq!(notice(&event, &s, true), Some(("Finished", "")));
-        assert_eq!(notice(&event, &s, false), None);
+    fn an_outcome_says_what_ended_it() {
+        let mut state = Transcript::default();
+        assert_eq!(
+            outcome_notice(Outcome::Finished, &state),
+            ("Finished", String::new())
+        );
         let mut turn = crate::transcript::Turn::default();
         turn.parts = vec!["Working".into(), "Ready".into()];
-        s.state.turns.push(turn);
-        assert_eq!(notice(&event, &s, true), Some(("Finished", "Ready")));
-        s.state.error = Some("failed".into());
-        assert_eq!(notice(&event, &s, true), Some(("Failed", "failed")));
-        event["data"]["sessionId"] = json!("child");
-        assert_eq!(notice(&event, &s, true), None);
-        event["data"]["sessionId"] = json!("root");
-        event["data"]["update"]["stopReason"] = json!("cancelled");
-        assert_eq!(notice(&event, &s, true), None);
+        state.turns.push(turn);
+        assert_eq!(
+            outcome_notice(Outcome::Finished, &state),
+            ("Finished", "Ready".into())
+        );
+        state.error = Some("failed".into());
+        for (outcome, label) in [
+            (Outcome::Failed, "Failed"),
+            (Outcome::Disconnected, "Disconnected"),
+        ] {
+            assert_eq!(outcome_notice(outcome, &state), (label, "failed".into()));
+        }
     }
     #[test]
     fn permission_subject_and_unicode_preview() {

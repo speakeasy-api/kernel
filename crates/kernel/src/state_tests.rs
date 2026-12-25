@@ -1,0 +1,480 @@
+//! Whether every surface tells the same, true story about an agent.
+use super::*;
+use ::core::prelude::v1::test;
+use gpui_kit::TestAppContext;
+use lifecycle::tests::{add, event, held, message, open, work_on};
+use runtime::Job;
+use sidebar::Activity;
+use tokio::sync::mpsc::UnboundedReceiver;
+
+type Jobs = UnboundedReceiver<Job>;
+
+fn serve(app: &mut Kernel) -> Jobs {
+    let (service, jobs) = Runtime::fake();
+    app.service = Some(service);
+    jobs
+}
+
+/// The requests made so far, by method or command.
+fn calls(jobs: &mut Jobs) -> Vec<(String, Value, runtime::Callback)> {
+    let mut calls = Vec::new();
+    while let Ok(job) = jobs.try_recv() {
+        if let Job::Call(_, command, args, done) = job {
+            let name = args["method"]
+                .as_str()
+                .map(str::to_owned)
+                .unwrap_or(command);
+            calls.push((name, args, done));
+        }
+    }
+    calls
+}
+
+fn take(jobs: &mut Jobs, name: &str) -> Vec<(Value, runtime::Callback)> {
+    calls(jobs)
+        .into_iter()
+        .filter(|(n, ..)| n == name)
+        .map(|(_, args, done)| (args, done))
+        .collect()
+}
+
+/// Kit takes messages into a running turn and can give them back.
+fn kit(app: &mut Kernel, key: &str) {
+    let s = app.sessions.get_mut(key).unwrap();
+    s.wire["info"] = json!({"name":"kit"});
+    s.wire["capabilities"]["session"]["prompt"] = json!({"delivery":{"steer":{}}});
+    let wire = s.wire.clone();
+    app.dock_connected(key, &wire);
+}
+
+fn say(app: &mut Kernel, key: &str, text: &str, cx: &mut Context<Kernel>) {
+    let (text, blocks) = message(text);
+    app.send(key, text, blocks, cx);
+}
+
+fn update(app: &mut Kernel, id: &str, u: Value, w: &mut Window, cx: &mut Context<Kernel>) {
+    event(app, id, "update", json!({"sessionId":id,"update":u}), w, cx);
+}
+
+fn idle(app: &mut Kernel, id: &str, reason: &str, w: &mut Window, cx: &mut Context<Kernel>) {
+    let mut u = json!({"sessionUpdate":"state_update","state":"idle","stopReason":reason});
+    if reason == "error" {
+        u["error"] = json!({"message":"The provider is overloaded"});
+    }
+    update(app, id, u, w, cx);
+}
+
+fn activity(app: &Kernel, key: &str) -> Activity {
+    app.activity(app.catalog.get(key).unwrap())
+}
+
+/// Every place that can call for attention, which must agree.
+fn asks(app: &mut Kernel, key: &str, w: &mut Window, cx: &mut Context<Kernel>) -> bool {
+    let entry = app.catalog.get(key).unwrap();
+    let asks = app.asks(entry);
+    let rows = app.catalog_rows();
+    let waiting: Vec<_> = app.waiting(&rows).iter().map(|e| e.key.clone()).collect();
+    assert_eq!(waiting.iter().any(|k| k == key), asks, "next session");
+    let count = waiting.len();
+    app.attention_tick(w, cx);
+    assert_eq!(app.badge_count(), Some(count), "badge");
+    asks
+}
+
+fn open_session(app: &mut Kernel, id: &str, w: &mut Window, cx: &mut Context<Kernel>) -> String {
+    let key = add(app, id, true, w, cx);
+    app.catalog.active = Some(key.clone());
+    app.sync(w, cx);
+    key
+}
+
+// Stop
+
+#[gpui_kit::test]
+fn stop_keeps_the_session_stopped_and_its_queue_visible(cx: &mut TestAppContext) {
+    let (app, cx) = open(cx);
+    app.update_in(cx, |app, w, cx| {
+        let mut jobs = serve(app);
+        let key = open_session(app, "a", w, cx);
+        work_on(app, &key);
+        say(app, &key, "next", cx);
+        assert_eq!(app.sessions[&key].queued.len(), 1);
+
+        app.cancel(&key, cx);
+        assert_eq!(held(app, &key), ["next"]);
+        assert_eq!(activity(app, &key), Activity::Stopping);
+        assert_eq!(take(&mut jobs, "acp_cancel").len(), 1);
+
+        idle(app, "a", "cancelled", w, cx);
+        assert_eq!(activity(app, &key), Activity::Ready);
+        assert!(!app.sessions[&key].state.running);
+        assert_eq!(held(app, &key), ["next"], "nothing was sent");
+        assert!(take(&mut jobs, "session/prompt").is_empty());
+
+        // The user chooses to send it.
+        let (text, blocks) = app.unsent.take(&key, 0, "next").unwrap();
+        app.send(&key, text, blocks, cx);
+        assert_eq!(take(&mut jobs, "session/prompt").len(), 1);
+        assert_eq!(
+            activity(app, &key),
+            Activity::Working,
+            "not stopping any more"
+        );
+    });
+}
+
+#[gpui_kit::test]
+fn escape_and_the_stop_button_share_one_path(cx: &mut TestAppContext) {
+    let (app, cx) = open(cx);
+    let key = app.update_in(cx, |app, w, cx| {
+        let key = open_session(app, "a", w, cx);
+        work_on(app, &key);
+        say(app, &key, "next", cx);
+        app.sync(w, cx);
+        app.focus(w, cx);
+        key
+    });
+    cx.run_until_parked();
+    cx.simulate_keystrokes("escape");
+    app.update_in(cx, |app, w, cx| {
+        assert_eq!(held(app, &key), ["next"]);
+        assert_eq!(activity(app, &key), Activity::Stopping);
+        idle(app, "a", "cancelled", w, cx);
+        assert_eq!(held(app, &key), ["next"]);
+    });
+}
+
+#[gpui_kit::test]
+fn a_turn_that_ends_as_stop_is_pressed_starts_nothing(cx: &mut TestAppContext) {
+    let (app, cx) = open(cx);
+    app.update_in(cx, |app, w, cx| {
+        let mut jobs = serve(app);
+        let key = open_session(app, "a", w, cx);
+        work_on(app, &key);
+        say(app, &key, "next", cx);
+        app.cancel(&key, cx);
+        // The agent had already finished.
+        idle(app, "a", "end_turn", w, cx);
+        assert_eq!(held(app, &key), ["next"]);
+        assert!(take(&mut jobs, "session/prompt").is_empty());
+        assert!(app.sessions[&key].stopping.is_none());
+        // The next turn is not stopping.
+        say(app, &key, "again", cx);
+        assert_eq!(activity(app, &key), Activity::Working);
+    });
+}
+
+#[gpui_kit::test]
+fn a_stop_from_another_device_holds_the_queue_too(cx: &mut TestAppContext) {
+    let (app, cx) = open(cx);
+    app.update_in(cx, |app, w, cx| {
+        let mut jobs = serve(app);
+        let key = open_session(app, "a", w, cx);
+        work_on(app, &key);
+        say(app, &key, "next", cx);
+        idle(app, "a", "cancelled", w, cx);
+        assert_eq!(held(app, &key), ["next"]);
+        assert!(take(&mut jobs, "session/prompt").is_empty());
+    });
+}
+
+#[gpui_kit::test]
+fn a_finished_turn_still_sends_the_next_message(cx: &mut TestAppContext) {
+    let (app, cx) = open(cx);
+    app.update_in(cx, |app, w, cx| {
+        let mut jobs = serve(app);
+        let key = open_session(app, "a", w, cx);
+        work_on(app, &key);
+        say(app, &key, "next", cx);
+        idle(app, "a", "end_turn", w, cx);
+        assert_eq!(take(&mut jobs, "session/prompt").len(), 1);
+        assert!(held(app, &key).is_empty());
+    });
+}
+
+#[gpui_kit::test]
+fn a_message_written_after_stop_is_sent_once_the_agent_stops(cx: &mut TestAppContext) {
+    let (app, cx) = open(cx);
+    app.update_in(cx, |app, w, cx| {
+        let mut jobs = serve(app);
+        let key = open_session(app, "a", w, cx);
+        kit(app, &key);
+        work_on(app, &key);
+        app.cancel(&key, cx);
+        say(app, &key, "do this instead", cx);
+        let names: Vec<_> = calls(&mut jobs).into_iter().map(|c| c.0).collect();
+        assert!(
+            !names
+                .iter()
+                .any(|n| n == "kernel/steer" || n == "session/prompt")
+        );
+        idle(app, "a", "cancelled", w, cx);
+        let sent = take(&mut jobs, "session/prompt");
+        assert_eq!(sent[0].0["params"]["prompt"][0]["text"], "do this instead");
+    });
+}
+
+#[gpui_kit::test]
+fn stop_takes_back_messages_the_agent_has_not_read(cx: &mut TestAppContext) {
+    let (app, cx) = open(cx);
+    app.update_in(cx, |app, w, cx| {
+        let mut jobs = serve(app);
+        let key = open_session(app, "a", w, cx);
+        kit(app, &key);
+        work_on(app, &key);
+        for text in ["one", "two"] {
+            say(app, &key, text, cx);
+        }
+        let steers = take(&mut jobs, "kernel/steer");
+        assert_eq!(steers.len(), 2);
+
+        app.cancel(&key, cx);
+        let mut withdrawals = Vec::new();
+        for (name, _, done) in calls(&mut jobs) {
+            assert_eq!(name, "kernel/withdraw_steer", "the stop waits for these");
+            withdrawals.push(done);
+        }
+        for done in withdrawals {
+            done(app, Ok(json!({})), w, cx);
+        }
+        assert_eq!(take(&mut jobs, "acp_cancel").len(), 1);
+        // The answers can arrive in any order.
+        for (_, done) in steers.into_iter().rev() {
+            done(app, Err("Agent error: {\"code\":-32800}".into()), w, cx);
+        }
+        idle(app, "a", "cancelled", w, cx);
+        let mut kept = held(app, &key);
+        kept.sort();
+        assert_eq!(kept, ["one", "two"]);
+        assert!(take(&mut jobs, "session/prompt").is_empty());
+    });
+}
+
+#[gpui_kit::test]
+fn a_failed_stop_says_so_and_the_turn_goes_on(cx: &mut TestAppContext) {
+    let (app, cx) = open(cx);
+    app.update_in(cx, |app, w, cx| {
+        let mut jobs = serve(app);
+        let key = open_session(app, "a", w, cx);
+        work_on(app, &key);
+        app.cancel(&key, cx);
+        let (_, done) = take(&mut jobs, "acp_cancel").remove(0);
+        done(app, Err("host disconnected".into()), w, cx);
+        assert_eq!(activity(app, &key), Activity::Working);
+        assert!(app.has_notices());
+    });
+}
+
+#[gpui_kit::test]
+fn other_agents_cannot_restart_a_stopped_session(cx: &mut TestAppContext) {
+    let (app, cx) = open(cx);
+    app.update_in(cx, |app, w, cx| {
+        let mut jobs = serve(app);
+        app.management.enabled = true;
+        let key = open_session(app, "a", w, cx);
+        work_on(app, &key);
+        app.cancel(&key, cx);
+        idle(app, "a", "cancelled", w, cx);
+        app.send_managed(&key, "wake up".into(), cx);
+        app.sync(w, cx);
+        assert!(take(&mut jobs, "session/prompt").is_empty());
+        assert_eq!(app.dispatch.waiting("alias-a"), 1);
+        // The user starts it again, and the message follows.
+        say(app, &key, "go on", cx);
+        idle(app, "a", "end_turn", w, cx);
+        let sent = take(&mut jobs, "session/prompt");
+        assert_eq!(sent.len(), 2);
+        assert_eq!(app.dispatch.waiting("alias-a"), 0);
+    });
+}
+
+// Failures
+
+#[gpui_kit::test]
+fn a_background_failure_never_looks_finished(cx: &mut TestAppContext) {
+    let (app, cx) = open(cx);
+    app.update_in(cx, |app, w, cx| {
+        let key = add(app, "a", true, w, cx);
+        let other = open_session(app, "b", w, cx);
+        work_on(app, &key);
+        // A subagent that finishes does not end the turn.
+        let child =
+            json!({"sessionId":"child","update":{"sessionUpdate":"state_update","state":"idle"}});
+        event(app, "a", "update", child, w, cx);
+        assert_eq!(activity(app, &key), Activity::Working);
+        idle(app, "a", "error", w, cx);
+        assert_eq!(activity(app, &key), Activity::Failed);
+        assert!(asks(app, &key, w, cx));
+
+        // It is still there after a restart, when nothing is attached.
+        let saved = serde_json::to_value(app.catalog.get(&key).unwrap()).unwrap();
+        assert_eq!(saved["unseen"], "failed");
+        let session = app.sessions.remove(&key).unwrap();
+        assert_eq!(activity(app, &key), Activity::Failed);
+        assert!(asks(app, &key, w, cx));
+        app.sessions.insert(key.clone(), session);
+
+        // Looking at it answers the call, but it has still failed.
+        app.select(&key, w, cx);
+        app.select(&other, w, cx);
+        assert!(!asks(app, &key, w, cx));
+        assert_eq!(activity(app, &key), Activity::Failed);
+        let label = app.session_status(app.catalog.get(&key).unwrap()).0;
+        assert_eq!(label, "Failed");
+
+        // The next turn replaces it.
+        work_on(app, &key);
+        assert_eq!(activity(app, &key), Activity::Working);
+        idle(app, "a", "end_turn", w, cx);
+        assert_eq!(activity(app, &key), Activity::Unread);
+        assert!(asks(app, &key, w, cx));
+    });
+}
+
+#[gpui_kit::test]
+fn a_prompt_that_fails_by_its_reply_counts_as_failed(cx: &mut TestAppContext) {
+    let (app, cx) = open(cx);
+    app.update_in(cx, |app, w, cx| {
+        let mut jobs = serve(app);
+        let key = open_session(app, "a", w, cx);
+        say(app, &key, "do it", cx);
+        say(app, &key, "next", cx);
+        let (_, done) = take(&mut jobs, "session/prompt").remove(0);
+        app.catalog.active = None;
+        update(
+            app,
+            "a",
+            json!({"sessionUpdate":"agent_message","messageId":"m","content":[{"text":"Half"}]}),
+            w,
+            cx,
+        );
+        done(app, Err("network error".into()), w, cx);
+        assert_eq!(activity(app, &key), Activity::Failed);
+        assert!(asks(app, &key, w, cx));
+        assert_eq!(held(app, &key), ["next"], "the prompt itself was begun");
+        let state = &app.sessions[&key].state;
+        assert!(state.progressed() && !state.returned);
+        assert_eq!(state.resend().unwrap().text, "do it");
+    });
+}
+
+#[gpui_kit::test]
+fn a_crash_is_not_a_failure_and_waits_to_be_seen(cx: &mut TestAppContext) {
+    let (app, cx) = open(cx);
+    app.update_in(cx, |app, w, cx| {
+        let mut jobs = serve(app);
+        let key = add(app, "a", true, w, cx);
+        let other = open_session(app, "b", w, cx);
+        work_on(app, &key);
+        idle(app, "a", "end_turn", w, cx);
+        event(
+            app,
+            "a",
+            "exit",
+            json!({"message":"Agent exited: 9"}),
+            w,
+            cx,
+        );
+        assert_eq!(activity(app, &key), Activity::Disconnected);
+        assert!(asks(app, &key, w, cx));
+        let turn = app.sessions[&key].state.turns.last().unwrap();
+        assert_eq!(turn.status, "Done", "the finished turn did not fail");
+
+        // Opening it shows the conversation and the reason first.
+        app.select(&key, w, cx);
+        assert!(take(&mut jobs, "acp_connect").is_empty());
+        assert_eq!(activity(app, &key), Activity::Disconnected);
+        app.select(&other, w, cx);
+        assert_eq!(activity(app, &key), Activity::Disconnected);
+        assert!(!asks(app, &key, w, cx));
+        // Reconnect does the same as opening it again.
+        app.select(&key, w, cx);
+        assert_eq!(activity(app, &key), Activity::Connecting);
+        assert_eq!(take(&mut jobs, "acp_connect").len(), 1);
+    });
+}
+
+#[gpui_kit::test]
+fn stopping_in_the_background_asks_for_nothing(cx: &mut TestAppContext) {
+    let (app, cx) = open(cx);
+    app.update_in(cx, |app, w, cx| {
+        let key = add(app, "a", true, w, cx);
+        open_session(app, "b", w, cx);
+        work_on(app, &key);
+        idle(app, "a", "cancelled", w, cx);
+        assert_eq!(activity(app, &key), Activity::Ready);
+        assert!(!asks(app, &key, w, cx));
+        // Neither does closing it.
+        app.close_now(&key, false);
+        event(app, "a", "exit", json!({"message":"closed"}), w, cx);
+        assert!(!asks(app, &key, w, cx));
+    });
+}
+
+// Recovery and history
+
+#[gpui_kit::test]
+fn an_existing_conversation_is_never_greeted_as_new(cx: &mut TestAppContext) {
+    let (app, cx) = open(cx);
+    app.update_in(cx, |app, w, cx| {
+        let key = open_session(app, "a", w, cx);
+        let missing = |app: &Kernel| {
+            let entry = app.catalog.get(&key).unwrap();
+            app.missing_history(entry, &app.sessions[&key])
+        };
+        assert!(missing(app).unwrap().reason.contains("continue here"));
+        app.sessions.get_mut(&key).unwrap().alias.clear();
+        assert!(
+            missing(app)
+                .unwrap()
+                .reason
+                .contains("no copy on this device")
+        );
+        app.catalog.get_mut(&key).unwrap().host = "desk".into();
+        assert!(missing(app).unwrap().reason.contains("offline"));
+        assert_eq!(activity(app, &key), Activity::Offline);
+        // What this window still has stays readable.
+        work_on(app, &key);
+        assert!(missing(app).is_none());
+        // A session that has not begun is new.
+        app.sessions.get_mut(&key).unwrap().state = Transcript::default();
+        app.catalog.get_mut(&key).unwrap().workspace_draft = true;
+        assert!(missing(app).is_none());
+    });
+}
+
+#[gpui_kit::test]
+fn continue_and_send_again_say_what_they_send(cx: &mut TestAppContext) {
+    let (app, cx) = open(cx);
+    app.update_in(cx, |app, w, cx| {
+        let mut jobs = serve(app);
+        let key = open_session(app, "a", w, cx);
+        let blocks = vec![
+            json!({"type":"text","text":"Fix this"}),
+            json!({"type":"image","mimeType":"image/png","data":"AQID"}),
+        ];
+        app.send(&key, "Fix this".into(), blocks.clone(), cx);
+        idle(app, "a", "error", w, cx);
+        jobs.try_recv().ok();
+        let _ = calls(&mut jobs);
+        app.timeline_event(&key, &TimelineEvent::Resend, w, cx);
+        let sent = take(&mut jobs, "session/prompt");
+        assert_eq!(
+            sent[0].0["params"]["prompt"],
+            json!(blocks),
+            "with its image"
+        );
+        idle(app, "a", "error", w, cx);
+        app.timeline_event(&key, &TimelineEvent::Continue, w, cx);
+        let sent = take(&mut jobs, "session/prompt");
+        let text = sent[0].0["params"]["prompt"][0]["text"].as_str().unwrap();
+        assert!(text.starts_with("Continue"));
+    });
+}
+
+#[test]
+fn an_unseen_outcome_is_optional_in_saved_sessions() {
+    let old: Entry = serde_json::from_value(json!({"key":"a","title":"Old"})).unwrap();
+    assert!(old.unseen.is_none());
+    assert!(serde_json::to_value(&old).unwrap().get("unseen").is_none());
+}

@@ -45,6 +45,8 @@ mod questions;
 mod runtime;
 mod sessions;
 mod sidebar;
+#[cfg(test)]
+mod state_tests;
 mod timeline;
 mod transcript;
 mod ui;
@@ -52,7 +54,7 @@ mod unsent;
 mod view;
 mod workspace;
 use editor::{Editor, EditorEvent};
-use history::{Catalog, Entry};
+use history::{Catalog, Entry, Outcome};
 use machines::{MachineEvent, Machines};
 use network::local_host;
 use questions::{Answer, Questions};
@@ -179,7 +181,14 @@ struct Session {
     since: Option<Instant>,
     attaching: Vec<Value>,
     state: Transcript,
-    unread: bool,
+    // Something failed here outside of a turn, and the user has not looked yet.
+    flagged: bool,
+    // The user asked the running turn to stop.
+    stopping: Option<Instant>,
+    // The user stopped this session. Only the user starts it again.
+    halted: bool,
+    // The user is ending the agent process.
+    closing: bool,
     destination: Option<String>,
     queued: unsent::Queue,
     views: Option<Views>,
@@ -576,6 +585,10 @@ impl Kernel {
             && let Some(views) = &session.views
         {
             let state = &session.state;
+            let missing = self
+                .catalog
+                .get(&key)
+                .and_then(|entry| self.missing_history(entry, session));
             views.timeline.update(cx, |t, cx| {
                 t.cwd = session.wire["harness"]["cwd"]
                     .as_str()
@@ -589,6 +602,7 @@ impl Kernel {
                     .to_owned();
                 // The connection bar explains a lost session's last error.
                 t.disconnected = !session.connected();
+                t.missing = missing;
                 t.file_search = editor::accepts(&session.wire, "fileSearch");
                 if !preview {
                     t.sync(state, cx)

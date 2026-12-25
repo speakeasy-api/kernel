@@ -279,30 +279,21 @@ impl Kernel {
 
     /// The state or age shown beside a session, and its color.
     pub(super) fn session_status(&self, e: &Entry) -> (String, u32) {
+        let (label, color) = self.state_label(e);
         match self.activity(e) {
-            Activity::Attention => {
-                let pending = self
-                    .sessions
-                    .get(&e.key)
-                    .and_then(|s| s.state.pending.first());
-                let status = match pending.map(|event| event["kind"] == "permission") {
-                    Some(true) => "Approve",
-                    Some(false) => "Answer",
-                    // Another machine only reports that it is waiting.
-                    None => "Needs you",
-                };
-                (status.into(), AMBER)
-            }
-            Activity::Unread => ("Unread".into(), GREEN),
-            Activity::Working => ("Working".into(), MUTED),
             // Paused messages wait for the user, who may not remember where.
-            _ if let Some(unsent) = self.unsent_mark(&e.key) => (unsent, AMBER),
+            Activity::Ready | Activity::Offline | Activity::Idle
+                if let Some(unsent) = self.unsent_mark(&e.key) =>
+            {
+                (unsent, AMBER)
+            }
             Activity::Ready | Activity::Idle => (
                 chrono::DateTime::parse_from_rfc3339(e.sort_time())
                     .map(|date| age(chrono::Utc::now().timestamp() - date.timestamp()))
                     .unwrap_or_default(),
                 DIM,
             ),
+            _ => (label.into(), color),
         }
     }
 
@@ -382,9 +373,8 @@ impl Kernel {
         let mut rows: Vec<_> = entries
             .iter()
             .copied()
-            .filter(|e| listed(e))
+            .filter(|e| listed(e) && self.asks(e))
             .map(|e| (self.activity(e), e))
-            .filter(|(activity, _)| *activity <= Activity::Unread)
             .collect();
         rows.sort_by(|(a, x), (b, y)| a.cmp(b).then_with(|| y.sort_time().cmp(x.sort_time())));
         rows.into_iter().map(|(_, e)| e).collect()

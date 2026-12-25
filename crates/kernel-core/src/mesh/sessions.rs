@@ -543,11 +543,15 @@ impl Sessions {
                 }
             }
         }
-        if prompt && result.is_err() && self.backend.is_legacy(&id) {
+        // V1 reports a failed turn only to the device that sent the prompt.
+        // Remember why, or the others would show the turn as finished.
+        let failed = result.as_ref().err();
+        if let Some(error) = failed.filter(|_| prompt && self.backend.is_legacy(&id)) {
             if let Some(session) = self.live.lock().unwrap().get_mut(&id) {
                 if let Some(wire) = &session.wire {
                     session.remember(&json!({"kind":"update", "connectionId":id,
-                        "data":{"sessionId":wire["sessionId"], "update":{"sessionUpdate":"state_update", "state":"idle"}}}));
+                        "data":{"sessionId":wire["sessionId"], "update":{"sessionUpdate":"state_update", "state":"idle",
+                            "stopReason":"error", "error":{"message":error}}}}));
                 }
             }
         }

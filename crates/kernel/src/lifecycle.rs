@@ -441,6 +441,9 @@ impl Kernel {
 
     pub(super) fn close_now(&mut self, key: &str, announce: bool) {
         self.hold_queue(key);
+        if let Some(s) = self.sessions.get_mut(key) {
+            s.closing = true;
+        }
         self.rpc(
             key,
             "acp_disconnect",
@@ -465,6 +468,7 @@ impl Kernel {
                     app.advance_stops(w, cx);
                 }
                 Err(e) => {
+                    app.sessions.get_mut(&key).unwrap().closing = false;
                     app.lifecycle.stops.retain(|_, s| !s.waiting.contains(&key));
                     app.fail(Some(&key), "Could not close the session.", &e);
                 }
@@ -479,6 +483,9 @@ impl Kernel {
         self.stash_draft_files(key, cx);
         if let Some(s) = self.sessions.remove(key) {
             self.aliases.remove(&s.alias);
+        }
+        if let Some(entry) = self.catalog.get_mut(key) {
+            entry.unseen = None;
         }
         // The last poll can still describe the process that just ended.
         if let Some(entry) = self.catalog.get(key)
@@ -503,7 +510,7 @@ impl Kernel {
 
     // Stop first, then close or archive
 
-    fn begin_stop(&mut self, key: &str, busy: Vec<String>, archive: bool) {
+    fn begin_stop(&mut self, key: &str, busy: Vec<String>, archive: bool, cx: &mut Context<Self>) {
         if self.lifecycle.stops.contains_key(key) {
             return;
         }
@@ -515,7 +522,7 @@ impl Kernel {
                 .get(key)
                 .is_some_and(|s| s.state.running || !s.state.pending.is_empty())
             {
-                self.cancel(key);
+                self.cancel(key, cx);
             }
         }
         self.lifecycle.stops.insert(
@@ -833,13 +840,13 @@ impl Kernel {
                     self.archive_now(&key, w, cx);
                 } else {
                     let busy = busy.into_iter().map(|(key, _, _)| key).collect();
-                    self.begin_stop(&key, busy, true);
+                    self.begin_stop(&key, busy, true, cx);
                 }
             }
             Action::Close(key) => {
                 let busy = |e| self.work(e).0 > Work::Idle;
                 if self.catalog.get(&key).is_some_and(busy) {
-                    self.begin_stop(&key, vec![key.clone()], false);
+                    self.begin_stop(&key, vec![key.clone()], false, cx);
                 } else {
                     self.close_now(&key, true);
                 }
@@ -854,9 +861,26 @@ impl Kernel {
 
     pub(super) fn held_view(&self, w: &Window, cx: &mut Context<Self>) -> Option<Div> {
         let key = self.active()?.to_owned();
-        let held = self.unsent.held(&key)?;
         let session = self.session()?;
-        let ready = session.connected() && !self.is_stopping(&key);
+        let agents = if session.halted {
+            self.dispatch.waiting(&session.alias)
+        } else {
+            0
+        };
+        let empty = unsent::Queue::default();
+        let held = self.unsent.held(&key).unwrap_or(&empty);
+        if held.is_empty() && agents == 0 {
+            return None;
+        }
+        let ending = self.is_stopping(&key);
+        let ready = session.connected() && !ending && session.stopping.is_none();
+        let says = if session.stopping.is_some() || ending {
+            "You can send once the agent has stopped."
+        } else if ready {
+            "Nothing is sent until you choose."
+        } else {
+            "Reconnect to send."
+        };
         let all = key.clone();
         let mut list = col()
             .id("held")
@@ -873,7 +897,25 @@ impl Kernel {
             .border_r_1()
             .border_color(rgb(EDGE))
             .text_size(scaled(12.5))
-            .child(
+            .when(agents > 0, |el| {
+                let text = if agents == 1 {
+                    "1 message from another agent waits until you send something.".into()
+                } else {
+                    format!("{agents} messages from other agents wait until you send something.")
+                };
+                el.child(
+                    row()
+                        .flex_none()
+                        .min_h(px(28.))
+                        .text_color(rgb(MUTED))
+                        .child(text),
+                )
+            });
+        if held.is_empty() {
+            return Some(held_frame(w, list));
+        }
+        list =
+            list.child(
                 row()
                     .flex_none()
                     .min_h(px(28.))
@@ -890,11 +932,7 @@ impl Kernel {
                             .min_w_0()
                             .truncate()
                             .text_color(rgb(MUTED))
-                            .child(if ready {
-                                "Nothing is sent until you choose."
-                            } else {
-                                "Reconnect to send."
-                            }),
+                            .child(says),
                     )
                     .when(ready && held.len() > 1, |el| {
                         el.child(ui::button("send-all", "Send all", Kind::Quiet).on_click(
@@ -948,14 +986,7 @@ impl Kernel {
                     .child(tool("remove", "Remove", Self::remove_held)),
             );
         }
-        Some(
-            col()
-                .w_full()
-                .flex_none()
-                .items_center()
-                .px(editor::composer_edge(w))
-                .child(list),
-        )
+        Some(held_frame(w, list))
     }
 
     fn remove_held(
@@ -1006,10 +1037,19 @@ impl Kernel {
     }
 }
 
+fn held_frame(w: &Window, list: Stateful<Div>) -> Div {
+    col()
+        .w_full()
+        .flex_none()
+        .items_center()
+        .px(editor::composer_edge(w))
+        .child(list)
+}
+
 type Run = fn(&mut Kernel, &str, usize, Message, &mut Window, &mut Context<Kernel>);
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     // GPUI's glob would shadow the standard attribute.
     use ::core::prelude::v1::test;
@@ -1025,7 +1065,7 @@ mod tests {
         session.state.connected(&json!({"sessionId":id}));
         session
     }
-    fn message(text: &str) -> Message {
+    pub(crate) fn message(text: &str) -> Message {
         (text.into(), vec![json!({"type":"text","text":text})])
     }
 
@@ -1097,7 +1137,7 @@ mod tests {
 
     // The app, without a service or saved state
 
-    fn open(cx: &mut TestAppContext) -> (Entity<Kernel>, &mut VisualTestContext) {
+    pub(crate) fn open(cx: &mut TestAppContext) -> (Entity<Kernel>, &mut VisualTestContext) {
         cx.update(gpui_kit::init);
         let mut kernel = None;
         let window = cx.add_window(|w, cx| {
@@ -1113,7 +1153,7 @@ mod tests {
         cx.run_until_parked();
         (kernel.unwrap(), cx)
     }
-    fn add(
+    pub(crate) fn add(
         app: &mut Kernel,
         id: &str,
         resume: bool,
@@ -1132,7 +1172,7 @@ mod tests {
         app.sync(w, cx);
         key
     }
-    fn event(
+    pub(crate) fn event(
         app: &mut Kernel,
         id: &str,
         kind: &str,
@@ -1144,11 +1184,11 @@ mod tests {
         app.events("acp-events", event, w, cx);
         app.sync(w, cx);
     }
-    fn work_on(app: &mut Kernel, key: &str) {
+    pub(crate) fn work_on(app: &mut Kernel, key: &str) {
         let s = app.sessions.get_mut(key).unwrap();
         s.state.submit("Do it".into(), false);
     }
-    fn finish(app: &mut Kernel, key: &str) {
+    pub(crate) fn finish(app: &mut Kernel, key: &str) {
         let s = app.sessions.get_mut(key).unwrap();
         s.state.finish(Ok(json!({"stopReason":"cancelled"})));
         assert!(!s.state.running);
@@ -1156,7 +1196,7 @@ mod tests {
     fn archived(app: &Kernel, key: &str) -> bool {
         app.catalog.get(key).unwrap().archived
     }
-    fn held(app: &Kernel, key: &str) -> Vec<String> {
+    pub(crate) fn held(app: &Kernel, key: &str) -> Vec<String> {
         let held = app.unsent.held(key);
         held.map(|q| q.iter().map(|m| m.0.clone()).collect())
             .unwrap_or_default()

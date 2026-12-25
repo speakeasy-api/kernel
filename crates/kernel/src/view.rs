@@ -1,6 +1,7 @@
 use super::*;
 use gpui_kit::base::SelectableText;
 use palette::Command;
+use sidebar::Activity;
 
 // GPUI clears all height hints on first layout and on width changes. Without
 // hints a pixel seek past the measured buffer can skip the entire gap between
@@ -440,52 +441,34 @@ impl Kernel {
         let (Some(entry), Some(session)) = (self.current(), self.session()) else {
             return div();
         };
-        let status = if session.connecting {
-            "Connecting"
-        } else if !session.connected() {
-            "Disconnected"
-        } else if let Some(event) = session.state.pending.first() {
-            if event["kind"] == "permission" {
-                "Approve"
-            } else {
-                "Answer"
-            }
-        } else if session.state.compacting {
-            "Compacting"
-        } else if session.state.running {
-            "Working"
-        } else {
-            "Ready"
-        };
-        let attention = !session.state.pending.is_empty();
-        let dot = div().size(px(6.)).flex_none().bg(rgb(if attention {
-            AMBER
-        } else if session.state.running {
-            TX
-        } else if session.connected() {
-            GREEN
-        } else {
-            DIM
+        let activity = self.activity(entry);
+        let (status, color) = self.state_label(entry);
+        let dot = div().size(px(6.)).flex_none().bg(rgb(match activity {
+            Activity::Ready => GREEN,
+            Activity::Offline | Activity::Idle => DIM,
+            _ if activity.busy() => TX,
+            _ => color,
         }));
         let indicator = mono()
+            .id("session-state")
+            .role(Role::Status)
+            .aria_label(status)
             .flex()
             .items_center()
             .gap(px(8.))
-            .text_color(rgb(if attention { AMBER } else { MUTED }))
-            .child(
-                if !self.reduced_motion && session.state.running && !attention {
-                    dot.with_animation(
-                        "working-status",
-                        Animation::new(Duration::from_millis(1200))
-                            .repeat_synced()
-                            .with_steps(2),
-                        |dot, phase| dot.opacity(if phase < 0.5 { 1. } else { 0.25 }),
-                    )
-                    .into_any_element()
-                } else {
-                    dot.into_any_element()
-                },
-            )
+            .text_color(rgb(color))
+            .child(if !self.reduced_motion && activity.busy() {
+                dot.with_animation(
+                    "working-status",
+                    Animation::new(Duration::from_millis(1200))
+                        .repeat_synced()
+                        .with_steps(2),
+                    |dot, phase| dot.opacity(if phase < 0.5 { 1. } else { 0.25 }),
+                )
+                .into_any_element()
+            } else {
+                dot.into_any_element()
+            })
             .child(if narrow {
                 format!("{status} · {}", workspace(entry))
             } else {

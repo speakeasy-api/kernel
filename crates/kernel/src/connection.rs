@@ -77,6 +77,45 @@ impl Kernel {
         missing.then(|| self.machine_label(&entry.host))
     }
 
+    /// Why an existing conversation is empty. It must not look like a new one.
+    pub(super) fn missing_history(
+        &self,
+        entry: &Entry,
+        session: &Session,
+    ) -> Option<timeline::Missing> {
+        if entry.session_id.is_none() || entry.workspace_draft || !session.state.turns.is_empty() {
+            return None;
+        }
+        let agent = workspace::harness_name(&entry.harness);
+        let offline = self.unreachable_machine(entry);
+        let reason = if session.connecting {
+            format!("Loading it from {}…", self.agent_place(entry))
+        } else if let Some(machine) = &offline {
+            format!(
+                "It is stored on {machine}, which is offline. It loads here when {machine} is back."
+            )
+        } else if !session.connected() {
+            if outage(entry, None, session.state.error.as_deref()).ended {
+                format!(
+                    "{agent} can’t reopen this conversation, and there is no copy on this device."
+                )
+            } else {
+                "There is no copy on this device. Reconnect to load it from the agent.".into()
+            }
+        } else if session.state.truncated {
+            "Earlier messages weren’t included when this session opened. You can continue here."
+                .into()
+        } else {
+            format!("{agent} sent no earlier messages. You can continue here.")
+        };
+        let heading = if session.connecting {
+            "Loading conversation"
+        } else {
+            "Conversation history unavailable"
+        };
+        Some(timeline::Missing { heading, reason })
+    }
+
     /// Sits between the conversation and the composer while disconnected.
     pub(super) fn connection_bar(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let entry = self.current()?;

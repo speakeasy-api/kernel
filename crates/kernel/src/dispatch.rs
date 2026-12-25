@@ -50,6 +50,9 @@ impl Dispatch {
     pub(super) fn undelivered(&self) -> usize {
         self.messages.values().map(VecDeque::len).sum()
     }
+    pub(super) fn waiting(&self, alias: &str) -> usize {
+        self.messages.get(alias).map_or(0, VecDeque::len)
+    }
     pub(super) fn cancel_archive(&mut self, alias: &str) {
         self.archives.remove(alias);
     }
@@ -310,7 +313,13 @@ impl Kernel {
                 return;
             }
             Action::Prompt { key, text } => {
-                if let Some(error) = self.sessions[&key].state.error.clone() {
+                let target = &self.sessions[&key];
+                if target.halted {
+                    let error =
+                        "The user stopped this session. It continues when they send it a message.";
+                    return self.management_reply(call, Err(error.into()));
+                }
+                if let Some(error) = target.state.error.clone() {
                     return self.management_reply(call, Err(error));
                 }
                 self.send_managed(&key, text, cx);
@@ -700,6 +709,7 @@ impl Kernel {
                 continue;
             };
             if !s.state.running
+                && !s.halted
                 && s.state.pending.is_empty()
                 && let Some(text) = messages.pop_front()
             {

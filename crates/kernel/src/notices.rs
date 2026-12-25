@@ -499,7 +499,7 @@ impl Kernel {
             && self.active() != Some(key)
             && let Some(session) = self.sessions.get_mut(key)
         {
-            session.unread = true;
+            session.flagged = true;
         }
         self.notices
             .push(Severity::Error, scope, explained, Instant::now());
@@ -530,7 +530,9 @@ impl Kernel {
         // Countdowns and slow-connection messages change without an event.
         if changed
             || self.machines.read(cx).counting()
-            || self.session().is_some_and(|s| s.connecting)
+            || self
+                .session()
+                .is_some_and(|s| s.connecting || s.stopping.is_some())
         {
             cx.notify();
         }

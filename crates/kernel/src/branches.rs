@@ -320,7 +320,10 @@ impl Kernel {
         let timeline = Timeline::for_session(key, "", cx);
         let source = key.to_owned();
         cx.subscribe_in(&timeline, w, move |app, _, event: &TimelineEvent, w, cx| {
-            if !matches!(event, TimelineEvent::Rewind(_) | TimelineEvent::Send(_)) {
+            if !matches!(
+                event,
+                TimelineEvent::Rewind(_) | TimelineEvent::Continue | TimelineEvent::Resend
+            ) {
                 app.timeline_event(&source, event, w, cx);
             }
         })

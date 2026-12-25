@@ -13,6 +13,15 @@ use uuid::Uuid;
 const FILE: &str = "gpui-sessions.json";
 const BACKUP: &str = "gpui-sessions.previous.json";
 
+/// How a session's work ended while the user was looking elsewhere.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Outcome {
+    Finished,
+    Failed,
+    Disconnected,
+}
+
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Entry {
@@ -31,6 +40,9 @@ pub struct Entry {
     pub workspace_draft: bool,
     // The files themselves are in the unsent store.
     pub draft_files: usize,
+    /// Kept until the user opens the session, even across a restart.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unseen: Option<Outcome>,
     #[serde(skip)]
     pub running: bool,
     // session/list only enriches known references; never sync these fields back.

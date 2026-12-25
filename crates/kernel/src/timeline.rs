@@ -15,7 +15,10 @@ pub(super) enum TimelineEvent {
     /// The inspector opened or closed. True returns typing to the composer.
     Inspect(bool),
     Rewind(String),
-    Send(String),
+    /// Go on after a failed turn.
+    Continue,
+    /// Send the failed prompt again.
+    Resend,
     Error(String),
     Open(String),
 }
@@ -28,6 +31,7 @@ struct Activity {
     title: String,
     session_id: String,
     status: String,
+    settled: bool,
     body: SharedString,
     media: Vec<Media>,
     diff: SharedString,
@@ -164,12 +168,14 @@ impl Activity {
         self.title.clone_from(&tool.title);
         self.session_id.clone_from(&tool.session_id);
         self.status.clone_from(&tool.status);
+        self.settled = tool.settled;
         if self.category == "thought" {
             self.title = thought_heading(&tool.body).unwrap_or("Thought").to_owned();
         }
         if self.category == "compaction" {
             self.title = match self.status.as_str() {
                 "failed" => "Compaction failed",
+                "in_progress" if self.settled => "Compaction did not finish",
                 "in_progress" => "Compacting context…",
                 _ => "Compacted context",
             }
@@ -229,12 +235,7 @@ impl Activity {
         if self.status != "scheduled" {
             return self.title.clone();
         }
-        let provider = match route.as_str() {
-            "open_ai_chat_gpt_responses" => "ChatGPT",
-            "open_ai_responses" => "OpenAI",
-            "gemini" => "Gemini",
-            _ => "the model provider",
-        };
+        let provider = transcript::provider(route).unwrap_or("the model provider");
         let Some(deadline) = self.retry_deadline.filter(|_| live) else {
             return format!("Retry scheduled for {provider} · Attempt {attempts}");
         };
@@ -269,12 +270,13 @@ impl Activity {
     }
 
     fn running(&self) -> bool {
-        matches!(self.status.as_str(), "in_progress" | "running")
+        !self.settled && matches!(self.status.as_str(), "in_progress" | "running")
     }
 
     /// The state in words. Some harnesses never report one.
     fn state(&self) -> Option<&'static str> {
         Some(match self.status.as_str() {
+            "pending" | "in_progress" | "running" if self.settled => "No result",
             "completed" | "done" => "Done",
             "failed" | "error" => "Failed",
             "stopped" | "cancelled" => "Stopped",
@@ -338,7 +340,10 @@ impl Activity {
             .min_w_0()
             .bg(rgb(PANEL))
             .p(px(10.))
-            .gap(px(8.));
+            .gap(px(8.))
+            .when(self.state() == Some("No result"), |s| {
+                s.child(div().text_color(rgb(MUTED)).child(NO_RESULT))
+            });
         let Some(tab) = self
             .tab
             .filter(|t| tabs.contains(t))
@@ -453,6 +458,9 @@ impl Activity {
         detail
     }
 }
+
+const NO_RESULT: &str =
+    "This never reported a result. It may have kept running after the turn ended.";
 
 fn fenced(lang: &str, text: &str) -> String {
     let longest = text
@@ -584,6 +592,78 @@ impl Message {
     }
 }
 
+/// How the user can go on after a failed turn.
+#[derive(Default, PartialEq)]
+struct Recovery {
+    // The conversation holds work that sending the prompt again would repeat.
+    progressed: bool,
+    returned: bool,
+    resend: Option<transcript::Resend>,
+}
+
+impl Recovery {
+    fn new(transcript: &Transcript) -> Option<Self> {
+        let failed = !transcript.running
+            && transcript.error.is_some()
+            && transcript
+                .turns
+                .last()
+                .is_some_and(|turn| turn.status == "Failed");
+        failed.then(|| Self {
+            progressed: transcript.progressed(),
+            returned: transcript.returned,
+            resend: transcript.resend(),
+        })
+    }
+
+    fn sends(&self) -> bool {
+        self.resend.as_ref().is_some_and(|r| !r.missing)
+    }
+
+    /// What each choice would send.
+    fn says(&self) -> String {
+        let mut text = String::new();
+        if self.progressed {
+            text.push_str("Continue asks the agent to go on from here. ");
+        }
+        if self.returned {
+            text.push_str("Your message was not finished, so it is kept below.");
+        }
+        let Some(resend) = &self.resend else {
+            return text.trim_end().to_owned();
+        };
+        let files = match resend.files {
+            0 => String::new(),
+            1 => "1 attachment".into(),
+            n => format!("{n} attachments"),
+        };
+        if resend.missing {
+            text.push_str("Its attachments are not on this device. Add them again to resend it.");
+            return text;
+        }
+        let prompt = sessions::prompt_title(&resend.text);
+        text.push_str(&match (resend.text.trim().is_empty(), files.is_empty()) {
+            (false, true) => format!("Send again repeats “{prompt}”"),
+            (false, false) => format!("Send again repeats “{prompt}” with {files}"),
+            (true, _) if resend.files == 1 => "Send again repeats your attachment".into(),
+            (true, _) => format!("Send again repeats your {files}"),
+        });
+        text.push_str(if self.progressed {
+            " from the start, so finished work may be done twice."
+        } else {
+            "."
+        });
+        text
+    }
+}
+
+/// An existing conversation without any content to show.
+#[derive(Clone, PartialEq)]
+pub(super) struct Missing {
+    pub heading: &'static str,
+    pub reason: String,
+}
+
 pub(super) struct Timeline {
     pub(super) audio: Option<(WeakEntity<Kernel>, String)>,
     pub(super) list: ListState,
@@ -596,12 +676,14 @@ pub(super) struct Timeline {
     pub(super) file_search: bool,
     revision: Option<u64>,
     clock: Option<Task<()>>,
-    started: Option<Instant>,
     running: bool,
     compacting: bool,
     truncated: bool,
     error: Option<String>,
+    recovery: Option<Recovery>,
     pub disconnected: bool,
+    /// Why an existing conversation has nothing to show.
+    pub missing: Option<Missing>,
     plan: Vec<Value>,
     agents: HashMap<String, Value>,
     selected_agent: Option<String>,
@@ -650,12 +732,13 @@ impl Timeline {
             file_search: false,
             revision: None,
             clock: None,
-            started: None,
             running: false,
             compacting: false,
             truncated: false,
             error: None,
+            recovery: None,
             disconnected: false,
+            missing: None,
             plan: vec![],
             agents: HashMap::new(),
             selected_agent: None,
@@ -719,7 +802,10 @@ impl Timeline {
                     && t.id == id
                     && (session.is_empty() || session == t.session_id)
             })
-            .map(|t| format!("$ {}\n{}\n{}", t.title, t.body, t.status).into())
+            .map(|t| {
+                let state = t.state().unwrap_or_default();
+                format!("$ {}\n{}\n{state}", t.title, t.body).into()
+            })
     }
 
     /// Whether the inspector has something to show.
@@ -901,8 +987,10 @@ impl Timeline {
                 .text_size(scaled(11.5))
                 .text_color(rgb(color))
                 .when_some(tool.state(), |s, state| {
+                    let lost = self.disconnected && tool.running();
+                    let state = if lost { "Was running" } else { state };
                     s.when(state != "Done", |s| s.child(state))
-                        .child(if tool.running() {
+                        .child(if tool.running() && !lost {
                             spinner().into_any_element()
                         } else if mark.is_empty() {
                             div().size(px(6.)).bg(rgb(color)).into_any_element()
@@ -1025,6 +1113,7 @@ impl Timeline {
 
     fn live_context(&self) -> bool {
         self.running
+            && !self.disconnected
             && !self.compacting
             && !self.awaiting
             && self.collapse_activity
@@ -1063,9 +1152,10 @@ impl Timeline {
             .iter()
             .filter(|t| t.parent.is_none() && t.failed())
             .count();
-        let running = tools
-            .iter()
-            .any(|t| t.parent.is_none() && t.running() && t.category == "tool_call");
+        let running = !self.disconnected
+            && tools
+                .iter()
+                .any(|t| t.parent.is_none() && t.running() && t.category == "tool_call");
         let counts = calls
             .iter()
             .fold((0, 0), |(a, d), t| (a + t.stats.0, d + t.stats.1));
@@ -1108,12 +1198,9 @@ impl Timeline {
                 .last()?
                 .ended
                 .or_else(|| message.tools.get(end)?.arrival);
-            let duration = if live {
-                start.elapsed()
-            } else {
-                stop?.saturating_duration_since(start)
-            };
-            (live || duration >= Duration::from_millis(500)).then(|| elapsed_label(duration))
+            // The composer has the only running clock.
+            let duration = stop.filter(|_| !live)?.saturating_duration_since(start);
+            (duration >= Duration::from_millis(500)).then(|| elapsed_label(duration))
         });
         let small = || {
             mono()
@@ -1248,21 +1335,33 @@ impl Timeline {
                 while i + 1 < end && tools[i].continues_retry(&tools[i + 1]) {
                     i += 1;
                 }
-                if i > first {
+                // The footer says why the turn failed. Don't repeat it here.
+                let last = tools[i].status == "stopped"
+                    && i + 1 == tools.len()
+                    && index + 1 == self.turns.len()
+                    && self.error.is_some()
+                    && !self.disconnected;
+                let earlier = i - first + usize::from(last);
+                if earlier > 0 {
                     let open = tools[first].open;
+                    let label = attempts_label(earlier, last);
                     let mut history = col().id(("retry", first)).child(
-                        disclosure("history", format!("{} earlier attempts", i - first), open)
-                            .child(mono().child(format!("{} earlier attempts", i - first)))
+                        disclosure("history", label.clone(), open)
+                            .child(mono().child(label))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.select(index, first, None, cx)
                             })),
                     );
                     if open {
-                        for j in first..i {
+                        for j in first..first + earlier {
                             history = history.child(self.activity_line(index, j, window, cx));
                         }
                     }
                     group = group.child(history);
+                }
+                if last {
+                    i += 1;
+                    continue;
                 }
             }
             if !tools[i].is_context() {
@@ -1323,9 +1422,7 @@ impl Timeline {
             self.refind(cx);
             if !self.running {
                 self.clock = None;
-                self.started = None;
             } else if self.clock.is_none() {
-                self.started = Some(Instant::now());
                 self.clock = Some(cx.spawn(async move |this, cx| {
                     loop {
                         cx.background_executor()
@@ -1375,6 +1472,7 @@ impl Timeline {
         self.running = transcript.running;
         self.compacting = transcript.compacting;
         self.error.clone_from(&transcript.error);
+        self.recovery = Recovery::new(transcript);
         if self.plan != transcript.plan {
             self.plan.clone_from(&transcript.plan);
         }
@@ -1724,7 +1822,7 @@ impl Timeline {
         if let Some(error) = self.error.as_ref().filter(|_| !self.disconnected) {
             footer = footer.child(notices::Problem::new("turn-error", error));
         }
-        if (self.running || self.compacting) && !self.awaiting && !self.live_context() {
+        if self.busy() {
             footer = footer.child(
                 row()
                     .id("working")
@@ -1743,27 +1841,60 @@ impl Timeline {
                         "Compacting context"
                     } else {
                         "Working"
-                    })
-                    .when_some(self.started, |row, started| {
-                        row.child(
-                            mono()
-                                .text_color(rgb(DIM))
-                                .child(elapsed_label(started.elapsed())),
-                        )
                     }),
             );
-        } else if let Some(turn) = self.turns.last()
-            && turn.status == "Failed"
-            && !turn.prompt.is_empty()
-            && turn.prompt_media.is_empty()
-        {
-            let prompt = turn.prompt.clone();
-            footer =
-                footer.child(action("Retry").on_click(cx.listener(move |_, _, _, cx| {
-                    cx.emit(TimelineEvent::Send(prompt.to_string()))
-                })));
+        } else if let Some(recovery) = self.recoverable() {
+            let says = recovery.says();
+            let resend = recovery.sends();
+            footer = footer
+                .when(!says.is_empty(), |el| {
+                    el.child(
+                        div()
+                            .text_size(scaled(13.))
+                            .line_height(scaled(20.))
+                            .text_color(rgb(MUTED))
+                            .child(says),
+                    )
+                })
+                .child(
+                    row()
+                        .flex_wrap()
+                        .gap(px(8.))
+                        .when(recovery.progressed, |el| {
+                            el.child(
+                                ui::button("continue", "Continue", ui::Kind::Primary).on_click(
+                                    cx.listener(|_, _, _, cx| cx.emit(TimelineEvent::Continue)),
+                                ),
+                            )
+                        })
+                        .when(resend, |el| {
+                            let kind = if recovery.progressed {
+                                ui::Kind::Secondary
+                            } else {
+                                ui::Kind::Primary
+                            };
+                            el.child(ui::button("resend", "Send again", kind).on_click(
+                                cx.listener(|_, _, _, cx| cx.emit(TimelineEvent::Resend)),
+                            ))
+                        }),
+                );
         }
         footer
+    }
+
+    fn busy(&self) -> bool {
+        (self.running || self.compacting)
+            && !self.disconnected
+            && !self.awaiting
+            && !self.live_context()
+    }
+
+    // While disconnected the only next step is to reconnect. A subagent's
+    // conversation continues through its parent.
+    fn recoverable(&self) -> Option<&Recovery> {
+        self.recovery
+            .as_ref()
+            .filter(|_| !self.disconnected && !self.agent.is_empty())
     }
 
     fn turn(&self, index: usize, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
@@ -1925,14 +2056,10 @@ impl Timeline {
         if let Some(marker) = &message.marker {
             body = body.child(turn_marker(marker.clone(), message.status == "Failed").mt(px(4.)));
         }
-        let retry = message.status == "Failed"
-            && !message.prompt.is_empty()
-            && message.prompt_media.is_empty();
         if last
-            && (self.error.is_some()
+            && ((self.error.is_some() && !self.disconnected)
                 || !self.plan.is_empty()
-                || retry
-                || ((self.running || self.compacting) && !self.awaiting && !self.live_context()))
+                || self.busy())
         {
             body = body.child(self.footer(window, cx));
         }
@@ -1990,6 +2117,11 @@ fn call_order(tools: &[Activity]) -> Vec<usize> {
         }
     }
     order
+}
+
+fn attempts_label(n: usize, all: bool) -> String {
+    let kind = if all { "failed" } else { "earlier" };
+    format!("{n} {kind} attempt{}", if n == 1 { "" } else { "s" })
 }
 
 fn stats((added, removed): (usize, usize)) -> Div {
@@ -2260,7 +2392,31 @@ impl Timeline {
         if self.turns.is_empty() {
             let frame = frame.px(edge(window)).items_center();
             let content = col().w_full().max_w(px(COLUMN));
-            if self.running || self.compacting || self.error.is_some() || !self.plan.is_empty() {
+            if let Some(missing) = self.missing.as_ref().filter(|_| !self.busy()) {
+                return frame.overflow_y_scroll().child(
+                    content
+                        .pt(px(if narrow { 24. } else { 64. }))
+                        .gap(px(6.))
+                        .id("missing-history")
+                        .role(Role::Status)
+                        .aria_label(format!("{}. {}", missing.heading, missing.reason))
+                        .child(
+                            div()
+                                .text_size(scaled(22.))
+                                .font_weight(FontWeight::MEDIUM)
+                                .child(missing.heading),
+                        )
+                        .child(
+                            div()
+                                .text_color(rgb(MUTED))
+                                .text_size(scaled(13.))
+                                .child(missing.reason.clone()),
+                        )
+                        .child(self.footer(window, cx).mt(px(16.))),
+                );
+            }
+            if self.busy() || (self.error.is_some() && !self.disconnected) || !self.plan.is_empty()
+            {
                 return frame
                     .overflow_y_scroll()
                     .pt(px(24.))
@@ -2269,15 +2425,6 @@ impl Timeline {
             let content = content
                 .pt(window.viewport_size().height * if narrow { 0.08 } else { 0.16 })
                 .gap(px(6.));
-            if self.truncated {
-                let heading = div()
-                    .text_size(scaled(22.))
-                    .font_weight(FontWeight::MEDIUM)
-                    .child("Session history unavailable");
-                let hint = div().text_color(rgb(MUTED)).text_size(scaled(12.5))
-                    .child("Earlier messages weren’t included when this session opened. You can continue here.");
-                return frame.child(content.child(heading).child(hint));
-            }
             let child = self.agent.is_empty();
             let mut tips = vec!["/  commands".to_owned()];
             if self.file_search {
@@ -2702,6 +2849,50 @@ mod tests {
         assert!(first.continues_retry(&retry(2, "succeeded")));
         assert!(!first.continues_retry(&retry(1, "scheduled")));
         assert!(first.continues_retry(&retry(1, "stopped")));
+    }
+
+    #[::core::prelude::v1::test]
+    fn recovery_says_what_each_choice_sends() {
+        let resend = |text: &str, files| transcript::Resend {
+            text: text.into(),
+            files,
+            ..Default::default()
+        };
+        let mut recovery = Recovery {
+            progressed: true,
+            returned: false,
+            resend: Some(resend("Fix it", 2)),
+        };
+        assert_eq!(
+            recovery.says(),
+            "Continue asks the agent to go on from here. Send again repeats “Fix it” with 2 attachments from the start, so finished work may be done twice."
+        );
+        recovery.progressed = false;
+        recovery.resend = Some(resend("", 1));
+        assert_eq!(recovery.says(), "Send again repeats your attachment.");
+        recovery.resend.as_mut().unwrap().missing = true;
+        assert!(!recovery.sends() && recovery.says().contains("not on this device"));
+        recovery.resend = None;
+        recovery.returned = true;
+        assert!(recovery.says().contains("kept below"));
+        assert_eq!(attempts_label(1, false), "1 earlier attempt");
+        assert_eq!(attempts_label(2, false), "2 earlier attempts");
+        assert_eq!(attempts_label(3, true), "3 failed attempts");
+    }
+
+    #[::core::prelude::v1::test]
+    fn a_tool_without_a_result_does_not_claim_to_run() {
+        let mut tool = Activity {
+            category: "tool_call",
+            status: "in_progress".into(),
+            ..Default::default()
+        };
+        assert!(tool.running() && tool.state() == Some("Running"));
+        tool.settled = true;
+        assert!(!tool.running() && tool.state() == Some("No result"));
+        assert!(tool.spoken().ends_with("No result"));
+        tool.status = "completed".into();
+        assert_eq!(tool.state(), Some("Done"));
     }
 }
 

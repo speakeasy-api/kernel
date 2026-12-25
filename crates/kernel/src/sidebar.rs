@@ -37,24 +37,56 @@ enum SidebarRow {
     },
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+/// The state of a session. The header, sidebar, palette, alerts and badge all
+/// take it from [`Kernel::activity`], so they can never disagree.
+/// The first ones matter most to the user.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum Activity {
     Attention,
+    Failed,
+    Disconnected,
     Unread,
+    Connecting,
+    Stopping,
+    Compacting,
     Working,
     Ready,
+    Offline,
     Idle,
 }
 
 impl Activity {
     fn name(self) -> &'static str {
         match self {
-            Activity::Attention => "needs you",
-            Activity::Unread => "unread",
-            Activity::Working => "working",
-            Activity::Ready => "ready",
-            Activity::Idle => "not running",
+            Activity::Attention => "Needs you",
+            Activity::Failed => "Failed",
+            Activity::Disconnected => "Disconnected",
+            Activity::Unread => "Unread",
+            Activity::Connecting => "Connecting",
+            Activity::Stopping => "Stopping",
+            Activity::Compacting => "Compacting",
+            Activity::Working => "Working",
+            Activity::Ready => "Ready",
+            Activity::Offline => "Offline",
+            Activity::Idle => "Not running",
         }
+    }
+
+    pub(super) fn color(self) -> u32 {
+        match self {
+            Activity::Attention => AMBER,
+            Activity::Failed | Activity::Disconnected => RED,
+            Activity::Unread => GREEN,
+            _ => MUTED,
+        }
+    }
+
+    /// Something is going on that will end without the user.
+    pub(super) fn busy(self) -> bool {
+        matches!(
+            self,
+            Activity::Connecting | Activity::Stopping | Activity::Compacting | Activity::Working
+        )
     }
 }
 
@@ -355,6 +387,32 @@ fn fold<'a>(
 impl Kernel {
     pub(super) fn activity(&self, e: &Entry) -> Activity {
         let s = self.sessions.get(&e.key);
+        // While attached, the conversation knows better than any poll.
+        if let Some(s) = s.filter(|s| s.connected()) {
+            return if !s.state.pending.is_empty() {
+                Activity::Attention
+            } else if s.state.running && s.stopping.is_some() {
+                Activity::Stopping
+            } else if s.state.compacting {
+                Activity::Compacting
+            } else if s.state.running {
+                Activity::Working
+            } else if s.flagged {
+                Activity::Attention
+            } else if s.state.error.is_some() || e.unseen == Some(Outcome::Failed) {
+                Activity::Failed
+            } else if e.unseen == Some(Outcome::Finished) {
+                Activity::Unread
+            } else {
+                Activity::Ready
+            };
+        }
+        if s.is_some_and(|s| s.connecting) {
+            return Activity::Connecting;
+        }
+        if self.offline(e) {
+            return Activity::Offline;
+        }
         let remote = self
             .hosts
             .get(if e.host.is_empty() {
@@ -362,38 +420,65 @@ impl Kernel {
             } else {
                 &e.host
             })
-            .and_then(|h| e.session_id.as_ref().map(|id| &h["states"][id]));
-        if s.is_some_and(|s| !s.state.pending.is_empty())
-            || remote.is_some_and(|v| v == "waiting" || v == "attention")
-        {
-            Activity::Attention
-        } else if s.is_some_and(|s| s.unread) {
-            Activity::Unread
-        } else if s.is_some_and(|s| s.state.running || s.connecting)
-            || remote.is_some_and(|v| v == "working")
-        {
-            Activity::Working
-        } else if s.is_some_and(Session::connected) || remote.is_some_and(|v| v == "ready") {
-            Activity::Ready
-        } else {
-            Activity::Idle
+            .zip(e.session_id.as_ref())
+            .and_then(|(host, id)| host["states"][id].as_str());
+        let lost = s.is_some_and(|s| s.state.error.is_some());
+        match (e.unseen, remote) {
+            (Some(Outcome::Failed), _) => Activity::Failed,
+            (Some(Outcome::Disconnected), _) => Activity::Disconnected,
+            _ if lost => Activity::Disconnected,
+            (_, Some("waiting" | "attention")) => Activity::Attention,
+            (_, Some("working")) => Activity::Working,
+            _ if s.is_some_and(|s| s.flagged) => Activity::Attention,
+            (Some(Outcome::Finished), _) => Activity::Unread,
+            _ if s.is_some() && self.active() == Some(&e.key) => Activity::Disconnected,
+            (_, Some("ready")) => Activity::Ready,
+            _ => Activity::Idle,
         }
+    }
+
+    /// Whether the session waits for the user: for a decision, or to be looked
+    /// at after its work ended. Its state stays visible after that, but it no
+    /// longer asks.
+    pub(super) fn asks(&self, e: &Entry) -> bool {
+        match self.activity(e) {
+            Activity::Attention => true,
+            Activity::Failed | Activity::Disconnected | Activity::Unread => e.unseen.is_some(),
+            _ => false,
+        }
+    }
+
+    pub(super) fn state_label(&self, e: &Entry) -> (&'static str, u32) {
+        let activity = self.activity(e);
+        let pending = self
+            .sessions
+            .get(&e.key)
+            .and_then(|s| s.state.pending.first());
+        let label = match pending.filter(|_| activity == Activity::Attention) {
+            Some(event) if event["kind"] == "permission" => "Approve",
+            Some(_) => "Answer",
+            // Another machine only reports that it is waiting.
+            None => activity.name(),
+        };
+        (label, activity.color())
     }
 
     fn sidebar_mark(&self, e: &Entry, size: f32) -> AnyElement {
         let activity = self.activity(e);
         let name = workspace::harness_id(&e.harness);
-        if activity == Activity::Working && !self.reduced_motion {
+        if activity.busy() && !self.reduced_motion {
             return pulse(name, size).into_any_element();
         }
         let mark = match activity {
-            Activity::Attention => AMBER,
-            Activity::Unread => GREEN,
-            Activity::Working => TX,
-            Activity::Ready | Activity::Idle => DIM,
+            _ if activity.busy() => TX,
+            Activity::Ready | Activity::Offline | Activity::Idle => DIM,
+            _ => activity.color(),
         };
         harness_icon(name, size, mark)
-            .when(activity == Activity::Idle, |el| el.opacity(IDLE))
+            .when(
+                matches!(activity, Activity::Offline | Activity::Idle),
+                |el| el.opacity(IDLE),
+            )
             .into_any_element()
     }
 
@@ -566,9 +651,7 @@ impl Kernel {
         };
         let remote = self.remote(e);
         let offline = self.offline(e);
-        let label = if offline {
-            format!("{} offline", self.machine_label(&e.host))
-        } else if remote {
+        let label = if remote {
             self.machine_label(&e.host)
         } else if search || (waiting && self.width >= 300.) {
             workspace(e)
@@ -583,14 +666,14 @@ impl Kernel {
         let mut spoken = vec![
             name.clone(),
             workspace::harness_name(&e.harness).to_owned(),
-            activity.name().to_owned(),
+            activity.name().to_lowercase(),
         ];
         if e.pinned {
             spoken.push("pinned".into());
         }
         if let Some(unsent) = self.unsent_mark(&e.key) {
             spoken.push(unsent);
-        } else if activity >= Activity::Ready && !status.is_empty() {
+        } else if matches!(activity, Activity::Ready | Activity::Idle) && !status.is_empty() {
             spoken.push(format!("last active {status}"));
         }
         if remote {
@@ -642,7 +725,7 @@ impl Kernel {
                         let mut description = format!(
                             "{name}\n{} · {}{}",
                             workspace::harness_name(&e.harness),
-                            activity.name(),
+                            activity.name().to_lowercase(),
                             if e.pinned { " · pinned" } else { "" }
                         );
                         if let Some(unsent) = self.unsent_mark(&e.key) {
@@ -746,11 +829,11 @@ impl Kernel {
     }
 
     // The open session stays where it is, so selecting one never moves it.
-    fn belongs_in_waiting(&self, e: &Entry, activity: Activity) -> bool {
+    fn belongs_in_waiting(&self, e: &Entry) -> bool {
         if self.active() == Some(&e.key) {
             self.held.as_deref() == Some(&e.key)
         } else {
-            activity <= Activity::Unread
+            self.asks(e)
         }
     }
 
@@ -788,10 +871,9 @@ impl Kernel {
                 count += family.len();
                 // Each session has one row. It returns here once dealt with.
                 family.retain(|e| {
-                    let activity = self.activity(e);
-                    let moved = self.belongs_in_waiting(e, activity);
+                    let moved = self.belongs_in_waiting(e);
                     if moved {
-                        waiting.push((activity, *e));
+                        waiting.push((self.activity(e), *e));
                     }
                     !moved
                 });
@@ -801,7 +883,7 @@ impl Kernel {
                 families
                     .iter()
                     .flatten()
-                    .filter(|e| self.activity(e) == Activity::Working)
+                    .filter(|e| self.activity(e).busy())
                     .count()
             };
             let live = closed.then(|| {
@@ -810,7 +892,7 @@ impl Kernel {
                 if busy > 0 {
                     let key = shown
                         .clone()
-                        .find(|e| self.activity(e) == Activity::Working)
+                        .find(|e| self.activity(e).busy())
                         .map(|e| e.key.clone());
                     (key, format!("{busy} working"))
                 } else if let Some(e) = shown.clone().find(|e| self.unsent.held(&e.key).is_some()) {

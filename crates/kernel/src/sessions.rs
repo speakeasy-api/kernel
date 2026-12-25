@@ -276,8 +276,15 @@ impl Kernel {
             return;
         }
         let resume = entry.session_id.is_some();
+        // Show what happened before offering to reconnect. Opening the session
+        // once more, or its Reconnect button, brings the agent back.
+        let lost = entry.unseen == Some(Outcome::Disconnected)
+            && self
+                .sessions
+                .get(key)
+                .is_some_and(|s| !s.connected() && !s.state.turns.is_empty());
         if self.held.as_deref() != Some(key) {
-            self.held = (self.activity(entry) <= sidebar::Activity::Unread).then(|| key.into());
+            self.held = self.asks(entry).then(|| key.into());
         }
         self.restore_key = None;
         self.host = entry.host.clone();
@@ -292,8 +299,11 @@ impl Kernel {
         }
         self.transition = Instant::now();
         self.mount(key, w, cx);
-        self.sessions.get_mut(key).unwrap().unread = false;
-        self.connect(key, json!(if resume { "resume" } else { "new" }), false);
+        self.sessions.get_mut(key).unwrap().flagged = false;
+        self.catalog.get_mut(key).unwrap().unseen = None;
+        if !lost {
+            self.connect(key, json!(if resume { "resume" } else { "new" }), false);
+        }
         self.sync(w, cx);
         if cfg!(desktop) {
             self.focus(w, cx);
@@ -511,6 +521,9 @@ impl Kernel {
         // Keep the last transcript visible until resume succeeds. The new
         // revision must also invalidate cached rows on a same-length replay.
         let revision = session.state.revision;
+        let busy = session.state.running;
+        session.stopping = None;
+        session.closing = false;
         session.state = Transcript::default();
         session.state.revision = revision;
         session.state.connected(&wire);
@@ -519,6 +532,11 @@ impl Kernel {
         }
 
         let renamed = update_title(entry, &session.state);
+        // The turn may have ended while this window could not see it.
+        if entry.unseen == Some(Outcome::Disconnected) {
+            entry.unseen = None;
+        }
+        let ended = (busy && !session.state.running).then(|| session.state.outcome());
         self.dock_connected(key, &wire);
         for event in &early {
             self.dock_event(key, event);
@@ -529,6 +547,9 @@ impl Kernel {
             self.preferences_connected(key, w, cx);
         } else if !remote_recovery {
             self.dequeue(key, cx);
+        }
+        if let Some(outcome) = ended {
+            self.record(key, outcome, w, cx);
         }
         self.notices.clear(key);
         self.dirty = true;
@@ -572,7 +593,6 @@ impl Kernel {
             let Some(key) = self.aliases.get(alias).cloned() else {
                 continue;
             };
-            let inactive = self.catalog.active.as_ref() != Some(&key);
             let Some(s) = self.sessions.get_mut(&key).filter(|s| s.route == host) else {
                 continue;
             };
@@ -591,28 +611,34 @@ impl Kernel {
             }
             let busy = s.state.running;
             s.state.event(event);
-            if event["kind"] == "exit" {
+            let exited = event["kind"] == "exit";
+            if exited {
                 self.aliases.remove(alias);
                 s.alias.clear();
                 s.connecting = false;
+                s.stopping = None;
             }
+            let closing = s.closing;
+            let ended = busy && !s.state.running;
             let active = !s.state.pending.is_empty() || (!busy && s.state.running);
-            if (busy && !s.state.running || !s.state.pending.is_empty()) && inactive {
-                s.unread = true;
-            }
             if event["kind"] == "update" {
                 self.branches.observe_update(&key);
                 if event["data"]["update"]["sessionUpdate"] == "config_option_update" {
                     self.preferences_updated(&key);
                 }
             }
-            if event["kind"] == "exit" {
+            if exited {
                 // Reconnecting must not resend anything by itself.
                 self.hold_queue(&key);
             }
             self.dock_event(&key, event);
             if active {
                 self.resurface(&key, cx);
+            }
+            if exited && !closing {
+                self.record(&key, Some(Outcome::Disconnected), w, cx);
+            } else if ended && !exited {
+                self.turn_ended(&key, w, cx);
             }
             self.attend(&key, event, w, cx);
             changed.insert(key);
@@ -628,6 +654,43 @@ impl Kernel {
             self.dequeue(&key, cx);
         }
     }
+    /// The one place that decides what the end of a turn means.
+    fn turn_ended(&mut self, key: &str, w: &mut Window, cx: &mut Context<Self>) {
+        let Some(s) = self.sessions.get_mut(key) else {
+            return;
+        };
+        let ours = s.stopping.take().is_some();
+        let outcome = s.state.outcome();
+        // Another device can stop a turn too. Its queue waits just the same.
+        if outcome.is_none() && !ours {
+            s.halted = true;
+        }
+        if outcome != Some(Outcome::Finished) && !(ours && outcome.is_none()) {
+            self.hold_all(key, cx);
+        }
+        self.record(key, outcome, w, cx);
+    }
+
+    /// Remember an outcome until the user opens the session, and announce it.
+    fn record(
+        &mut self,
+        key: &str,
+        outcome: Option<Outcome>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.active() != Some(key)
+            && let Some(entry) = self.catalog.get_mut(key)
+            && entry.unseen != outcome
+        {
+            entry.unseen = outcome;
+            self.dirty = true;
+        }
+        if let Some(outcome) = outcome {
+            self.announce(key, outcome, w, cx);
+        }
+    }
+
     /// Replace a generic sign-in failure with this harness's own command.
     fn explain(&self, key: &str, error: String) -> String {
         match self.catalog.get(key) {
@@ -685,6 +748,16 @@ impl Kernel {
             self.unsent.hold(key, [(text, blocks)]);
             return;
         }
+        if let Some(s) = self.sessions.get_mut(key) {
+            s.halted = false;
+            // Written after Stop, so it is meant for the next turn.
+            if s.stopping.is_some() {
+                s.queued.push_back((text, blocks));
+                self.save_unsent(cx);
+                cx.notify();
+                return;
+            }
+        }
         // A working session must be able to reach you, which archived ones cannot.
         if self.catalog.get(key).is_some_and(|e| e.archived) {
             self.set_archived(key, false);
@@ -720,6 +793,11 @@ impl Kernel {
         let Some(s) = self.sessions.get_mut(key) else {
             return;
         };
+        if managed && (s.halted || s.stopping.is_some()) {
+            self.dispatch.queue_message(&s.alias, text);
+            cx.notify();
+            return;
+        }
         let steer = s.state.running;
         let Some(args) = prompt(&s.wire, &blocks, steer).filter(|_| s.connected() && !restoring)
         else {
@@ -750,11 +828,18 @@ impl Kernel {
         self.publish(key);
         self.rpc(key, "acp_request", args, move |app, key, result, w, cx| {
             app.dock_sent(&key, &text, &result);
+            // Some agents answer a stopped prompt with an error.
+            let result = if dock::cancelled(&result) {
+                Ok(json!({"stopReason":"cancelled"}))
+            } else {
+                result
+            };
             let s = app.sessions.get_mut(&key).unwrap();
-            if !managed
-                && result.is_err()
-                && let Some(e) = app.catalog.get_mut(&key)
-            {
+            let busy = s.state.running;
+            // Once the agent has done some of the work, the conversation holds
+            // the prompt. Offering it as a draft too would invite a repeat.
+            let returned = !managed && result.is_err() && (steer || !s.state.progressed());
+            if returned && let Some(e) = app.catalog.get_mut(&key) {
                 if e.draft.is_empty()
                     && let Some(view) = &s.views
                     && view.editor.update(cx, |ed, cx| {
@@ -769,24 +854,48 @@ impl Kernel {
                 }
             }
             s.state.finish(result);
+            s.state.returned = returned && !steer;
+            if busy && !s.state.running {
+                app.turn_ended(&key, w, cx);
+            }
             app.dequeue(&key, cx);
         });
         cx.notify();
     }
-    pub(super) fn cancel(&mut self, key: &str) {
-        let Some(session) = self.sessions.get(key) else {
+    /// Stop the turn, and keep the session stopped: whatever has not reached
+    /// the agent yet waits for the user.
+    pub(super) fn cancel(&mut self, key: &str, cx: &mut Context<Self>) {
+        let Some(session) = self.sessions.get_mut(key).filter(|s| s.connected()) else {
             return;
         };
-        self.rpc(
+        if session.state.running {
+            session.stopping = Some(Instant::now());
+        }
+        session.halted = true;
+        // Withdraw first. An agent could otherwise start on a waiting message
+        // as soon as its turn is cancelled.
+        self.hold_all_then(
             key,
-            "acp_cancel",
-            json!({"sessionId":session.wire["sessionId"]}),
-            |app, key, r, _, _| {
-                if let Err(e) = r {
-                    app.fail(Some(&key), "Could not stop this turn.", &e)
-                }
+            |app, key| {
+                let Some(session) = app.sessions.get(key) else {
+                    return;
+                };
+                app.rpc(
+                    key,
+                    "acp_cancel",
+                    json!({"sessionId":session.wire["sessionId"]}),
+                    |app, key, r, _, cx| {
+                        if let Err(e) = r {
+                            app.sessions.get_mut(&key).unwrap().stopping = None;
+                            app.fail(Some(&key), "Could not stop this turn.", &e);
+                            cx.notify();
+                        }
+                    },
+                );
             },
+            cx,
         );
+        cx.notify();
     }
     pub(super) fn answer(&mut self, answer: &Answer, _cx: &mut Context<Self>) {
         let Some((key, event)) = &self.question else {

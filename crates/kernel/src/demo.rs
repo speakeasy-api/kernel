@@ -67,6 +67,19 @@ const SCENES: &[(&str, &str)] = &[
     ("permission", "Permission prompt"),
     ("question", "Three-step question"),
     ("failed", "Failed turn with provider retries and an error"),
+    (
+        "failed-prompt",
+        "Failed before any work, with an attachment",
+    ),
+    ("stopping", "Agent asked to stop, with a message waiting"),
+    (
+        "stopped",
+        "Stopped turn with an unfinished tool and held messages",
+    ),
+    (
+        "attention",
+        "Background sessions that failed, crashed and finished",
+    ),
     ("start-error", "Harness that could not start"),
     ("connecting", "Session still connecting"),
     ("disconnected", "Session whose harness process exited"),
@@ -614,7 +627,7 @@ impl World {
             _ if quiet => None,
             "archived" => Some("old-stripe"),
             "empty" => None,
-            "working" | "compact" => Some("steer"),
+            "working" | "compact" | "stopping" | "stopped" => Some("steer"),
             "send-blocked" => Some("contrast"),
             "agents" => Some("roster"),
             "permission" | "permission-several" => Some("permission"),
@@ -1670,9 +1683,9 @@ fn request(app: &mut Kernel, key: &str, data: Value, w: &mut Window, cx: &mut Co
 fn stage(app: &mut Kernel, scene: &str, w: &mut Window, cx: &mut Context<Kernel>) {
     app.sidebar |= scene.starts_with("sidebar");
     if scene != "sidebar-quiet"
-        && let Some(session) = app.sessions.get_mut("contrast")
+        && let Some(entry) = app.catalog.get_mut("contrast")
     {
-        session.unread = true;
+        entry.unseen = Some(Outcome::Finished);
     }
     if let Some(key) = World::new(scene).active {
         app.select(key, w, cx);
@@ -1788,6 +1801,38 @@ fn stage(app: &mut Kernel, scene: &str, w: &mut Window, cx: &mut Context<Kernel>
             w,
             cx,
         ),
+        "stopping" | "stopped" => {
+            let text = "Then update the runbook";
+            let blocks = vec![json!({"type":"text", "text":text})];
+            app.send("steer", text.into(), blocks, cx);
+            app.cancel("steer", cx);
+            if scene == "stopping" {
+                // The canned agent would stop at once.
+                app.aliases.retain(|_, key| key != "steer");
+            }
+        }
+        "attention" => {
+            let failed = json!({"sessionId":"tide", "update":{"sessionUpdate":"state_update", "state":"idle",
+                "stopReason":"error", "error":{"message":"The model provider is overloaded (529)."}}});
+            let running = json!({"sessionId":"tide", "update":{"sessionUpdate":"state_update", "state":"running"}});
+            live(app, "tide", "update", running, w, cx);
+            live(app, "tide", "update", failed, w, cx);
+            let message = "Kit exited unexpectedly (signal 9).";
+            live(app, "exited", "exit", json!({"message":message}), w, cx);
+            app.show(Panel::None, w, cx);
+        }
+        "failed-prompt" => {
+            let text = "Match the blue in this screenshot.";
+            let mut blocks = vec![json!({"type":"text", "text":text})];
+            blocks.push(picture("brand-blue.png", 480, 300, [46, 112, 168]));
+            app.select("contrast", w, cx);
+            if let Some(session) = app.sessions.get_mut("contrast") {
+                session.state.submit_blocks(text.into(), &blocks, false);
+            }
+            let failed = json!({"sessionId":"contrast", "update":{"sessionUpdate":"state_update", "state":"idle",
+                "stopReason":"error", "error":{"message":"The model provider is overloaded (529)."}}});
+            live(app, "contrast", "update", failed, w, cx);
+        }
         "compact" => attach(
             app,
             "Keep the old lock metrics so the dashboard still works",

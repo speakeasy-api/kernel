@@ -34,6 +34,27 @@ pub struct Transcript {
     replies: HashMap<String, (usize, usize)>,
     rows: HashMap<(String, String, String), (usize, usize)>,
     automatic: HashSet<(String, String)>,
+    sent: Option<Sent>,
+    /// The latest prompt failed and its message was given back to the user.
+    pub(super) returned: bool,
+}
+
+/// The exact content of the latest prompt, so that it can be sent again.
+struct Sent {
+    turn: usize,
+    blocks: Vec<Value>,
+    // Read back from the agent instead of kept from the composer.
+    echoed: bool,
+}
+
+/// What sending the latest prompt again would send.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Resend {
+    pub text: String,
+    pub blocks: Vec<Value>,
+    pub files: usize,
+    /// An attachment whose content is no longer here.
+    pub missing: bool,
 }
 
 #[derive(Default)]
@@ -71,25 +92,52 @@ pub struct Tool {
     pub(super) media: Vec<Media>,
     pub(super) diff: String,
     pub(super) fallback: bool,
+    /// The turn ended without a final report from this tool.
+    pub(super) settled: bool,
 }
 
 impl Tool {
-    fn running(&self) -> bool {
+    // The last status that the agent reported.
+    fn unfinished(&self) -> bool {
         matches!(
             self.status.as_str(),
             "" | "pending" | "in_progress" | "running"
         )
     }
 
-    fn background(&self) -> bool {
-        self.category == "tool_call"
-            && self.metadata["_meta"]["kit/parentToolCallId"].is_null()
-            && (self.metadata["rawInput"]["background"] == true
-                || self.body.contains("is now running in the background")
-                || self.metadata["rawOutput"]
-                    .as_str()
-                    .is_some_and(|s| s.contains("is now running in the background")))
+    /// Whether the agent can still be running this.
+    pub(super) fn active(&self) -> bool {
+        self.unfinished() && !self.settled
     }
+
+    pub(super) fn parent(&self) -> Option<&str> {
+        self.metadata["_meta"]["kit/parentToolCallId"]
+            .as_str()
+            .filter(|id| !id.is_empty())
+    }
+
+    /// Moved to the background, where it can outlive its turn.
+    pub(super) fn background(&self) -> bool {
+        const MARKER: &str = "is now running in the background";
+        self.category == "tool_call"
+            && self.parent().is_none()
+            && (self.metadata["rawInput"]["background"] == true
+                || if self.metadata["rawOutput"].is_null() {
+                    self.body.contains(MARKER)
+                } else {
+                    self.metadata["rawOutput"].to_string().contains(MARKER)
+                })
+    }
+}
+
+/// A provider's own name. Internal route names mean nothing to the user.
+pub(super) fn provider(route: &str) -> Option<&'static str> {
+    Some(match route {
+        "open_ai_chat_gpt_responses" => "ChatGPT",
+        "open_ai_responses" => "OpenAI",
+        "gemini" => "Gemini",
+        _ => return None,
+    })
 }
 
 fn duration(start: Instant, end: Instant) -> String {
@@ -326,6 +374,9 @@ impl Transcript {
         for event in std::mem::take(&mut self.backlog) {
             self.event(&event);
         }
+        if !self.running {
+            self.settle(false);
+        }
     }
 
     pub(super) fn replay(&mut self, events: &[Value]) {
@@ -409,10 +460,18 @@ impl Transcript {
                 _ => (),
             },
             "exit" | "error" => {
+                let message = Some(string(&d["message"]));
                 if event["kind"] == "exit" {
                     self.pending.clear();
+                    self.compacting = false;
+                    self.settle(true);
+                    if !self.running {
+                        // The last turn was already over.
+                        self.error = message;
+                        return;
+                    }
                 }
-                self.stop("Failed", Some(string(&d["message"])));
+                self.stop("Failed", message);
             }
             _ => (),
         }
@@ -421,6 +480,13 @@ impl Transcript {
     /// Include attachments before an echo (some harnesses acknowledge only).
     pub(super) fn submit_blocks(&mut self, text: String, blocks: &[Value], steer: bool) {
         self.submit(text, steer);
+        if !steer {
+            self.sent = Some(Sent {
+                turn: self.turns.len() - 1,
+                blocks: blocks.to_vec(),
+                echoed: false,
+            });
+        }
         let turn = self.turns.last_mut().expect("submit appended a turn");
         for block in blocks {
             if matches!(
@@ -435,6 +501,7 @@ impl Transcript {
     pub fn submit(&mut self, text: String, steer: bool) {
         self.revision += 1;
         self.error = None;
+        self.returned = false;
         if !steer || self.started.is_none() {
             self.started = Some(Instant::now());
         }
@@ -472,9 +539,10 @@ impl Transcript {
                 self.echoes.retain(|&i| i != index);
                 self.touch(index).status = "Failed".into();
                 if index + 1 == self.turns.len() {
-                    self.error = Some(error);
-                    if !self.turns[index].steer {
-                        self.running = false;
+                    if self.turns[index].steer {
+                        self.error = Some(error);
+                    } else {
+                        self.stop("Failed", Some(error));
                     }
                 }
             }
@@ -508,6 +576,12 @@ impl Transcript {
     }
 
     fn start(&mut self, status: &str) {
+        // The agent went on by itself after the last prompt was finished.
+        let over =
+            |t: &Turn| t.marker.is_some() || matches!(t.status.as_str(), "Failed" | "Stopped");
+        if !self.running && self.turns.last().is_some_and(over) {
+            self.sent = None;
+        }
         if status == "Running" {
             self.started
                 .get_or_insert_with(|| self.replay_at.unwrap_or_else(Instant::now));
@@ -519,7 +593,47 @@ impl Transcript {
         }
     }
 
+    // Leave no tool claiming to run once its turn is over. Work that an agent
+    // moved to the background goes on until its process ends. Its nested calls
+    // and terminals go with it. A final report still replaces this state.
+    fn settle(&mut self, exited: bool) {
+        let root = self.root.clone().unwrap_or_default();
+        let mut kept: HashSet<String> = HashSet::new();
+        if !exited {
+            loop {
+                let before = kept.len();
+                for tool in self.turns.iter().flat_map(|t| &t.tools) {
+                    if tool.background() || tool.parent().is_some_and(|id| kept.contains(id)) {
+                        kept.insert(tool.id.clone());
+                        kept.extend(tool.media.iter().filter_map(|m| match &m.kind {
+                            MediaKind::Terminal(id) => Some(id.clone()),
+                            _ => None,
+                        }));
+                    }
+                }
+                if kept.len() == before {
+                    break;
+                }
+            }
+        }
+        for index in 0..self.turns.len() {
+            let mut changed = false;
+            for tool in &mut self.turns[index].tools {
+                // Subagents have turns of their own.
+                if tool.active() && !kept.contains(&tool.id) && (exited || tool.session_id == root)
+                {
+                    tool.settled = true;
+                    changed = true;
+                }
+            }
+            if changed {
+                self.touch(index);
+            }
+        }
+    }
+
     fn stop(&mut self, status: &str, error: Option<String>) {
+        self.settle(false);
         self.started = None;
         self.running = false;
         self.error = error;
@@ -534,8 +648,108 @@ impl Transcript {
         }
     }
 
+    /// How the turn ended, unless somebody stopped it.
+    pub fn outcome(&self) -> Option<super::history::Outcome> {
+        use super::history::Outcome;
+        if self.error.is_some() {
+            Some(Outcome::Failed)
+        } else {
+            let stopped = self.turns.last().is_some_and(|t| t.status == "Stopped");
+            (!stopped).then_some(Outcome::Finished)
+        }
+    }
+
+    /// Whether the latest turn produced anything that sending it again repeats.
+    pub fn progressed(&self) -> bool {
+        self.failed_turn().is_some_and(|turn| {
+            self.turns[turn..].iter().any(|t| {
+                !t.reply.is_empty()
+                    || t.tools
+                        .iter()
+                        .any(|tool| matches!(tool.category, "tool_call" | "terminal"))
+            })
+        })
+    }
+
+    // Where the latest turn began. Steers and agent-started work follow it.
+    fn failed_turn(&self) -> Option<usize> {
+        let last = self.turns.len().checked_sub(1)?;
+        Some(self.turns.iter().rposition(|t| !t.steer).unwrap_or(last))
+    }
+
+    /// The prompt of the latest turn, unless the agent started it by itself.
+    pub fn resend(&self) -> Option<Resend> {
+        let index = self.failed_turn()?;
+        let sent = self.sent.as_ref().filter(|s| s.turn == index)?;
+        let turn = &self.turns[index];
+        if self.returned
+            || sent.blocks.is_empty()
+            || super::timeline::agent_notice(&turn.prompt).is_some()
+        {
+            return None;
+        }
+        let text = sent
+            .blocks
+            .iter()
+            .filter(|b| b["type"] == "text" || b["type"].is_null())
+            .filter_map(|b| b["text"].as_str())
+            .collect::<Vec<_>>()
+            .join("");
+        let files = sent
+            .blocks
+            .iter()
+            .filter(|b| b["type"] != "text" && !b["type"].is_null());
+        Some(Resend {
+            text,
+            files: files.clone().count(),
+            missing: files
+                .filter(|b| matches!(b["type"].as_str(), Some("image" | "audio")))
+                .any(|b| b["data"].as_str().is_none_or(str::is_empty)),
+            blocks: sent.blocks.clone(),
+        })
+    }
+
+    // Prompts that this window did not send, such as those in a replay.
+    fn received(&mut self, index: usize, u: &Value, chunk: bool) {
+        if self.turns[index].steer || u.get("content").is_none() {
+            return;
+        }
+        let blocks = match &u["content"] {
+            Value::Array(blocks) => blocks.clone(),
+            block => vec![block.clone()],
+        };
+        match &mut self.sent {
+            Some(sent) if sent.turn == index && !sent.echoed => (),
+            Some(sent) if sent.turn == index && chunk => {
+                for block in blocks {
+                    if let Some(text) = block["text"].as_str()
+                        && let Some(last) = sent.blocks.last_mut().filter(|b| b["type"] == "text")
+                    {
+                        last["text"] = Value::String(
+                            last["text"].as_str().unwrap_or_default().to_owned() + text,
+                        );
+                    } else {
+                        sent.blocks.push(block);
+                    }
+                }
+            }
+            Some(sent) if sent.turn > index => (),
+            sent => {
+                *sent = Some(Sent {
+                    turn: index,
+                    blocks,
+                    echoed: true,
+                });
+            }
+        }
+    }
+
     fn idle(&mut self, u: &Value) {
         patch(&mut self.usage, &u["usage"]);
+        // Some agents go idle after they reported why the turn failed.
+        if !self.running && self.error.is_some() && u["stopReason"].is_null() {
+            return;
+        }
         if let Some(start) = self.started.take()
             && let Some(last) = self.turns.len().checked_sub(1)
         {
@@ -543,26 +757,35 @@ impl Transcript {
                 .turns
                 .iter()
                 .flat_map(|t| &t.tools)
-                .filter(|tool| tool.running() && tool.background())
+                .filter(|tool| tool.active() && tool.background())
                 .count();
             let end = self.replay_at.unwrap_or_else(Instant::now);
-            let mut marker = if self.untimed_replay {
-                match background {
-                    0 => "Turn ended".into(),
-                    _ => format!("◔ {background} in background"),
-                }
-            } else if background == 0 {
-                format!("Worked for {}", duration(start, end))
-            } else {
-                format!(
-                    "◔ {background} in background · {} so far",
-                    duration(start, end)
-                )
+            let reason = u["stopReason"].as_str();
+            let ended = match reason {
+                Some("cancelled") => Some("Stopped"),
+                Some("error") => Some("Failed"),
+                _ => None,
             };
-            match u["stopReason"].as_str() {
-                Some("cancelled") => marker.push_str(" · turn interrupted"),
-                None | Some("end_turn") => (),
-                Some(reason) => marker.push_str(&format!(" · {}", reason.replace('_', " "))),
+            let mut marker = match (ended, self.untimed_replay) {
+                (Some(ended), true) => ended.into(),
+                (Some(ended), false) => format!("{ended} after {}", duration(start, end)),
+                (None, true) if background == 0 => "Turn ended".into(),
+                (None, false) if background == 0 => {
+                    format!("Worked for {}", duration(start, end))
+                }
+                (None, true) => String::new(),
+                (None, false) => format!("{} so far", duration(start, end)),
+            };
+            if background > 0 {
+                let still = format!("◔ {background} in background");
+                marker = match (ended, marker.is_empty()) {
+                    (Some(_), _) => format!("{marker} · {still}"),
+                    (None, true) => still,
+                    (None, false) => format!("{still} · {marker}"),
+                };
+            }
+            if let Some(reason) = reason.filter(|r| ended.is_none() && *r != "end_turn") {
+                marker.push_str(&format!(" · {}", reason.replace('_', " ")));
             }
             self.touch(last).marker = Some(marker);
         }
@@ -681,6 +904,8 @@ impl Transcript {
             .get_or_insert_with(|| self.replay_at.unwrap_or_else(Instant::now));
 
         self.echoes.retain(|&i| i != index);
+        let continued = chunk && self.turns[index].received;
+        self.received(index, u, continued);
         if !id.is_empty() {
             self.users.insert(id.clone(), index);
             self.turns[index].message_id = Some(id);
@@ -803,9 +1028,10 @@ impl Transcript {
             (last, tools.len() - 1)
         });
         let live = !child && self.replay_at.is_none();
+        let ended = live && !self.running;
         let finished_turn = self.turns[index].marker.is_some();
         let row = &mut self.tool_turn(index, child).tools[i];
-        let was_running = existing && row.running();
+        let was_running = existing && row.unfinished();
         patch(&mut row.metadata, u);
         if let Some(title) = u["title"]
             .as_str()
@@ -854,10 +1080,16 @@ impl Transcript {
                 if row.status != "scheduled"
                     && let Some(attempts) = retry["attempts"].as_u64()
                 {
-                    row.body.push_str(&format!(
-                        "\n{} · attempt {attempts}",
-                        string(&retry["route"])
-                    ));
+                    let provider = provider(retry["route"].as_str().unwrap_or_default());
+                    let provider = provider.unwrap_or("the model provider");
+                    if !row.body.is_empty() {
+                        row.body.push('\n');
+                    }
+                    row.body.push_str(&match (row.status.as_str(), attempts) {
+                        ("succeeded", n) => format!("Reached {provider} on attempt {n}."),
+                        (_, 1) => format!("Tried {provider} once."),
+                        (_, n) => format!("Tried {provider} {n} times."),
+                    });
                 }
                 if live
                     && row.status == "scheduled"
@@ -899,7 +1131,10 @@ impl Transcript {
                 }
             }
         }
-        if finished_turn && was_running && !row.running() && row.background() {
+        if u.get("status").is_some() || u.get("exitStatus").is_some() {
+            row.settled = ended && row.unfinished() && !row.background() && row.parent().is_none();
+        }
+        if finished_turn && was_running && !row.unfinished() && row.background() {
             let outcome = if row.status == "failed" {
                 "failed"
             } else {
@@ -1307,5 +1542,149 @@ mod tests {
         ));
         assert_eq!(t.turns.len(), 1);
         assert_eq!(t.turns[0].prompt_media.len(), 1);
+    }
+
+    fn running(status: &str) -> Transcript {
+        let mut t = session();
+        t.submit("run".into(), false);
+        t.event(&update(
+            "root",
+            json!({"sessionUpdate":"tool_call","toolCallId":"a","status":status}),
+        ));
+        t
+    }
+    fn end(t: &mut Transcript, reason: &str) {
+        t.event(&update(
+            "root",
+            json!({"sessionUpdate":"state_update","state":"idle","stopReason":reason}),
+        ));
+    }
+    fn report(t: &mut Transcript, status: &str) {
+        t.event(&update(
+            "root",
+            json!({"sessionUpdate":"tool_call_update","toolCallId":"a","status":status}),
+        ));
+    }
+
+    #[test]
+    fn no_tool_runs_after_its_turn_and_a_late_report_still_wins() {
+        for reason in ["cancelled", "end_turn", "error"] {
+            let mut t = running("in_progress");
+            assert!(t.turns[0].tools[0].active());
+            end(&mut t, reason);
+            let tool = &t.turns[0].tools[0];
+            assert!(!tool.active() && tool.settled);
+            assert_eq!(tool.status, "in_progress", "what the agent last said");
+            // A late sign of life is not a new turn.
+            report(&mut t, "in_progress");
+            assert!(!t.turns[0].tools[0].active());
+            report(&mut t, "completed");
+            let tool = &t.turns[0].tools[0];
+            assert!(!tool.settled && tool.status == "completed");
+        }
+    }
+
+    #[test]
+    fn background_work_outlives_its_turn_but_not_its_process() {
+        let mut t = running("in_progress");
+        t.event(&update("root", json!({"sessionUpdate":"tool_call_update","toolCallId":"a","rawInput":{"background":true}})));
+        t.event(&update(
+            "root",
+            json!({"sessionUpdate":"tool_call","toolCallId":"b","status":"in_progress",
+            "_meta":{"kit/parentToolCallId":"a"}}),
+        ));
+        end(&mut t, "cancelled");
+        assert!(t.turns[0].tools.iter().all(Tool::active));
+        let marker = t.turns[0].marker.as_deref().unwrap();
+        assert!(marker.starts_with("Stopped after ") && marker.ends_with("◔ 1 in background"));
+        t.compacting = true;
+        t.event(&json!({"kind":"exit","data":{"message":"gone"}}));
+        assert!(!t.turns[0].tools.iter().any(Tool::active) && !t.compacting);
+    }
+
+    #[test]
+    fn a_replayed_conversation_at_rest_has_no_running_tools() {
+        let mut t = Transcript::default();
+        t.connected(&json!({"sessionId":"root", "meshReplay":[
+            update("root",json!({"sessionUpdate":"tool_call","toolCallId":"a","status":"in_progress"}))
+        ]}));
+        assert!(!t.turns[0].tools[0].active());
+    }
+
+    #[test]
+    fn a_stop_or_failure_is_said_once() {
+        for (reason, word) in [("cancelled", "Stopped"), ("error", "Failed")] {
+            let mut t = running("completed");
+            end(&mut t, reason);
+            assert_eq!(
+                t.turns[0].marker.as_deref(),
+                Some(format!("{word} after 0s").as_str())
+            );
+        }
+        // An agent that then reports being idle has not succeeded.
+        let mut t = running("completed");
+        end(&mut t, "error");
+        t.event(&update(
+            "root",
+            json!({"sessionUpdate":"state_update","state":"idle"}),
+        ));
+        assert!(t.error.is_some());
+    }
+
+    #[test]
+    fn sending_again_keeps_attachments_and_knows_when_they_are_gone() {
+        let image = json!({"type":"image","mimeType":"image/png","data":"AQID"});
+        let blocks = vec![json!({"type":"text","text":"see"}), image.clone()];
+        let mut t = session();
+        t.submit_blocks("see".into(), &blocks, false);
+        t.event(&update("root", json!({"sessionUpdate":"user_message","messageId":"u","content":[{"type":"text","text":"see"}]})));
+        end(&mut t, "error");
+        let again = t.resend().unwrap();
+        assert_eq!(
+            (again.files, again.missing, &again.blocks),
+            (1, false, &blocks)
+        );
+        assert!(!t.progressed());
+
+        // Read back from the agent, without the file itself.
+        let mut t = Transcript::default();
+        t.connected(&json!({"sessionId":"root", "meshReplay":[
+            update("root", json!({"sessionUpdate":"user_message_chunk","messageId":"u","content":{"type":"text","text":"s"}})),
+            update("root", json!({"sessionUpdate":"user_message_chunk","messageId":"u","content":{"type":"text","text":"ee"}})),
+            update("root", json!({"sessionUpdate":"user_message_chunk","messageId":"u","content":{"type":"image","mimeType":"image/png"}})),
+            update("root", json!({"sessionUpdate":"agent_message","messageId":"r","content":[{"text":"Working"}]})),
+            update("root", json!({"sessionUpdate":"state_update","state":"idle","stopReason":"error"}))
+        ]}));
+        let again = t.resend().unwrap();
+        assert_eq!(
+            (again.text.as_str(), again.files, again.missing),
+            ("see", 1, true)
+        );
+        assert!(t.progressed());
+        // Work that the agent started by itself has no prompt to repeat.
+        t.event(&update(
+            "root",
+            json!({"sessionUpdate":"state_update","state":"running"}),
+        ));
+        end(&mut t, "error");
+        assert!(t.resend().is_none() && t.progressed());
+    }
+
+    #[test]
+    fn retries_name_the_provider_and_not_its_route() {
+        let mut t = session();
+        for (status, attempts) in [("stopped", 3), ("stopped", 1), ("succeeded", 2)] {
+            t.event(&update("root",json!({"sessionUpdate":"notice","description":"Overloaded.","_meta":{"kit/providerRetry":
+                {"status":status,"route":"open_ai_responses","attempts":attempts}}})));
+        }
+        let bodies: Vec<_> = t.turns[0].tools.iter().map(|t| t.body.as_str()).collect();
+        assert_eq!(
+            bodies,
+            [
+                "Overloaded.\nTried OpenAI 3 times.",
+                "Overloaded.\nTried OpenAI once.",
+                "Overloaded.\nReached OpenAI on attempt 2."
+            ]
+        );
     }
 }

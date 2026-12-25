@@ -59,7 +59,7 @@ impl Kernel {
                 self.send(key, text.clone(), blocks.clone(), cx);
             }
             EditorEvent::Error(e) => self.fail(Some(key), "", e),
-            EditorEvent::Cancel => self.cancel(key),
+            EditorEvent::Cancel => self.cancel(key, cx),
             EditorEvent::Config { id, value } => self.configure(key, id, value, None),
             EditorEvent::DisableForce(scope) => self.disable_force(key, scope, cx),
             EditorEvent::Configuration(id) => {
@@ -129,12 +129,17 @@ impl Kernel {
                 }
             }
             TimelineEvent::Error(e) => self.fail(Some(key), "", e),
-            TimelineEvent::Send(text) => self.send(
-                key,
-                text.clone(),
-                vec![json!({"type":"text","text":text})],
-                cx,
-            ),
+            TimelineEvent::Continue => {
+                let text = "Continue from where you stopped.";
+                let blocks = vec![json!({"type":"text","text":text})];
+                self.send(key, text.into(), blocks, cx)
+            }
+            TimelineEvent::Resend => {
+                let resend = self.sessions.get(key).and_then(|s| s.state.resend());
+                if let Some(prompt) = resend.filter(|r| !r.missing) {
+                    self.send(key, prompt.text, prompt.blocks, cx)
+                }
+            }
             TimelineEvent::Open(path) => self.open_file(key, path, None, w, cx),
         }
         cx.notify();
