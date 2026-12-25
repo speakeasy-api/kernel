@@ -21,7 +21,7 @@ impl Args {
         serde_json::from_value(value.take()).map_err(|e| format!("Invalid argument {key}: {e}"))
     }
 
-    fn optional(&mut self, key: &str) -> Result<Option<String>, String> {
+    fn optional<T: DeserializeOwned>(&mut self, key: &str) -> Result<Option<T>, String> {
         if self.0.get(key).is_none() {
             return Ok(None);
         }
@@ -82,6 +82,7 @@ pub async fn dispatch(state: &acp::Backend, command: &str, args: Value) -> Resul
             args.take("enabled")?,
             args.optional("connectionId")?,
             args.optional("harnessKey")?,
+            args.optional("minutes")?,
         )?,
         "acp_permission" => {
             acp::permission(

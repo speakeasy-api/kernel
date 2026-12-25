@@ -7,7 +7,16 @@ use std::{
     io::{self, Write},
     path::{Path, PathBuf},
     sync::{atomic::Ordering, Arc, Mutex, Weak},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
+
+const MAX_MINUTES: u64 = 24 * 60;
+
+fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
 
 #[derive(Clone, Deserialize, Serialize, PartialEq, Eq, PartialOrd, Ord)]
 struct SessionKey {
@@ -34,12 +43,27 @@ impl SessionKey {
 #[derive(Clone, Default, Deserialize, Serialize)]
 struct Rules {
     global: bool,
+    // Unix seconds. Kept apart from `global` so that a Kernel version that does
+    // not know about time limits reads a temporary grant as off, not permanent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    global_until: Option<u64>,
     harnesses: BTreeSet<String>,
     #[serde(default)]
     sessions: BTreeSet<SessionKey>,
 }
 
 impl Rules {
+    /// The end of a temporary grant while it lasts. A deadline beyond the longest
+    /// allowed grant means the clock moved back, so it no longer counts.
+    fn deadline(&self, now: u64) -> Option<u64> {
+        self.global_until
+            .filter(|until| *until > now && until - now <= MAX_MINUTES * 60)
+    }
+
+    fn global_enabled(&self) -> bool {
+        self.global || self.deadline(now()).is_some()
+    }
+
     fn session_enabled(&self, c: &Connection) -> bool {
         SessionKey::from_connection(c).is_some_and(|key| self.sessions.contains(&key))
     }
@@ -77,6 +101,7 @@ struct Policy {
     path: Result<PathBuf, String>,
     rules: Rules,
     listeners: Vec<Weak<Connection>>,
+    watching: bool,
 }
 
 /// Local and remote sessions share this host's rules.
@@ -109,11 +134,39 @@ impl Approvals {
             rules = Rules::load(&path).map_err(|e| format!("Cannot read approval rules: {e}"))?;
             Ok(path)
         });
-        Self(Arc::new(Mutex::new(Policy {
+        let approvals = Self(Arc::new(Mutex::new(Policy {
             path,
             rules,
             listeners: vec![],
-        })))
+            watching: false,
+        })));
+        approvals.watch(&mut approvals.0.lock().unwrap());
+        approvals
+    }
+
+    // `should_approve` enforces the deadline. This only tells viewers when a
+    // temporary grant ends. Short sleeps follow the wall clock across suspend.
+    fn watch(&self, policy: &mut Policy) {
+        if policy.watching || policy.rules.global_until.is_none() {
+            return;
+        }
+        policy.watching = true;
+        let weak = Arc::downgrade(&self.0);
+        std::thread::spawn(move || loop {
+            let Some(shared) = weak.upgrade() else { return };
+            let mut policy = shared.lock().unwrap();
+            let now = now();
+            let Some(until) = policy.rules.deadline(now) else {
+                policy.watching = false;
+                if policy.rules.global_until.take().is_some() {
+                    policy.broadcast();
+                }
+                return;
+            };
+            drop(policy);
+            drop(shared);
+            std::thread::sleep(Duration::from_secs((until - now).min(5)));
+        });
     }
 
     pub(super) fn register(&self, connection: &Arc<Connection>) {
@@ -128,7 +181,7 @@ impl Approvals {
         if !c.seen_permission.swap(true, Ordering::Relaxed) {
             policy.emit(c);
         }
-        policy.rules.global
+        policy.rules.global_enabled()
             || policy.rules.harnesses.contains(&c.harness_key)
             || policy.rules.session_enabled(c)
     }
@@ -139,7 +192,12 @@ impl Approvals {
         enabled: bool,
         c: Option<&Connection>,
         key: Option<String>,
+        minutes: Option<u64>,
     ) -> Result<(), String> {
+        if minutes.is_some_and(|m| !(1..=MAX_MINUTES).contains(&m) || scope != "global" || !enabled)
+        {
+            return Err("Invalid approval time limit".into());
+        }
         let mut policy = self.0.lock().unwrap();
         let mut rules = policy.rules.clone();
         match scope {
@@ -152,7 +210,10 @@ impl Approvals {
                     rules.sessions.remove(&key);
                 }
             }
-            "global" => rules.global = enabled,
+            "global" => {
+                rules.global = enabled && minutes.is_none();
+                rules.global_until = minutes.map(|m| now() + m * 60);
+            }
             "harness" => {
                 let key = key
                     .or_else(|| c.map(|c| c.harness_key.clone()))
@@ -171,18 +232,24 @@ impl Approvals {
             .save(policy.path.as_ref().map_err(Clone::clone)?)
             .map_err(|e| format!("Cannot save approval rules: {e}"))?;
         policy.rules = rules;
-        for c in policy.listeners.iter().filter_map(Weak::upgrade) {
-            if !c.closed.load(Ordering::SeqCst) {
-                policy.emit(&c);
-            }
-        }
+        policy.broadcast();
+        self.watch(&mut policy);
         Ok(())
     }
 }
 
 impl Policy {
     fn snapshot(&self, c: Option<&Connection>) -> Value {
-        let mut state = json!({"global": self.rules.global, "harnesses": self.rules.harnesses});
+        // `timed` tells viewers that this host enforces time limits. Older hosts
+        // ignore the limit and would keep the grant on.
+        let mut state = json!({
+            "global": self.rules.global_enabled(),
+            "harnesses": self.rules.harnesses,
+            "timed": true,
+        });
+        if let Some(until) = self.rules.deadline(now()).filter(|_| !self.rules.global) {
+            state["globalUntil"] = json!(until);
+        }
         if let Some(c) = c {
             state["session"] = json!(self.rules.session_enabled(c));
             state["seen"] = json!(c.seen_permission.load(Ordering::Relaxed));
@@ -192,6 +259,14 @@ impl Policy {
 
     fn emit(&self, c: &Connection) {
         (c.emit)("approval-state", self.snapshot(Some(c)));
+    }
+
+    fn broadcast(&self) {
+        for c in self.listeners.iter().filter_map(Weak::upgrade) {
+            if !c.closed.load(Ordering::SeqCst) {
+                self.emit(&c);
+            }
+        }
     }
 }
 
@@ -209,9 +284,11 @@ impl Backend {
         enabled: bool,
         id: Option<String>,
         key: Option<String>,
+        minutes: Option<u64>,
     ) -> Result<(), String> {
         let c = id.map(|id| self.get(&id)).transpose()?;
-        self.approvals.set(&scope, enabled, c.as_deref(), key)
+        self.approvals
+            .set(&scope, enabled, c.as_deref(), key, minutes)
     }
 }
 
@@ -246,6 +323,96 @@ mod tests {
         }
     }
 
+    #[test]
+    fn temporary_grant_expires_and_reads_as_off_to_older_versions() {
+        let rules = Rules {
+            global_until: Some(1000),
+            ..Default::default()
+        };
+        assert_eq!(rules.deadline(999), Some(1000));
+        assert_eq!(rules.deadline(1000), None);
+        // A clock that moved back must not extend the grant.
+        assert_eq!(
+            Rules {
+                global_until: Some(MAX_MINUTES * 60 + 2),
+                ..Default::default()
+            }
+            .deadline(1),
+            None
+        );
+
+        let backend = Backend::default();
+        for (scope, enabled, minutes) in [
+            ("global", true, 0),
+            ("global", true, MAX_MINUTES + 1),
+            ("global", false, 60),
+            ("harness", true, 60),
+        ] {
+            assert!(backend
+                .set_approval(scope.into(), enabled, None, None, Some(minutes))
+                .is_err());
+        }
+        backend
+            .set_approval("global".into(), true, None, None, Some(60))
+            .unwrap();
+        let state = backend.approvals(None).unwrap();
+        assert_eq!(state["global"], true);
+        assert!(state["globalUntil"].as_u64().unwrap() > now());
+        let path = backend.approvals.0.lock().unwrap().path.clone().unwrap();
+        let saved: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(saved["global"], false);
+        assert!(Approvals::open(Ok(path.clone()))
+            .0
+            .lock()
+            .unwrap()
+            .rules
+            .global_enabled());
+
+        backend
+            .set_approval("global".into(), true, None, None, None)
+            .unwrap();
+        assert!(backend.approvals(None).unwrap()["globalUntil"].is_null());
+        backend
+            .set_approval("global".into(), true, None, None, Some(60))
+            .unwrap();
+        backend
+            .set_approval("global".into(), false, None, None, None)
+            .unwrap();
+        assert_eq!(backend.approvals(None).unwrap()["global"], false);
+        fs::remove_file(path).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn viewers_hear_when_a_temporary_grant_ends() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let rules = Approvals::open(Err("unused".into()));
+        let c = super::super::spawn(
+            "a".into(),
+            "/bin/sh",
+            &["-c".into(), "read line".into()],
+            "/tmp",
+            Arc::new(move |kind, data| {
+                if kind == "approval-state" {
+                    let _ = tx.send(data);
+                }
+            }),
+        )
+        .unwrap();
+        rules.register(&c);
+        {
+            let mut policy = rules.0.lock().unwrap();
+            policy.rules.global_until = Some(now() + 2);
+            rules.watch(&mut policy);
+        }
+        assert!(rules.should_approve(&c));
+        assert_eq!(rx.recv().unwrap()["global"], true);
+        let ended = rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert_eq!(ended["global"], false);
+        assert!(!rules.should_approve(&c));
+        c.stop();
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn session_approval_survives_reconnect_and_restart_only_for_the_same_identity() {
@@ -268,7 +435,9 @@ mod tests {
         let rules = open();
         let original = connect(&rules, "/tmp", "read line", "s");
         assert!(!rules.should_approve(&original));
-        rules.set("session", true, Some(&original), None).unwrap();
+        rules
+            .set("session", true, Some(&original), None, None)
+            .unwrap();
         original.stop();
 
         let rules = open();
@@ -276,7 +445,7 @@ mod tests {
         let state = rules.0.lock().unwrap().snapshot(Some(&resumed));
         assert_eq!(
             state,
-            json!({"session":true,"seen":false,"global":false,"harnesses":[]})
+            json!({"session":true,"seen":false,"global":false,"harnesses":[],"timed":true})
         );
         assert!(rules.should_approve(&resumed));
         for other in [
@@ -287,7 +456,9 @@ mod tests {
             assert!(!rules.should_approve(&other));
             other.stop();
         }
-        rules.set("session", false, Some(&resumed), None).unwrap();
+        rules
+            .set("session", false, Some(&resumed), None, None)
+            .unwrap();
         assert!(!open().should_approve(&resumed));
         resumed.stop();
         fs::remove_file(path).unwrap();
@@ -298,10 +469,10 @@ mod tests {
         let backend = Backend::default();
         let key = json!(["agy", ["acp"]]).to_string();
         backend
-            .set_approval("harness".into(), true, None, Some(key.clone()))
+            .set_approval("harness".into(), true, None, Some(key.clone()), None)
             .unwrap();
         backend
-            .set_approval("global".into(), true, None, None)
+            .set_approval("global".into(), true, None, None, None)
             .unwrap();
         let path = backend.approvals.0.lock().unwrap().path.clone().unwrap();
         let reloaded = Backend {
@@ -310,21 +481,21 @@ mod tests {
         };
         assert_eq!(
             reloaded.approvals(None).unwrap(),
-            json!({"global":true,"harnesses":[key]})
+            json!({"global":true,"harnesses":[key],"timed":true})
         );
         reloaded
-            .set_approval("global".into(), false, None, None)
+            .set_approval("global".into(), false, None, None, None)
             .unwrap();
         assert_eq!(
             reloaded.approvals(None).unwrap(),
-            json!({"global":false,"harnesses":[key]})
+            json!({"global":false,"harnesses":[key],"timed":true})
         );
         reloaded
-            .set_approval("harness".into(), false, None, Some(key))
+            .set_approval("harness".into(), false, None, Some(key), None)
             .unwrap();
         assert_eq!(
             reloaded.approvals(None).unwrap(),
-            json!({"global":false,"harnesses":[]})
+            json!({"global":false,"harnesses":[],"timed":true})
         );
         fs::remove_file(path).unwrap();
     }

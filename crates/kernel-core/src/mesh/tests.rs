@@ -186,7 +186,7 @@ while read line"#);
         .unwrap();
     assert_eq!(
         state,
-        json!({"session":true,"seen":true,"global":false,"harnesses":[]})
+        json!({"session":true,"seen":true,"global":false,"harnesses":[],"timed":true})
     );
     sessions
         .dispatch(

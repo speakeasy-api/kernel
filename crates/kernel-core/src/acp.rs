@@ -467,7 +467,7 @@ impl Connection {
                 self.approvals
                     .get()
                     .ok_or("No approval policy for this connection")?
-                    .set(scope, true, Some(self), None)?;
+                    .set(scope, true, Some(self), None, None)?;
             }
             permissions.remove(request_id).unwrap()
         };
@@ -1959,7 +1959,7 @@ done"#).await;
         let mut permanent = ask(3);
         permanent["params"]["options"].as_array_mut().unwrap().pop();
         c.message(permanent).await.unwrap();
-        rules.set("session", false, Some(&c), None).unwrap();
+        rules.set("session", false, Some(&c), None, None).unwrap();
         c.message(ask(4)).await.unwrap();
         assert_eq!(events_of(&events, "permission").len(), 3);
         assert_eq!(
