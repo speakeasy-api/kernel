@@ -1394,6 +1394,15 @@ impl Editor {
         .detach();
     }
 
+    /// Page Up and Page Down move within the draft instead of the conversation.
+    pub(super) fn pages(&self, w: &Window, cx: &App) -> bool {
+        let input = self.input.read(cx);
+        !input.focus_handle(cx).is_focused(w)
+            || self.menu.is_some()
+            || input.is_composing()
+            || input.text().chars().any(|c| c == '\n')
+    }
+
     pub(super) fn has_input(&self, cx: &App) -> bool {
         !self.input.read(cx).text().chars().all(char::is_whitespace) || !self.attachments.is_empty()
     }

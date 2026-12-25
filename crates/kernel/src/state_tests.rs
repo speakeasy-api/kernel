@@ -1218,3 +1218,68 @@ fn the_changes_are_a_part_of_the_window_for_the_keyboard(cx: &mut TestAppContext
     cx.simulate_keystrokes("f6");
     assert_eq!(at(cx), "changes");
 }
+
+#[gpui_kit::test]
+fn escape_leaves_a_child_session_only_when_nothing_else_wants_it(cx: &mut TestAppContext) {
+    let (app, cx) = open(cx);
+    let (root, child) = app.update_in(cx, |app, w, cx| {
+        let root = add(app, "root", true, w, cx);
+        let child = add(app, "child", true, w, cx);
+        let entry = app.catalog.get_mut(&child).unwrap();
+        entry.harness["parentKey"] = json!("agent\n/work/root\nroot");
+        work_on(app, &child);
+        app.select(&child, w, cx);
+        assert!(app.parent_bar(cx).is_some());
+        (root, child)
+    });
+    let on = |cx: &mut gpui_kit::VisualTestContext| {
+        app.read_with(cx, |app, _| app.active().unwrap().to_owned())
+    };
+    cx.run_until_parked();
+    cx.simulate_keystrokes("escape");
+    assert_eq!(on(cx), child, "it stops the turn first");
+    app.update_in(cx, |app, w, cx| idle(app, "child", "cancelled", w, cx));
+    cx.run_until_parked();
+    cx.simulate_keystrokes("escape");
+    assert_eq!(on(cx), root);
+    cx.run_until_parked();
+    cx.simulate_keystrokes("escape");
+    assert_eq!(on(cx), root, "the main agent has no parent");
+}
+
+#[gpui_kit::test]
+fn page_keys_scroll_the_conversation_from_a_short_draft(cx: &mut TestAppContext) {
+    let (app, cx) = open(cx);
+    app.update_in(cx, |app, w, cx| {
+        let key = add(app, "a", true, w, cx);
+        app.select(&key, w, cx);
+        for i in 0..12 {
+            let text = format!("Message {i}\n\n{}", "A paragraph.\n\n".repeat(20));
+            let content = json!({"type":"text","text":text});
+            for kind in ["user_message_chunk", "agent_message_chunk"] {
+                let u = json!({"sessionUpdate":kind,"content":content});
+                update(app, "a", u, w, cx);
+            }
+        }
+        app.sync(w, cx);
+    });
+    cx.run_until_parked();
+    let top = |cx: &mut gpui_kit::VisualTestContext| {
+        cx.run_until_parked();
+        app.read_with(cx, |app, cx| {
+            let timeline = app.shown_timeline().unwrap();
+            let top = timeline.read(cx).list.logical_scroll_top();
+            (top.item_ix, f32::from(top.offset_in_item))
+        })
+    };
+    let end = top(cx);
+    cx.simulate_keystrokes("h i pageup");
+    let above = top(cx);
+    assert!(above < end, "{above:?} {end:?}");
+    cx.simulate_keystrokes("pagedown");
+    assert!(top(cx) > above);
+    cx.simulate_keystrokes("pageup");
+    let above = top(cx);
+    cx.simulate_keystrokes("shift-enter x pageup");
+    assert_eq!(top(cx), above, "the draft has lines to move over");
+}

@@ -1,5 +1,6 @@
 use super::*;
 use gpui_kit::base::SelectableText;
+use gpui_kit::base::input::{MovePageDown, MovePageUp};
 use palette::Command;
 use sidebar::Activity;
 
@@ -415,6 +416,43 @@ impl Kernel {
         self.dirty = true;
         cx.notify();
     }
+    /// The keys of the text field come first, so the field would keep these.
+    fn page_from_composer(&mut self, key: &str, w: &mut Window, cx: &mut Context<Self>) {
+        let ours = (self.panel == Panel::None || self.dock_child_active())
+            && self
+                .composer()
+                .is_some_and(|editor| !editor.read(cx).pages(w, cx));
+        if !ours {
+            cx.propagate();
+            return;
+        }
+        self.scroll_conversation(key, cx);
+        cx.stop_propagation();
+        cx.notify();
+    }
+    fn scroll_conversation(&mut self, key: &str, cx: &mut Context<Self>) {
+        let Some(timeline) = self.shown_timeline() else {
+            return;
+        };
+        timeline.update(cx, |t, cx| {
+            t.list.pause_following_tail();
+            match key {
+                "end" => t.bottom(cx),
+                "home" => t.top(cx),
+                other => {
+                    let height = t.list.viewport_bounds().size.height;
+                    // A bottom-aligned replay anchors past the final item.
+                    let at_end = t.list.logical_scroll_top().item_ix == t.list.item_count();
+                    if other == "pageup" {
+                        t.list.scroll_by(height * if at_end { -1.8 } else { -0.8 });
+                    } else if !at_end {
+                        t.list.scroll_by(height * 0.8);
+                    }
+                }
+            }
+            cx.notify();
+        });
+    }
     fn key(&mut self, e: &KeyDownEvent, w: &mut Window, cx: &mut Context<Self>) {
         if ui::activates(&e.keystroke, w) {
             return;
@@ -454,27 +492,7 @@ impl Kernel {
                 if (self.panel == Panel::None || self.dock_child_active())
                     && (key.modifiers.control || key.key.starts_with("page")) =>
             {
-                if let Some(timeline) = self.shown_timeline() {
-                    timeline.update(cx, |t, cx| {
-                        t.list.pause_following_tail();
-                        match key.key.as_str() {
-                            "end" => t.bottom(cx),
-                            "home" => t.top(cx),
-                            other => {
-                                let height = t.list.viewport_bounds().size.height;
-                                // A bottom-aligned replay anchors past the final item.
-                                let at_end =
-                                    t.list.logical_scroll_top().item_ix == t.list.item_count();
-                                if other == "pageup" {
-                                    t.list.scroll_by(height * if at_end { -1.8 } else { -0.8 });
-                                } else if !at_end {
-                                    t.list.scroll_by(height * 0.8);
-                                }
-                            }
-                        }
-                        cx.notify();
-                    });
-                }
+                self.scroll_conversation(key.key.as_str(), cx);
             }
             "escape" if self.compact && self.sidebar && !self.dialog_open() => self.toggle(w, cx),
             "escape"
@@ -1265,6 +1283,13 @@ impl Render for Kernel {
             )
             .track_focus(&self.root)
             .capture_key_down(cx.listener(Self::key))
+            .on_key_down(cx.listener(Self::leave_child))
+            .capture_action(
+                cx.listener(|a, _: &MovePageUp, w, cx| a.page_from_composer("pageup", w, cx)),
+            )
+            .capture_action(
+                cx.listener(|a, _: &MovePageDown, w, cx| a.page_from_composer("pagedown", w, cx)),
+            )
             .on_modifiers_changed(
                 cx.listener(|a, e: &ModifiersChangedEvent, w, cx| a.modifiers(e.modifiers, w, cx)),
             )

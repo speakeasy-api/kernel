@@ -1000,11 +1000,8 @@ impl Kernel {
                 }
             }
             Command::Copy => {
-                if let Some(turn) = self
-                    .session()
-                    .and_then(|s| s.state.turns.iter().rev().find(|t| !t.reply.is_empty()))
-                {
-                    cx.write_to_clipboard(ClipboardItem::new_string(turn.reply.clone()));
+                if let Some(reply) = self.last_reply().map(str::to_owned) {
+                    cx.write_to_clipboard(ClipboardItem::new_string(reply));
                     self.inform(None, "Copied the last reply.");
                 } else {
                     self.warn(None, "There is no reply to copy yet.");

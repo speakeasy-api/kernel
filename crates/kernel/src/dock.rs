@@ -1785,6 +1785,42 @@ impl Kernel {
         Some(self.session()?.views.as_ref()?.timeline.clone())
     }
 
+    /// The newest reply in the conversation on screen.
+    pub(super) fn last_reply(&self) -> Option<&str> {
+        let transcript = if self.dock_child_active() {
+            let page = self.dock.page.as_ref()?;
+            &self
+                .dock
+                .live
+                .get(&page.key)?
+                .agents
+                .get(&page.id)?
+                .transcript
+        } else {
+            &self.session()?.state
+        };
+        let mut replies = transcript.turns.iter().rev().map(|turn| &turn.reply);
+        replies.find(|reply| !reply.is_empty()).map(String::as_str)
+    }
+
+    /// The session that started the one on screen, which the Back bar leads to.
+    fn parent_session(&self) -> Option<&history::Entry> {
+        let entry = self.current()?;
+        let mut others = self.catalog.sessions.iter();
+        others.find(|p| p.key != entry.key && sidebar::is_child(p, entry))
+    }
+
+    /// Esc does what the Back bar does, once nothing else on the page wants it.
+    pub(super) fn leave_child(&mut self, e: &KeyDownEvent, w: &mut Window, cx: &mut Context<Self>) {
+        if e.keystroke.key != "escape" || e.is_held || self.panel != Panel::None {
+            return;
+        }
+        if let Some(parent) = self.parent_session().map(|p| p.key.clone()) {
+            self.select(&parent, w, cx);
+            cx.stop_propagation();
+        }
+    }
+
     /// `alone` is false under the dock row, which already names the list and counts it.
     fn roster_view(&self, live: Option<&Live>, alone: bool, cx: &Context<Self>) -> Stateful<Div> {
         let rows = live.map(Live::tree).unwrap_or_default();
@@ -1957,8 +1993,7 @@ impl Kernel {
             let task = agent.map(|a| a.task.clone()).unwrap_or_default();
             (self.session_title(entry), None, task)
         } else {
-            let mut others = self.catalog.sessions.iter();
-            let parent = others.find(|p| p.key != entry.key && sidebar::is_child(p, entry))?;
+            let parent = self.parent_session()?;
             let key = Some(parent.key.clone());
             (self.session_title(parent), key, String::new())
         };
@@ -2410,7 +2445,18 @@ mod tests {
             let text = |app: &Kernel| app.dock.live[&key].agents["child"].draft.clone();
             let draft = EditorEvent::Draft("Also test holds".into());
             app.agent_event(&key, "child", &draft, w, cx);
+            // Copying takes the reply of the agent on screen.
+            let mut said = transcript::Turn::default();
+            said.reply = "From the main agent".into();
+            app.sessions.get_mut(&key).unwrap().state.turns.push(said);
+            assert_eq!(app.last_reply(), None, "this agent has not replied");
+            let mut said = transcript::Turn::default();
+            said.reply = "From Load".into();
+            let agents = &mut app.dock.live.get_mut(&key).unwrap().agents;
+            agents.get_mut("child").unwrap().transcript.turns.push(said);
+            assert_eq!(app.last_reply(), Some("From Load"));
             app.show(Panel::None, w, cx);
+            assert_eq!(app.last_reply(), Some("From the main agent"));
             assert!(app.shown_agent().is_none());
             assert!(app.parent_bar(cx).is_none(), "the main agent has no parent");
             assert!(app.shown_timeline().unwrap() != page);
