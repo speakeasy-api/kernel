@@ -138,6 +138,17 @@ pub(super) struct Profile {
     pub(super) harness: Value,
     pub(super) options: Vec<Value>,
 }
+#[cfg(test)]
+impl Profile {
+    pub(super) fn sample(name: &str, harness: Value) -> Self {
+        Self {
+            scope: String::new(),
+            name: name.into(),
+            harness,
+            options: vec![],
+        }
+    }
+}
 fn profiles(db: &Connection, network: &str, host: &str) -> Result<Vec<Profile>, String> {
     let mut stmt = db
         .prepare(r#"SELECT scope,data FROM composer WHERE scope LIKE '["profiles",%'"#)

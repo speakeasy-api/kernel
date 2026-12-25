@@ -34,6 +34,9 @@ struct Agent {
     task: String,
     generation: u64,
     grant: bool,
+    // The harness lets a client stop this agent by itself.
+    cancel: bool,
+    stopping: bool,
     info: Value,
     activity: String,
     transcript: Transcript,
@@ -51,38 +54,47 @@ impl Agent {
             if g > self.generation {
                 self.generation = g;
                 self.grant = false;
+                self.stopping = false;
                 self.activity.clear();
             }
         }
         true
     }
-    fn state(&mut self, state: &Value) {
+    fn state(&mut self, state: &Value, reason: &Value) {
         match state.as_str() {
-            Some("running" | "requires_action") => self.status = "working".into(),
+            Some("running" | "requires_action") => {
+                self.status = "working".into();
+                self.info["outcome"] = Value::Null;
+            }
             Some("idle") => {
                 self.status = "idle".into();
                 self.grant = false;
+                self.stopping = false;
+                if reason == "cancelled" {
+                    self.info["outcome"] = json!("cancelled");
+                }
             }
             _ => (),
         }
     }
+    fn status_label(&self) -> &'static str {
+        match self.info["outcome"].as_str() {
+            _ if self.working() && self.stopping => "Stopping…",
+            _ if self.status == "starting" => "Starting",
+            _ if self.working() => "Working",
+            Some("failed") => "Failed",
+            Some("cancelled" | "canceled") => "Stopped",
+            _ => "Idle",
+        }
+    }
     fn metadata(&self, now: i64) -> String {
-        let mut parts = vec![if self.working() {
-            self.status.clone()
-        } else if self.info["outcome"] == "failed" {
-            "✕ failed · resumable".to_string()
-        } else {
-            "idle · resumable".to_string()
-        }];
+        let mut parts = vec![self.status_label().to_owned()];
         if let Some(name) = self.info["model"]
             .as_str()
             .or_else(|| self.info["harness"].as_str())
             .filter(|s| !s.is_empty())
         {
             parts.push(name.to_owned());
-        }
-        if self.generation > 0 {
-            parts.push(format!("g{}", self.generation));
         }
         if let Some(start) = self.info["generation_started_at_unix_ms"].as_i64() {
             let end = self.info["generation_finished_at_unix_ms"]
@@ -95,10 +107,10 @@ impl Agent {
         parts.join(" · ")
     }
     fn usage(&self) -> String {
-        let mut line = String::new();
+        let mut parts = Vec::new();
         if let Some(size) = self.info["size"].as_u64().filter(|n| *n > 0) {
             let used = self.info["used"].as_u64().unwrap_or_default();
-            line = format!("{} / {}", tokens(used), tokens(size));
+            parts.push(format!("Context {} of {}", tokens(used), tokens(size)));
         }
         if let Some(amount) = self.info["cost"]["amount"].as_f64() {
             let currency = self.info["cost"]["currency"].as_str().unwrap_or_default();
@@ -110,10 +122,9 @@ impl Agent {
             if amount < 1. && number.ends_with('0') {
                 number.pop();
             }
-            line.push_str(" · ");
-            line.push_str(&editor::format_currency(&number, currency));
+            parts.push(editor::format_currency(&number, currency));
         }
-        line
+        parts.join(" · ")
     }
 }
 
@@ -199,6 +210,7 @@ impl Live {
                 }
                 if !a.working() {
                     a.grant = false;
+                    a.stopping = false;
                 }
             }
             "subagent_capabilities" => a.grant = d["can_steer"] == true,
@@ -280,14 +292,18 @@ impl Live {
                     if let Some(s) = u["description"].as_str() {
                         a.task = s.into();
                     }
-                    a.state(&u["state"]["state"]);
+                    a.state(&u["state"]["state"], &u["state"]["stopReason"]);
+                    // Each report replaces the last one. Without it nothing changed.
+                    if let Some(capabilities) = u.get("capabilities") {
+                        a.cancel = capabilities["cancel"].is_object();
+                    }
                     if steer.is_object() {
                         a.grant = steer["canSteer"] == true;
                     }
                 } else if let Some(session) = child {
                     let a = self.agent(session);
                     if kind == "state_update" {
-                        a.state(&u["state"]);
+                        a.state(&u["state"], &u["stopReason"]);
                     }
                     if matches!(kind, "session_message" | "session_message_chunk") {
                         // Root transcripts ignore directed messages. Route through
@@ -322,6 +338,17 @@ impl Live {
             }
             _ => (),
         }
+    }
+    /// State counts such as "2 working · 1 idle".
+    fn counts(&self) -> String {
+        let working = self.agents.values().filter(|a| a.working()).count();
+        let idle = self.agents.len() - working;
+        [(working, "working"), (idle, "idle")]
+            .into_iter()
+            .filter(|(count, _)| *count > 0)
+            .map(|(count, state)| format!("{count} {state}"))
+            .collect::<Vec<_>>()
+            .join(" · ")
     }
     fn tree(&self) -> Vec<(&str, &Agent, usize)> {
         let mut rows: Vec<_> = self.agents.iter().map(|(id, a)| (id.as_str(), a)).collect();
@@ -388,6 +415,11 @@ pub(super) fn force(approvals: &Value, harness: &Value) -> Option<&'static str> 
     } else {
         None
     }
+}
+/// Why a working agent has no Stop button.
+fn cannot_stop(wire: &Value) -> String {
+    let name = if kit(wire) { "Kit" } else { "This harness" };
+    format!("{name} can’t stop one agent by itself. Ask the main agent to stop it.")
 }
 pub(super) fn legacy_steer(caps: &Value) -> bool {
     let inject = &caps["inject"];
@@ -1205,6 +1237,62 @@ impl Kernel {
         });
         cx.notify();
     }
+    fn stop_agent(&mut self, key: &str, id: &str, cx: &mut Context<Self>) {
+        if !self.sessions.get(key).is_some_and(Session::connected) {
+            return;
+        }
+        let Some(live) = self.dock.live.get_mut(key) else {
+            return;
+        };
+        let Some(agent) = live
+            .agents
+            .get_mut(id)
+            .filter(|a| a.cancel && a.working() && !a.stopping)
+        else {
+            return;
+        };
+        // The agent confirms by going idle. Accepting the request is not enough.
+        agent.stopping = true;
+        live.problem = None;
+        let child = id.to_owned();
+        self.rpc(
+            key,
+            "acp_cancel",
+            json!({"sessionId":id}),
+            move |app, key, result, _, cx| {
+                if let Err(error) = result
+                    && let Some(live) = app.dock.live.get_mut(&key)
+                {
+                    if let Some(agent) = live.agents.get_mut(&child) {
+                        agent.stopping = false;
+                    }
+                    live.problem = Some(error);
+                }
+                cx.notify();
+            },
+        );
+        cx.notify();
+    }
+    fn stop_button(&self, key: &str, id: &str, agent: &Agent, cx: &Context<Self>) -> ui::Control {
+        let key = key.to_owned();
+        let id = id.to_owned();
+        ui::button(
+            SharedString::from(format!("stop-agent:{id}")),
+            if agent.stopping {
+                "Stopping…"
+            } else {
+                "Stop"
+            },
+            ui::Kind::Quiet,
+        )
+        .px(px(6.))
+        .label(format!("Stop agent {}", agent.name))
+        .disabled(agent.stopping)
+        .on_click(cx.listener(move |app, _, _, cx| {
+            cx.stop_propagation();
+            app.stop_agent(&key, &id, cx);
+        }))
+    }
     fn tool_action(&mut self, key: &str, id: &str, stop: bool, cx: &mut Context<Self>) {
         let Some(s) = self.sessions.get(key).filter(|s| kit(&s.wire)) else {
             return;
@@ -1311,15 +1399,11 @@ impl Kernel {
             let yields =
                 self.question.is_some() && self.dock.roster_key.is_none() && questions::short(w);
             if !live.agents.is_empty() && !self.has_inspector(w, cx) && !yields {
-                let working = live.agents.values().filter(|a| a.working()).count();
-                let idle = live.agents.len() - working;
-                let summary = format!(
-                    "{} agent{} · {working} working · {idle} idle",
-                    live.agents.len(),
-                    if live.agents.len() == 1 { "" } else { "s" }
-                );
+                let summary = live.counts();
+                let open = self.dock.roster_key.is_some();
                 rows.push(
-                    ui::control("agents", Role::Button, format!("Show {summary}"))
+                    ui::control("agents", Role::Button, format!("Agents, {summary}"))
+                        .aria_expanded(open)
                         .w_full()
                         .min_h(px(if cfg!(mobile) || w.viewport_size().width < px(1024.) {
                             44.
@@ -1330,7 +1414,16 @@ impl Kernel {
                         .gap(px(12.))
                         .text_color(rgb(MUTED))
                         .hover(|s| s.text_color(rgb(TX)))
-                        .child(mono().flex_none().text_color(rgb(DIM)).child("agents"))
+                        .child(icon(
+                            if open {
+                                "chevron-down"
+                            } else {
+                                "chevron-right"
+                            },
+                            12.,
+                            MUTED,
+                        ))
+                        .child(div().flex_none().child("Agents"))
                         .child(div().min_w_0().truncate().child(summary))
                         .on_click(cx.listener(|app, _, w, cx| app.show_dock(w, cx)))
                         .into_any_element(),
@@ -1479,7 +1572,7 @@ impl Kernel {
                 })
                 .when(roster, |el| {
                     el.child(
-                        self.roster_view(live, cx)
+                        self.roster_view(live, false, cx)
                             .border_1()
                             .border_color(rgb(EDGE))
                             .flex_none()
@@ -1499,35 +1592,35 @@ impl Kernel {
             })
     }
 
-    fn roster_view(&self, live: Option<&Live>, cx: &Context<Self>) -> Stateful<Div> {
+    /// `alone` is false under the dock row, which already names the list and counts it.
+    fn roster_view(&self, live: Option<&Live>, alone: bool, cx: &Context<Self>) -> Stateful<Div> {
         let rows = live.map(Live::tree).unwrap_or_default();
-        let working = rows.iter().filter(|(_, a, _)| a.working()).count();
-        let idle = rows.len() - working;
         let mut list = col()
             .id("roster")
             .w_full()
             .overflow_y_scroll()
-            .py(px(18.))
-            .child(
-                row()
-                    .justify_between()
-                    .flex_none()
-                    .px(px(28.))
-                    .pb(px(12.))
-                    .child(settings::caption("Agents"))
-                    .child(settings::caption(&format!(
-                        "{working} working · {idle} idle"
-                    ))),
-            );
+            .py(px(if alone { 18. } else { 8. }))
+            .when(alone && !rows.is_empty(), |el| {
+                el.child(
+                    div()
+                        .flex_none()
+                        .px(px(ROSTER_PAD))
+                        .pb(px(12.))
+                        .text_color(rgb(MUTED))
+                        .children(live.map(Live::counts)),
+                )
+            });
         if rows.is_empty() {
             return list.child(
                 div()
-                    .px(px(28.))
+                    .px(px(ROSTER_PAD))
                     .text_color(rgb(MUTED))
                     .child("Subagents appear here while they run."),
             );
         }
         let now = chrono::Utc::now().timestamp_millis();
+        let session = self.active().zip(self.session());
+        let mut stuck = false;
         for (id, agent, depth) in rows {
             let mut name = agent.name.clone();
             if let Some(parent) = agent.info["parent_name"].as_str().filter(|s| !s.is_empty())
@@ -1549,10 +1642,15 @@ impl Kernel {
                 };
                 harness_icon(harness, 14., color).into_any_element()
             };
-            let label = format!(
-                "Open agent {name}, {}",
-                if agent.working() { "working" } else { "idle" }
-            );
+            let label = format!("Open agent {name}, {}", agent.status_label());
+            let stop = session
+                .filter(|(_, s)| agent.working() && s.connected())
+                .and_then(|(key, _)| {
+                    stuck |= !agent.cancel;
+                    agent
+                        .cancel
+                        .then(|| self.stop_button(key, id, agent, cx).flex_none())
+                });
             let mut details = col().min_w_0().flex_1().gap(px(2.)).child(
                 div()
                     .truncate()
@@ -1588,17 +1686,29 @@ impl Kernel {
                 .w_full()
                 .gap(px(10.))
                 .py(px(8.))
-                .pl(px(28. + 14. * depth as f32))
+                .pl(px(ROSTER_PAD + 14. * depth as f32))
                 .pr(px(20.))
                 .hover(|el| el.bg(rgb(HOVER)))
                 .child(div().mt(px(2.)).flex_none().child(mark))
                 .child(details)
+                .children(stop)
                 .on_click(cx.listener(move |app, _, w, cx| {
                     app.inspect(Target::Child(target.clone()), String::new(), w, cx)
                 })),
             );
         }
-        list
+        list.when_some(session.filter(|_| stuck), |list, (_, s)| {
+            list.child(
+                div()
+                    .flex_none()
+                    .px(px(ROSTER_PAD))
+                    .pt(px(8.))
+                    .text_size(scaled(12.5))
+                    .line_height(scaled(18.))
+                    .text_color(rgb(MUTED))
+                    .child(cannot_stop(&s.wire)),
+            )
+        })
     }
 
     pub(super) fn dock_panel(&self, _w: &mut Window, cx: &mut Context<Self>) -> AnyElement {
@@ -1617,7 +1727,7 @@ impl Kernel {
             .gap(px(8.));
         let Some(v) = self.dock.inspector.as_ref().filter(|v| v.key == key) else {
             return panel
-                .child(self.roster_view(live, cx).flex_1().min_h_0())
+                .child(self.roster_view(live, true, cx).flex_1().min_h_0())
                 .into_any_element();
         };
         let mut label = "Save";
@@ -1635,13 +1745,12 @@ impl Kernel {
                         .child("Agent no longer available.")
                         .into_any_element();
                 };
-                let mut description = vec![id.clone()];
-                if a.generation > 0 {
-                    description.push(format!("g{}", a.generation));
-                }
+                let mut description = a.status_label().to_owned();
                 if !a.task.is_empty() {
-                    description.push(a.task.clone());
+                    description.push_str(" · ");
+                    description.push_str(&a.task);
                 }
+                let live_agent = a.working() && s.connected();
                 panel = panel.child(
                     row()
                         .gap(px(8.))
@@ -1651,12 +1760,11 @@ impl Kernel {
                                 .flex_1()
                                 .min_w_0()
                                 .child(div().truncate().child(a.name.clone()))
-                                .child(
-                                    mono()
-                                        .truncate()
-                                        .text_color(rgb(MUTED))
-                                        .child(description.join(" · ")),
-                                ),
+                                .child(mono().truncate().text_color(rgb(MUTED)).child(description)),
+                        )
+                        .children(
+                            (live_agent && a.cancel)
+                                .then(|| self.stop_button(key, id, a, cx).flex_none()),
                         )
                         .child(back),
                 );
@@ -1677,12 +1785,23 @@ impl Kernel {
                 } else {
                     "Steer"
                 };
+                let mut notes = Vec::new();
                 if !editable {
-                    panel = panel.child(div().text_color(rgb(MUTED)).child(if a.status=="working" {
-                        "This agent does not accept steering. It is read-only here."
+                    notes.push(if a.working() {
+                        "You can’t message this agent directly."
                     } else {
-                        "This agent is idle and read-only. Return to main and ask the parent to continue it."
-                    }));
+                        "This agent isn’t running. Ask the main agent to continue it."
+                    });
+                }
+                let reason = (live_agent && !a.cancel).then(|| cannot_stop(&s.wire));
+                notes.extend(reason.as_deref());
+                if !notes.is_empty() {
+                    panel = panel.child(
+                        div()
+                            .flex_none()
+                            .text_color(rgb(MUTED))
+                            .child(notes.join(" ")),
+                    );
                 }
             }
             Target::Local(i, text, blocks) => {
@@ -1727,6 +1846,7 @@ impl Kernel {
         panel.into_any_element()
     }
 }
+const ROSTER_PAD: f32 = 14.;
 fn action(label: &'static str) -> ui::Control {
     ui::button(label, label, ui::Kind::Quiet).px(px(6.))
 }
@@ -1772,17 +1892,41 @@ mod tests {
     fn roster_metadata_tracks_state_duration_and_usage_without_task_text() {
         let mut l = live();
         l.runtime(&json!({"event":"subagent_state_changed","id":"a","name":"Review","harness":"kit","model":"model-a","task":"Details","generation":3,"status":"working","generation_started_at_unix_ms":1000}));
-        assert_eq!(
-            l.agents["a"].metadata(62500),
-            "working · model-a · g3 · 1m02s"
-        );
+        assert_eq!(l.agents["a"].metadata(62500), "Working · model-a · 1m02s");
         l.runtime(&json!({"event":"subagent_usage","id":"a","size":100000,"used":1500,"cost":{"amount":0.401,"currency":"USD"}}));
-        assert_eq!(l.agents["a"].usage(), "1.5k / 100k · $0.401");
+        assert_eq!(l.agents["a"].usage(), "Context 1.5k of 100k · $0.401");
+        l.agents.get_mut("a").unwrap().info["size"] = Value::Null;
+        assert_eq!(l.agents["a"].usage(), "$0.401");
         l.runtime(&json!({"event":"subagent_state_changed","id":"a","status":"idle","generation":3,"model":null,"harness":"kit","outcome":"failed","generation_finished_at_unix_ms":5000,"generation_started_at_unix_ms":1000}));
-        assert_eq!(
-            l.agents["a"].metadata(80000),
-            "✕ failed · resumable · kit · g3 · 4s"
-        );
+        assert_eq!(l.agents["a"].metadata(80000), "Failed · kit · 4s");
+        l.runtime(&json!({"event":"subagent_state_changed","id":"b","status":"working"}));
+        assert_eq!(l.counts(), "1 working · 1 idle");
+        l.runtime(&json!({"event":"subagent_state_changed","id":"a","status":"removed"}));
+        assert_eq!(l.counts(), "1 working");
+    }
+    #[test]
+    fn an_agent_can_be_stopped_only_while_its_harness_says_so() {
+        let mut l = live();
+        let update = |mut u: Value| {
+            u["sessionUpdate"] = json!("subagent_update");
+            u["sessionId"] = json!("a");
+            json!({"kind":"update","data":{"sessionId":"main","update":u}})
+        };
+        l.event(&update(json!({"state":{"state":"running"}})));
+        assert!(!l.agents["a"].cancel);
+        l.event(&update(json!({"capabilities":{"cancel":{}}})));
+        l.event(&update(json!({"title":"Review"})));
+        assert!(l.agents["a"].cancel, "an unrelated update keeps it");
+        l.agents.get_mut("a").unwrap().stopping = true;
+        assert_eq!(l.agents["a"].status_label(), "Stopping…");
+        l.event(&update(
+            json!({"state":{"state":"idle","stopReason":"cancelled"},"capabilities":null}),
+        ));
+        let a = &l.agents["a"];
+        assert!(!a.cancel && !a.stopping);
+        assert_eq!(a.status_label(), "Stopped");
+        l.event(&update(json!({"state":{"state":"running"}})));
+        assert_eq!(l.agents["a"].status_label(), "Working");
     }
     #[test]
     fn activity_does_not_create_unknown_agents_or_erase_known_activity_with_unrelated_fields() {

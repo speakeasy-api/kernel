@@ -345,11 +345,6 @@ impl Timeline {
         }
     }
 
-    /// Height the open search takes from the top of the transcript.
-    pub(in super::super) fn find_inset(&self, window: &Window) -> f32 {
-        self.find.as_ref().map_or(0., |_| find_height(window))
-    }
-
     fn close_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(find) = self.find.take() else {
             return;

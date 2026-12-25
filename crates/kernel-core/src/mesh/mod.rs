@@ -490,7 +490,9 @@ async fn join(
     runtime.restore(&app).await?;
     let (host, desired) = if let Some(code) = code {
         if runtime.member.is_some() {
-            return Err("Leave your current mesh before joining another.".into());
+            return Err(
+                "Disconnect this device in Machines before you pair it with another group.".into(),
+            );
         }
         let (host, key) = pair::join(&code).await?;
         (

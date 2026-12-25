@@ -41,6 +41,13 @@ pub(super) fn svg(name: &str) -> Option<&'static [u8]> {
         "pin" => glyph!(r#"<path d="M5 2h6M6 2v5l-2.5 3h9L10 7V2M8 10v4.5"/>"#),
         "archive" => glyph!(r#"<path d="M2 2.5h12v3H2zM3 5.5V13h10V5.5M6.5 8h3"/>"#),
         "trash" => glyph!(r#"<path d="M3 4.5h10M6 4.5V3h4v1.5M4.5 4.5 5 13h6l.5-8.5"/>"#),
+        "eye-off" => glyph!(
+            r#"<path d="M1.5 8S4 3.75 8 3.75 14.5 8 14.5 8 12 12.25 8 12.25 1.5 8 1.5 8zM2.5 13.5l11-11"/><circle cx="8" cy="8" r="1.75"/>"#
+        ),
+        "external" => glyph!(r#"<path d="M4 12 12 4M6 4h6v6"/>"#),
+        "more" => glyph!(
+            r#"<path d="M2.5 7h2v2h-2zM7 7h2v2H7zM11.5 7h2v2h-2z" fill="currentColor" stroke="none"/>"#
+        ),
         "x" => glyph!(r#"<path d="m4 4 8 8M12 4l-8 8"/>"#),
         "up" | "arrow-up" => glyph!(r#"<path d="M8 13V3M4 7l4-4 4 4"/>"#),
         "down" | "arrow-down" => glyph!(r#"<path d="M8 3v10M4 9l4 4 4-4"/>"#),

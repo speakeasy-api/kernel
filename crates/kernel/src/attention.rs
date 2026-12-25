@@ -32,10 +32,7 @@ struct Toast {
     waiting: usize,
 }
 
-// Requests beyond this many are counted, and the sidebar lists them all.
-const REQUESTS: usize = 2;
 const OUTCOMES: usize = 2;
-pub(super) const TOASTS: f32 = if cfg!(mobile) { 320. } else { 300. };
 
 impl Toast {
     fn rank(&self) -> u8 {
@@ -85,14 +82,6 @@ fn admit(toasts: &mut VecDeque<Toast>, toast: Toast) {
             .unwrap();
         toasts.remove(i);
     }
-}
-
-/// How many requests to show, and which outcomes. The rest are counted or wait.
-fn shown<T>(requests: usize, mut outcomes: Vec<T>, compact: bool) -> (usize, Vec<T>) {
-    if compact {
-        outcomes.truncate(usize::from(requests == 0));
-    }
-    (requests.min(if compact { 1 } else { REQUESTS }), outcomes)
 }
 
 #[derive(Default)]
@@ -341,29 +330,15 @@ impl Kernel {
         }
     }
 
-    /// `alerts` places these beside or below the notices. `compact` is for
-    /// places where they would cover controls.
-    pub(super) fn toasts(&self, compact: bool, cx: &mut Context<Self>) -> Option<Div> {
-        // Where room is short a lasting alert would cover controls, and an open
-        // sidebar already lists the request beside it.
-        let listed = cfg!(desktop) && compact && self.sidebar;
-        let toasts: Vec<_> = self
-            .attention
-            .toasts
-            .iter()
-            .filter(|t| t.request.is_none() || !listed && self.active() != Some(&t.target.key))
-            .collect();
-        if toasts.is_empty() {
-            return None;
-        }
-        let (mut toasts, outcomes): (Vec<_>, Vec<_>) =
-            toasts.into_iter().partition(|t| t.request.is_some());
-        let (requests, outcomes) = shown(toasts.len(), outcomes, compact);
-        let hidden = toasts.len() - requests;
-        toasts.truncate(requests);
-        toasts.extend(outcomes);
-        let mut stack = col().w(px(TOASTS)).max_w(relative(0.92)).gap(px(8.));
-        for t in toasts {
+    /// Alerts about other sessions: requests, then what finished or failed.
+    pub(super) fn toasts(&self, cx: &mut Context<Self>) -> (Vec<AnyElement>, Vec<AnyElement>) {
+        // A sidebar beside the page already lists the requests.
+        let listed = self.sidebar && !self.compact;
+        let (mut requests, mut outcomes) = (Vec::new(), Vec::new());
+        for t in &self.attention.toasts {
+            if t.request.is_some() && (listed || self.active() == Some(&t.target.key)) {
+                continue;
+            }
             let id = t.id;
             let target = t.target.clone();
             let label = if t.waiting > 1 && t.request.is_some() {
@@ -376,102 +351,83 @@ impl Kernel {
                 "Failed" | "Disconnected" => RED,
                 _ => AMBER,
             };
-            stack = stack.child(
-                div()
-                    .id(("toast", id))
-                    .relative()
-                    .occlude()
-                    .bg(rgb(PANEL))
-                    .border_1()
-                    .border_color(rgb(if color == AMBER { AMBER } else { EDGE }))
-                    .shadow_md()
-                    .on_hover(cx.listener(move |app, hovered: &bool, _, _| {
-                        if let Some(t) = app
-                            .attention
-                            .toasts
-                            .iter_mut()
-                            .find(|t| t.id == id && t.request.is_none())
-                        {
-                            t.expires =
-                                (!*hovered).then(|| Instant::now() + Duration::from_secs(8));
-                        }
-                    }))
-                    .child(
-                        ui::control(
-                            "open",
-                            Role::Button,
-                            format!("{label}: {}. Open session", t.title),
-                        )
-                        .flex_col()
-                        .items_stretch()
-                        .w_full()
-                        .min_w_0()
-                        .py(px(10.))
-                        .pl(px(14.))
-                        .pr(px(if cfg!(mobile) { 48. } else { 34. }))
-                        .gap(px(2.))
-                        .hover(|el| el.bg(rgb(HOVER)))
-                        .child(mono().text_color(rgb(color)).child(label))
-                        .child(div().truncate().text_color(rgb(TX)).child(t.title.clone()))
-                        .when(!t.text.is_empty(), |el| {
-                            el.child(
-                                div()
-                                    .line_clamp(2)
-                                    .text_ellipsis()
-                                    .text_size(scaled(12.5))
-                                    .line_height(scaled(19.))
-                                    .max_h(scaled(38.))
-                                    .text_color(rgb(MUTED))
-                                    .child(t.text.split_whitespace().collect::<Vec<_>>().join(" ")),
-                            )
-                        })
-                        .on_click(cx.listener(move |app, _, w, cx| {
-                            app.attention
-                                .toasts
-                                .retain(|t| t.id != id || t.request.is_some());
-                            app.open_notice(&target, w, cx);
-                        })),
+            let card = div()
+                .id(("toast", id))
+                .relative()
+                .w_full()
+                .max_w(px(560.))
+                .occlude()
+                .bg(rgb(PANEL))
+                .border_1()
+                .border_color(rgb(if color == AMBER { AMBER } else { EDGE }))
+                .shadow_md()
+                .on_hover(cx.listener(move |app, hovered: &bool, _, _| {
+                    if let Some(t) = app
+                        .attention
+                        .toasts
+                        .iter_mut()
+                        .find(|t| t.id == id && t.request.is_none())
+                    {
+                        t.expires = (!*hovered).then(|| Instant::now() + Duration::from_secs(8));
+                    }
+                }))
+                .child(
+                    ui::control(
+                        "open",
+                        Role::Button,
+                        format!("{label}: {}. Open session", t.title),
                     )
-                    .child(
-                        control("x")
-                            .label("Dismiss notification")
-                            .absolute()
-                            .top(px(4.))
-                            .right(px(4.))
-                            .occlude()
-                            .on_click(cx.listener(move |app, _, _, cx| {
-                                cx.stop_propagation();
-                                app.attention.toasts.retain(|t| t.id != id);
-                                cx.notify();
-                            })),
-                    ),
-            );
-        }
-        if hidden > 0 {
-            stack = stack.child(
-                div()
-                    .bg(rgb(PANEL))
-                    .border_1()
-                    .border_color(rgb(AMBER))
-                    .px(px(14.))
-                    .py(px(8.))
-                    .text_size(scaled(12.5))
-                    .child(if hidden == 1 {
-                        "1 more session needs you".to_owned()
-                    } else {
-                        format!("{hidden} more sessions need you")
-                    })
-                    .when(cfg!(desktop), |s| {
-                        let next = shortcuts::keys(&palette::Command::Waiting);
-                        s.child(
-                            mono()
+                    .flex_col()
+                    .items_stretch()
+                    .w_full()
+                    .min_w_0()
+                    .py(px(10.))
+                    .pl(px(14.))
+                    .pr(px(if cfg!(mobile) { 48. } else { 34. }))
+                    .gap(px(2.))
+                    .hover(|el| el.bg(rgb(HOVER)))
+                    .child(mono().text_color(rgb(color)).child(label))
+                    .child(div().truncate().text_color(rgb(TX)).child(t.title.clone()))
+                    .when(!t.text.is_empty(), |el| {
+                        el.child(
+                            div()
+                                .line_clamp(1)
+                                .text_ellipsis()
+                                .text_size(scaled(12.5))
+                                .line_height(scaled(19.))
+                                .max_h(scaled(19.))
                                 .text_color(rgb(MUTED))
-                                .child(format!("{next} opens the next")),
+                                .child(t.text.split_whitespace().collect::<Vec<_>>().join(" ")),
                         )
-                    }),
-            );
+                    })
+                    .on_click(cx.listener(move |app, _, w, cx| {
+                        app.attention
+                            .toasts
+                            .retain(|t| t.id != id || t.request.is_some());
+                        app.open_notice(&target, w, cx);
+                    })),
+                )
+                .child(
+                    control("x")
+                        .label("Dismiss notification")
+                        .absolute()
+                        .top(px(4.))
+                        .right(px(4.))
+                        .occlude()
+                        .on_click(cx.listener(move |app, _, _, cx| {
+                            cx.stop_propagation();
+                            app.attention.toasts.retain(|t| t.id != id);
+                            cx.notify();
+                        })),
+                )
+                .into_any_element();
+            if t.request.is_some() {
+                requests.push(card);
+            } else {
+                outcomes.push(card);
+            }
         }
-        Some(stack)
+        (requests, outcomes)
     }
 }
 
@@ -479,7 +435,6 @@ impl Kernel {
 mod tests {
     use super::{
         Entry, Outcome, Target, Toast, Transcript, admit, outcome_notice, preview, request_notice,
-        shown,
     };
     use serde_json::{Value, json};
     use std::collections::VecDeque;
@@ -573,12 +528,5 @@ mod tests {
         e.network = "mesh".into();
         e.host = "other".into();
         assert!(!t.matches(&e));
-    }
-
-    #[test]
-    fn alerts_below_notices_shrink_to_one_and_a_count() {
-        assert_eq!(shown(5, vec!["a", "b"], false), (2, vec!["a", "b"]));
-        assert_eq!(shown(5, vec!["a", "b"], true), (1, vec![]));
-        assert_eq!(shown(0, vec!["a", "b"], true), (0, vec!["a"]));
     }
 }

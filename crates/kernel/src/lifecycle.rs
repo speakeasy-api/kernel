@@ -1200,6 +1200,62 @@ pub(super) mod tests {
     }
 
     #[gpui_kit::test]
+    fn a_first_task_waits_in_a_named_session_and_is_sent_once(cx: &mut TestAppContext) {
+        let (app, cx) = open(cx);
+        app.update_in(cx, |app, w, cx| {
+            let key = add(app, "a", true, w, cx);
+            let entry = app.catalog.get_mut(&key).unwrap();
+            entry.workspace_draft = true;
+            entry.session_id = None;
+            entry.title = "New session".into();
+            let alias = std::mem::take(&mut app.sessions.get_mut(&key).unwrap().alias);
+            app.first_message(&key, "Fix the login page".into(), cx);
+            // The agent has not started, and may never start.
+            let entry = app.catalog.get(&key).unwrap();
+            assert!(sidebar::listed(entry));
+            assert_eq!(entry.title, "Fix the login page");
+            assert_eq!(app.sessions[&key].queued.len(), 1);
+            app.dequeue(&key, cx);
+            assert_eq!(app.sessions[&key].queued.len(), 1);
+            // Once it is there, the task goes out and does not wait any more.
+            app.sessions.get_mut(&key).unwrap().alias = alias;
+            app.dequeue(&key, cx);
+            app.dequeue(&key, cx);
+            let session = &app.sessions[&key];
+            assert!(session.queued.is_empty());
+            let sent = session.state.turns.iter();
+            assert_eq!(sent.filter(|t| t.prompt == "Fix the login page").count(), 1);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn a_narrow_window_opens_the_sidebar_over_the_page(cx: &mut TestAppContext) {
+        let (app, cx) = open(cx);
+        app.update_in(cx, |app, w, cx| {
+            let key = add(app, "a", true, w, cx);
+            app.fit_sidebar(1280.);
+            app.sidebar = true;
+            app.resize_sidebar(400., cx);
+            app.fit_sidebar(680.);
+            assert!(app.compact && !app.sidebar, "content gets the space");
+            app.toggle(w, cx);
+            assert!(app.sidebar);
+            app.select(&key, w, cx);
+            assert!(!app.sidebar, "a choice closes it");
+            // None of this changes what the user chose for wide windows.
+            app.fit_sidebar(1280.);
+            assert!(!app.compact && app.sidebar && app.width == 400.);
+            app.toggle(w, cx);
+            app.fit_sidebar(680.);
+            app.fit_sidebar(1280.);
+            assert!(!app.sidebar);
+            app.resize_sidebar(2000., cx);
+            app.fit_sidebar(920.);
+            assert!(920. - app.width >= 580.);
+        });
+    }
+
+    #[gpui_kit::test]
     fn an_idle_archive_is_immediate_and_can_be_undone(cx: &mut TestAppContext) {
         let (app, cx) = open(cx);
         app.update_in(cx, |app, w, cx| {

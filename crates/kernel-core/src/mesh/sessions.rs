@@ -494,6 +494,8 @@ impl Sessions {
             return self.connect(client, alias, args).await;
         }
         let prompt = command == "acp_request" && args["method"] == "session/prompt";
+        // Stopping one subagent settles only its own requests.
+        let mut child_cancel = false;
         let id = {
             let mut live = self.live.lock().unwrap();
             let (id, session) = live
@@ -513,7 +515,12 @@ impl Sessions {
                         "data":{"sessionId":params["sessionId"], "update":update}}));
                 }
             }
-            if command == "acp_cancel" {
+            child_cancel = command == "acp_cancel"
+                && session
+                    .wire
+                    .as_ref()
+                    .is_some_and(|wire| wire["sessionId"] != args["sessionId"]);
+            if command == "acp_cancel" && !child_cancel {
                 session.log(&id, "cancel_requested", Some(&client));
             }
             if command == "acp_disconnect" {
@@ -555,7 +562,9 @@ impl Sessions {
                 }
             }
         }
-        if result.is_ok() && matches!(command, "acp_permission" | "acp_elicitation" | "acp_cancel")
+        if result.is_ok()
+            && !child_cancel
+            && matches!(command, "acp_permission" | "acp_elicitation" | "acp_cancel")
         {
             self.backend.resolve_action(id, request);
         }

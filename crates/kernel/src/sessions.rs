@@ -293,8 +293,8 @@ impl Kernel {
         self.dirty = true;
         self.notices.navigated(Instant::now());
         self.show(Panel::None, w, cx);
+        self.close_drawer();
         if cfg!(mobile) {
-            self.sidebar = false;
             w.blur(cx);
         }
         self.transition = Instant::now();
@@ -774,6 +774,19 @@ impl Kernel {
             self.submit_prompt(key, text, blocks, false, cx);
         }
         self.save_unsent(cx);
+    }
+
+    /// Send the task from the new-session form. It waits in the queue until the
+    /// agent is ready. The session is named now, so that it stays in the sidebar
+    /// with its message even if the agent never starts.
+    pub(super) fn first_message(&mut self, key: &str, text: String, cx: &mut Context<Self>) {
+        if let Some(entry) = self.catalog.get_mut(key).filter(|e| e.workspace_draft) {
+            entry.workspace_draft = false;
+            entry.title = prompt_title(&text);
+            self.dirty = true;
+        }
+        let blocks = vec![json!({"type":"text", "text":text})];
+        self.send(key, text, blocks, cx);
     }
 
     pub(super) fn send_managed(&mut self, key: &str, text: String, cx: &mut Context<Self>) {

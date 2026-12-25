@@ -1670,24 +1670,32 @@ impl Timeline {
                             .gap(px(10.))
                             .child(
                                 mono()
-                                    .w(px(22.))
+                                    .min_w(scaled(22.))
                                     .flex_none()
                                     .text_color(rgb(color))
                                     .child(marker),
                             )
                             .child(
-                                SelectableText::new(
-                                    "task",
-                                    entry["content"].as_str().unwrap_or_default().to_owned(),
-                                )
-                                .in_paint_order(),
+                                // Without a bounded width the step stays on one line.
+                                div().flex_1().min_w_0().child(
+                                    SelectableText::new(
+                                        "task",
+                                        entry["content"].as_str().unwrap_or_default().to_owned(),
+                                    )
+                                    .in_paint_order(),
+                                ),
                             ),
                     );
                 }
             } else if let Some(text) = plan["content"].as_str() {
                 panel = panel.child(content::render(("plan-content", i), text, window, cx));
             } else if let Some(uri) = plan["uri"].as_str() {
-                panel = panel.child(SelectableText::new("uri", uri.to_owned()).in_paint_order());
+                panel = panel.child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .child(SelectableText::new("uri", uri.to_owned()).in_paint_order()),
+                );
             }
             footer = footer.child(panel);
         }
@@ -2490,8 +2498,11 @@ impl Timeline {
                     )
                     .size_full(),
                 )
-                .size_full(),
+                .flex_1()
+                .min_h_0()
+                .w_full(),
             )
+            // Below the text instead of over it.
             .when(self.away || self.unread, |frame| {
                 let latest = if self.unread {
                     "New activity"
@@ -2499,29 +2510,22 @@ impl Timeline {
                     "Latest"
                 };
                 frame.child(
-                    col()
-                        .absolute()
-                        .bottom(px(14.))
-                        .w_full()
-                        .items_center()
-                        .gap(px(8.))
-                        .child(
-                            ui::control("latest", Role::Button, "Jump to latest")
-                                .aria_description(latest)
-                                .h(px(if narrow { ui::TOUCH } else { 32. }))
-                                .px(px(12.))
-                                .gap(px(6.))
-                                .bg(rgb(PANEL))
-                                .border_1()
-                                .border_color(rgb(if self.unread { MUTED } else { EDGE }))
-                                .text_size(scaled(12.5))
-                                .text_color(rgb(if self.unread { TX } else { MUTED }))
-                                .hover(|s| s.bg(rgb(HOVER)).text_color(rgb(TX)))
-                                .occlude()
-                                .child(latest)
-                                .child(icon("arrow-down", 13., MUTED))
-                                .on_click(cx.listener(|this, _, _, cx| this.bottom(cx))),
-                        ),
+                    col().flex_none().w_full().items_center().py(px(6.)).child(
+                        ui::control("latest", Role::Button, "Jump to latest")
+                            .aria_description(latest)
+                            .h(px(if narrow { ui::TOUCH } else { 32. }))
+                            .px(px(12.))
+                            .gap(px(6.))
+                            .bg(rgb(PANEL))
+                            .border_1()
+                            .border_color(rgb(if self.unread { MUTED } else { EDGE }))
+                            .text_size(scaled(12.5))
+                            .text_color(rgb(if self.unread { TX } else { MUTED }))
+                            .hover(|s| s.bg(rgb(HOVER)).text_color(rgb(TX)))
+                            .child(latest)
+                            .child(icon("arrow-down", 13., MUTED))
+                            .on_click(cx.listener(|this, _, _, cx| this.bottom(cx))),
+                    ),
                 )
             })
     }

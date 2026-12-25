@@ -9,7 +9,7 @@ fn hint(text: impl Into<SharedString>) -> impl Fn(&mut Window, &mut App) -> AnyV
 }
 
 const SHOW_FAMILIES: usize = 6;
-const WAITING_ROWS: usize = 4;
+const WAITING_ROWS: usize = 3;
 /// Fades the mark of a session that is not running.
 pub(super) const IDLE: f32 = 0.8;
 
@@ -117,6 +117,19 @@ impl Activity {
 fn row_height() -> Pixels {
     px(if cfg!(mobile) { 44. } else { 38. })
 }
+/// A row with a second line for its workspace or machine.
+const TALL_ROW: f32 = if cfg!(mobile) { 58. } else { 50. };
+
+/// What a session row shows besides its usual line.
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Reveal {
+    Nothing,
+    /// The pointer is over it.
+    Tools,
+    /// It has keyboard focus, or its actions are open: the whole title, and tools
+    /// on a line of their own.
+    All,
+}
 
 pub(super) fn listed(entry: &Entry) -> bool {
     !entry.workspace_draft
@@ -186,10 +199,21 @@ impl RenderOnce for CatalogList {
             && let Some((_, index)) = self.active
         {
             if last.is_none() {
-                // Show the selected conversation with its workspace and nearby siblings.
+                // Stay at the top while the selected conversation fits. Otherwise show
+                // it with its workspace, or with nearby siblings in a long one.
+                let height = f32::from(window.viewport_size().height);
+                let fits = ((height - 400.) / 38.).max(0.) as usize;
+                let first = index.saturating_sub(5);
+                let item_ix = if index <= fits {
+                    0
+                } else {
+                    (first..index)
+                        .find(|i| matches!(self.rows[*i], SidebarRow::Workspace { .. }))
+                        .unwrap_or(first)
+                };
                 state.scroll_to(ListOffset {
-                    item_ix: index.saturating_sub(5),
-                    offset_in_item: px(5.),
+                    item_ix,
+                    offset_in_item: px(0.),
                 });
             } else {
                 state.scroll_to_reveal_item(index);
@@ -218,18 +242,19 @@ impl RenderOnce for CatalogList {
                 }
                 _ => None,
             };
-            // Tools appear for the pointer, and while the row or a tool has focus.
-            let focused = focus.as_ref().is_some_and(|f| f.contains_focused(w, cx));
+            // A click also focuses the row, but must not move what is under the pointer.
+            let focused = w.last_input_was_keyboard()
+                && focus.as_ref().is_some_and(|f| f.contains_focused(w, cx));
             self.kernel.update(cx, |app, cx| {
                 let session = matches!(self.rows[i], SidebarRow::Session { .. });
-                let tools = over == Some(i) || focused;
-                let item = app.catalog_row(
-                    &self.rows[i],
-                    i,
-                    if session { tools } else { current == Some(i) },
-                    touch.as_ref(),
-                    cx,
-                );
+                let reveal = if focused {
+                    Reveal::All
+                } else if over == Some(i) || !session && current == Some(i) {
+                    Reveal::Tools
+                } else {
+                    Reveal::Nothing
+                };
+                let item = app.catalog_row(&self.rows[i], i, reveal, touch.as_ref(), cx);
                 if touch.is_some() {
                     return item;
                 }
@@ -261,8 +286,9 @@ impl RenderOnce for CatalogList {
 
 // Match catalogFeatures for references saved before capability negotiation.
 pub(super) fn row_actions(entry: &Entry) -> [bool; 3] {
+    // Its agent never started. The message that waits in it can still be put away.
     if entry.session_id.is_none() {
-        return [false; 3];
+        return [false, false, !entry.workspace_draft];
     }
     if let Some(features) = &entry.features {
         return [
@@ -535,10 +561,12 @@ impl Kernel {
     }
 
     fn session_tools(&self, entry: &Entry, cx: &mut Context<Self>) -> Div {
-        let mut buttons = row().pl(px(8.)).gap(px(2.)).bg(rgb(HOVER));
+        let mut buttons = row().gap(px(2.));
         if cfg!(mobile) {
             buttons = buttons
                 .w_full()
+                .pl(px(8.))
+                .bg(rgb(HOVER))
                 .border_t_1()
                 .border_color(rgb(LINE))
                 .justify_end();
@@ -561,7 +589,7 @@ impl Kernel {
                 );
             }
         } else {
-            buttons = buttons.absolute().right(px(4.)).top_0().h_full();
+            buttons = buttons.flex_none();
         }
         for (action, tip, name) in self.session_actions(entry) {
             let target = entry.key.clone();
@@ -608,10 +636,15 @@ impl Kernel {
                 .into_any_element();
         }
         let active = self.active() == Some(key);
-        let open = self.session_row(key, i, false, waiting, false, cx);
-        let mut line = row().w_full().child(div().min_w_0().flex_1().child(open));
         let show_more = self.remote(entry) || !self.session_actions(entry).is_empty();
         let expanded = show_more && touch.expanded.read(cx).contains(key);
+        let reveal = if expanded {
+            Reveal::All
+        } else {
+            Reveal::Nothing
+        };
+        let open = self.session_row(key, i, false, waiting, reveal, cx);
+        let mut line = row().w_full().child(div().min_w_0().flex_1().child(open));
         if show_more {
             let key = key.to_owned();
             let state = touch.expanded.clone();
@@ -626,9 +659,7 @@ impl Kernel {
                 .flex_none()
                 .size(px(ui::TOUCH))
                 .justify_center()
-                .text_size(scaled(20.))
-                .text_color(rgb(MUTED))
-                .child("⋯")
+                .child(icon("more", 16., MUTED))
                 .on_click(cx.listener(move |_, _, _, cx| {
                     state.update(cx, |keys, _| {
                         if !keys.remove(&key) {
@@ -666,7 +697,7 @@ impl Kernel {
         i: usize,
         search: bool,
         waiting: bool,
-        tools: bool,
+        reveal: Reveal,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let Some(e) = self.catalog.get(key) else {
@@ -681,7 +712,7 @@ impl Kernel {
         let offline = self.offline(e);
         let label = if remote {
             self.machine_label(&e.host)
-        } else if search || (waiting && self.width >= 300.) {
+        } else if search || waiting {
             workspace(e)
         } else {
             String::new()
@@ -709,45 +740,29 @@ impl Kernel {
         } else if !label.is_empty() {
             spoken.push(label.clone());
         }
-        ui::control(("session", i), Role::Button, spoken.join(", "))
-            .aria_selected(active)
-            .blocked(offline.then(|| {
-                format!(
-                    "{} is offline. Reconnect it to open this session.",
-                    self.machine_label(&e.host)
-                )
-            }))
-            .relative()
-            .h(row_height())
+        let full = reveal == Reveal::All;
+        let tools = cfg!(desktop)
+            && !search
+            && reveal != Reveal::Nothing
+            && !self.session_actions(e).is_empty();
+        let two_lines = !label.is_empty() || full && tools;
+        // One line has no room for the title, the tools and an age.
+        let status = if tools && !two_lines && activity >= Activity::Ready && color == DIM {
+            String::new()
+        } else {
+            status
+        };
+        // The title comes first. Its workspace or machine never shares the line.
+        let line = row()
             .w_full()
-            .flex_none()
-            .px(px(16.))
-            .when(cfg!(mobile) && !search, |el| el.pr(px(4.)))
             .gap(px(10.))
-            .text_size(scaled(if cfg!(mobile) { 15. } else { 13. }))
-            .text_color(rgb(if active { TX } else { MUTED }))
-            .when(active, |s| {
-                s.bg(rgb(HOVER)).font_weight(FontWeight::MEDIUM).when(
-                    !search && cfg!(desktop),
-                    |s| {
-                        s.child(
-                            div()
-                                .absolute()
-                                .left_0()
-                                .w(px(2.))
-                                .h_full()
-                                .bg(rgb(if is_light() { AMBER } else { TX })),
-                        )
-                    },
-                )
-            })
-            .child(self.sidebar_mark(e, 16.))
+            .when(full, |el| el.items_start())
             .child(
                 div()
                     .id("session-title")
                     .flex_1()
                     .min_w_0()
-                    .truncate()
+                    .when(!full, |el| el.truncate())
                     .child(name.clone())
                     .when(cfg!(desktop), |row| {
                         let mut description = format!(
@@ -775,16 +790,6 @@ impl Kernel {
                     }),
             )
             .when(e.pinned && !search, |s| s.child(icon("pin", 11., MUTED)))
-            .when(!label.is_empty(), |s| {
-                s.child(
-                    mono()
-                        .when(cfg!(mobile), |el| el.text_size(scaled(12.)))
-                        .max_w(relative(0.34))
-                        .truncate()
-                        .text_color(rgb(DIM))
-                        .child(label),
-                )
-            })
             .when(!status.is_empty(), |s| {
                 s.child(
                     mono()
@@ -794,6 +799,62 @@ impl Kernel {
                         .child(status),
                 )
             })
+            .when(tools && !two_lines, |el| {
+                el.child(self.session_tools(e, cx))
+            });
+        let second = two_lines.then(|| {
+            row()
+                .w_full()
+                .gap(px(10.))
+                .child(
+                    mono()
+                        .when(cfg!(mobile), |el| el.text_size(scaled(12.)))
+                        .flex_1()
+                        .min_w_0()
+                        .when(!full, |el| el.truncate())
+                        .text_color(rgb(MUTED))
+                        .child(label),
+                )
+                .when(tools, |el| el.child(self.session_tools(e, cx)))
+        });
+        ui::control(("session", i), Role::Button, spoken.join(", "))
+            .aria_selected(active)
+            .blocked(offline.then(|| {
+                format!(
+                    "{} is offline. Reconnect it to open this session.",
+                    self.machine_label(&e.host)
+                )
+            }))
+            .relative()
+            .map(|el| match (full, two_lines) {
+                (true, _) => el.min_h(row_height()).py(px(8.)),
+                (_, true) => el.h(scaled(TALL_ROW)),
+                _ => el.h(row_height()),
+            })
+            .w_full()
+            .flex_none()
+            .px(px(16.))
+            .when(cfg!(mobile) && !search, |el| el.pr(px(4.)))
+            .gap(px(10.))
+            .text_size(scaled(if cfg!(mobile) { 15. } else { 13. }))
+            .text_color(rgb(if active { TX } else { MUTED }))
+            .when(active, |s| {
+                s.bg(rgb(HOVER)).font_weight(FontWeight::MEDIUM).when(
+                    !search && cfg!(desktop),
+                    |s| {
+                        s.child(
+                            div()
+                                .absolute()
+                                .left_0()
+                                .w(px(2.))
+                                .h_full()
+                                .bg(rgb(if is_light() { AMBER } else { TX })),
+                        )
+                    },
+                )
+            })
+            .child(self.sidebar_mark(e, 16.))
+            .child(col().flex_1().min_w_0().child(line).children(second))
             .when(
                 self.audio.as_ref().is_some_and(|t| t.playing_in(&key)),
                 |row| row.child(content::file_icon("music", audio::color())),
@@ -817,10 +878,6 @@ impl Kernel {
                         })),
                 )
             })
-            .when(
-                tools && !search && !self.session_actions(e).is_empty(),
-                |s| s.child(self.session_tools(e, cx)),
-            )
             .hover(|s| s.bg(rgb(HOVER)).text_color(rgb(TX)))
             .on_click(cx.listener(move |a, event: &ClickEvent, w, cx| {
                 if active && rename && event.click_count() == 2 {
@@ -994,7 +1051,7 @@ impl Kernel {
         &self,
         item: &SidebarRow,
         i: usize,
-        hovered: bool,
+        reveal: Reveal,
         touch: Option<&TouchRows>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -1007,7 +1064,7 @@ impl Kernel {
             } => {
                 let session = match touch {
                     Some(touch) => self.touch_session(key, i, *waiting, touch, cx),
-                    None => self.session_row(key, i, false, *waiting, hovered, cx),
+                    None => self.session_row(key, i, false, *waiting, reveal, cx),
                 };
                 let gutter = if cfg!(mobile) { 44. } else { 32. };
                 if *children > 0 {
@@ -1149,6 +1206,7 @@ impl Kernel {
                 let Some(entry) = self.catalog.get(template) else {
                     return div().into_any_element();
                 };
+                let hovered = reveal != Reveal::Nothing;
                 let id = id.clone();
                 let closed = self.catalog.settings.folded_workspaces.contains(&id);
                 let h = entry.harness.clone();
@@ -1224,7 +1282,7 @@ impl Kernel {
                 .child(
                     action("hide-workspace", format!("Hide {name} from the sidebar"))
                         .child(
-                            icon("x", 14., DIM)
+                            icon("eye-off", 14., DIM)
                                 .group_hover("hide-workspace", |s| s.text_color(rgb(TX))),
                         )
                         .on_click(cx.listener(move |app, _, w, cx| {
@@ -1310,7 +1368,7 @@ impl Kernel {
                     el.child(
                         col()
                             .w_full()
-                            .h(row_height() * visible + px(14.))
+                            .h(scaled(TALL_ROW * visible + 14.))
                             .child(catalog(waiting, cx)),
                     )
                 })
@@ -1493,9 +1551,14 @@ impl Kernel {
                             ),
                     ),
             )
-            .when(cfg!(desktop), |el| {
+            // Over the page it has no neighbour to share the width with.
+            .when(!self.compact, |el| {
                 el.child(
-                    div()
+                    ui::control("resize-sidebar", Role::Splitter, "Sidebar width")
+                        .aria_orientation(accesskit::Orientation::Vertical)
+                        .aria_numeric_value(self.width.into())
+                        .aria_min_numeric_value(view::SIDEBAR.start.into())
+                        .aria_max_numeric_value(view::SIDEBAR.end.into())
                         .absolute()
                         .right_0()
                         .h_full()
@@ -1506,15 +1569,23 @@ impl Kernel {
                             MouseButton::Left,
                             cx.listener(|a, e: &MouseDownEvent, _, cx| {
                                 if e.click_count == 2 {
-                                    a.width = 320.;
-                                    a.catalog.settings.sidebar_width = 320.;
-                                    a.dirty = true;
-                                    cx.notify();
+                                    a.resize_sidebar(320., cx);
                                 } else {
                                     a.resizing = true
                                 }
                             }),
-                        ),
+                        )
+                        .on_key_down(cx.listener(|a, e: &KeyDownEvent, _, cx| {
+                            let width = match e.keystroke.key.as_str() {
+                                _ if e.keystroke.modifiers.modified() => return,
+                                "left" => a.width - 16.,
+                                "right" => a.width + 16.,
+                                "home" => 320.,
+                                _ => return,
+                            };
+                            a.resize_sidebar(width, cx);
+                            cx.stop_propagation();
+                        })),
                 )
             })
     }
@@ -1588,6 +1659,8 @@ mod tests {
         e.features = Some(json!({"rename":true,"fork":false,"resume":false}));
         assert_eq!(super::row_actions(&e), [true, false, false]);
         e.session_id = None;
+        assert_eq!(super::row_actions(&e), [false, false, true]);
+        e.workspace_draft = true;
         assert_eq!(super::row_actions(&e), [false; 3]);
     }
 

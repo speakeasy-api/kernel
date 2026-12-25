@@ -164,6 +164,7 @@ impl Backend {
     }
 }
 struct Permission {
+    session: Value,
     allow_once: Option<String>,
     rpc_id: Value,
     options: Vec<String>,
@@ -184,9 +185,11 @@ struct Connection {
     pending: Mutex<HashMap<u64, Reply>>,
     session_updates: AtomicU64,
     permissions: Mutex<HashMap<String, Permission>>,
-    elicitations: Mutex<HashMap<String, Value>>,
+    // Session that asked, and the JSON-RPC ID to answer.
+    elicitations: Mutex<HashMap<String, (Value, Value)>>,
     session: Mutex<Option<String>>,
-    children: Mutex<HashSet<String>>,
+    // Subagent sessions, and whether each can be stopped by itself right now.
+    children: Mutex<HashMap<String, bool>>,
     protocol: OnceLock<Negotiated>,
     management: OnceLock<management::Server>,
     shutdown: Mutex<Option<oneshot::Sender<()>>>,
@@ -261,7 +264,8 @@ impl Connection {
         }
     }
     fn knows_session(&self, session: &str) -> bool {
-        self.validate_session(session).is_ok() || self.children.lock().unwrap().contains(session)
+        self.validate_session(session).is_ok()
+            || self.children.lock().unwrap().contains_key(session)
     }
     async fn send(&self, value: Value) -> Result<(), String> {
         if self.closed.load(Ordering::SeqCst) {
@@ -340,8 +344,14 @@ impl Connection {
             match method {
                 "session/update" => {
                     if params["update"]["sessionUpdate"] == "subagent_update" {
-                        if let Some(child) = params["update"]["sessionId"].as_str() {
-                            self.children.lock().unwrap().insert(child.to_owned());
+                        let update = &params["update"];
+                        if let Some(child) = update["sessionId"].as_str() {
+                            let mut children = self.children.lock().unwrap();
+                            let cancel = children.entry(child.to_owned()).or_default();
+                            // Each report replaces the last one. Without it nothing changed.
+                            if let Some(capabilities) = update.get("capabilities") {
+                                *cancel = capabilities["cancel"].is_object();
+                            }
                         }
                     }
                     let mut event = params.clone();
@@ -407,6 +417,7 @@ impl Connection {
                 self.permissions.lock().unwrap().insert(
                     request_id.clone(),
                     Permission {
+                        session: params["sessionId"].clone(),
                         allow_once: allow_once.map(String::from),
                         rpc_id: id.clone(),
                         options,
@@ -426,7 +437,7 @@ impl Connection {
                 self.elicitations
                     .lock()
                     .unwrap()
-                    .insert(request_id.clone(), id.clone());
+                    .insert(request_id.clone(), (params["sessionId"].clone(), id.clone()));
                 let mut event = params.clone();
                 event["requestId"] = json!(request_id);
                 (self.emit)("elicitation", event);
@@ -443,7 +454,7 @@ impl Connection {
         }
     }
     async fn elicitation(&self, request_id: &str, response: Value) -> Result<(), String> {
-        let rpc_id = self
+        let (_, rpc_id) = self
             .elicitations
             .lock()
             .unwrap()
@@ -505,6 +516,38 @@ impl Connection {
         };
         self.send(json!({"jsonrpc":"2.0","id":rpc_id,"result":{"outcome":outcome}}))
             .await
+    }
+    // Stops one subagent. Requests from the parent and its other subagents stay open.
+    async fn cancel_child(&self, child: &str) -> Result<(), String> {
+        self.send(json!({"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":child}}))
+            .await?;
+        let asked = |session: &Value| session == child;
+        let questions: Vec<_> = self
+            .elicitations
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, (session, _))| asked(session))
+            .map(|(id, _)| id.clone())
+            .collect();
+        let permissions: Vec<_> = self
+            .permissions
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, permission)| asked(&permission.session))
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in &questions {
+            self.elicitation(id, json!({"action":"cancel"})).await?;
+        }
+        for id in &permissions {
+            self.permission(id, None, None).await?;
+        }
+        for id in questions.iter().chain(&permissions) {
+            (self.emit)("action-resolved", json!({"requestId":id}));
+        }
+        Ok(())
     }
     async fn cancel_permissions(&self) -> Result<(), String> {
         let ids: Vec<_> = self.permissions.lock().unwrap().keys().cloned().collect();
@@ -579,7 +622,7 @@ fn spawn(
         permissions: Mutex::new(HashMap::new()),
         elicitations: Mutex::new(HashMap::new()),
         session: Mutex::new(None),
-        children: Mutex::new(HashSet::new()),
+        children: Mutex::new(HashMap::new()),
         protocol: OnceLock::new(),
         management: OnceLock::new(),
         shutdown: Mutex::new(Some(shutdown_tx)),
@@ -1318,7 +1361,12 @@ pub async fn cancel(
     session_id: String,
 ) -> Result<(), String> {
     let c = state.get(&connection_id)?;
-    c.validate_session(&session_id)?;
+    let child = c.children.lock().unwrap().get(&session_id).copied();
+    match child {
+        Some(true) => return c.cancel_child(&session_id).await,
+        Some(false) => return Err("The agent can’t stop this subagent by itself.".into()),
+        None => c.validate_session(&session_id)?,
+    }
     c.send(json!({"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":session_id}}))
         .await?;
     c.cancel_elicitations().await?;
@@ -2030,6 +2078,80 @@ done"#).await;
         c.cancel_permissions().await.unwrap();
         assert!(c.permissions.lock().unwrap().is_empty());
         assert!(c.permission(&id, Some("yes".into()), None).await.is_err());
+        c.stop();
+    }
+    #[tokio::test]
+    async fn one_subagent_stops_without_touching_the_rest_of_the_turn() {
+        let (c, events) = fake(
+            r#"while read line; do
+case "$line" in *'"session/cancel"'*) echo '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"notice","seen":'"$line"'}}}';; esac
+done"#,
+        )
+        .await;
+        *c.session.lock().unwrap() = Some("s".into());
+        let backend = Backend::default();
+        backend
+            .connections
+            .lock()
+            .unwrap()
+            .insert("c".into(), c.clone());
+        let stop = |id: &str| cancel(&backend, "c".into(), id.into());
+        let report = |mut update: Value| {
+            update["sessionUpdate"] = json!("subagent_update");
+            json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s","update":update}})
+        };
+        let ask = |session: &str| json!({"jsonrpc":"2.0","id":session,"method":"session/request_permission","params":{"sessionId":session,"title":"Run","options":[{"optionId":"yes","kind":"allow_once"}]}});
+        for id in ["one", "two"] {
+            c.message(report(json!({"sessionId":id,"capabilities":{"cancel":{}}})))
+                .await
+                .unwrap();
+        }
+        // An update about something else leaves the capability alone.
+        c.message(report(json!({"sessionId":"one","title":"Review"})))
+            .await
+            .unwrap();
+        for session in ["s", "one", "two"] {
+            c.message(ask(session)).await.unwrap();
+        }
+        stop("one").await.unwrap();
+        let left: HashSet<_> = c
+            .permissions
+            .lock()
+            .unwrap()
+            .values()
+            .map(|p| p.session.as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(left, HashSet::from(["s".into(), "two".into()]));
+        let asked = events_of(&events, "permission");
+        assert_eq!(
+            events_of(&events, "action-resolved"),
+            [json!({"requestId":asked[1]["requestId"]})]
+        );
+        let sent = || {
+            events_of(&events, "update")
+                .into_iter()
+                .filter(|e| e["update"]["sessionUpdate"] == "notice")
+                .map(|e| e["update"]["seen"]["params"]["sessionId"].clone())
+                .collect::<Vec<_>>()
+        };
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while sent().is_empty() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(sent(), [json!("one")]);
+        for capabilities in [json!({}), json!({"cancel":null}), Value::Null] {
+            c.message(report(
+                json!({"sessionId":"two","capabilities":capabilities}),
+            ))
+            .await
+            .unwrap();
+            assert!(stop("two").await.is_err());
+        }
+        assert!(stop("stranger").await.is_err());
+        assert_eq!(c.permissions.lock().unwrap().len(), 2);
         c.stop();
     }
     #[tokio::test]

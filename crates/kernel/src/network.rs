@@ -251,14 +251,32 @@ impl Kernel {
                 harness,
                 session_id,
                 title,
-            } => self.open_session(
-                host.clone(),
-                harness.clone(),
-                session_id.clone(),
-                title.clone(),
-                w,
-                cx,
-            ),
+                task,
+                profile,
+            } => {
+                if session_id.is_none() {
+                    let used = &mut self.catalog.settings.last_profiles;
+                    match profile {
+                        Some(name) => used.insert(host.clone(), name.clone()),
+                        None => used.remove(host),
+                    };
+                }
+                self.open_session(
+                    host.clone(),
+                    harness.clone(),
+                    session_id.clone(),
+                    title.clone(),
+                    w,
+                    cx,
+                );
+                if !task.is_empty()
+                    && let Some(key) = self.active().map(str::to_owned)
+                {
+                    self.first_message(&key, task.clone(), cx);
+                    self.workspace.update(cx, |form, cx| form.clear_task(w, cx));
+                    self.sync(w, cx);
+                }
+            }
             WorkspaceEvent::Call {
                 token,
                 host,

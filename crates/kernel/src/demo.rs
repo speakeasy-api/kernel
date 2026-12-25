@@ -28,6 +28,8 @@ const SCENES: &[(&str, &str)] = &[
         "launch",
         "New session form with harnesses, recents and profiles",
     ),
+    ("launch-task", "New session form with a task typed"),
+    ("launch-open", "New session form with every setting open"),
     (
         "sidebar",
         "Working, attention, unread, offline, remote and child sessions",
@@ -64,6 +66,7 @@ const SCENES: &[(&str, &str)] = &[
         "Running turn, draft and attachments in a narrow window",
     ),
     ("agents", "Subagent roster"),
+    ("agents-stop", "Subagents that can be stopped one by one"),
     ("permission", "Permission prompt"),
     ("question", "Three-step question"),
     ("failed", "Failed turn with provider retries and an error"),
@@ -101,6 +104,11 @@ const SCENES: &[(&str, &str)] = &[
     ),
     ("paused", "Messages kept unsent, waiting for you"),
     ("notices", "Error, warning and note, one with an action"),
+    ("notices-form", "Notices above the new session form"),
+    (
+        "crowded",
+        "Pairing request and notices while a permission waits",
+    ),
     ("undo", "Archived session with an undo"),
     ("confirm-archive", "Archive a working session"),
     ("confirm-close", "Close a working session"),
@@ -443,7 +451,16 @@ impl World {
             }
             return world;
         }
-        let quiet = matches!(scene, "launch" | "blocked" | "custom" | "focus-form");
+        let quiet = matches!(
+            scene,
+            "launch"
+                | "launch-task"
+                | "launch-open"
+                | "notices-form"
+                | "blocked"
+                | "custom"
+                | "focus-form"
+        );
         for (id, title, agent, cwd, host, minutes) in [
             (
                 "refunds",
@@ -661,8 +678,8 @@ impl World {
             "empty" => None,
             "working" | "compact" | "stopping" | "stopped" => Some("steer"),
             "send-blocked" => Some("contrast"),
-            "agents" => Some("roster"),
-            "permission" | "permission-several" => Some("permission"),
+            "agents" | "agents-stop" => Some("roster"),
+            "permission" | "permission-several" | "crowded" => Some("permission"),
             "offline" => Some("offline"),
             "confirm-archive" | "confirm-close" => Some("steer"),
             "question" => Some("question"),
@@ -672,6 +689,15 @@ impl World {
             "remote" => Some("remote"),
             _ => Some("refunds"),
         };
+        // Kit has no way to stop one agent, and Claude Code does.
+        if scene == "agents-stop"
+            && let Some(entry) = world.sessions.iter_mut().find(|s| s["key"] == "roster")
+        {
+            let agent = harness("claude", FERRY);
+            for field in ["harnessId", "executable", "args"] {
+                entry["harness"][field] = agent[field].clone();
+            }
+        }
         if scene == "force" {
             world.approvals["sessions"] = json!(["forced"]);
         }
@@ -902,7 +928,7 @@ fn script(id: &str) -> Vec<Value> {
             s.update(412, json!({"sessionUpdate":"plan_update", "plan":{"planId":"refunds", "entries":[
                 {"content":"Refund each unused leg", "status":"completed", "priority":"high"},
                 {"content":"Cover used, unused and departed legs with tests", "status":"completed", "priority":"high"},
-                {"content":"Update the refund guide for support staff", "status":"pending", "priority":"medium"}]}}));
+                {"content":"Update the refund guide for support staff, including what to say to passengers who bought a return ticket before March and have no fare stored for each leg", "status":"pending", "priority":"medium"}]}}));
             s.tool(400, "edit", "Edit src/fares/policy.rs", "completed", json!({"locations":[{"path":"src/fares/policy.rs", "line":41}],
                 "content":[{"type":"diff", "path":"src/fares/policy.rs", "oldText":POLICY_OLD, "newText":POLICY_NEW}]}));
             s.tool(380, "execute", "cargo test fares::policy", "failed", json!({"rawInput":{"command":"cargo test fares::policy"},
@@ -1407,7 +1433,11 @@ impl Demo {
             }
             "acp_cancel" => {
                 let mut connections = self.connections.lock().unwrap();
-                if let Some(connection) = connections.get_mut(alias) {
+                let child = |c: &Connection| args["sessionId"] != json!(c.session);
+                if let Some(connection) = connections.get(alias).filter(|c| child(c)) {
+                    send(&self.out, &connection.host, alias, "update", json!({"sessionId":args["sessionId"],
+                        "update":{"sessionUpdate":"state_update", "state":"idle", "stopReason":"cancelled"}}));
+                } else if let Some(connection) = connections.get_mut(alias) {
                     connection.turn += 1;
                     for request in ["permission-1", "question-1"] {
                         send(&self.out, &connection.host, alias, "action-resolved", json!({"requestId":request}));
@@ -1830,7 +1860,9 @@ fn request(app: &mut Kernel, key: &str, data: Value, w: &mut Window, cx: &mut Co
 }
 
 fn stage(app: &mut Kernel, scene: &str, w: &mut Window, cx: &mut Context<Kernel>) {
-    app.sidebar |= scene.starts_with("sidebar");
+    // On a narrow window the sidebar scenes show it open over the page.
+    app.fit_sidebar(f32::from(w.viewport_size().width));
+    app.sidebar |= scene.starts_with("sidebar") || scene == "focus-sidebar";
     if scene != "sidebar-quiet"
         && let Some(entry) = app.catalog.get_mut("contrast")
     {
@@ -1990,6 +2022,37 @@ fn stage(app: &mut Kernel, scene: &str, w: &mut Window, cx: &mut Context<Kernel>
             cx,
         ),
         "agents" => app.show_dock(w, cx),
+        "agents-stop" => {
+            for id in ["child-auth", "child-load"] {
+                let update = json!({"sessionId":"roster", "update":{"sessionUpdate":"subagent_update",
+                    "sessionId":id, "capabilities":{"cancel":{}}}});
+                live(app, "roster", "update", update, w, cx);
+            }
+            app.show_dock(w, cx)
+        }
+        "launch-task" => app.workspace.update(cx, |form, cx| {
+            form.set_task(
+                "Fix the seat map on small phones. The aisle seats are cut off below 360 points.",
+                w,
+                cx,
+            )
+        }),
+        "launch-open" => app.workspace.update(cx, |form, cx| form.open_settings(cx)),
+        "notices-form" => {
+            app.warn(None, "This link can’t be opened. Its address is not valid.");
+            app.fail(
+                None,
+                "Could not delete the session.",
+                "Agent error: {\"code\":-32603,\"message\":\"Internal error\",\"data\":\"database is locked\"}",
+            );
+        }
+        "crowded" => {
+            let request = json!({"id":"demo-request", "name":"Workshop PC", "ip":"100.64.10.7"});
+            app.events("mesh-request", request, w, cx);
+            app.warn(None, "This link can’t be opened. Its address is not valid.");
+            app.inform(None, "Studio is online again.");
+            app.unsent_notice(&[("steer".into(), 2)]);
+        }
         "start-error" => app.select("broken", w, cx),
         "connecting" => app.select("logs", w, cx),
         "disconnected" => {

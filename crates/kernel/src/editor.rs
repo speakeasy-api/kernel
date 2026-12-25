@@ -2874,7 +2874,8 @@ impl Editor {
 
     fn toolbar(&self, w: &Window, cx: &Context<Self>) -> Div {
         let width = self.toolbar_width;
-        let compact = width <= px(740.);
+        // Larger text needs more room for the same settings.
+        let compact = width <= scaled(740.).to_pixels(w.rem_size());
         let narrow = narrow_composer(w);
         let (model, settings) = toolbar_pickers(&self.config);
         // The Mode control shows the rule in force, so it needs no second one.
@@ -3015,7 +3016,7 @@ impl Editor {
                         .id("config-bar")
                         .flex_1()
                         .min_w_0()
-                        .overflow_x_scroll()
+                        .overflow_hidden()
                         .gap(px(2.))
                         .children(settings.into_iter().enumerate().map(|(i, c)| {
                             let enabled = self.can_set(c);
@@ -3052,17 +3053,22 @@ impl Editor {
                             } else {
                                 format!("{title}: {value}")
                             };
-                            gated(picker(("config", i).into(), name), enabled)
-                                .flex_none()
+                            gated(picker(("config", i).into(), name.clone()), enabled)
+                                // A long value ends in an ellipsis instead of being cut.
+                                .min_w_0()
+                                .when(enabled, |s| s.tooltip(tip(name)))
                                 .when_some(toggle, |s, on| s.role(Role::Switch).toggled(on))
                                 .when(toggle.is_none(), |s| {
                                     s.aria_expanded(self.menu == Some(Menu::Config(id.clone())))
-                                        .child(mono().text_color(rgb(MUTED)).child(title))
+                                        .child(
+                                            mono().flex_none().text_color(rgb(MUTED)).child(title),
+                                        )
                                 })
                                 .child(
                                     mono()
                                         .text_color(rgb(if toggle.is_some() { MUTED } else { TX }))
                                         .max_w(px(170.))
+                                        .min_w_0()
                                         .truncate()
                                         .child(value),
                                 )

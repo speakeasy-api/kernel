@@ -18,6 +18,9 @@ pub(super) enum WorkspaceEvent {
         harness: Value,
         session_id: Option<String>,
         title: String,
+        /// The first message of a new session. The form keeps it until then.
+        task: String,
+        profile: Option<String>,
     },
     Close,
     Error(String),
@@ -496,8 +499,6 @@ fn label(host: &str) -> String {
     }
 }
 
-const RESIZE: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><path d="M3 12L12 3 M8 12L12 8" stroke="black" stroke-width="1.3"/></svg>"#;
-
 // Remote paths use the destination's separator even when the controller runs another OS.
 fn split_path(path: &str) -> (&str, String) {
     let (sep, root) = if path.starts_with('/') {
@@ -561,10 +562,10 @@ pub(super) struct Workspace {
     approvals: Value,
     hosts: Vec<String>,
     template: Value,
+    // Survives closing the form, and is cleared only once a session has it.
+    task: Entity<TextareaState>,
     cwd: Entity<InputState>,
     extra: Entity<TextareaState>,
-    extra_height: Pixels,
-    resize_origin: Option<(Pixels, Pixels)>,
     executable: Entity<InputState>,
     args: Entity<InputState>,
     pub(super) recent: Vec<String>,
@@ -573,6 +574,11 @@ pub(super) struct Workspace {
     pub(super) focus: FocusHandle,
     copied: String,
     show_extra: bool,
+    // Whether the folder and the harness show all their choices or one button.
+    folder_open: bool,
+    harness_open: bool,
+    /// The profile that started the last session on this machine.
+    pub(super) last_profile: Option<String>,
     picker: u64,
     // The user changed the form. Closing it keeps those changes until it starts.
     touched: bool,
@@ -589,7 +595,6 @@ pub(super) struct Workspace {
     pub(super) network: String,
     profiles: Vec<preferences::Profile>,
     edits: Vec<(usize, Entity<InputState>)>,
-    rail: ScrollHandle,
     sessions: Vec<Value>,
     session_filter: Entity<InputState>,
     session_index: usize,
@@ -638,6 +643,21 @@ impl Workspace {
                 .submit_on_enter(false)
                 .placeholder("One full path per line")
         });
+        let task = cx.new(|cx| {
+            TextareaState::new(w, cx)
+                .auto_grow(3, 8)
+                .submit_on_enter(cfg!(desktop))
+                .placeholder("What should the agent do?")
+        });
+        cx.subscribe_in(&task, w, |this, _, event: &InputEvent, w, cx| {
+            if matches!(event, InputEvent::PressEnter { shift: false, .. })
+                && cfg!(desktop)
+                && this.page == Page::Form
+            {
+                this.submit(w, cx);
+            }
+        })
+        .detach();
         cx.subscribe(&cwd, |this, _, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Change) {
                 this.edited(cx);
@@ -694,10 +714,9 @@ impl Workspace {
             approvals: Value::Null,
             hosts: vec![],
             template: Value::Null,
+            task,
             cwd,
             extra,
-            extra_height: px(16.),
-            resize_origin: None,
             executable,
             args,
             recent: vec![],
@@ -705,6 +724,9 @@ impl Workspace {
             focus: cx.focus_handle(),
             copied: String::new(),
             show_extra: false,
+            folder_open: false,
+            harness_open: false,
+            last_profile: None,
             picker: 0,
             touched: false,
             refused: false,
@@ -719,7 +741,6 @@ impl Workspace {
             network: String::new(),
             profiles: Vec::new(),
             edits: Vec::new(),
-            rail: Default::default(),
             sessions: vec![],
             session_filter,
             session_index: 0,
@@ -758,8 +779,6 @@ impl Workspace {
         self.error.clear();
         self.sessions.clear();
         self.edits.clear();
-        self.rail = Default::default();
-        self.resize_origin = None;
         let network = if self.host.is_empty() {
             ""
         } else {
@@ -837,11 +856,18 @@ impl Workspace {
 
     fn reset(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         self.touched = false;
-        self.extra_height = px(16.);
-        self.selection = if self.template["executable"].is_string() {
-            Choice::Template
-        } else {
-            Choice::Auto
+        self.folder_open = false;
+        self.harness_open = false;
+        let known = self.template["executable"].is_string();
+        // Start the way the last session did, unless it used another harness.
+        let profile = self.profiles.iter().position(|p| {
+            Some(&p.name) == self.last_profile.as_ref()
+                && (!known || harness_id(&p.harness) == harness_id(&self.template))
+        });
+        self.selection = match profile {
+            Some(i) => Choice::Profile(i),
+            None if known => Choice::Template,
+            None => Choice::Auto,
         };
         let directories: Vec<String> =
             serde_json::from_value(self.template["additionalDirectories"].clone())
@@ -888,10 +914,28 @@ impl Workspace {
         self.select_path(cwd.into(), w, cx);
     }
 
+    /// Show every choice, for a demo scene.
+    pub(super) fn open_settings(&mut self, cx: &mut Context<Self>) {
+        self.folder_open = true;
+        self.harness_open = true;
+        cx.notify();
+    }
+
+    /// The task now belongs to a session.
+    pub(super) fn clear_task(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.set_task("", w, cx);
+    }
+    pub(super) fn set_task(&mut self, text: &str, w: &mut Window, cx: &mut Context<Self>) {
+        self.task
+            .update(cx, |input, cx| input.set_value(text.to_owned(), w, cx));
+    }
+
     /// Enter starts a session from here, so focus lands where typing helps most.
     pub(super) fn focus(&self, w: &mut Window, cx: &mut Context<Self>) {
         if cfg!(desktop) && self.page == Page::Form && self.cwd.read(cx).value().is_empty() {
             self.cwd.update(cx, |input, cx| input.focus(w, cx));
+        } else if cfg!(desktop) && self.page == Page::Form {
+            self.task.update(cx, |input, cx| input.focus(w, cx));
         } else if cfg!(desktop) {
             self.focus.focus(w, cx);
         }
@@ -1022,7 +1066,17 @@ impl Workspace {
 
     fn launched(&mut self, harness: Value, result: Result<(), String>, cx: &mut Context<Self>) {
         match result {
-            Ok(()) => self.finish(self.host.clone(), harness, None, "New session".into(), cx),
+            Ok(()) => {
+                let task = self.task.read(cx).value().trim().to_owned();
+                self.finish(
+                    self.host.clone(),
+                    harness,
+                    None,
+                    "New session".into(),
+                    task,
+                    cx,
+                )
+            }
             Err(error) => {
                 self.refused = true;
                 self.error = error;
@@ -1268,22 +1322,27 @@ impl Workspace {
         harness: Value,
         session_id: Option<String>,
         title: String,
+        task: String,
         cx: &mut Context<Self>,
     ) {
         self.pending.clear();
         self.hosts.clear();
         self.touched = false;
         let mut harness = harness;
+        let mut profile = None;
         if session_id.is_none()
             && let Choice::Profile(i) = self.selection
         {
             harness["launchOptions"] = json!(self.profiles[i].options);
+            profile = Some(self.profiles[i].name.clone());
         }
         cx.emit(WorkspaceEvent::Open {
             host,
             harness,
             session_id,
             title,
+            task,
+            profile,
         });
     }
 
@@ -1570,7 +1629,14 @@ impl Workspace {
                     self.pending.clear();
                     cx.emit(WorkspaceEvent::Prepared(id, Ok(harness)));
                 } else {
-                    self.finish(job.session_host, harness, None, "New session".into(), cx);
+                    self.finish(
+                        job.session_host,
+                        harness,
+                        None,
+                        "New session".into(),
+                        String::new(),
+                        cx,
+                    );
                 }
             }
             Request::Approvals
@@ -1730,51 +1796,7 @@ impl Workspace {
         }
     }
 
-    fn rail_arrows(&self, cx: &Context<Self>) -> Option<Div> {
-        let handle = &self.rail;
-        let max = handle.max_offset().x;
-        if max <= px(1.) {
-            return None;
-        }
-        let pos = -handle.offset().x;
-        let arrow = |forward: bool| {
-            let enabled = if forward {
-                pos < max - px(1.)
-            } else {
-                pos > px(1.)
-            };
-            button(
-                if forward { "next" } else { "previous" },
-                if forward { "→" } else { "←" },
-                false,
-                cx,
-                move |this, _, _| {
-                    let scroll = &this.rail;
-                    let mut offset = scroll.offset();
-                    let amount = scroll.bounds().size.width * 0.8;
-                    offset.x = (offset.x + if forward { -amount } else { amount })
-                        .clamp(-scroll.max_offset().x, px(0.));
-                    scroll.set_offset(offset);
-                },
-            )
-            .label(if forward {
-                "Scroll forward"
-            } else {
-                "Scroll back"
-            })
-            .disabled(!enabled)
-        };
-        Some(row().gap(px(4.)).child(arrow(false)).child(arrow(true)))
-    }
-    fn rail(&self, content: Stateful<Div>) -> Stateful<Div> {
-        content
-            .min_w_0()
-            .w_full()
-            .gap(px(8.))
-            .overflow_x_scroll()
-            .track_scroll(&self.rail)
-    }
-    fn profile_rail(&self, width: f32, cx: &Context<Self>) -> Div {
+    fn profile_choices(&self, width: f32, cx: &Context<Self>) -> Div {
         let manage = button(
             "manage-profiles",
             "Manage profiles…",
@@ -1804,9 +1826,11 @@ impl Workspace {
                 this.page = Page::Profiles;
             },
         );
-        let rail = ui::radios("profile-rail");
-        let choices = row()
-            .id(rail)
+        let choices = group()
+            .id(ui::radios("profile-choices"))
+            .gap(px(8.))
+            .role(Role::RadioGroup)
+            .aria_label("Profile")
             .children(self.profiles.iter().enumerate().map(|(i, p)| {
                 let selected = self.selection == Choice::Profile(i);
                 let unavailable =
@@ -1815,9 +1839,9 @@ impl Workspace {
                 let title = format!("{} · {summary} · {meta}", p.name);
                 ui::control(("profile", i), Role::RadioButton, title.clone())
                     .toggled(selected)
-                    .flex_none()
-                    .w(px(222f32.min(width * 0.75)))
-                    .min_h(px(94.))
+                    .flex_1()
+                    .min_w(px(160.))
+                    .max_w(px(302.))
                     .items_start()
                     .p(px(13.))
                     .gap(px(9.))
@@ -1864,22 +1888,18 @@ impl Workspace {
                     }))
             }));
         col()
-            .mt(px(18.))
+            .mt(px(10.))
             .gap(px(10.))
             .child(
                 row().justify_between().child(caption("Profiles")).child(
-                    group()
-                        .child(
-                            manage
-                                .when(width <= 540., |el| el.px(px(5.)))
-                                .min_h(px(if cfg!(mobile) { 44. } else { 26.5 }))
-                                .text_size(scaled(12.))
-                                .text_color(rgb(MUTED)),
-                        )
-                        .children(self.rail_arrows(cx)),
+                    manage
+                        .when(width <= 540., |el| el.px(px(5.)))
+                        .min_h(px(if cfg!(mobile) { 44. } else { 26.5 }))
+                        .text_size(scaled(12.))
+                        .text_color(rgb(MUTED)),
                 ),
             )
-            .child(self.rail(choices))
+            .child(choices)
     }
     fn edit_profiles(&self, cx: &Context<Self>) -> Div {
         let mut body = col();
@@ -2065,7 +2085,7 @@ impl Workspace {
             preset.docs.as_ref(),
             |el, url| {
                 el.child(
-                    button("setup-docs", "Official instructions ↗", false, cx, {
+                    button("setup-docs", "Official instructions", false, cx, {
                         let url = url.clone();
                         move |_, _, cx| {
                             if !demo::active() {
@@ -2075,15 +2095,20 @@ impl Workspace {
                     })
                     .border_0()
                     .text_size(scaled(12.))
-                    .text_color(rgb(MUTED)),
+                    .text_color(rgb(MUTED))
+                    .child(icon("external", 12., MUTED)),
                 )
             },
         )))
     }
 
+    fn welcome_needed(&self) -> bool {
+        self.used.is_empty() && self.recent.is_empty() && self.profiles.is_empty()
+    }
+
     /// Shown until this machine has a session, and only as long as it helps.
     fn welcome(&self) -> Option<&'static str> {
-        if !self.used.is_empty() || !self.recent.is_empty() || !self.profiles.is_empty() {
+        if !self.welcome_needed() {
             return None;
         }
         let ready = (0..PRESETS.len()).any(|i| self.ready(i));
@@ -2103,9 +2128,94 @@ impl Workspace {
         }
     }
 
+    /// Open a part of the form that needs an answer, and leave it open so that it
+    /// does not close while the user types there.
+    fn reveal_missing(&mut self, cx: &App) {
+        if self.welcome_needed() {
+            self.folder_open = true;
+            self.harness_open = true;
+        }
+        let Ok(cwd) = self.cwd(cx) else {
+            self.folder_open = true;
+            return;
+        };
+        self.folder_open |= self
+            .folder_problem
+            .as_ref()
+            .is_some_and(|(path, _)| *path == cwd);
+        self.harness_open |= !self.discovering() && self.harness(cx).is_err();
+    }
+
+    /// What will run, for the button that changes it.
+    fn harness_label(&self) -> String {
+        match self.selection {
+            Choice::Profile(i) => {
+                let p = &self.profiles[i];
+                format!("{} · {}", p.name, harness_name(&p.harness))
+            }
+            Choice::Preset(i) => PRESETS[i].name.clone(),
+            Choice::Template => harness_name(&self.template).to_owned(),
+            Choice::Custom => "Custom command".into(),
+            Choice::Auto if self.discovering() => "Checking harnesses…".into(),
+            Choice::Auto => "Choose a harness".into(),
+        }
+    }
+
+    /// The task, then where and how it runs. A returning user sees those as two
+    /// buttons with the last choices.
     fn form(&self, width: f32, cx: &Context<Self>) -> Div {
-        let small = if cfg!(mobile) { 44. } else { 26.5 };
-        let body = col()
+        let folder = self.cwd.read(cx).value().to_string();
+        let closed = |id: &'static str, name: &'static str, icon_name, value: String| {
+            ui::button(id, value.clone(), ui::Kind::Secondary)
+                .label(format!("{name}: {value}. Change"))
+                .aria_expanded(false)
+                .flex_row_reverse()
+                .max_w_full()
+                .child(icon(icon_name, 14., MUTED))
+        };
+        let settings = group()
+            .gap(px(8.))
+            .when(!self.folder_open, |el| {
+                let name = folder
+                    .rsplit(['/', '\\'])
+                    .find(|part| !part.is_empty())
+                    .unwrap_or(&folder);
+                let extra = self.extra_count(cx);
+                let value = match extra {
+                    0 => name.to_owned(),
+                    1 => format!("{name} and 1 more folder"),
+                    _ => format!("{name} and {extra} more folders"),
+                };
+                el.child(
+                    closed("change-folder", "Project folder", "folder", value)
+                        .when(cfg!(desktop), |el| {
+                            let path = folder.clone();
+                            el.tooltip(move |w, cx| {
+                                gpui_kit::component::tooltip::Tooltip::new(path.clone())
+                                    .build(w, cx)
+                            })
+                        })
+                        .on_click(cx.listener(|this, _, w, cx| {
+                            this.folder_open = true;
+                            if cfg!(desktop) {
+                                this.cwd.update(cx, |input, cx| input.focus(w, cx));
+                            }
+                            cx.notify();
+                        })),
+                )
+            })
+            .when(!self.harness_open, |el| {
+                el.child(
+                    closed("change-harness", "Harness", "sliders", self.harness_label()).on_click(
+                        cx.listener(|this, _, w, cx| {
+                            this.harness_open = true;
+                            this.focus.focus(w, cx);
+                            cx.notify();
+                        }),
+                    ),
+                )
+            });
+        col()
             .w_full()
             .gap(px(10.))
             .when_some(self.welcome(), |el, text| {
@@ -2118,6 +2228,25 @@ impl Workspace {
                         .child(text),
                 )
             })
+            .child(caption("Task"))
+            .child(
+                Textarea::new(&self.task)
+                    .aria_label("Task")
+                    .text_size(scaled(14.)),
+            )
+            .when(!self.folder_open || !self.harness_open, |el| {
+                el.child(settings)
+            })
+            .when(self.folder_open, |el| el.child(self.folder_choices(cx)))
+            .when(self.harness_open, |el| {
+                el.child(self.harness_choices(width, cx))
+            })
+    }
+
+    fn folder_choices(&self, cx: &Context<Self>) -> Div {
+        col()
+            .mt(px(10.))
+            .gap(px(10.))
             .child(caption("Project folder"))
             .child(
                 row()
@@ -2172,12 +2301,19 @@ impl Workspace {
                         })),
                 )
             })
+            .child(self.extra_directories(cx))
+    }
+
+    fn harness_choices(&self, width: f32, cx: &Context<Self>) -> Div {
+        let small = if cfg!(mobile) { 44. } else { 26.5 };
+        let body = col()
+            .gap(px(10.))
             .when(!self.profiles.is_empty(), |s| {
-                s.child(self.profile_rail(width, cx))
+                s.child(self.profile_choices(width, cx))
             })
             .child(
                 row()
-                    .mt(px(18.))
+                    .mt(px(10.))
                     .justify_between()
                     .flex_wrap()
                     .child(caption("Harness"))
@@ -2232,7 +2368,6 @@ impl Workspace {
             el.child(self.custom_fields(cx))
         })
         .when_some(self.guidance(cx), |el, guidance| el.child(guidance))
-        .child(self.extra_directories(cx))
     }
 
     fn custom_fields(&self, cx: &Context<Self>) -> Div {
@@ -2268,14 +2403,17 @@ impl Workspace {
             .child(note(hint).text_color(rgb(color)))
     }
 
-    fn extra_directories(&self, cx: &Context<Self>) -> Div {
-        let count = self
-            .extra
+    fn extra_count(&self, cx: &App) -> usize {
+        self.extra
             .read(cx)
             .value()
             .lines()
             .filter(|line| !line.trim().is_empty())
-            .count();
+            .count()
+    }
+
+    fn extra_directories(&self, cx: &Context<Self>) -> Div {
+        let count = self.extra_count(cx);
         let open = self.show_extra;
         let toggle = button(
             "additional-directories",
@@ -2328,29 +2466,9 @@ impl Workspace {
                                     .p_0()
                                     .font_family(MONO)
                                     .text_size(scaled(13.))
-                                    .line_height(scaled(16.))
-                                    .when(cfg!(desktop), |el| el.h(self.extra_height)),
+                                    .line_height(scaled(16.)),
                             ),
-                        )
-                        .when(cfg!(desktop), |s| {
-                            s.child(
-                                div()
-                                    .absolute()
-                                    .right_0()
-                                    .bottom_0()
-                                    .size(px(16.))
-                                    .cursor(CursorStyle::ResizeUpDown)
-                                    .child(svg().size(px(16.)).text_color(rgb(MUTED)).data(RESIZE))
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(|this, e: &MouseDownEvent, _, cx| {
-                                            this.resize_origin =
-                                                Some((e.position.y, this.extra_height));
-                                            cx.stop_propagation();
-                                        }),
-                                    ),
-                            )
-                        }),
+                        ),
                 )
             })
     }
@@ -2716,6 +2834,7 @@ impl Workspace {
             self.listed.clone(),
             session["sessionId"].as_str().map(str::to_owned),
             session["title"].as_str().unwrap_or_default().to_owned(),
+            String::new(),
             cx,
         );
     }
@@ -2877,15 +2996,7 @@ impl Render for Workspace {
         let width = f32::from(window.viewport_size().width);
         let height = f32::from(window.viewport_size().height);
         if !matches!(self.page, Page::Transfer | Page::Preparing) {
-            let overflow = self.rail.max_offset().x > px(1.);
-            let workspace = cx.weak_entity();
-            window.on_next_frame(move |_, cx| {
-                let _ = workspace.update(cx, |this, cx| {
-                    if overflow != (this.rail.max_offset().x > px(1.)) {
-                        cx.notify();
-                    }
-                });
-            });
+            self.reveal_missing(cx);
             let mobile = width <= 760.;
             let heading = row()
                 .justify_between()
@@ -2954,47 +3065,30 @@ impl Render for Workspace {
             .when_some(blocked.clone(), |b, reason| b.blocked(Some(reason)))
             .when(mobile, |b| b.w_full());
             let refused = self.refused;
-            let summary = match self.selection {
-                Choice::Profile(i) => {
-                    let p = &self.profiles[i];
-                    Some(format!("{} · {}", p.name, harness_name(&p.harness)))
-                }
-                Choice::Preset(i) => Some(format!("{} · Harness defaults", PRESETS[i].name)),
-                Choice::Template => registered(&self.template)
-                    .map(|i| format!("{} · Harness defaults", PRESETS[i].name)),
-                _ => None,
-            };
+            let gutter = px(if mobile { 16. } else { 32. });
             let form = col()
                 .flex_none()
                 .w_full()
                 .max_w(px(620.))
                 .gap(px(if mobile { 18. } else { 28. }))
-                .pb(px(if mobile { 16. } else { 48. }))
                 .child(heading)
                 .children(self.approval_banner(cx))
-                .child(self.form(width, cx))
-                .child(
-                    row()
-                        .flex_wrap()
-                        .gap(px(14.))
-                        .mt(px(8.))
-                        .child(start)
-                        .map(|el| {
-                            let error = Some(self.error.clone())
-                                .filter(|e| self.page == Page::Form && !e.is_empty());
-                            if let Some(error) = error {
-                                el.child(problem(error, true))
-                            } else if let Some(reason) = blocked {
-                                el.child(problem(reason, refused))
-                            } else if let Some(summary) =
-                                summary.filter(|_| !self.profiles.is_empty())
-                            {
-                                el.child(note(summary).text_size(scaled(11.)))
-                            } else {
-                                el
-                            }
-                        }),
-                );
+                .child(self.form(width, cx));
+            let error =
+                Some(self.error.clone()).filter(|e| self.page == Page::Form && !e.is_empty());
+            // Outside the part that scrolls, so Start is always in reach.
+            let actions = row()
+                .flex_none()
+                .w_full()
+                .max_w(px(620.))
+                .flex_wrap()
+                .gap(px(14.))
+                .child(start)
+                .map(|el| match (error, blocked) {
+                    (Some(error), _) => el.child(problem(error, true)),
+                    (None, Some(reason)) => el.child(problem(reason, refused)),
+                    (None, None) => el,
+                });
             let form = col().size_full().relative().child(
                 col()
                     .id("start-session")
@@ -3009,30 +3103,28 @@ impl Render for Workspace {
                         },
                     ))
                     .on_key_down(cx.listener(Self::form_key))
-                    .on_mouse_move(cx.listener(|this, e: &MouseMoveEvent, _, cx| {
-                        if let Some((origin, height)) = this.resize_origin {
-                            if e.pressed_button == Some(MouseButton::Left) {
-                                this.extra_height = (height + e.position.y - origin).max(px(16.));
-                                cx.notify();
-                            } else {
-                                this.resize_origin = None;
-                            }
-                        }
-                    }))
-                    .on_mouse_up(
-                        MouseButton::Left,
-                        cx.listener(|this, _, _, _| this.resize_origin = None),
-                    )
-                    .on_mouse_up_out(
-                        MouseButton::Left,
-                        cx.listener(|this, _, _, _| this.resize_origin = None),
-                    )
                     .size_full()
-                    .items_center()
-                    .overflow_y_scroll()
-                    .px(px(if mobile { 16. } else { 32. }))
                     .text_size(scaled(13.))
-                    .child(form),
+                    .child(
+                        col()
+                            .id("start-form")
+                            .min_h_0()
+                            .w_full()
+                            .items_center()
+                            .overflow_y_scroll()
+                            .px(gutter)
+                            .pb(px(20.))
+                            .child(form),
+                    )
+                    .child(
+                        col()
+                            .flex_none()
+                            .w_full()
+                            .items_center()
+                            .px(gutter)
+                            .py(px(if mobile { 12. } else { 16. }))
+                            .child(actions),
+                    ),
             );
             let (dialog, shade) = match self.page {
                 Page::Profiles | Page::Manage => {
@@ -3341,8 +3433,8 @@ mod tests {
         let window = cx.add_window(|w, cx| {
             let view = cx.new(|cx| Workspace::new(w, cx));
             cx.subscribe(&view, move |_, _, event: &WorkspaceEvent, _| {
-                if let WorkspaceEvent::Open { harness, .. } = event {
-                    events.borrow_mut().push(harness.clone());
+                if let WorkspaceEvent::Open { task, .. } = event {
+                    events.borrow_mut().push(task.clone());
                 }
             })
             .detach();
@@ -3367,14 +3459,17 @@ mod tests {
             set(&p.executable, "agent", w, cx);
             p.select_path(path.clone(), w, cx);
         });
+        cx.simulate_input("Fix it");
         open(cx);
         form.update_in(cx, |p, _, cx| assert_eq!(p.cwd(cx).unwrap(), path));
 
         cx.simulate_keystrokes("enter");
-        assert_eq!(opened.take().len(), 1, "form");
-        // The next form starts clean, and a missing folder never launches.
+        assert_eq!(opened.take(), ["Fix it"], "form");
+        // The next form starts clean, and a missing folder never launches. The
+        // task waits until a session has it.
         open(cx);
         form.update_in(cx, |p, w, cx| {
+            assert_eq!(p.task.read(cx).value().as_str(), "Fix it");
             assert!(p.cwd(cx).is_err());
             p.selection = Choice::Custom;
             set(&p.executable, "agent", w, cx);
@@ -3384,6 +3479,8 @@ mod tests {
         assert!(opened.take().is_empty());
         form.update_in(cx, |p, w, cx| {
             assert!(p.error.contains("doesn’t exist"));
+            assert_eq!(p.task.read(cx).value().as_str(), "Fix it");
+            p.clear_task(w, cx);
             p.select_path(path.clone(), w, cx);
             p.show_extra = true;
             p.extra.update(cx, |input, cx| input.focus(w, cx));
@@ -3392,7 +3489,51 @@ mod tests {
         cx.simulate_keystrokes("enter");
         assert!(opened.take().is_empty(), "new line");
         cx.simulate_keystrokes(super::START);
-        assert_eq!(opened.take().len(), 1, "directories field");
+        assert_eq!(opened.take(), [""], "directories field");
+    }
+    #[gpui_kit::test]
+    fn a_returning_user_gets_the_last_choices_and_missing_ones_open(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use super::{Choice, Workspace, preferences::Profile};
+        use gpui_kit::{AppContext as _, VisualTestContext};
+        cx.update(gpui_kit::init);
+        let mut form = None;
+        let window = cx.add_window(|w, cx| {
+            let view = cx.new(|cx| Workspace::new(w, cx));
+            form = Some(view.clone());
+            gpui_kit::component::Root::new(view, w, cx)
+        });
+        let form = form.unwrap();
+        let cx = VisualTestContext::from_window(window.into(), cx).into_mut();
+        let profile = |name: &str, harness: &str| {
+            Profile::sample(
+                name,
+                json!({"harnessId":harness,"executable":harness,"args":[]}),
+            )
+        };
+        form.update_in(cx, |p, w, cx| {
+            p.hosts = vec!["".into()];
+            p.recent = vec!["/work".into()];
+            p.profiles = vec![profile("Deep work", "kit"), profile("Review", "claude")];
+            p.last_profile = Some("Review".into());
+            p.template = json!({"cwd":"/work","executable":"/bin/claude-agent-acp","args":[],"harnessId":"claude"});
+            p.reset(w, cx);
+            assert!(p.selection == Choice::Profile(1));
+            assert_eq!(p.harness_label(), "Review · Claude Code");
+            // Another harness was used last, so its profile does not apply.
+            p.template["harnessId"] = json!("kit");
+            p.reset(w, cx);
+            assert!(p.selection == Choice::Template);
+            p.reveal_missing(cx);
+            assert!(!p.folder_open && !p.harness_open);
+            // An answer that is missing opens, and stays open while it is typed.
+            super::set(&p.cwd, "wor", w, cx);
+            p.reveal_missing(cx);
+            super::set(&p.cwd, "/work", w, cx);
+            p.reveal_missing(cx);
+            assert!(p.folder_open && !p.harness_open);
+        });
     }
     #[::core::prelude::v1::test]
     fn setup_lists_only_what_is_missing() {

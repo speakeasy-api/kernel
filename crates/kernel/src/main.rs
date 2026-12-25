@@ -125,6 +125,7 @@ fn control(name: &'static str) -> ui::Control {
         "copy" => "Copy",
         "pencil" => "Rename",
         "refresh" => "Refresh",
+        "more" => "Session actions",
         "arrow-down" => "Jump to latest",
         name => name,
     };
@@ -281,7 +282,11 @@ struct Kernel {
     search: Entity<InputState>,
     selected: usize,
     panel: Panel,
+    /// Whether the sidebar shows, beside the page or over it.
     sidebar: bool,
+    /// The sidebar opens over the page because there is no room beside it.
+    compact: bool,
+    drawer: dialog::Focus,
     width: f32,
     slide: Option<(Instant, f32)>,
     drawer_drag: Option<f32>,
@@ -392,6 +397,8 @@ impl Kernel {
             selected: 0,
             panel: Panel::None,
             sidebar: !cfg!(mobile) && !benchmarking,
+            compact: cfg!(mobile),
+            drawer: dialog::Focus::new(cx),
             width: 320.,
             slide: None,
             drawer_drag: None,
@@ -427,6 +434,8 @@ impl Kernel {
         cx.on_focus_lost(w, |app, w, cx| {
             if app.dialog_open() {
                 w.focus(&app.dialog.handle, cx);
+            } else if cfg!(desktop) && app.compact && app.sidebar {
+                w.focus(&app.drawer.handle, cx);
             }
         })
         .detach();

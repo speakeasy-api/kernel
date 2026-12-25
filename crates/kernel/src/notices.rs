@@ -4,7 +4,7 @@ use super::*;
 use gpui_kit::{base::SelectableText, component::live_region::LiveRegion};
 use lifecycle::Offer;
 
-const SHOWN: usize = 3;
+const SHOWN: usize = 2;
 const KEPT: usize = 12;
 // A click that opens another view also acknowledges what was already on screen.
 const SEEN: Duration = Duration::from_secs(5);
@@ -189,6 +189,8 @@ pub(super) struct Notices {
     // Oldest first.
     items: VecDeque<Notice>,
     next: usize,
+    /// The user asked to see all of them.
+    open: std::cell::Cell<bool>,
 }
 
 impl Notices {
@@ -543,45 +545,26 @@ impl Kernel {
         !self.notices.visible(self.active()).is_empty() || self.stopping().next().is_some()
     }
 
-    /// Notices float over the start of the conversation, so they never move the
-    /// composer, and over dialogs, where most actions are started.
-    pub(super) fn notices_view(
-        &self,
-        left: f32,
-        right: f32,
-        cx: &mut Context<Self>,
-    ) -> Option<Div> {
+    /// The most urgent first: a pairing request, then what is stopping, then the rest.
+    fn notice_cards(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let request = self
             .machines
             .update(cx, |machines, cx| machines.approval(cx));
-        let shown = self.notices.visible(self.active());
-        let total = shown.len();
-        let stopping: Vec<_> = self.stopping().collect();
-        if request.is_none() && total == 0 && stopping.is_empty() {
-            return None;
-        }
-        let mut stack = col()
-            .absolute()
-            .top(px(if self.panel == Panel::None { 60. } else { 10. }))
-            .left(px(left))
-            .right(px(right))
-            .items_center()
-            .gap(px(8.))
-            .px(px(12.))
-            .children(request)
-            .children(stopping.into_iter().enumerate().map(|(i, title)| {
-                let text = format!("Stopping “{title}”…");
-                card(("stopping", i))
-                    .role(Role::Status)
-                    .aria_label(text.clone())
-                    .p(px(12.))
-                    .child(LiveRegion::new("message", text))
-            }));
-        for notice in shown.into_iter().take(SHOWN) {
+        let mut cards: Vec<_> = request.into_iter().collect();
+        cards.extend(self.stopping().enumerate().map(|(i, title)| {
+            let text = format!("Stopping “{title}”…");
+            card(("stopping", i))
+                .role(Role::Status)
+                .aria_label(text.clone())
+                .p(px(12.))
+                .child(LiveRegion::new("message", text))
+                .into_any_element()
+        }));
+        for notice in self.notices.visible(self.active()) {
             let id = notice.id;
             let (mark, color) = notice.severity.mark();
             let text = &notice.explained.text;
-            stack = stack.child(
+            cards.push(
                 card(("notice", id))
                     .role(if notice.severity == Severity::Error {
                         Role::Alert
@@ -661,54 +644,103 @@ impl Kernel {
                                 app.notices.dismiss(id);
                                 cx.notify();
                             })),
-                    ),
+                    )
+                    .into_any_element(),
             );
         }
-        if total > SHOWN {
-            stack = stack.child(
-                mono()
-                    .px(px(8.))
-                    .py(px(3.))
-                    .bg(rgb(PANEL))
-                    .text_color(rgb(MUTED))
-                    .child(format!("{} more. Dismiss one to see it.", total - SHOWN)),
-            );
-        }
-        Some(stack)
+        cards
     }
 
-    /// Notices and session alerts share the top of the conversation. Alerts sit
-    /// beside the notices where both fit, and below them otherwise. The
-    /// new-session form fills the top, so alerts go to its empty corner.
-    pub(super) fn alerts(
+    /// The first few cards, and a button for the others.
+    fn stack(
         &self,
-        width: f32,
-        top: f32,
-        form: bool,
+        mut cards: Vec<AnyElement>,
+        limit: usize,
         cx: &mut Context<Self>,
-    ) -> Vec<Div> {
-        let notices = self.notices_view(0., 0., cx).map(|el| el.top(px(top)));
-        let gutter = attention::TOASTS + 16.;
-        let below = notices.is_some() && !beside(width, gutter);
-        let Some(toasts) = self.toasts(below || form, cx) else {
-            return notices.into_iter().collect();
-        };
-        if form {
-            let toasts = toasts.absolute().bottom(px(16.)).right(px(16.));
-            return notices.into_iter().chain([toasts]).collect();
+    ) -> Option<Div> {
+        if cards.is_empty() {
+            return None;
         }
-        let place = |toasts: Div| toasts.absolute().top(px(top)).right(px(16.));
-        match notices {
-            None => vec![place(toasts)],
-            Some(notices) if below => vec![notices.child(toasts)],
-            Some(notices) => vec![notices.right(px(gutter)), place(toasts)],
+        let hidden = cards.len().saturating_sub(limit);
+        if hidden == 0 {
+            self.notices.open.set(false);
         }
+        let open = self.notices.open.get();
+        if !open {
+            cards.truncate(limit);
+        }
+        Some(
+            col()
+                .items_center()
+                .gap(px(8.))
+                .px(px(12.))
+                .children(cards)
+                .when(hidden > 0, |stack| {
+                    let label = if open {
+                        "Show fewer".to_owned()
+                    } else {
+                        format!("Show {hidden} more")
+                    };
+                    stack.child(
+                        ui::button("more-notices", label, ui::Kind::Quiet)
+                            .aria_expanded(open)
+                            .bg(rgb(PANEL))
+                            .text_color(rgb(MUTED))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(cx.listener(move |app, _, _, cx| {
+                                app.notices.open.set(!open);
+                                cx.notify();
+                            })),
+                    )
+                }),
+        )
     }
-}
 
-/// Whether a readable notice still fits next to the alerts.
-fn beside(width: f32, gutter: f32) -> bool {
-    width - gutter >= 340.
+    /// Notices over a dialog, where most actions are started.
+    pub(super) fn notices_view(
+        &self,
+        left: f32,
+        right: f32,
+        cx: &mut Context<Self>,
+    ) -> Option<Div> {
+        let cards = self.notice_cards(cx);
+        let stack = self.stack(cards, SHOWN, cx)?;
+        Some(
+            stack
+                .absolute()
+                .top(px(10.))
+                .left(px(left))
+                .right(px(right)),
+        )
+    }
+
+    /// Notices and alerts about other sessions, in a strip of their own above the
+    /// page. It takes space, so nothing being read or answered is ever covered.
+    pub(super) fn alerts(&self, w: &Window, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
+        let (requests, outcomes) = self.toasts(cx);
+        // A dialog shows the notices itself.
+        let mut cards = if self.dialog_open() {
+            Vec::new()
+        } else {
+            self.notice_cards(cx)
+        };
+        let first = usize::from(!cards.is_empty()).min(cards.len());
+        cards.splice(first..first, requests);
+        cards.extend(outcomes);
+        let height = w.viewport_size().height;
+        // The request on screen and the composer need the room of a short window.
+        let short = self.question.is_some() || height < px(760.);
+        let stack = self.stack(cards, if short { 1 } else { SHOWN }, cx)?;
+        Some(
+            stack
+                .id("alerts")
+                .flex_none()
+                .w_full()
+                .py(px(8.))
+                .max_h(height * if short { 0.3 } else { 0.45 })
+                .overflow_y_scroll(),
+        )
+    }
 }
 
 /// The shared frame of notices and pairing requests.
@@ -732,13 +764,6 @@ pub(super) fn card(id: impl Into<ElementId>) -> Stateful<Div> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[::core::prelude::v1::test]
-    fn alerts_sit_beside_notices_only_where_both_fit() {
-        assert!(beside(656., 316.));
-        assert!(!beside(655., 316.));
-        assert!(!beside(390., 336.));
-    }
 
     fn said(text: &str) -> Explained {
         Explained {

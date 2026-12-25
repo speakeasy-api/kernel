@@ -619,6 +619,15 @@ impl Machines {
         });
     }
 }
+/// Removes this device from the group of paired machines.
+fn disconnect(s: &Status) -> &'static str {
+    match (s.mobile, s.hosting.is_some()) {
+        (true, _) => "Disconnect this phone",
+        (_, true) => "Stop hosting and disconnect",
+        _ => "Disconnect this computer",
+    }
+}
+
 fn note(text: impl Into<SharedString>) -> Div {
     div().text_color(rgb(MUTED)).child(text.into())
 }
@@ -1014,11 +1023,11 @@ impl Machines {
                     } else {
                         "Install and connect Tailscale on both machines, signed in to the same account."
                     }))
-                    .child(button("Get Tailscale ↗", TX, cx, |_, _, cx| {
+                    .child(button("Get Tailscale", TX, cx, |_, _, cx| {
                         if !demo::active() {
                             cx.open_url("https://tailscale.com/download")
                         }
-                    }));
+                    }).child(icon("external", 12., MUTED)));
             }
             actions = actions.child(button("Check again", TX, cx, |_, _, cx| {
                 call("", "mesh_status", json!({}), cx)
@@ -1075,6 +1084,10 @@ impl Machines {
                                 .child(div().flex_1().min_w_0().child(step))
                         }),
                     )
+                    .child(note(
+                        "Kernel can’t alert you once your phone stops it, soon after you leave it. \
+                         Open Kernel to see what needs you.",
+                    ))
                 } else {
                     actions.child(note("On the computer you want to connect to, open All machines → Host this computer to show its pairing code."))
                 };
@@ -1144,7 +1157,7 @@ impl Machines {
                     .justify_between()
                     .gap(px(8.))
                     .child(
-                        ui::button("leave-mesh", "Leave mesh", ui::Kind::Quiet)
+                        ui::button("leave-mesh", disconnect(s), ui::Kind::Quiet)
                             .text_color(rgb(MUTED))
                             .hover(|el| el.text_color(rgb(RED)))
                             .on_click(cx.listener(|this, _, _, cx| {
@@ -1178,16 +1191,12 @@ impl Machines {
         match &self.page {
             Page::List | Page::Host => self.list(w, s, cx),
             Page::Leave => body
-                .child(if s.hosting.is_some() {
-                    "Stop hosting and leave?"
-                } else {
-                    "Leave this mesh?"
-                })
+                .child(format!("{}?", disconnect(s)))
                 .when(s.hosting.is_some(), |el| {
-                    el.child(note("Other devices will lose access to this computer."))
+                    el.child(note("Your other devices lose access to this computer."))
                 })
-                .child(note("You’ll need a new invitation to rejoin."))
-                .child(run("Leave mesh", Operation::Leave, cx)),
+                .child(note("It loses access to your other machines. Pair it again to reconnect."))
+                .child(run("Disconnect", Operation::Leave, cx)),
             Page::Invite { issued, .. } if issued.elapsed() >= INVITATION => body
                 .child(
                     row()
@@ -1389,7 +1398,7 @@ impl Machines {
             )
             .child(note(
                 "Only allow a computer you started pairing from. This computer will start hosting, \
-                and every device in the other mesh can run commands as you and access your files.",
+                and every device paired with that one can run commands as you and access your files.",
             ));
         if self.requests.len() > 1 {
             view = view.child(note(format!("{} more waiting", self.requests.len() - 1)));

@@ -81,6 +81,10 @@ fn cancel(cx: &Context<Kernel>) -> ui::Control {
     ui::button("cancel", "Cancel", ui::Kind::Secondary)
         .on_click(cx.listener(|app, _, w, cx| app.show(Panel::None, w, cx)))
 }
+/// The narrowest window that shows the sidebar beside the page.
+const DRAWER: f32 = 900.;
+/// The widths the user can give the sidebar.
+pub(super) const SIDEBAR: std::ops::Range<f32> = 256.0..520.0;
 /// The width of a dialog that asks one question.
 const CONFIRM: f32 = 460.;
 impl Kernel {
@@ -185,9 +189,7 @@ impl Kernel {
                     self.show(Panel::Machines, w, cx);
                     return;
                 }
-                if cfg!(mobile) {
-                    self.sidebar = false;
-                }
+                self.close_drawer();
                 self.prepare_workspace(w, cx);
             }
             _ => {
@@ -215,6 +217,7 @@ impl Kernel {
         let mut entries = self.catalog.visible();
         entries.retain(|e| e.host == host && sidebar::listed(e));
         entries.sort_by(|a, b| b.saved_at.cmp(&a.saved_at));
+        let last = entries.first().map(|e| e.harness.clone());
         let mut recent = Vec::new();
         for entry in entries {
             if let Some(path) = entry.harness["cwd"].as_str().filter(|p| !p.is_empty())
@@ -234,11 +237,14 @@ impl Kernel {
             .map(str::to_owned)
             .unwrap_or_default();
         let closable = self.session().is_some();
+        // The open session, or the last one here. Folder and harness go together.
         let template = self
             .current()
             .filter(|e| e.host == host)
             .map(|e| e.harness.clone())
+            .or(last)
             .unwrap_or_else(|| json!({"cwd":cwd}));
+        let last_profile = self.catalog.settings.last_profiles.get(&host).cloned();
         let used = self
             .catalog
             .sessions
@@ -249,6 +255,7 @@ impl Kernel {
         let focus = matches!(self.panel, Panel::None | Panel::Workspace);
         self.workspace.update(cx, |p, cx| {
             p.used = used;
+            p.last_profile = last_profile;
             p.epoch = self.network_epoch;
             p.machine = self.machine_name(&host);
             p.network = network;
@@ -341,13 +348,53 @@ impl Kernel {
         }
         self.drawer_drag = None;
         self.sidebar = !self.sidebar;
-        if cfg!(desktop) {
-            self.catalog.settings.sidebar_hidden = !self.sidebar;
-            self.dirty = true;
-        }
         if cfg!(mobile) {
             w.blur(cx);
+        } else if !self.compact {
+            self.catalog.settings.sidebar_hidden = !self.sidebar;
+            self.dirty = true;
+        } else if self.sidebar {
+            self.drawer.remember(w, cx);
+            w.focus(&self.drawer.handle, cx);
+        } else if !self.drawer.restore(&self.root, w, cx) {
+            self.focus(w, cx);
         }
+        cx.notify();
+    }
+    /// The user chose something in a sidebar that covers the page.
+    pub(super) fn close_drawer(&mut self) {
+        if self.compact {
+            self.sidebar = false;
+            self.drawer.forget();
+        }
+    }
+    /// Below this width the sidebar opens over the page instead of beside it. The
+    /// saved choice is for wide windows, and applies again when there is room.
+    pub(super) fn fit_sidebar(&mut self, available: f32) {
+        if cfg!(mobile) {
+            self.width = available.min(420.);
+            return;
+        }
+        let compact = available < DRAWER;
+        if compact != std::mem::replace(&mut self.compact, compact) {
+            self.sidebar = !compact && !self.benchmarking && !self.catalog.settings.sidebar_hidden;
+            self.slide = None;
+            self.drawer.forget();
+        }
+        self.width = self
+            .catalog
+            .settings
+            .sidebar_width
+            .clamp(SIDEBAR.start, SIDEBAR.end)
+            .min(if compact {
+                available - 80.
+            } else {
+                available - DRAWER + 320.
+            });
+    }
+    pub(super) fn resize_sidebar(&mut self, width: f32, cx: &mut Context<Self>) {
+        self.catalog.settings.sidebar_width = width.clamp(SIDEBAR.start, SIDEBAR.end).round();
+        self.dirty = true;
         cx.notify();
     }
     fn key(&mut self, e: &KeyDownEvent, w: &mut Window, cx: &mut Context<Self>) {
@@ -406,6 +453,7 @@ impl Kernel {
                     });
                 }
             }
+            "escape" if self.compact && self.sidebar && !self.dialog_open() => self.toggle(w, cx),
             "escape"
                 if (self.panel == Panel::Workspace
                     || self.panel == Panel::None && self.session().is_none())
@@ -415,7 +463,6 @@ impl Kernel {
             "up" | "down" | "pageup" | "pagedown" | "home" | "end"
                 if self.panel == Panel::Environment && self.scroll_changes(&key.key) => {}
             "escape" if self.cancel_preview(w, cx) => {}
-            "escape" if cfg!(mobile) && self.sidebar => self.toggle(w, cx),
             "enter" if matches!(self.panel, Panel::Rename(_)) => {
                 self.rename(cx);
                 self.show(Panel::None, w, cx);
@@ -450,6 +497,46 @@ impl Kernel {
             .unwrap_or_else(|| title(entry))
     }
 
+    /// The harness, workspace and machine of a session, and its ID to copy.
+    fn session_info(&self, entry: &Entry, session: &Session) -> Div {
+        let mut metadata = format!(
+            "{} · {}",
+            workspace::harness_name(&entry.harness),
+            workspace(entry)
+        );
+        if !entry.host.is_empty() {
+            let name = self
+                .hosts
+                .get(&entry.host)
+                .and_then(|host| host["name"].as_str())
+                .unwrap_or(&entry.host);
+            metadata.push_str(&format!(" · {name}"));
+        }
+        row()
+            .flex_1()
+            .min_w_0()
+            .gap(px(5.))
+            .child(mono().text_color(rgb(DIM)).truncate().child(metadata))
+            .when_some(entry.session_id.as_ref(), |info, id| {
+                let resume = session.wire["info"]["name"] == "kit"
+                    && session.wire["capabilities"]["session"]["resume"].is_object();
+                let (label, copy) = if resume {
+                    let root = entry.harness["cwd"].as_str().unwrap_or_default();
+                    (
+                        "Copy the command that resumes this session in a terminal",
+                        format!(
+                            "kit tui --root {} --resume {}",
+                            shell_word(root),
+                            shell_word(id)
+                        ),
+                    )
+                } else {
+                    ("Copy this session’s ID", id.clone())
+                };
+                info.child(content::CopyButton::icon("session-id", label, copy.into()))
+            })
+    }
+
     fn header(&self, width: f32, narrow: bool, w: &Window, cx: &mut Context<Self>) -> Div {
         let (Some(entry), Some(session)) = (self.current(), self.session()) else {
             return div();
@@ -468,6 +555,9 @@ impl Kernel {
             .aria_label(status)
             .flex()
             .items_center()
+            .min_w_0()
+            .max_w_full()
+            .when(!narrow, |el| el.flex_none())
             .gap(px(8.))
             .text_color(rgb(color))
             .child(if !self.reduced_motion && activity.busy() {
@@ -482,11 +572,11 @@ impl Kernel {
             } else {
                 dot.into_any_element()
             })
-            .child(if narrow {
+            .child(div().min_w_0().truncate().child(if narrow {
                 format!("{status} · {}", workspace(entry))
             } else {
                 status.to_owned()
-            });
+            }));
         let name = self.session_title(entry);
         let heading = div()
             .min_w_0()
@@ -513,42 +603,6 @@ impl Kernel {
             }
             None => heading.into_any_element(),
         };
-        let mut metadata = format!(
-            "{} · {}",
-            workspace::harness_name(&entry.harness),
-            workspace(entry)
-        );
-        if !entry.host.is_empty() {
-            let name = self
-                .hosts
-                .get(&entry.host)
-                .and_then(|host| host["name"].as_str())
-                .unwrap_or(&entry.host);
-            metadata.push_str(&format!(" · {name}"));
-        }
-        let info = row()
-            .flex_1()
-            .min_w_0()
-            .gap(px(5.))
-            .child(mono().text_color(rgb(DIM)).truncate().child(metadata))
-            .when_some(entry.session_id.as_ref(), |info, id| {
-                let resume = session.wire["info"]["name"] == "kit"
-                    && session.wire["capabilities"]["session"]["resume"].is_object();
-                let (label, copy) = if resume {
-                    let root = entry.harness["cwd"].as_str().unwrap_or_default();
-                    (
-                        "Copy the command that resumes this session in a terminal",
-                        format!(
-                            "kit tui --root {} --resume {}",
-                            shell_word(root),
-                            shell_word(id)
-                        ),
-                    )
-                } else {
-                    ("Copy this session’s ID", id.clone())
-                };
-                info.child(content::CopyButton::icon("session-id", label, copy.into()))
-            });
         let labels = div()
             .flex()
             .flex_1()
@@ -561,7 +615,7 @@ impl Kernel {
                 }
             });
         let mut header = row()
-            .h(px(if narrow { 54. } else { 52. }))
+            .h(px(if cfg!(mobile) { 54. } else { 52. }))
             .flex_none()
             .pl(px(if cfg!(mobile) {
                 8.
@@ -574,7 +628,7 @@ impl Kernel {
             .gap(px(if narrow { 8. } else { 14. }))
             .border_b_1()
             .border_color(rgb(LINE))
-            .when(!self.sidebar, |el| {
+            .when(!self.sidebar || self.compact, |el| {
                 el.child(
                     control("panel-left-open").on_click(cx.listener(|a, _, w, cx| a.toggle(w, cx))),
                 )
@@ -594,11 +648,14 @@ impl Kernel {
                         .items_center()
                         .gap(px(12.))
                         .child(heading)
-                        .child(info),
+                        .child(self.session_info(entry, session)),
                 )
                 .child(indicator);
         }
-        if !entry.workspace_draft {
+        if !entry.workspace_draft
+            // On a phone the title needs this space. It is under session actions.
+            && w.viewport_size().width >= px(560.)
+        {
             header = header.child(
                 button("changes", "Changes")
                     .shortcut(shortcuts::keys(&Command::Changes))
@@ -607,7 +664,7 @@ impl Kernel {
             );
         }
         if narrow {
-            return header.child(
+            header = header.child(
                 control("search").on_click(cx.listener(|a, _, w, cx| a.show(Panel::Search, w, cx))),
             );
         }
@@ -634,7 +691,15 @@ impl Kernel {
                         timeline.update(cx, |t, cx| t.toggle_inspector(cx));
                     })
             });
-        header.children(inspector).child(
+        let header = header.children(inspector);
+        if narrow {
+            return header.child(
+                control("more")
+                    .aria_expanded(self.panel == Panel::Actions)
+                    .on_click(cx.listener(|a, _, w, cx| a.show(Panel::Actions, w, cx))),
+            );
+        }
+        header.child(
             ui::control(
                 "close-session",
                 Role::Button,
@@ -833,13 +898,12 @@ impl Render for Kernel {
                         .max_h_full()
                         .child(self.machines.clone()),
                 )
-                .children(self.notices_view(0., 0., cx));
+                .children(
+                    self.notices_view(0., 0., cx)
+                        .map(|stack| stack.top(insets.top + px(12.))),
+                );
         }
-        if cfg!(mobile) {
-            self.width = available.min(420.);
-        } else {
-            self.width = self.width.min((available - 410.).max(256.));
-        }
+        self.fit_sidebar(available);
         if let Some((start, _)) = self.slide {
             if start.elapsed() < Duration::from_millis(190) {
                 w.request_animation_frame()
@@ -853,6 +917,8 @@ impl Render for Kernel {
         } else {
             self.side_width()
         };
+        // What the sidebar takes from the page.
+        let side = if self.compact { 0. } else { width };
         let t = if self.reduced_motion || self.benchmarking {
             1.
         } else {
@@ -866,27 +932,16 @@ impl Render for Kernel {
         } else {
             (available * 0.38).clamp(340., 600.)
         };
-        // Anchored under the header, approval strip and search, so none is covered.
-        let form = launching && cfg!(desktop);
-        let searching = self
-            .session()
-            .and_then(|s| s.views.as_ref())
-            .map_or(0., |v| v.timeline.read(cx).find_inset(w));
-        let alerts = (!self.dialog_open()).then(|| {
-            let side = if cfg!(mobile) { 0. } else { width };
-            // The form has no header. Its sidebar button sits above 60.
-            let top = match form {
-                true if side == 0. => 60.,
-                true => 10.,
-                false => 12. + searching,
-            };
-            let alerts = self.alerts(available - side - inspector_width, top, form, cx);
-            let anchor = if form {
-                div().absolute().inset_0()
+        // The form has no header, so the strip clears the window controls itself.
+        let alerts = self.alerts(w, cx).map(|strip| {
+            let top = if !launching || cfg!(mobile) {
+                0.
+            } else if side == 0. {
+                48.
             } else {
-                div().relative().flex_none().w_full()
+                10.
             };
-            deferred(anchor.children(alerts))
+            div().flex_none().w_full().pt(px(top)).child(strip)
         });
         let body = col()
             .relative()
@@ -911,7 +966,8 @@ impl Render for Kernel {
                 )
             })
             .when(!launching && (!self.benchmarking || cfg!(mobile)), |el| {
-                el.child(self.header(width, available < 1024., w, cx))
+                let page = available - side - inspector_width;
+                el.child(self.header(side, cfg!(mobile) || page < 620., w, cx))
             })
             .when(!launching, |el| el.children(self.approval_strip(cx)))
             .when(self.benchmarking && cfg!(desktop), |el| el.pt(px(52.)))
@@ -923,7 +979,7 @@ impl Render for Kernel {
                     .opacity(t),
             );
         let mut layout = div().relative().flex().size_full().overflow_hidden();
-        if cfg!(desktop) && width > 0. {
+        if side > 0. {
             layout = layout.child(self.sidebar(width, cx));
         }
         layout = layout.child(body);
@@ -936,31 +992,34 @@ impl Render for Kernel {
                     .child(views.inspector.clone()),
             );
         }
-        if cfg!(mobile) && (width > 0. || self.sidebar) {
-            layout = layout.child(
-                div()
-                    .absolute()
-                    .inset_0()
-                    .flex()
-                    .when(self.sidebar || self.drawer_drag.is_none(), |el| {
-                        el.occlude()
-                    })
-                    .when(
-                        self.sidebar && matches!(self.panel, Panel::None | Panel::Workspace),
-                        |el| el.on_scroll(cx.listener(Self::drawer_return)),
-                    )
-                    .bg(rgba(
-                        (107. * (width / self.width.max(1.)).clamp(0., 1.)) as u32,
-                    ))
-                    .child(self.sidebar(width, cx))
-                    .child(
-                        div()
-                            .id("drawer-scrim")
-                            .h_full()
-                            .flex_1()
-                            .on_click(cx.listener(|a, _, w, cx| a.toggle(w, cx))),
-                    ),
-            );
+        if self.compact && (width > 0. || self.sidebar) {
+            let layer = div()
+                .absolute()
+                .inset_0()
+                .flex()
+                .when(self.sidebar || self.drawer_drag.is_none(), |el| {
+                    el.occlude()
+                })
+                .when(
+                    self.sidebar && matches!(self.panel, Panel::None | Panel::Workspace),
+                    |el| el.on_scroll(cx.listener(Self::drawer_return)),
+                )
+                .bg(rgba(
+                    (107. * (width / self.width.max(1.)).clamp(0., 1.)) as u32,
+                ))
+                .child(self.sidebar(width, cx))
+                .child(
+                    div()
+                        .id("drawer-scrim")
+                        .h_full()
+                        .flex_1()
+                        .on_click(cx.listener(|a, _, w, cx| a.toggle(w, cx))),
+                );
+            layout = if cfg!(desktop) && self.sidebar && !self.dialog_open() {
+                layout.child(self.drawer.layer("Sidebar", layer))
+            } else {
+                layout.child(layer)
+            };
         }
         if launching && cfg!(desktop) && !self.sidebar {
             layout = layout.child(
@@ -988,15 +1047,6 @@ impl Render for Kernel {
             let edge = (available + dialog) / 2.;
             let beside = available - edge >= 340.;
             let notices = self.notices_view(if beside { edge } else { 0. }, 0., cx);
-            // Alerts wait behind the dialog. A notice would cover them.
-            if notices.is_none() {
-                layout = layout.children(self.toasts(false, cx).map(|toasts| {
-                    toasts
-                        .absolute()
-                        .top(px(60.))
-                        .right(px(inspector_width + 16.))
-                }));
-            }
             let above = notices.is_some() && !beside;
             if !above {
                 self.notice_inset.set(0.);
@@ -1054,15 +1104,9 @@ impl Render for Kernel {
             )
             .track_focus(&self.root)
             .capture_key_down(cx.listener(Self::key))
-            .on_mouse_move(cx.listener(|a, e: &MouseMoveEvent, w, cx| {
+            .on_mouse_move(cx.listener(|a, e: &MouseMoveEvent, _, cx| {
                 if a.resizing {
-                    a.width = f32::from(e.position.x).clamp(
-                        256.,
-                        (f32::from(w.viewport_size().width) - 410.).clamp(256., 520.),
-                    );
-                    a.catalog.settings.sidebar_width = a.width;
-                    a.dirty = true;
-                    cx.notify()
+                    a.resize_sidebar(f32::from(e.position.x), cx);
                 }
             }))
             .on_mouse_up(
@@ -1178,7 +1222,16 @@ impl Kernel {
                             ids.len(),
                             cx.processor(move |a, range: std::ops::Range<usize>, _, cx| {
                                 range
-                                    .map(|i| a.session_row(&ids[i], i, true, false, false, cx))
+                                    .map(|i| {
+                                        a.session_row(
+                                            &ids[i],
+                                            i,
+                                            true,
+                                            false,
+                                            sidebar::Reveal::Nothing,
+                                            cx,
+                                        )
+                                    })
                                     .collect::<Vec<_>>()
                             }),
                         )
@@ -1309,27 +1362,42 @@ impl Kernel {
                     .child(buttons);
             }
             Panel::Actions => {
-                let mut items: Vec<_> = self
-                    .current()
-                    .map(|e| self.session_actions(e))
-                    .unwrap_or_default()
-                    .into_iter()
-                    .map(|(action, label, _)| (Command::Session(action, None), label))
-                    .collect();
-                items.push((
-                    Command::Session(palette::SessionAction::Connection, None),
-                    if self.session().is_some_and(Session::connected) {
-                        "Close session"
-                    } else {
-                        "Reconnect"
-                    },
-                ));
-                items.push((Command::Roster, "Agents and tasks"));
-                items.push((Command::Browse, "Browse this workspace’s sessions"));
-                for (command, label) in items {
-                    content = content.child(button(label, label).on_click(
-                        cx.listener(move |a, _, w, cx| a.execute(command.clone(), w, cx)),
-                    ));
+                if let (Some(entry), Some(session)) = (self.current(), self.session()) {
+                    content = content.child(
+                        div()
+                            .pl(px(12.))
+                            .pb(px(6.))
+                            .child(self.session_info(entry, session)),
+                    );
+                }
+                // The same list as search shows for this session.
+                let [commands, _] = self.commands(true);
+                if commands.is_empty() {
+                    content = content.child(
+                        div()
+                            .p(px(12.))
+                            .text_color(rgb(MUTED))
+                            .child("Open a session to see what you can do with it."),
+                    );
+                }
+                for (i, (command, label)) in commands.into_iter().enumerate() {
+                    let keys = shortcuts::keys(&command);
+                    content = content.child(
+                        ui::control(("session-action", i), Role::Button, label.clone())
+                            .flex_none()
+                            .min_h(px(if cfg!(mobile) { ui::TOUCH } else { 34. }))
+                            .px(px(12.))
+                            .gap(px(12.))
+                            .hover(|s| s.bg(rgb(HOVER)))
+                            .child(div().flex_1().min_w_0().child(label))
+                            .when(cfg!(desktop) && !keys.is_empty(), |el| {
+                                el.shortcut(keys.clone())
+                                    .child(mono().flex_none().text_color(rgb(DIM)).child(keys))
+                            })
+                            .on_click(
+                                cx.listener(move |a, _, w, cx| a.execute(command.clone(), w, cx)),
+                            ),
+                    );
                 }
                 pane = pane.child(content);
             }

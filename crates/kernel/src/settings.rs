@@ -98,6 +98,8 @@ pub(super) struct Settings {
     pub inline: bool,
     pub collapse_activity: bool,
     pub sidebar_hidden: bool,
+    /// The profile that started the last session, by machine.
+    pub last_profiles: std::collections::BTreeMap<String, String>,
     pub hidden_workspaces: HashSet<String>,
     pub folded_workspaces: HashSet<String>,
     pub expanded_workspaces: HashSet<String>,
@@ -113,6 +115,7 @@ impl Default for Settings {
             inline: false,
             collapse_activity: false,
             sidebar_hidden: false,
+            last_profiles: Default::default(),
             hidden_workspaces: HashSet::new(),
             folded_workspaces: HashSet::new(),
             expanded_workspaces: HashSet::new(),
@@ -304,8 +307,14 @@ impl Kernel {
             )
             .child(notifications.mt(px(16.)))
             .child(
-                hint("Sent when a session finishes or needs you and Kernel is in the background.")
-                    .mt(px(14.)),
+                hint(if cfg!(mobile) {
+                    "Your phone stops Kernel soon after you leave it or lock the screen. No alerts \
+                     arrive after that. Agents keep working on your computer, and you see what \
+                     needs you when you open Kernel again."
+                } else {
+                    "Sent when a session finishes or needs you and Kernel is in the background."
+                })
+                .mt(px(14.)),
             );
 
         if cfg!(desktop) && self.host.is_empty() {

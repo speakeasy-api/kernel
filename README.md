@@ -47,7 +47,7 @@ APPLE_DEVELOPMENT_TEAM=YOUR_TEAM_ID bash crates/kernel/ios/run.sh --device YOUR_
 
 ## Start a session
 
-Choose a project folder, select a harness and choose **Start session** (⌘↵, or Ctrl+Enter elsewhere). If a harness is missing, selecting it shows the commands to install it and sign in. Kernel copies these commands but never runs them. Choose **Check again** afterwards, or return to the window. Use **Manage harnesses** to change which choices appear. Examples:
+Describe the task, check the project folder and harness, and choose **Start session** (Enter in the task field, or ⌘↵; Ctrl+Enter elsewhere). Kernel suggests the folder, harness and profile you used last. The task becomes the first message, and you can leave it empty. If a harness is missing, selecting it shows the commands to install it and sign in. Kernel copies these commands but never runs them. Choose **Check again** afterwards, or return to the window. Use **Manage harnesses** to change which choices appear. Examples:
 
 | Harness | Required commands |
 | --- | --- |
@@ -73,7 +73,7 @@ Connect both devices to the same tailnet. Allow TCP `47631` over Tailscale to ea
 4. Check the machine name and choose **Pair device**. To share a second computer, join it first, then choose **Host this computer** there.
 5. Open **All machines** to browse sessions across machines. Select a session to attach to its harness and replay recent activity.
 
-Pair once. Kernel saves membership and discovered machines in the system credential store. On launch it restores your mesh and, if enabled, resumes hosting as soon as Tailscale is available. **Leave mesh** stops hosting and forgets membership on that device. A suspended phone reconnects when iOS lets Kernel run again.
+Pair once. Kernel saves membership and discovered machines in the system credential store. On launch it restores your mesh and, if enabled, resumes hosting as soon as Tailscale is available. **Disconnect this computer** (or phone) under All machines stops hosting and forgets membership on that device. iOS suspends Kernel soon after you leave it: no alerts arrive until you open Kernel again, and it then reconnects.
 
 If a viewer disconnects, the execution machine keeps working turns and unanswered requests alive. After two minutes without a route, Kernel drops the viewer. It reclaims a remote session only after it has been idle without viewers for another two minutes. When Kit advertises `kit/session/status`, Kernel also checks that background work has settled. Reconnecting restores working and waiting sessions without sending queued prompts. Explicitly closing the last viewer or leaving the mesh can still end remote sessions.
 

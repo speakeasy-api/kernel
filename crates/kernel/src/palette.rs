@@ -413,7 +413,7 @@ impl Kernel {
     }
 
     // Commands for the open session, then for the app.
-    fn commands(&self, narrow: bool) -> [Vec<(Command, String)>; 2] {
+    pub(super) fn commands(&self, narrow: bool) -> [Vec<(Command, String)>; 2] {
         use Command::*;
         let mut session = Vec::new();
         let mut add = |action, label: &str| session.push((action, label.to_owned()));
