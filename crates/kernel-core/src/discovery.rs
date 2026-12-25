@@ -112,6 +112,20 @@ fn resolve(dirs: &[PathBuf], name: &str) -> Option<String> {
     None
 }
 
+/// Keep the harness's own directory reachable. A detached host can predate the
+/// install, and npm shims need the `node` that sits beside them.
+pub(crate) fn path_for(executable: &str) -> OsString {
+    let path = search_path();
+    let Some(dir) = Path::new(executable).parent().filter(|d| d.is_absolute()) else {
+        return path;
+    };
+    let mut dirs: Vec<_> = env::split_paths(&path).collect();
+    if !dirs.iter().any(|d| d == dir) {
+        dirs.push(dir.into());
+    }
+    env::join_paths(dirs).unwrap_or(path)
+}
+
 /// Prefer the same Claude CLI the picker discovered over the adapter's bundled CLI.
 pub(crate) fn claude_for_adapter(adapter: &str, path: &std::ffi::OsStr) -> Option<String> {
     if Path::new(adapter).file_stem()? != "claude-agent-acp" {
@@ -124,8 +138,15 @@ pub(crate) fn claude_for_adapter(adapter: &str, path: &std::ffi::OsStr) -> Optio
 }
 
 /// Only inspect files; refreshing the picker never runs any of the candidates.
-pub async fn discover_harnesses(names: Vec<String>) -> Result<HashMap<String, String>, String> {
+/// `refresh` also asks the login shell again, for a PATH an installer changed.
+pub async fn discover_harnesses(
+    names: Vec<String>,
+    refresh: bool,
+) -> Result<HashMap<String, String>, String> {
     tokio::task::spawn_blocking(move || {
+        if refresh {
+            crate::startup::refresh_path();
+        }
         let dirs: Vec<_> = env::split_paths(&search_path())
             .filter(|dir| dir.is_absolute() && dir.is_dir())
             .collect();
@@ -149,6 +170,17 @@ mod tests {
         assert_eq!(resolve(&dirs, binary.to_str().unwrap()), None);
         assert_eq!(resolve(&dirs, "../kit"), None);
         assert_eq!(resolve(&dirs, "not-a-real-harness"), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn harness_directory_is_the_last_resort_on_its_path() {
+        assert_eq!(path_for("kit"), search_path());
+        assert_eq!(path_for("/bin/kit"), search_path());
+        let added = path_for("/new/node/bin/codex-acp");
+        let dirs: Vec<_> = env::split_paths(&added).collect();
+        assert_eq!(dirs.last().unwrap(), Path::new("/new/node/bin"));
+        assert_eq!(dirs.len(), env::split_paths(&search_path()).count() + 1);
     }
 
     #[cfg(unix)]

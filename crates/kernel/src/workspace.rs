@@ -651,7 +651,7 @@ impl Workspace {
                 && this.hosts.contains(&this.host)
                 && this.blocked(cx).is_some()
             {
-                this.discover(cx);
+                this.rediscover(cx);
                 this.watch_folder(cx);
             }
         })
@@ -988,11 +988,22 @@ impl Workspace {
     }
 
     fn discover(&mut self, cx: &mut Context<Self>) {
+        self.find_harnesses(discovery_args(), cx);
+    }
+
+    /// Something may have been installed since, possibly in a new PATH folder.
+    fn rediscover(&mut self, cx: &mut Context<Self>) {
+        let mut args = discovery_args();
+        args["refresh"] = json!(true);
+        self.find_harnesses(args, cx);
+    }
+
+    fn find_harnesses(&mut self, args: Value, cx: &mut Context<Self>) {
         self.pending.retain(|_, r| !matches!(r, Request::Discover));
         self.call(
             self.host.clone(),
             "discover_harnesses",
-            discovery_args(),
+            args,
             Request::Discover,
             cx,
         );
@@ -1881,7 +1892,7 @@ impl Workspace {
             cx,
             |this, _, cx| {
                 this.edited(cx);
-                this.discover(cx);
+                this.rediscover(cx);
                 this.watch_folder(cx);
             },
         )

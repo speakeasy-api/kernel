@@ -202,7 +202,8 @@ impl Service {
             ),
             #[cfg(desktop)]
             "discover_harnesses" => {
-                value(discovery::discover_harnesses(take(&mut args, "names")?).await?)
+                let refresh = args["refresh"] == true;
+                value(discovery::discover_harnesses(take(&mut args, "names")?, refresh).await?)
             }
             #[cfg(desktop)]
             "kit_cli" => acp::kit_cli(take(&mut args, "executable")?, take(&mut args, "args")?)

@@ -41,14 +41,23 @@ pub(crate) fn raise_descriptor_limit() {
 /// the background. The environment is never changed: other threads read it.
 #[cfg(desktop)]
 mod shell_path {
-    use std::{ffi::OsString, sync::OnceLock};
+    use std::{
+        ffi::OsString,
+        sync::{Arc, OnceLock, RwLock},
+    };
 
-    static PROBE: OnceLock<OnceLock<Option<OsString>>> = OnceLock::new();
+    type Answer = Arc<OnceLock<Option<OsString>>>;
+    // Unset in processes that inherit a complete PATH: session hosts and daemons.
+    static PROBE: RwLock<Option<Answer>> = RwLock::new(None);
+
+    fn current() -> Option<Answer> {
+        PROBE.read().unwrap().clone()
+    }
 
     /// The login shell's PATH, or the inherited one where no probe was started,
     /// it failed or it took too long. Waits for a probe that is still running.
     pub fn get() -> OsString {
-        let shell = PROBE.get().and_then(|probe| {
+        let shell = current().and_then(|probe| {
             if probe.get().is_none() {
                 use tokio::runtime::{Handle, RuntimeFlavor::MultiThread};
                 // Let the runtime move other tasks off this worker first.
@@ -68,12 +77,25 @@ mod shell_path {
             .unwrap_or_default()
     }
 
+    /// Ask again, because an installer may have edited the shell profile since.
+    /// Blocks this caller only; others use the previous answer until it changes.
+    pub fn refresh() {
+        #[cfg(unix)]
+        if let Some(probe) = current() {
+            if probe.get().is_none() {
+                probe.wait();
+            } else if let Some(path) = unix::ask_login_shell() {
+                *PROBE.write().unwrap() = Some(Arc::new(OnceLock::from(Some(path))));
+            }
+        }
+    }
+
     #[cfg(unix)]
     pub use unix::start;
 
     #[cfg(unix)]
     mod unix {
-        use super::{OnceLock, OsString, PROBE};
+        use super::{Answer, OsString, PROBE};
         use std::{
             ffi::OsStr,
             io::{self, Read},
@@ -86,18 +108,24 @@ mod shell_path {
         const MARK: &str = "__KERNEL_PATH__";
 
         pub fn start() {
-            let probe = PROBE.get_or_init(OnceLock::new);
+            let probe = Answer::default();
+            *PROBE.write().unwrap() = Some(probe.clone());
+            let answer = probe.clone();
             let started = std::thread::Builder::new()
                 .name("shell-path".into())
                 .spawn(move || {
-                    let shell = std::env::var_os("SHELL").unwrap_or_else(|| "/bin/zsh".into());
                     // Waiters must be released even if this thread panics.
-                    let path = std::panic::catch_unwind(|| ask(&shell, Duration::from_secs(5)));
-                    let _ = probe.set(path.ok().flatten());
+                    let path = std::panic::catch_unwind(ask_login_shell);
+                    let _ = answer.set(path.ok().flatten());
                 });
             if started.is_err() {
                 let _ = probe.set(None);
             }
+        }
+
+        pub(super) fn ask_login_shell() -> Option<OsString> {
+            let shell = std::env::var_os("SHELL").unwrap_or_else(|| "/bin/zsh".into());
+            ask(&shell, Duration::from_secs(5))
         }
 
         /// Profiles may print banners; only the text between the markers is the PATH.
@@ -207,10 +235,10 @@ mod shell_path {
         }
     }
 }
-#[cfg(desktop)]
-pub(crate) use shell_path::get as inherited_path;
 #[cfg(all(desktop, unix))]
 pub(crate) use shell_path::start as probe_shell_path;
+#[cfg(desktop)]
+pub(crate) use shell_path::{get as inherited_path, refresh as refresh_path};
 
 #[cfg(desktop)]
 pub fn daemon() -> Result<(), String> {

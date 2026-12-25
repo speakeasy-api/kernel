@@ -18,7 +18,8 @@ fn slow_login_shell_path_reaches_discovery_and_children() {
         assert!(!kernel_core::bootstrap());
         assert!(
             start.elapsed().as_millis() < 500,
-            "startup waited for the shell"
+            "startup waited {:?} for the shell",
+            start.elapsed()
         );
         let kit = Path::new(&bin).join("kit").to_str().unwrap().to_owned();
         tokio::runtime::Runtime::new().unwrap().block_on(async {
@@ -35,6 +36,24 @@ fn slow_login_shell_path_reaches_discovery_and_children() {
                     .unwrap()
                     .starts_with(&format!("{bin}:/usr/bin"))
             );
+            // An installer adds a folder to the profile. Only a recheck asks again.
+            let new = Path::new(&bin).with_file_name("new");
+            fs::create_dir(&new).unwrap();
+            script(&new.join("kernel-test-harness"), "");
+            fs::write(
+                new.with_file_name("profile"),
+                format!("PATH={}:$PATH", new.display()),
+            )
+            .unwrap();
+            let find = |refresh| {
+                let args = json!({"names":["kernel-test-harness"], "refresh":refresh});
+                service.call("", "discover_harnesses", args)
+            };
+            assert_eq!(find(false).await.unwrap(), json!({}));
+            let codex = new.join("kernel-test-harness");
+            let installed = json!({"kernel-test-harness":codex.to_str().unwrap()});
+            assert_eq!(find(true).await.unwrap(), installed);
+            assert_eq!(find(false).await.unwrap(), installed);
             service.shutdown().await;
         });
         assert_eq!(env::var("PATH").unwrap(), "/usr/bin:/bin");
@@ -49,8 +68,9 @@ fn slow_login_shell_path_reaches_discovery_and_children() {
     script(
         &shell,
         &format!(
-            "sleep 1\necho Welcome\nPATH={}:$PATH\neval \"$2\"",
-            bin.display()
+            "sleep 1\necho Welcome\nPATH={0}:$PATH\n[ -f {1} ] && . {1}\neval \"$2\"",
+            bin.display(),
+            root.join("profile").display()
         ),
     );
     let status = Command::new(env::current_exe().unwrap())

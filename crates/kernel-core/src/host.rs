@@ -35,7 +35,8 @@ pub async fn dispatch(state: &acp::Backend, command: &str, args: Value) -> Resul
     let mut args = Args(args);
     match command {
         "discover_harnesses" => {
-            let found = discovery::discover_harnesses(args.take("names")?).await?;
+            let refresh = args.0["refresh"] == true;
+            let found = discovery::discover_harnesses(args.take("names")?, refresh).await?;
             return serde_json::to_value(found).map_err(|e| e.to_string());
         }
         "acp_connect" => {
