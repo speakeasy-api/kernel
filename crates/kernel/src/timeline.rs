@@ -128,6 +128,17 @@ pub(super) fn agent_notice(prompt: &str) -> Option<(String, &str)> {
     (!name.trim().is_empty() && !body.trim().is_empty()).then_some((name, body))
 }
 
+// Stretch the text to the remaining row width so GPUI measures the ellipsis
+// after the fixed controls and status labels have taken their space.
+fn preview_slot() -> Div {
+    col()
+        .flex_1()
+        .min_w_0()
+        .overflow_hidden()
+        .whitespace_nowrap()
+        .text_overflow(TextOverflow::Truncate("...".into()))
+}
+
 impl Activity {
     fn sync(&mut self, tool: &Tool) {
         self.id.clone_from(&tool.id);
@@ -218,8 +229,10 @@ impl Activity {
     }
 
     fn preview_title(&self) -> String {
-        match self.title.split_once(['\r', '\n']) {
-            Some((first, _)) => format!("{}…", first.trim_end()),
+        match self.title.split_once([
+            '\r', '\n', '\u{b}', '\u{c}', '\u{85}', '\u{2028}', '\u{2029}',
+        ]) {
+            Some((first, _)) => format!("{}...", first.trim_end()),
             None => self.title.clone(),
         }
     }
@@ -968,7 +981,7 @@ impl Timeline {
                 )
                 .child(SelectableText::new("description", tool.body.clone()).in_paint_order());
         }
-        let title = div().flex_1().min_w_0().truncate().child(match &marks {
+        let title = preview_slot().child(match &marks {
             Some(marks) => marks.title(tool.preview_title()),
             None => StyledText::new(tool.preview_title()),
         });
@@ -1230,6 +1243,9 @@ impl Timeline {
         let narrow = compact(window);
         let header = ui::control("fold", Role::Button, spoken)
             .aria_expanded(open)
+            .min_w_0()
+            .whitespace_nowrap()
+            .overflow_hidden()
             .when(cfg!(desktop), |row| {
                 row.tooltip(move |w, cx| {
                     gpui_kit::component::tooltip::Tooltip::new(when.clone()).build(w, cx)
@@ -1250,10 +1266,7 @@ impl Timeline {
                         .gap(px(12.))
                         .child(activity_stack(live, self.reduced_motion))
                         .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .truncate()
+                            preview_slot()
                                 .when(latest.category == "thought", |s| {
                                     s.font_family(SANS)
                                         .text_size(scaled(13.5))
@@ -1266,12 +1279,9 @@ impl Timeline {
                     row.h(px(if narrow { 44. } else { 26. }))
                         .gap(px(10.))
                         .child(icon(chevron, 12., DIM))
-                        .child(calls)
+                        .child(div().flex_none().child(calls))
                         .child(
-                            mono()
-                                .flex_1()
-                                .min_w_0()
-                                .truncate()
+                            preview_slot()
                                 .text_size(scaled(11.5))
                                 .text_color(rgb(DIM))
                                 .child(title.clone()),
@@ -1296,7 +1306,16 @@ impl Timeline {
                 s.child(small().text_color(rgb(TX)).child("Running"))
                     .when(!live, |s| s.child(spinner()))
             })
-            .when(context && !narrow, |s| s.child(small().child(summary)))
+            .when(context && !narrow, |s| {
+                s.child(
+                    small()
+                        .flex_shrink(1.)
+                        .min_w_0()
+                        .max_w(relative(0.4))
+                        .truncate()
+                        .child(summary),
+                )
+            })
             .when_some(elapsed.filter(|_| context), |s, label| {
                 s.child(small().child(label))
             })
@@ -1814,13 +1833,7 @@ impl Timeline {
             panel = panel
                 .child(
                     row()
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .truncate()
-                                .child(tool.preview_title()),
-                        )
+                        .child(preview_slot().child(tool.preview_title()))
                         .when(tool.stats != (0, 0), |s| s.child(stats(tool.stats))),
                 )
                 .child(
@@ -2517,6 +2530,7 @@ impl Timeline {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ::core::prelude::v1::test;
 
     #[::core::prelude::v1::test]
     fn working_stack_staggers_each_stroke_and_repeats() {
@@ -2583,16 +2597,44 @@ mod tests {
         assert_eq!(elapsed_label(Duration::from_secs(3721)), "1h02m");
     }
 
+    #[gpui_kit::test]
+    fn preview_fits_between_controls_at_any_width(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+        for width in [120., 320., 780., 1440.] {
+            for title in ["ok".to_owned(), "long words ".repeat(100), "x".repeat(1000)] {
+                let text = StyledText::new(title.clone());
+                let layout = text.layout().clone();
+                cx.draw(point(px(0.), px(0.)), size(px(width), px(44.)), |_, _| {
+                    row()
+                        .w(px(width))
+                        .child(div().flex_none().w(px(40.)))
+                        .child(preview_slot().child(text))
+                        .child(div().flex_none().w(px(32.)))
+                });
+                let visible = layout.wrapped_text();
+                assert!(layout.line_layouts()[0].width() <= px(width - 72.));
+                assert!(!visible.contains('\n'));
+                if title == "ok" {
+                    assert_eq!(visible, title);
+                } else {
+                    assert!(visible.ends_with("..."), "{width}: {visible}");
+                }
+            }
+        }
+    }
+
     #[::core::prelude::v1::test]
     fn folded_activity_stops_at_the_first_line_break() {
-        for newline in ["\n", "\r\n", "\r"] {
+        for newline in [
+            "\n", "\r\n", "\r", "\u{b}", "\u{c}", "\u{85}", "\u{2028}", "\u{2029}",
+        ] {
             let tool = Activity {
                 category: "tool_call",
                 kind: "run".into(),
                 title: format!("python3 - <<'E'  {newline}print(1)\nE"),
                 ..Default::default()
             };
-            assert_eq!(activity_summary(&[tool]).0, "run python3 - <<'E'…");
+            assert_eq!(activity_summary(&[tool]).0, "run python3 - <<'E'...");
         }
     }
 
