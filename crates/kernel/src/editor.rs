@@ -2864,8 +2864,11 @@ impl Editor {
             // The agent waits for the user, and nobody works.
             .filter(|_| self.gate.asked.is_none())
             .map(|(start, _)| timeline::elapsed_label(start.elapsed()));
+        // Beside a button, the text would become a narrow column.
+        let above = self.compact(w) && self.has_input(cx) && (choose || refuse.is_some());
         Some(
             row()
+                .when(above, |s| s.flex_wrap().gap_y(px(4.)))
                 .id("composer-status")
                 .role(if alert { Role::Alert } else { Role::Status })
                 .aria_label(text.clone())
@@ -2875,6 +2878,7 @@ impl Editor {
                 .child(
                     mono()
                         .min_w_0()
+                        .when(above, |s| s.w_full())
                         .text_color(rgb(if alert { AMBER } else { MUTED }))
                         .child(text),
                 )
@@ -3414,7 +3418,126 @@ impl Editor {
                     }
                 }))
         };
-        row()
+        // An agent that never connected has no model to show.
+        let shows_model =
+            !model_name.is_empty() && !self.agent && !self.wire["sessionId"].is_null();
+        // What the names of the model and the mode need, next to the buttons.
+        let stacked = compact && shows_model && {
+            let mode = match self.force {
+                Some(_) => "Force approve".chars().count(),
+                None => mode.map_or(0, |mode| label(mode).chars().count()),
+            };
+            let letters =
+                scaled(7.4).to_pixels(w.rem_size()) * (model_name.chars().count() + mode) as f32;
+            let machine = if self.execution.hosts.is_empty() {
+                0.
+            } else {
+                130.
+            };
+            width < letters + size * 4. + px(76. + machine)
+        };
+        let model_control = shows_model.then(|| {
+            gated(
+                picker(
+                    "harness-model".into(),
+                    format!("Model: {model_name}, {harness}"),
+                ),
+                can_switch,
+            )
+            .min_w_0()
+            .map(|s| {
+                if stacked {
+                    s.max_w_full()
+                } else {
+                    s.max_w(px(260.))
+                }
+            })
+            .tooltip(tip("Change model or harness"))
+            .aria_expanded(self.menu == Some(Menu::Model))
+            .child(harness_icon(
+                workspace::harness_id(&self.wire["harness"]),
+                14.,
+                MUTED,
+            ))
+            .child(
+                mono()
+                    .when(narrow, |s| s.text_size(scaled(12.)))
+                    .text_color(rgb(TX))
+                    .min_w_0()
+                    .truncate()
+                    .child(model_name),
+            )
+            .child(caret())
+            .on_click(cx.listener(move |this, _, w, cx| {
+                if can_switch {
+                    this.show(Menu::Model, w, cx);
+                } else {
+                    explain(this, cx);
+                }
+            }))
+        });
+        let configuration = (compact && has_settings).then(|| {
+            ui::control(
+                "configuration",
+                Role::Button,
+                match mode {
+                    Some(mode) => format!("Session settings. Mode: {}", label(mode)),
+                    None => "Session settings".into(),
+                },
+            )
+            .flex_none()
+            .h(size)
+            .min_w(size)
+            .justify_center()
+            .gap(px(6.))
+            .px(px(if narrow { 4. } else { 8. }))
+            .hover(|s| s.bg(rgb(HOVER)))
+            .tooltip(tip("Session settings"))
+            .child(icon("sliders", 16., MUTED))
+            // While Kernel approves everything, the bolt says so instead.
+            .children(mode.filter(|_| self.force.is_none()).map(|mode| {
+                mono()
+                    .when(narrow, |s| s.text_size(scaled(12.)))
+                    .text_color(rgb(TX))
+                    .child(label(mode))
+            }))
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.menu = None;
+                cx.emit(EditorEvent::Configuration(None));
+                cx.notify();
+            }))
+        });
+        let force_control = (self.force.is_some() && !mode_forced).then(|| {
+            ui::control("force-approval", Role::Button, "Force approve is on")
+                .flex_none()
+                .h(size)
+                .min_w(size)
+                .justify_center()
+                .px(meter_padding)
+                .gap(px(6.))
+                .font_family(MONO)
+                .text_size(scaled(11.5))
+                .text_color(rgb(AMBER))
+                .hover(|s| s.bg(rgb(HOVER)))
+                .tooltip(tip("Tool requests are approved without asking you"))
+                .child(approval_bolt(false))
+                .when(!compact || mode.is_some(), |s| s.child("Force approve"))
+                .on_click(cx.listener(|this, _, w, cx| this.show(Menu::Force, w, cx)))
+        });
+        let (names, model_control, configuration, force_control) = if stacked {
+            let names = row()
+                .w_full()
+                .flex_wrap()
+                .mt(px(4.))
+                .gap(px(2.))
+                .children(model_control)
+                .children(configuration)
+                .children(force_control);
+            (Some(names), None, None, None)
+        } else {
+            (None, model_control, configuration, force_control)
+        };
+        let bar = row()
             .w_full()
             .mt(px(if narrow { 4. } else { 8. }))
             .gap(px(2.))
@@ -3455,86 +3578,18 @@ impl Editor {
                         .on_click(cx.listener(|this, _, w, cx| this.show(Menu::Execution, w, cx))),
                 )
             })
-            // An agent that never connected has no model to show.
+            .children(model_control.map(|control| {
+                if compact {
+                    row().min_w_0().flex_1().child(control).into_any_element()
+                } else {
+                    control.into_any_element()
+                }
+            }))
             .when(
-                !model_name.is_empty() && !self.agent && !self.wire["sessionId"].is_null(),
-                |bar| {
-                    let trigger = gated(
-                        picker(
-                            "harness-model".into(),
-                            format!("Model: {model_name}, {harness}"),
-                        ),
-                        can_switch,
-                    )
-                    .min_w_0()
-                    .max_w(px(260.))
-                    .tooltip(tip("Change model or harness"))
-                    .aria_expanded(self.menu == Some(Menu::Model))
-                    .child(harness_icon(
-                        workspace::harness_id(&self.wire["harness"]),
-                        14.,
-                        MUTED,
-                    ))
-                    .child(
-                        mono()
-                            .when(narrow, |s| s.text_size(scaled(12.)))
-                            .text_color(rgb(TX))
-                            .min_w_0()
-                            .truncate()
-                            .child(model_name),
-                    )
-                    .child(caret())
-                    .on_click(cx.listener(move |this, _, w, cx| {
-                        if can_switch {
-                            this.show(Menu::Model, w, cx);
-                        } else {
-                            explain(this, cx);
-                        }
-                    }));
-                    if compact {
-                        bar.child(row().min_w_0().flex_1().child(trigger))
-                    } else {
-                        bar.child(trigger)
-                    }
-                },
-            )
-            .when(
-                compact && !self.agent && self.wire["sessionId"].is_null(),
+                compact && !self.agent && (stacked || self.wire["sessionId"].is_null()),
                 |s| s.child(div().flex_1()),
             )
-            .when(compact && has_settings, |bar| {
-                bar.child(
-                    ui::control(
-                        "configuration",
-                        Role::Button,
-                        match mode {
-                            Some(mode) => format!("Session settings. Mode: {}", label(mode)),
-                            None => "Session settings".into(),
-                        },
-                    )
-                    .flex_none()
-                    .h(size)
-                    .min_w(size)
-                    .justify_center()
-                    .gap(px(6.))
-                    .px(px(if narrow { 4. } else { 8. }))
-                    .hover(|s| s.bg(rgb(HOVER)))
-                    .tooltip(tip("Session settings"))
-                    .child(icon("sliders", 16., MUTED))
-                    // While Kernel approves everything, the bolt says so instead.
-                    .children(mode.filter(|_| self.force.is_none()).map(|mode| {
-                        mono()
-                            .when(narrow, |s| s.text_size(scaled(12.)))
-                            .text_color(rgb(TX))
-                            .child(label(mode))
-                    }))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.menu = None;
-                        cx.emit(EditorEvent::Configuration(None));
-                        cx.notify();
-                    })),
-                )
-            })
+            .children(configuration)
             .when(!compact && !self.agent, |bar| {
                 bar.children(mode.map(|c| config_control("config-mode".into(), c)))
                     .child(
@@ -3563,25 +3618,7 @@ impl Editor {
                         .on_click(cx.listener(|this, _, w, cx| this.show(Menu::Profiles, w, cx))),
                 )
             })
-            .when(self.force.is_some() && !mode_forced, |s| {
-                s.child(
-                    ui::control("force-approval", Role::Button, "Force approve is on")
-                        .flex_none()
-                        .h(size)
-                        .min_w(size)
-                        .justify_center()
-                        .px(meter_padding)
-                        .gap(px(6.))
-                        .font_family(MONO)
-                        .text_size(scaled(11.5))
-                        .text_color(rgb(AMBER))
-                        .hover(|s| s.bg(rgb(HOVER)))
-                        .tooltip(tip("Tool requests are approved without asking you"))
-                        .child(approval_bolt(false))
-                        .when(!compact || mode.is_some(), |s| s.child("Force approve"))
-                        .on_click(cx.listener(|this, _, w, cx| this.show(Menu::Force, w, cx))),
-                )
-            })
+            .children(force_control)
             .when(!usage.is_empty(), |s| {
                 let summary = usage.summary();
                 s.child(
@@ -3638,7 +3675,8 @@ impl Editor {
                         |s| s.pl(px(8.)).pr(px(10.)).child(mono().child(action)),
                     )
                     .on_click(cx.listener(|this, _, w, cx| this.submit(w, cx))),
-            )
+            );
+        col().w_full().children(names).child(bar)
     }
 }
 

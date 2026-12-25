@@ -118,7 +118,7 @@ fn prompt(wire: &Value, blocks: &[Value], steer: bool) -> Option<Value> {
 /// A message that follows a refusal, in place of a reason that no agent reads.
 pub(super) struct Redirect {
     request: String,
-    message: unsent::Message,
+    pub(super) message: unsent::Message,
     /// The host has passed the refusal on.
     refused: bool,
     /// What went out with the message in it, until the agent has taken it.

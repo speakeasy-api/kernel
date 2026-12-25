@@ -1610,8 +1610,10 @@ impl Demo {
             "acp_states" => json!({}),
             "acp_disconnect" => {
                 self.connections.lock().unwrap().remove(alias);
-                Value::Null
+                json!({"ended":true})
             }
+            // The phone has the one open that is about to end.
+            "acp_viewers" => json!(u8::from(options().is_some_and(|o| o.scene == "confirm-close"))),
             "acp_approvals" => self.approvals(alias),
             "acp_set_approval" => {
                 self.approve(alias, &args["scope"], &args["harnessKey"], args["enabled"] == true, args["minutes"].as_i64());
@@ -1718,7 +1720,7 @@ impl Demo {
         Some(Ok(json!({
             "sessionId":id, "connectionId":alias, "info":{"name":name, "title":title, "version":"1.0.0"},
             "capabilities":{"session":{"prompt":prompt, "resume":{}, "fork":{}, "list":{}, "delete":{}}},
-            "configOptions":config(), "meshReplay":replay
+            "configOptions":config(), "meshReplay":replay, "hostProtocol":9
         })))
     }
 

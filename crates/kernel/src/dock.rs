@@ -1,6 +1,6 @@
 use super::*;
 use gpui_kit::component::{
-    input::{Textarea, TextareaState},
+    input::{IndentInline, OutdentInline, Textarea, TextareaState},
     live_region::LiveRegion,
 };
 use std::sync::{
@@ -11,7 +11,9 @@ use std::sync::{
 #[derive(Default)]
 pub(super) struct Dock {
     live: HashMap<String, Live>,
-    inspector: Option<Inspector>,
+    /// Queued messages that the user is changing, by session. They stay in the
+    /// queue as they were, and nothing leaves it until the edit is over.
+    editing: HashMap<String, Editing>,
     page: Option<Page>,
     roster_key: Option<String>,
 }
@@ -502,7 +504,9 @@ pub(super) fn force(approvals: &Value, harness: &Value) -> Option<&'static str> 
 /// Why a working agent has no Stop button.
 fn cannot_stop(wire: &Value) -> String {
     let name = if kit(wire) { "Kit" } else { "This harness" };
-    format!("{name} can’t stop one agent by itself. Ask the main agent to stop it.")
+    format!(
+        "{name} can’t stop one agent by itself. Ask the main agent to stop it, or stop everything with End agent process in the session actions."
+    )
 }
 pub(super) fn legacy_steer(caps: &Value) -> bool {
     let inject = &caps["inject"];
@@ -538,14 +542,36 @@ pub(super) fn running(s: &Session) -> impl DoubleEndedIterator<Item = &transcrip
 
 #[derive(Clone)]
 enum Target {
-    Local(usize, String, Vec<Value>),
+    /// In Kernel's own queue, with its text because rows can change under a click.
+    Local(usize, String),
+    /// With the agent, which has not read it yet.
     Remote(String),
 }
-/// The dialog that edits a queued message.
-struct Inspector {
-    key: String,
-    target: Target,
+/// A queued message that is being changed in its row.
+struct Editing {
+    /// Whether it waits among the unsent messages instead of the queue. Another
+    /// message there can have the same text.
+    held: bool,
+    place: usize,
+    text: String,
     input: Entity<TextareaState>,
+}
+impl Editing {
+    fn find(&self, queue: &unsent::Queue) -> Option<usize> {
+        let same = |m: &unsent::Message| m.0 == self.text;
+        if queue.get(self.place).is_some_and(same) {
+            Some(self.place)
+        } else {
+            queue.iter().position(same)
+        }
+    }
+}
+/// Where a message that is being changed waits.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Waits {
+    Queued(usize),
+    /// Stopping the agent moved it to the messages that the user has to send.
+    Held(usize),
 }
 /// A subagent opened in place of its session, with the same parts.
 struct Page {
@@ -577,12 +603,19 @@ struct Pending {
 #[derive(Clone)]
 enum Withdrawal {
     Remove,
-    Replace(String),
+    /// Back into Kernel's queue at this place, where it can be edited.
+    Queue {
+        place: usize,
+        edit: bool,
+    },
     /// Keep it for the user, at this place among the unsent messages.
     Hold(usize),
 }
 
 impl Pending {
+    fn returning(&self) -> bool {
+        matches!(self.withdrawal, Some(Withdrawal::Queue { .. }))
+    }
     fn message(self) -> unsent::Message {
         let blocks = if self.blocks.is_empty() {
             vec![json!({"type":"text","text":self.text})]
@@ -753,7 +786,14 @@ impl Kernel {
             || (legacy
                 && inject["pending"]["replace"] == true
                 && blocks.iter().all(|b| b["type"] == "text"));
-        if (!modern && !legacy) || s.queued.now() > 0 || (!replaceable && foreground(s)) {
+        // Messages on their way back for an edit still go first.
+        let returning = self.dock.live.get(key);
+        let returning = returning.is_some_and(|l| l.pending.iter().any(Pending::returning));
+        if (!modern && !legacy)
+            || returning
+            || s.queued.now() > 0
+            || (!replaceable && foreground(s))
+        {
             s.queued.push_now((text.into(), blocks.to_vec()));
             self.dock_dequeue(key, cx);
             cx.notify();
@@ -795,7 +835,7 @@ impl Kernel {
             key,
             "acp_request",
             json!({"method":method,"params":params}),
-            move |app, key, result, _, cx| {
+            move |app, key, result, w, cx| {
                 let Some(live) = app.dock.live.get_mut(&key) else {
                     return;
                 };
@@ -814,6 +854,7 @@ impl Kernel {
                     return;
                 }
                 let mut p = live.pending.remove(i);
+                let returning = p.returning();
                 if result.is_ok()
                     && let Some(s) = app.sessions.get_mut(&key)
                     && s.redirect
@@ -823,14 +864,14 @@ impl Kernel {
                     s.redirect = None;
                 }
                 // A successful withdraw RPC only dispatched cancellation. Wait for
-                // the original request to confirm it before sending a replacement.
+                // the original request to confirm it before letting it be edited.
                 match (p.withdrawal.take(), result) {
                     (Some(Withdrawal::Remove), r) if cancelled(&r) => (),
-                    (Some(Withdrawal::Replace(text)), r) if cancelled(&r) => {
-                        app.send(&key, text.clone(), replacement(&p.blocks, &text), cx);
+                    (Some(Withdrawal::Queue { place, edit }), r) if cancelled(&r) => {
+                        app.requeue(&key, place, edit, p.message(), w, cx);
                     }
                     (Some(Withdrawal::Hold(place)), r) if cancelled(&r) => {
-                        app.unsent.insert(&key, place, p.message());
+                        app.hold_at(&key, place, p.message());
                     }
                     // The refusal ended the turn first. The agent never took the
                     // message, so it starts the next turn.
@@ -849,11 +890,13 @@ impl Kernel {
                         }
                         app.unsent.hold(&key, [message]);
                     }
-                    (Some(Withdrawal::Remove | Withdrawal::Replace(_)), Ok(_)) => {
-                        live.problem =
-                            Some("Message already delivered. No replacement sent.".into());
+                    (Some(Withdrawal::Remove | Withdrawal::Queue { edit: true, .. }), Ok(_)) => {
+                        live.problem = Some(ALREADY_READ.into());
                     }
                     _ => (),
+                }
+                if returning {
+                    app.dequeue(&key, cx);
                 }
                 cx.notify();
             },
@@ -877,12 +920,9 @@ impl Kernel {
         if s.redirect.as_ref().is_some_and(waits) {
             return true;
         }
-        if self.panel == Panel::Dock
-            && self
-                .dock
-                .inspector
-                .as_ref()
-                .is_some_and(|v| v.key == key && matches!(v.target, Target::Local(..)))
+        let returning = self.dock.live.get(key);
+        if returning.is_some_and(|l| l.pending.iter().any(Pending::returning))
+            || matches!(self.edited(key), Some(Waits::Queued(_)))
         {
             return true;
         }
@@ -915,7 +955,35 @@ impl Kernel {
         self.hold_all_then(key, |_, _| (), cx);
     }
 
-    /// The connection ended. The agent may or may not have read these.
+    /// The queue moved behind the `count` messages that were unsent already.
+    pub(super) fn edit_moved(&mut self, key: &str, count: usize) {
+        let Some(Waits::Queued(i)) = self.edited(key) else {
+            return;
+        };
+        if let Some(edit) = self.dock.editing.get_mut(key) {
+            edit.held = true;
+            edit.place = count + i;
+        }
+    }
+
+    /// Keep a message that the agent gave back, in front of those that were
+    /// written after it.
+    fn hold_at(&mut self, key: &str, place: usize, message: unsent::Message) {
+        let ahead = |p: &&Pending| matches!(p.withdrawal, Some(Withdrawal::Hold(at)) if at < place);
+        let live = self.dock.live.get(key);
+        let missing = live.map_or(0, |l| l.pending.iter().filter(ahead).count());
+        let place = place.saturating_sub(missing).min(self.unsent.count(key));
+        let edited = self.edited_held(key);
+        self.unsent.insert(key, place, message);
+        if let Some(i) = edited
+            && let Some(edit) = self.dock.editing.get_mut(key)
+        {
+            edit.place = i + usize::from(place <= i);
+        }
+    }
+
+    /// The connection ended. The agent may or may not have read these. The caller
+    /// holds the queue next.
     pub(super) fn hold_undelivered(&mut self, key: &str) {
         let Some(live) = self.dock.live.get_mut(key) else {
             return;
@@ -923,9 +991,12 @@ impl Kernel {
         for mut p in std::mem::take(&mut live.pending) {
             match p.withdrawal.take() {
                 Some(Withdrawal::Remove) => continue,
-                Some(Withdrawal::Replace(text)) => {
-                    p.blocks = replacement(&p.blocks, &text);
-                    p.text = text;
+                // Others of these may be back in the queue already, around it.
+                Some(Withdrawal::Queue { place, .. }) => {
+                    if let Some(s) = self.sessions.get_mut(key) {
+                        s.queued.put_now(place, unsent::doubt(p.message()));
+                        continue;
+                    }
                 }
                 Some(Withdrawal::Hold(_)) | None => (),
             }
@@ -940,8 +1011,9 @@ impl Kernel {
         done: impl Fn(&mut Self, &str) + Send + Sync + 'static,
         cx: &mut Context<Self>,
     ) {
-        let first = self.unsent.count(key);
+        let before = self.unsent.count(key);
         self.hold_queue(key);
+        let mut next = before;
         let mut ids = Vec::new();
         for p in self
             .dock
@@ -950,16 +1022,17 @@ impl Kernel {
             .into_iter()
             .flat_map(|live| &mut live.pending)
         {
-            let place = Withdrawal::Hold(first + ids.len());
+            let place = Withdrawal::Hold(next);
             match p.withdrawal.replace(place.clone()) {
                 None if p.native || !p.sending => {
                     p.withdrawal = None;
                     ids.push((p.id.clone(), place));
+                    next += 1;
                 }
-                // Not withdrawn yet by the agent. Keep the edited text instead.
-                Some(Withdrawal::Replace(text)) => {
-                    p.blocks = replacement(&p.blocks, &text);
-                    p.text = text;
+                // Already on its way back. It waits for the user instead of an edit.
+                // Those that came with it follow the ones that the agent still has.
+                Some(Withdrawal::Queue { place, .. }) => {
+                    p.withdrawal = Some(Withdrawal::Hold(next + place));
                 }
                 Some(Withdrawal::Remove) => p.withdrawal = Some(Withdrawal::Remove),
                 Some(Withdrawal::Hold(old)) => p.withdrawal = Some(Withdrawal::Hold(old)),
@@ -1042,11 +1115,7 @@ impl Kernel {
     }
     pub(super) fn dock_closed(&mut self, cx: &mut Context<Self>) {
         self.dock.page = None;
-        if let Some(view) = self.dock.inspector.take()
-            && matches!(view.target, Target::Local(..))
-        {
-            self.dequeue(&view.key, cx);
-        }
+        cx.notify();
     }
     pub(super) fn dock_key(
         &mut self,
@@ -1096,22 +1165,24 @@ impl Kernel {
                 self.tool_action(&key, &id, false, cx);
             }
             "f2" => {
-                if let Some(p) = self.dock.live.get(&key).and_then(|l| {
-                    l.pending
-                        .iter()
-                        .find(|p| p.editable && !p.sending && p.withdrawal.is_none())
-                }) {
-                    self.inspect(Target::Remote(p.id.clone()), p.text.clone(), w, cx);
-                } else if let Some((text, blocks)) = s.queued.front() {
-                    self.inspect(
-                        Target::Local(0, text.clone(), blocks.clone()),
-                        text.clone(),
-                        w,
-                        cx,
-                    );
+                if self.edited(&key).is_some()
+                    && let Some(edit) = self.dock.editing.get(&key)
+                {
+                    edit.input
+                        .clone()
+                        .update(cx, |input, cx| input.focus(w, cx));
+                    return true;
+                }
+                let live = self.dock.live.get(&key);
+                let ready = |p: &&Pending| p.editable && !p.sending && p.withdrawal.is_none();
+                let target = if let Some(p) = live.and_then(|l| l.pending.iter().find(ready)) {
+                    Target::Remote(p.id.clone())
+                } else if let Some((text, _)) = s.queued.front() {
+                    Target::Local(0, text.clone())
                 } else {
                     return false;
-                }
+                };
+                self.edit_queued(&key, target, w, cx);
             }
             _ => return false,
         }
@@ -1130,38 +1201,266 @@ impl Kernel {
                 };
             cx.notify();
         } else {
-            self.dock.inspector = None;
             self.dock.page = None;
             self.show(Panel::Dock, w, cx);
         }
     }
-    fn inspect(&mut self, target: Target, text: String, w: &mut Window, cx: &mut Context<Self>) {
-        let Some(key) = self.active().map(str::to_owned) else {
-            return;
+    /// Where the message being edited waits. `None` once it is gone.
+    fn edited(&self, key: &str) -> Option<Waits> {
+        let edit = self.dock.editing.get(key)?;
+        if edit.held {
+            return edit.find(self.unsent.held(key)?).map(Waits::Held);
+        }
+        let s = self.sessions.get(key)?;
+        edit.find(&s.queued).map(Waits::Queued)
+    }
+    pub(super) fn edited_held(&self, key: &str) -> Option<usize> {
+        match self.edited(key)? {
+            Waits::Held(index) => Some(index),
+            Waits::Queued(_) => None,
+        }
+    }
+
+    fn edit_queued(&mut self, key: &str, target: Target, w: &mut Window, cx: &mut Context<Self>) {
+        match target {
+            Target::Local(place, text) => self.start_edit(key, false, place, text, w, cx),
+            // The agent could read it at any moment, so take it back first. The
+            // ones after it come along, or they would arrive ahead of it.
+            Target::Remote(id) => {
+                let pending = self.dock.live.get(key).into_iter().flat_map(|l| &l.pending);
+                let back: Vec<_> = pending
+                    .skip_while(|p| p.id != id)
+                    .filter(|p| p.editable && !p.sending && p.withdrawal.is_none())
+                    .map(|p| p.id.clone())
+                    .collect();
+                for (place, id) in back.into_iter().enumerate() {
+                    let edit = place == 0;
+                    self.withdraw(key, &id, Withdrawal::Queue { place, edit }, |_, _| (), cx);
+                }
+            }
+        }
+    }
+
+    /// The agent gave back a message, so it waits here again.
+    fn requeue(
+        &mut self,
+        key: &str,
+        place: usize,
+        edit: bool,
+        message: unsent::Message,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let live = self.dock.live.get(key);
+        let ahead = |p: &&Pending| matches!(p.withdrawal, Some(Withdrawal::Queue { place: at, .. }) if at < place);
+        let missing = live.map_or(0, |l| l.pending.iter().filter(ahead).count());
+        let Some(s) = self.sessions.get_mut(key) else {
+            return self.unsent.hold(key, [message]);
         };
-        self.show(Panel::Dock, w, cx);
+        let text = message.0.clone();
+        let place = s.queued.put_now(place.saturating_sub(missing), message);
+        if edit {
+            self.start_edit(key, false, place, text, w, cx);
+        }
+        self.save_unsent(cx);
+    }
+
+    pub(super) fn start_edit(
+        &mut self,
+        key: &str,
+        held: bool,
+        place: usize,
+        text: String,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let input = cx.new(|cx| {
             TextareaState::new(w, cx)
-                .auto_grow(2, 6)
+                .auto_grow(1, 6)
                 .submit_on_enter(cfg!(desktop))
                 .placeholder("Enter a message")
         });
         input.update(cx, |state, cx| {
-            state.set_value(text, w, cx);
+            state.set_value(text.clone(), w, cx);
+            state.set_selected_range(text.len()..text.len(), cx);
         });
-        cx.subscribe_in(&input, w, |app, e, event: &InputEvent, w, cx| {
-            if matches!(event, InputEvent::PressEnter { shift: false, .. })
-                && cfg!(desktop)
-                && app.dock.inspector.as_ref().is_some_and(|v| v.input == *e)
-            {
-                app.dock_save(w, cx);
+        let session = key.to_owned();
+        cx.subscribe_in(&input, w, move |app, e, event: &InputEvent, w, cx| {
+            let edit = app.dock.editing.get(&session);
+            if !edit.is_some_and(|edit| edit.input == *e) {
+                return;
+            }
+            match event {
+                InputEvent::PressEnter { shift: false, .. } if cfg!(desktop) => {
+                    app.finish_edit(&session, true, w, cx)
+                }
+                // Save needs some text.
+                InputEvent::Change => cx.notify(),
+                _ => (),
             }
         })
         .detach();
-        if cfg!(desktop) {
+        if self.active() == Some(key) {
             input.update(cx, |s, cx| s.focus(w, cx));
         }
-        self.dock.inspector = Some(Inspector { key, target, input });
+        let edit = Editing {
+            held,
+            place,
+            text,
+            input,
+        };
+        self.dock.editing.insert(key.to_owned(), edit);
+        cx.notify();
+    }
+
+    /// End an edit. Without `save` the message goes on as it was, from its old place.
+    fn finish_edit(&mut self, key: &str, save: bool, w: &mut Window, cx: &mut Context<Self>) {
+        let Some(edit) = self.dock.editing.get(key) else {
+            return;
+        };
+        let (old, text) = (
+            edit.text.clone(),
+            edit.input.read(cx).value().trim().to_owned(),
+        );
+        if save && text.is_empty() {
+            return;
+        }
+        if save {
+            let changed = |blocks: &[Value]| (text.clone(), replacement(blocks, &text));
+            match self.edited(key) {
+                Some(Waits::Queued(i)) => {
+                    let s = self.sessions.get_mut(key);
+                    if let Some(s) = s
+                        && let Some(message) = s.queued.get_mut(i)
+                    {
+                        let next = changed(&message.1);
+                        // It still says what to do instead of a refused request.
+                        if let Some(r) = s.redirect.as_mut().filter(|r| r.message == *message) {
+                            r.message = next.clone();
+                        }
+                        *message = next;
+                    }
+                }
+                Some(Waits::Held(i)) => {
+                    if let Some((_, blocks)) = self.unsent.take(key, i, &old) {
+                        let mut next = changed(&blocks);
+                        // The agent may still have read what it said before.
+                        if unsent::doubted(&blocks) {
+                            next = unsent::doubt(next);
+                        }
+                        self.unsent.insert(key, i, next);
+                    }
+                }
+                None => self.warn(Some(key), "This message is no longer queued."),
+            }
+        }
+        self.dock.editing.remove(key);
+        self.save_unsent(cx);
+        self.dequeue(key, cx);
+        if self.active() == Some(key) {
+            if cfg!(mobile) {
+                w.blur(cx);
+            } else {
+                self.focus(w, cx);
+            }
+        }
+        cx.notify();
+    }
+
+    /// The message being edited, in place of its row.
+    pub(super) fn edit_form(&self, key: &str, cx: &Context<Self>) -> Option<AnyElement> {
+        let input = &self.dock.editing.get(key)?.input;
+        let held = self.unsent.held(key).zip(self.edited_held(key));
+        let doubted = held
+            .and_then(|(held, i)| held.get(i))
+            .is_some_and(|m| unsent::doubted(&m.1));
+        let empty = input.read(cx).value().trim().is_empty();
+        let finish = |save: bool| {
+            let key = key.to_owned();
+            cx.listener(move |app: &mut Self, _: &ClickEvent, w, cx| {
+                app.finish_edit(&key, save, w, cx)
+            })
+        };
+        let session = key.to_owned();
+        Some(
+            col()
+                .id("edit-queued")
+                .role(Role::Group)
+                .aria_label("Edit queued message")
+                .flex_none()
+                .w_full()
+                .py(px(6.))
+                .gap(px(6.))
+                .capture_key_down(cx.listener(move |app, e: &KeyDownEvent, w, cx| {
+                    if e.keystroke.key == "escape" && !e.is_held {
+                        app.finish_edit(&session, false, w, cx);
+                        cx.stop_propagation();
+                    }
+                }))
+                // The field saves with Enter, but lets the key go on. It would add
+                // a line to what is saved.
+                .on_key_down(|e: &KeyDownEvent, _, cx| {
+                    if cfg!(desktop) && e.keystroke.key == "enter" {
+                        cx.stop_propagation();
+                    }
+                })
+                .child(
+                    div()
+                        .w_full()
+                        .px(px(8.))
+                        .py(px(4.))
+                        .border_1()
+                        .border_color(rgb(DIM))
+                        // The field binds Tab to indentation, which traps the keyboard.
+                        .capture_action(|_: &IndentInline, w, cx| {
+                            w.focus_next(cx);
+                            cx.stop_propagation();
+                        })
+                        .capture_action(|_: &OutdentInline, w, cx| {
+                            w.focus_prev(cx);
+                            cx.stop_propagation();
+                        })
+                        .child(
+                            Textarea::new(input)
+                                .aria_label("Queued message")
+                                .appearance(false)
+                                .bordered(false)
+                                .text_size(scaled(13.)),
+                        ),
+                )
+                .child(
+                    row()
+                        .w_full()
+                        .flex_wrap()
+                        .justify_between()
+                        .gap(px(8.))
+                        .child(
+                            div()
+                                .text_color(rgb(if doubted { AMBER } else { MUTED }))
+                                .child(if doubted {
+                                    "May have reached the agent"
+                                } else {
+                                    "Not sent while you edit it."
+                                }),
+                        )
+                        .child(
+                            row()
+                                .flex_none()
+                                .ml_auto()
+                                .gap(px(8.))
+                                .child(
+                                    ui::button("cancel-edit", "Cancel", ui::Kind::Secondary)
+                                        .on_click(finish(false)),
+                                )
+                                .child(
+                                    ui::button("save-queued", "Save", ui::Kind::Primary)
+                                        .disabled(empty)
+                                        .on_click(finish(true)),
+                                ),
+                        ),
+                )
+                .into_any_element(),
+        )
     }
 
     /// Open a subagent like a session: its conversation above its own composer.
@@ -1206,7 +1505,6 @@ impl Kernel {
             }
         })
         .detach();
-        self.dock.inspector = None;
         self.dock.page = Some(Page {
             key,
             id: id.to_owned(),
@@ -1320,63 +1618,20 @@ impl Kernel {
         }
     }
 
-    fn dock_save(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        let Some(view) = self
-            .dock
-            .inspector
-            .as_ref()
-            .filter(|v| self.panel == Panel::Dock && self.active() == Some(&v.key))
-        else {
-            return;
-        };
-        let key = view.key.clone();
-        let text = view.input.read(cx).value().trim().to_owned();
-        if text.is_empty() {
-            return;
-        }
-        let target = view.target.clone();
-        self.change_steer(&key, target, Some(text), cx);
-        self.show(Panel::None, w, cx);
-    }
-    fn change_steer(
-        &mut self,
-        key: &str,
-        target: Target,
-        new: Option<String>,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(s) = self.sessions.get_mut(key) else {
-            return;
-        };
-        if let Target::Local(index, original, blocks) = target {
-            if let Some(item) = s.queued.get_mut(index)
-                && item.0 == original
-                && item.1 == blocks
-            {
-                if let Some(text) = new {
-                    *item = (text.clone(), replacement(&blocks, &text));
-                } else {
+    fn remove_queued(&mut self, key: &str, target: Target, cx: &mut Context<Self>) {
+        match target {
+            Target::Local(index, text) => {
+                if let Some(s) = self.sessions.get_mut(key)
+                    && s.queued.get(index).is_some_and(|m| m.0 == text)
+                {
                     s.queued.take_at(index);
+                } else {
+                    self.warn(Some(key), "This message is no longer queued.");
                 }
-            } else if let Some(text) = new
-                && let Some(place) = self
-                    .unsent
-                    .held(key)
-                    .and_then(|held| held.iter().position(|m| m.0 == original && m.1 == blocks))
-                && self.unsent.take(key, place, &original).is_some()
-            {
-                // The session stopped while this was being edited.
-                let blocks = replacement(&blocks, &text);
-                self.unsent.insert(key, place, (text, blocks));
-            } else {
-                self.warn(Some(key), "This message is no longer queued.");
+                cx.notify();
             }
-            cx.notify();
-            return;
+            Target::Remote(id) => self.withdraw(key, &id, Withdrawal::Remove, |_, _| (), cx),
         }
-        let Target::Remote(id) = target else { return };
-        let how = new.map_or(Withdrawal::Remove, Withdrawal::Replace);
-        self.withdraw(key, &id, how, |_, _| (), cx);
     }
 
     /// Let the agent have a message now that waited for the end of the turn.
@@ -1412,11 +1667,11 @@ impl Kernel {
         let Some(live) = self.dock.live.get_mut(key).filter(|_| s.connected()) else {
             return;
         };
-        let replaces = matches!(how, Withdrawal::Replace(_));
+        let edits = matches!(how, Withdrawal::Queue { .. });
         let Some(p) = live.pending.iter_mut().find(|p| p.id == id) else {
             return;
         };
-        if p.withdrawal.is_some() || (replaces && !p.editable) {
+        if p.withdrawal.is_some() || (edits && !p.editable) {
             return;
         }
         let native = p.native;
@@ -1425,11 +1680,6 @@ impl Kernel {
             (
                 "kernel/withdraw_steer",
                 json!({"sessionId":live.root,"steerId":id}),
-            )
-        } else if let Withdrawal::Replace(text) = &how {
-            (
-                "session/replace_inject",
-                json!({"sessionId":live.root,"messageId":id,"content":[{"type":"text","text":text}]}),
             )
         } else {
             (
@@ -1442,15 +1692,19 @@ impl Kernel {
             key,
             "acp_request",
             json!({"method":method,"params":params}),
-            move |app, key, result, _, cx| {
-                app.withdrawn(&key, &id, native, how, result, cx);
+            move |app, key, result, w, cx| {
+                app.withdrawn(&key, &id, native, how, result, w, cx);
                 done(app, &key);
+                if edits {
+                    app.dequeue(&key, cx);
+                }
                 cx.notify();
             },
         );
         cx.notify();
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn withdrawn(
         &mut self,
         key: &str,
@@ -1458,6 +1712,7 @@ impl Kernel {
         native: bool,
         how: Withdrawal,
         result: Response,
+        w: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let Some(live) = self.dock.live.get_mut(key) else {
@@ -1474,23 +1729,16 @@ impl Kernel {
         if native {
             return;
         }
+        let p = live.pending.remove(i);
+        // Stop can have asked to keep it since.
+        let how = match p.withdrawal {
+            Some(Withdrawal::Hold(place)) => Withdrawal::Hold(place),
+            _ => how,
+        };
         match how {
-            Withdrawal::Replace(text) => {
-                // Stop can have asked to keep it since.
-                let p = &mut live.pending[i];
-                p.blocks = replacement(&p.blocks, &text);
-                p.text = text;
-                if let Some(hold @ Withdrawal::Hold(_)) = p.withdrawal.take() {
-                    self.withdraw(key, id, hold, |_, _| (), cx);
-                }
-            }
-            Withdrawal::Remove => {
-                live.pending.remove(i);
-            }
-            Withdrawal::Hold(place) => {
-                let message = live.pending.remove(i).message();
-                self.unsent.insert(key, place, message);
-            }
+            Withdrawal::Remove => (),
+            Withdrawal::Queue { place, edit } => self.requeue(key, place, edit, p.message(), w, cx),
+            Withdrawal::Hold(place) => self.hold_at(key, place, p.message()),
         }
     }
     pub(super) fn disable_force(&mut self, key: &str, scope: &str, cx: &mut Context<Self>) {
@@ -1628,15 +1876,14 @@ impl Kernel {
             .into_any_element();
         if !busy {
             if editable {
-                let target = target.clone();
-                let text = text.to_owned();
-                tools.push(action("Edit").on_click(cx.listener(move |app, _, w, cx| {
-                    app.inspect(target.clone(), text.clone(), w, cx)
-                })));
+                let (key, target) = (key.to_owned(), target.clone());
+                tools.push(action("Edit").on_click(
+                    cx.listener(move |app, _, w, cx| app.edit_queued(&key, target.clone(), w, cx)),
+                ));
             }
             let key = key.to_owned();
             tools.push(action("Remove").on_click(
-                cx.listener(move |app, _, _, cx| app.change_steer(&key, target.clone(), None, cx)),
+                cx.listener(move |app, _, _, cx| app.remove_queued(&key, target.clone(), cx)),
             ));
         }
         lifecycle::waiting_message(w, text, Some(note), tools)
@@ -1665,28 +1912,48 @@ impl Kernel {
         );
         let (tools, agents) = self.background_stops(key);
         let asked = |id: &String| self.dock.live[key].agents[id].stopping;
-        let stop =
-            self.background_stoppable(key) && (!tools.is_empty() || !agents.iter().all(asked));
+        let all = self.background_stoppable(key);
+        let stop = all && (!tools.is_empty() || !agents.iter().all(asked));
+        // Where the harness offers nothing finer, only its process is left to end.
+        let cost = (!all).then(|| {
+            let kept = if self.resumes(key) {
+                "The conversation is saved, and you can resume it."
+            } else {
+                "This agent can’t resume conversations, so you could not continue this one."
+            };
+            let them = if work.total() == 1 { "It" } else { "They" };
+            format!("{them} can’t be stopped separately. Ending the agent process stops everything. {kept}")
+        });
         let key = key.to_owned();
+        let action = if !all {
+            let end = action("End agent process…")
+                .on_click(cx.listener(move |app, _, w, cx| app.close_session(&key, w, cx)));
+            Some(end)
+        } else if stop {
+            let stop = action("Stop the rest")
+                .on_click(cx.listener(move |app, _, _, cx| app.stop_background(&key, cx)));
+            Some(stop)
+        } else {
+            None
+        };
         Some(
             row()
                 .flex_none()
+                .flex_wrap()
                 .min_h(px(28.))
-                .gap(px(12.))
+                .gap_x(px(12.))
                 .child(
-                    div()
+                    col()
                         .flex_1()
-                        .min_w_0()
-                        .text_color(rgb(TX))
-                        .child(LiveRegion::new("still-working", text)),
+                        .min_w(px(220.))
+                        .child(
+                            div()
+                                .text_color(rgb(TX))
+                                .child(LiveRegion::new("still-working", text)),
+                        )
+                        .children(cost.map(|cost| div().text_color(rgb(MUTED)).child(cost))),
                 )
-                .when(stop, |el| {
-                    el.child(
-                        action("Stop the rest").on_click(
-                            cx.listener(move |app, _, _, cx| app.stop_background(&key, cx)),
-                        ),
-                    )
-                })
+                .children(action.map(|action| action.ml_auto()))
                 .into_any_element(),
         )
     }
@@ -1698,9 +1965,18 @@ impl Kernel {
         if self.dock.roster_key.as_deref() != self.active() {
             self.dock.roster_key = None;
         }
+        if let Some(key) = self.active().map(str::to_owned)
+            && self.edited(&key).is_none()
+        {
+            self.dock.editing.remove(&key);
+        }
         let key = self.active()?;
         let s = self.session()?;
         let live = self.dock.live.get(key);
+        let editing = match self.edited(key) {
+            Some(Waits::Queued(index)) => Some(index),
+            _ => None,
+        };
         let mut rows = Vec::<AnyElement>::new();
         rows.extend(self.still_working(key, s, cx));
         if let Some(live) = live {
@@ -1836,7 +2112,7 @@ impl Kernel {
                         } else {
                             editor::Delivery::Steer.promise()
                         },
-                        p.sending || p.withdrawal.is_some(),
+                        p.sending || p.withdrawal.is_some() || editing.is_some(),
                         vec![],
                         w,
                         cx,
@@ -1846,8 +2122,14 @@ impl Kernel {
             }
         }
         for (i, (text, blocks)) in s.queued.iter().enumerate() {
+            if editing == Some(i) {
+                rows.extend(self.edit_form(key, cx));
+                continue;
+            }
             let text_only = blocks.iter().all(|b| b["type"] == "text");
-            let label = if s.stopping.is_some() {
+            let label = if editing.is_some() {
+                "waits for your edit"
+            } else if s.stopping.is_some() {
                 editor::Delivery::AfterStop.promise()
             } else if !s.state.pending.is_empty() {
                 "sends after your answers"
@@ -1861,7 +2143,7 @@ impl Kernel {
                 "queued"
             };
             let mut tools = Vec::new();
-            if s.queued.moves_up(i) {
+            if editing.is_none() && s.queued.moves_up(i) {
                 let (key, text) = (key.to_owned(), text.clone());
                 tools.push(
                     ui::icon_button(("move-up", i), "up", "Move up").on_click(cx.listener(
@@ -1877,7 +2159,8 @@ impl Kernel {
                     )),
                 );
             }
-            if s.state.running
+            if editing.is_none()
+                && s.state.running
                 && i >= s.queued.now()
                 && s.stopping.is_none()
                 && s.state.pending.is_empty()
@@ -1891,11 +2174,11 @@ impl Kernel {
                 self.queue_row(
                     key,
                     i + live.map_or(0, |l| l.pending.len()),
-                    Target::Local(i, text.clone(), blocks.clone()),
+                    Target::Local(i, text.clone()),
                     text,
                     true,
                     label,
-                    false,
+                    editing.is_some(),
                     tools,
                     w,
                     cx,
@@ -2323,70 +2606,20 @@ impl Kernel {
             .child(page.editor.clone())
     }
 
-    pub(super) fn dock_panel(&self, _w: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        let Some((key, s)) = self.active().zip(self.session()) else {
-            return div()
-                .p(px(16.))
-                .child("No active session")
-                .into_any_element();
-        };
-        let live = self.dock.live.get(key);
-        let mut panel = col()
+    /// The agents where the session's own layout has no room to list them.
+    pub(super) fn dock_panel(&self, cx: &mut Context<Self>) -> AnyElement {
+        let live = self.active().and_then(|key| self.dock.live.get(key));
+        col()
             .flex_1()
             .min_h_0()
             .text_size(scaled(13.))
             .p(px(12.))
-            .gap(px(8.));
-        let Some(v) = self.dock.inspector.as_ref().filter(|v| v.key == key) else {
-            return panel
-                .child(self.roster_view(live, true, cx).flex_1().min_h_0())
-                .into_any_element();
-        };
-        let editable;
-        if let Some(error) = live.and_then(|l| l.problem.as_ref()) {
-            panel = panel.child(notices::Problem::new("dock-problem", error));
-        }
-        match &v.target {
-            Target::Local(i, text, blocks) => {
-                editable = s
-                    .queued
-                    .get(*i)
-                    .is_some_and(|item| item.0 == *text && item.1 == *blocks);
-            }
-            Target::Remote(id) => {
-                editable = live.is_some_and(|l| {
-                    l.pending
-                        .iter()
-                        .any(|p| p.id == *id && p.editable && p.withdrawal.is_none())
-                });
-            }
-        }
-        panel = panel.child(if editable {
-            "Edit queued message"
-        } else {
-            "Message is no longer queued."
-        });
-        if editable {
-            panel = panel.child(
-                row()
-                    .gap(px(8.))
-                    .flex_none()
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .child(Textarea::new(&v.input).text_size(scaled(14.))),
-                    )
-                    .child(
-                        ui::button("save-queued", "Save", ui::Kind::Primary)
-                            .on_click(cx.listener(|app, _, w, cx| app.dock_save(w, cx))),
-                    ),
-            );
-        }
-        panel.into_any_element()
+            .child(self.roster_view(live, true, cx).flex_1().min_h_0())
+            .into_any_element()
     }
 }
 const ROSTER_PAD: f32 = 14.;
+const ALREADY_READ: &str = "The agent has already read this message.";
 fn action(label: &'static str) -> ui::Control {
     ui::button(label, label, ui::Kind::Quiet).px(px(6.))
 }
@@ -2697,5 +2930,285 @@ mod tests {
         });
         cx.simulate_keystrokes("escape");
         app.update(cx, |app, _| assert!(!app.dock_child_active()));
+    }
+
+    #[gpui_kit::test]
+    fn an_edited_message_waits_and_goes_back_to_its_place(cx: &mut gpui_kit::TestAppContext) {
+        use super::*;
+        use crate::state_tests::{serve, take};
+        use lifecycle::tests::{add, message, open, work_on};
+        let (app, cx) = open(cx);
+        app.update_in(cx, |app, w, cx| {
+            let mut jobs = serve(app);
+            let key = add(app, "a", true, w, cx);
+            app.catalog.active = Some(key.clone());
+            work_on(app, &key);
+            let s = app.sessions.get_mut(&key).unwrap();
+            for text in ["one", "two", "three"] {
+                s.queued.push_now(message(text));
+            }
+            let end = |app: &mut Kernel, cx: &mut Context<Kernel>, w: &mut Window| {
+                let done = json!({"sessionId":"a","update":{"sessionUpdate":"state_update",
+                    "state":"idle","stopReason":"end_turn"}});
+                lifecycle::tests::event(app, "a", "update", done, w, cx);
+            };
+            app.edit_queued(&key, Target::Local(1, "two".into()), w, cx);
+            assert!(app.panel == Panel::None, "nothing covers the conversation");
+            let typed = |app: &Kernel| app.dock.editing[&key].input.clone();
+            typed(app).update(cx, |t, cx| t.set_value("half a sent", w, cx));
+            end(app, cx, w);
+            assert!(take(&mut jobs, "session/prompt").is_empty());
+            // Nothing is lost if Kernel quits now.
+            let texts: Vec<_> = app.sessions[&key].queued.iter().map(|m| &m.0).collect();
+            assert_eq!(texts, ["one", "two", "three"]);
+            // Cancelling lets the queue go on in its old order.
+            app.finish_edit(&key, false, w, cx);
+            let sent = take(&mut jobs, "session/prompt");
+            assert_eq!(sent.len(), 1);
+            let sent = sent[0].0["params"]["prompt"].as_array().unwrap();
+            let sent: Vec<_> = sent.iter().map(|b| b["text"].as_str().unwrap()).collect();
+            assert_eq!(sent, ["one", "two", "three"]);
+            end(app, cx, w);
+
+            // Stop moves it to the unsent messages, where the edit goes on.
+            work_on(app, &key);
+            let s = app.sessions.get_mut(&key).unwrap();
+            s.queued.push_now(message("four"));
+            s.queued.push_now(message("five"));
+            app.edit_queued(&key, Target::Local(1, "five".into()), w, cx);
+            app.cancel(&key, cx);
+            assert_eq!(app.edited(&key), Some(Waits::Held(1)));
+            typed(app).update(cx, |t, cx| t.set_value("", w, cx));
+            app.finish_edit(&key, true, w, cx);
+            assert!(
+                app.dock.editing.contains_key(&key),
+                "an empty message is not saved"
+            );
+            typed(app).update(cx, |t, cx| t.set_value("six", w, cx));
+            app.finish_edit(&key, true, w, cx);
+            assert_eq!(lifecycle::tests::held(app, &key), ["four", "six"]);
+            assert!(take(&mut jobs, "session/prompt").is_empty());
+        });
+    }
+
+    #[gpui_kit::test]
+    fn stop_holds_an_edited_message_and_those_on_their_way_back_once(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use super::*;
+        use crate::state_tests::{kit, serve, take};
+        use lifecycle::tests::{add, held, message, open, work_on};
+        let gone = || Err("Agent error: {\"code\":-32800}".to_owned());
+        // Whether the edited message was back before Stop, or still with the agent.
+        for back in [true, false] {
+            let (app, cx) = open(cx);
+            let (key, mut jobs, mut steers) = app.update_in(cx, |app, w, cx| {
+                let mut jobs = serve(app);
+                let key = add(app, "a", true, w, cx);
+                app.catalog.active = Some(key.clone());
+                kit(app, &key);
+                work_on(app, &key);
+                for text in ["one", "two", "three"] {
+                    let (text, blocks) = message(text);
+                    app.send(&key, text, blocks, cx);
+                }
+                let mut steers = take(&mut jobs, "kernel/steer");
+                let id = app.dock.live[&key].pending[1].id.clone();
+                app.edit_queued(&key, Target::Remote(id), w, cx);
+                let (text, blocks) = message("four");
+                app.send(&key, text, blocks, cx);
+                if back {
+                    (steers.remove(1).1)(app, gone(), w, cx);
+                    let input = app.dock.editing[&key].input.clone();
+                    input.update(cx, |t, cx| t.set_value("half", w, cx));
+                }
+                take(&mut jobs, "");
+                app.cancel(&key, cx);
+                (key, jobs, steers)
+            });
+            // An agent that gives nothing back does not keep working.
+            cx.executor().advance_clock(Duration::from_millis(600));
+            cx.run_until_parked();
+            app.update_in(cx, |app, w, cx| {
+                assert_eq!(take(&mut jobs, "acp_cancel").len(), 1);
+                while let Some((_, done)) = steers.pop() {
+                    done(app, gone(), w, cx);
+                }
+                assert_eq!(held(app, &key), ["one", "two", "three", "four"]);
+                assert!(app.sessions[&key].queued.is_empty());
+                assert!(app.dock.live[&key].pending.is_empty());
+                assert_eq!(app.dock.editing.contains_key(&key), back);
+                if back {
+                    // The words typed before Stop are still there to save.
+                    assert_eq!(app.edited(&key), Some(Waits::Held(1)));
+                    app.finish_edit(&key, true, w, cx);
+                    assert_eq!(held(app, &key), ["one", "half", "three", "four"]);
+                }
+                lifecycle::tests::finish(app, &key);
+                app.dequeue(&key, cx);
+                for sent in ["session/prompt", "kernel/steer"] {
+                    assert!(take(&mut jobs, sent).is_empty());
+                }
+            });
+        }
+    }
+
+    #[gpui_kit::test]
+    fn ending_the_process_keeps_what_the_agent_had_not_read(cx: &mut gpui_kit::TestAppContext) {
+        use super::*;
+        use crate::state_tests::{kit, serve, take};
+        use lifecycle::tests::{add, held, message, open, work_on};
+        let (app, cx) = open(cx);
+        app.update_in(cx, |app, w, cx| {
+            let mut jobs = serve(app);
+            let key = add(app, "a", true, w, cx);
+            kit(app, &key);
+            work_on(app, &key);
+            let (text, blocks) = message("one");
+            app.send(&key, text, blocks, cx);
+            app.close_now(&key, true, true);
+            let (_, done) = take(&mut jobs, "acp_disconnect").remove(0);
+            done(app, Ok(json!({"ended":true})), w, cx);
+            assert_eq!(held(app, &key), ["one"]);
+            assert!(unsent::doubted(&app.unsent.held(&key).unwrap()[0].1));
+        });
+    }
+
+    #[gpui_kit::test]
+    fn an_edit_keeps_the_doubt_whether_the_agent_has_the_message(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use super::*;
+        use crate::state_tests::{kit, serve, take};
+        use lifecycle::tests::{add, event, held, message, open, work_on};
+        let (app, cx) = open(cx);
+        app.update_in(cx, |app, w, cx| {
+            let mut jobs = serve(app);
+            let key = add(app, "a", true, w, cx);
+            app.catalog.active = Some(key.clone());
+            kit(app, &key);
+            work_on(app, &key);
+            for text in ["go", "go", "on"] {
+                let (text, blocks) = message(text);
+                app.send(&key, text, blocks, cx);
+            }
+            let mut steers = take(&mut jobs, "kernel/steer");
+            let id = app.dock.live[&key].pending[1].id.clone();
+            app.edit_queued(&key, Target::Remote(id), w, cx);
+            let gone = Err("Agent error: {\"code\":-32800}".to_owned());
+            (steers.remove(1).1)(app, gone, w, cx);
+            let input = app.dock.editing[&key].input.clone();
+            input.update(cx, |t, cx| t.set_value("stay", w, cx));
+            // The connection ends. Only one of the two is certainly unread.
+            event(app, "a", "exit", json!({"message":"gone"}), w, cx);
+            assert_eq!(held(app, &key), ["go", "go", "on"]);
+            let doubts = |app: &Kernel| -> Vec<_> {
+                let held = app.unsent.held(&key).unwrap();
+                held.iter().map(|m| unsent::doubted(&m.1)).collect()
+            };
+            assert_eq!(doubts(app), [true, false, true]);
+            app.finish_edit(&key, true, w, cx);
+            assert_eq!(held(app, &key), ["go", "stay", "on"]);
+            assert_eq!(doubts(app), [true, false, true]);
+
+            // Edited in its row, it stays marked. The user still decides.
+            let on = app.unsent.take(&key, 2, "on").unwrap();
+            app.edit_held(&key, 2, on, w, cx);
+            assert_eq!(app.edited(&key), Some(Waits::Held(2)));
+            let input = app.dock.editing[&key].input.clone();
+            input.update(cx, |t, cx| t.set_value("off", w, cx));
+            app.finish_edit(&key, true, w, cx);
+            assert_eq!(held(app, &key), ["go", "stay", "off"]);
+            assert_eq!(doubts(app), [true, false, true]);
+            for sent in ["session/prompt", "kernel/steer"] {
+                assert!(take(&mut jobs, sent).is_empty());
+            }
+        });
+    }
+
+    #[gpui_kit::test]
+    fn an_edit_is_typed_at_the_end_and_saved_or_dropped_with_one_key(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use super::*;
+        use lifecycle::tests::{add, message, open, work_on};
+        let (app, cx) = open(cx);
+        let key = app.update_in(cx, |app, w, cx| {
+            let key = add(app, "a", true, w, cx);
+            app.catalog.active = Some(key.clone());
+            app.sync(w, cx);
+            work_on(app, &key);
+            let s = app.sessions.get_mut(&key).unwrap();
+            s.queued.push_now(message("one"));
+            key
+        });
+        for (keys, expected) in [("x y escape", "one"), ("x y enter", "onexy")] {
+            app.update_in(cx, |app, w, cx| {
+                app.edit_queued(&key, Target::Local(0, "one".into()), w, cx)
+            });
+            cx.run_until_parked();
+            cx.simulate_keystrokes(keys);
+            app.update_in(cx, |app, _, _| {
+                assert!(!app.dock.editing.contains_key(&key));
+                let s = &app.sessions[&key];
+                assert!(s.state.running && s.stopping.is_none(), "Esc only cancels");
+                assert_eq!(s.queued.iter().next().unwrap().0, expected);
+            });
+        }
+    }
+
+    #[gpui_kit::test]
+    fn the_agent_gives_a_message_back_before_it_is_edited(cx: &mut gpui_kit::TestAppContext) {
+        use super::*;
+        use crate::state_tests::{kit, serve, take};
+        use lifecycle::tests::{add, message, open, work_on};
+        let (app, cx) = open(cx);
+        app.update_in(cx, |app, w, cx| {
+            let mut jobs = serve(app);
+            let key = add(app, "a", true, w, cx);
+            app.catalog.active = Some(key.clone());
+            kit(app, &key);
+            work_on(app, &key);
+            for text in ["one", "two", "three"] {
+                let (text, blocks) = message(text);
+                app.send(&key, text, blocks, cx);
+            }
+            let mut steers = take(&mut jobs, "kernel/steer");
+            let id = app.dock.live[&key].pending[1].id.clone();
+            app.edit_queued(&key, Target::Remote(id), w, cx);
+            assert!(app.dock.editing.is_empty(), "the agent may still read it");
+            // The one after it comes back too, and nothing overtakes them.
+            assert_eq!(take(&mut jobs, "kernel/withdraw_steer").len(), 2);
+            let (text, blocks) = message("four");
+            app.send(&key, text, blocks, cx);
+            let gone = || Err("Agent error: {\"code\":-32800}".to_owned());
+            (steers.remove(2).1)(app, gone(), w, cx);
+            assert!(take(&mut jobs, "kernel/steer").is_empty());
+            (steers.remove(1).1)(app, gone(), w, cx);
+            let queued = |app: &Kernel| -> Vec<_> {
+                let queued = &app.sessions[&key].queued;
+                queued.iter().map(|m| m.0.clone()).collect()
+            };
+            assert_eq!(queued(app), ["two", "three", "four"]);
+            assert_eq!(app.edited(&key), Some(Waits::Queued(0)));
+            app.dequeue(&key, cx);
+            assert!(take(&mut jobs, "kernel/steer").is_empty());
+
+            let input = app.dock.editing[&key].input.clone();
+            input.update(cx, |t, cx| t.set_value("2", w, cx));
+            app.finish_edit(&key, true, w, cx);
+            let sent = take(&mut jobs, "kernel/steer");
+            assert_eq!(sent.len(), 1);
+            let sent = sent[0].0["params"]["prompt"].as_array().unwrap();
+            let sent: Vec<_> = sent.iter().map(|b| b["text"].as_str().unwrap()).collect();
+            assert_eq!(sent, ["2", "three", "four"]);
+
+            // Too late: the agent read it first. Nothing is sent again.
+            let id = app.dock.live[&key].pending[0].id.clone();
+            app.edit_queued(&key, Target::Remote(id), w, cx);
+            (steers.remove(0).1)(app, Ok(json!({})), w, cx);
+            assert!(app.dock.editing.is_empty() && queued(app).is_empty());
+            assert_eq!(app.dock.live[&key].problem.as_deref(), Some(ALREADY_READ));
+        });
     }
 }

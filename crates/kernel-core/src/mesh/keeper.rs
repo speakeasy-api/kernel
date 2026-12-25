@@ -63,7 +63,8 @@ const PREFIX: &str = if cfg!(debug_assertions) { "dev-" } else { "" };
 // keepers through the relay; only v8+ can safely own new remote sessions.
 // Through v8 a host keeps its own copy of the approval rules and writes all of
 // it back; v9 reads them again for each request.
-const HOST_PROTOCOL: u32 = 9;
+// From v9 a host can say who else views a session, and ends it for all of them.
+pub(super) const HOST_PROTOCOL: u32 = 9;
 
 fn endpoint() -> io::Result<PathBuf> {
     Ok(socket_dir()?.join(format!("{PREFIX}v{HOST_PROTOCOL}.sock")))

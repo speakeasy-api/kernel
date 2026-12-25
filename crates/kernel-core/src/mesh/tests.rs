@@ -239,7 +239,16 @@ async fn desktop_started_before_hosting_survives_mesh_leave() {
         .dispatch(phone.clone(), "acp_connect", args.clone())
         .await
         .unwrap();
-    assert_eq!(replay["meshReplay"], attached["meshReplay"]);
+    // The same events, each as old as it is by now.
+    let without_age = |wire: &Value| {
+        let mut events = wire["meshReplay"].clone();
+        for event in events.as_array_mut().unwrap() {
+            let age = event.as_object_mut().unwrap().remove("meshAgeMs");
+            assert!(age.is_some_and(|age| age.is_u64()));
+        }
+        events
+    };
+    assert_eq!(without_age(&replay), without_age(&attached));
     sessions.leave();
     assert!(sessions
         .dispatch(phone.clone(), "acp_disconnect", json!({"connectionId":"B"}))
@@ -307,6 +316,60 @@ async fn second_viewer_replays_without_relaunching_and_survives_first_disconnect
         )
         .await
         .unwrap();
+    sessions.shutdown().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn ending_a_process_ends_it_for_the_other_viewers_and_nobody_revives_it() {
+    let (host, _rx) = node("100.64.1.2");
+    let (tx, mut events) = mpsc::unbounded_channel();
+    let sessions = sessions::Sessions::start(move |batch| {
+        let _ = tx.send(batch);
+    });
+    sessions.attach_host(host);
+    let call = |client: &str, command: &'static str, args: Value| {
+        sessions.dispatch(client.to_owned(), command, args)
+    };
+    let mut args = test_launch();
+    let wire = call(sessions::LOCAL, "acp_connect", args.clone())
+        .await
+        .unwrap();
+    assert!(wire["hostProtocol"].as_u64() >= Some(9));
+    args["sessionId"] = json!("same");
+    args["attach"] = json!("resume");
+    for (client, id) in [("phone", "B"), ("tablet", "C")] {
+        args["connectionId"] = json!(id);
+        let wire = call(client, "acp_connect", args.clone()).await.unwrap();
+        assert!(wire["hostProtocol"].as_u64() >= Some(9));
+    }
+    let of = |id: &str| json!({"connectionId":id});
+    assert_eq!(call("phone", "acp_viewers", of("B")).await.unwrap(), 2);
+    // Leaving says nothing about the process, which the others still use.
+    let left = call("tablet", "acp_disconnect", of("C")).await.unwrap();
+    assert!(left.is_null());
+    assert_eq!(call("phone", "acp_viewers", of("B")).await.unwrap(), 1);
+    let end = json!({"connectionId":"B", "end":true});
+    let ended = call("phone", "acp_disconnect", end).await.unwrap();
+    assert_eq!(ended["ended"], true);
+    // This computer hears of it.
+    timeout(Duration::from_secs(10), async {
+        while let Some(batch) = events.recv().await {
+            if batch.iter().any(|e| e["kind"] == "exit") {
+                return;
+            }
+        }
+        panic!("no exit");
+    })
+    .await
+    .unwrap();
+    // What Kernel does by itself after a lost route starts nothing.
+    args["reattachOnly"] = json!(true);
+    for client in [sessions::LOCAL, "phone", "tablet"] {
+        let error = call(client, "acp_connect", args.clone()).await.unwrap_err();
+        assert_eq!(error, "Session is no longer running");
+    }
+    assert!(sessions.states().is_empty());
     sessions.shutdown().await;
 }
 

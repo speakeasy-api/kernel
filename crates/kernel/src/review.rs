@@ -248,7 +248,8 @@ impl Pick {
 pub(super) struct Review {
     pub git: bool,
     pub worktrees: Vec<String>,
-    /// What is compared with, in words.
+    /// What is compared with, in a few words and in full.
+    pub summary: &'static str,
     pub against: String,
     /// What the user must know about this list to trust it.
     pub limits: Vec<String>,
@@ -292,6 +293,7 @@ impl Review {
         let mut review = Self {
             git: reply.git,
             against: comparison(&reply),
+            summary: summary(&reply),
             limits: limits(&reply, known.remote),
             cut: reply.changes_truncated || reply.untracked_truncated || reply.changes.is_none(),
             base: reply.changes.is_some().then_some(reply.against).flatten(),
@@ -943,6 +945,18 @@ fn comparison(reply: &Reply) -> String {
     }
 }
 
+/// The same in a few words. It never claims more than [`comparison`] does.
+fn summary(reply: &Reply) -> &'static str {
+    match reply.since.as_deref() {
+        _ if reply.unborn => "Compared with an empty repository",
+        Some("since") if reply.session => "Since this session started",
+        Some("since") => "Since this copy started",
+        Some("diverged") => "Compared with the last shared commit",
+        None if reply.base.is_some() => "Since this copy started",
+        _ => "Compared with the last commit only",
+    }
+}
+
 fn limits(reply: &Reply, remote: bool) -> Vec<String> {
     let mut limits = Vec::new();
     if reply.changes.is_none() {
@@ -1265,6 +1279,24 @@ mod tests {
             next.follow(&old, row),
             Some((next.index(Item::File(1)).unwrap(), false))
         );
+    }
+
+    #[test]
+    fn the_short_comparison_claims_no_more_than_the_full_one() {
+        let with = |field: &str, value: Value| {
+            let mut reply = reply();
+            reply[field] = value;
+            let review = Review::read(reply, &known(&[])).unwrap();
+            (review.summary, review.against)
+        };
+        assert_eq!(with("commits", json!(2)).0, "Since this session started");
+        for lost in ["lost", "unknown"] {
+            let (summary, against) = with("since", json!(lost));
+            assert_eq!(summary, "Compared with the last commit only");
+            assert!(against.contains("last commit") && against.contains("listed"));
+        }
+        assert!(with("since", json!("diverged")).0.contains("shared commit"));
+        assert!(with("unborn", json!(true)).0.contains("empty repository"));
     }
 
     #[test]

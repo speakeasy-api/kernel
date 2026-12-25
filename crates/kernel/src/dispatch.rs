@@ -578,7 +578,7 @@ impl Kernel {
                                 && s.state.pending.is_empty()
                         })
                     {
-                        self.close_now(&key, false);
+                        self.close_now(&key, false, false);
                     }
                     self.management_reply(task.caller, Err(error));
                 }

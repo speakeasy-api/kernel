@@ -35,8 +35,9 @@ impl SidebarRows {
 /// Where a session row is, which decides what it has to say.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Place {
-    /// Among the results of a search.
-    Found,
+    /// Among the archived sessions. Where that list is narrow, a title gets two
+    /// lines and the actions go below it.
+    Found { narrow: bool },
     /// Under "Needs you".
     Waiting,
     /// Under "Unread".
@@ -1112,7 +1113,8 @@ impl Kernel {
         let Some(e) = self.catalog.get(key) else {
             return div().into_any_element();
         };
-        let search = place == Place::Found;
+        let narrow = place == Place::Found { narrow: true };
+        let search = narrow || place == Place::Found { narrow: false };
         let stop = focus.is_none_or(|focus| focus.stop);
         let active = if search {
             i == self.selected
@@ -1229,7 +1231,11 @@ impl Kernel {
                 })
                 .when(!settled, |el| el.child(status))
         });
-        let (state, state_below) = if stated { (None, state) } else { (state, None) };
+        let (state, state_below) = if stated || narrow {
+            (None, state)
+        } else {
+            (state, None)
+        };
         let line = row()
             .w_full()
             .gap(px(10.))
@@ -1239,7 +1245,11 @@ impl Kernel {
                     .id("session-title")
                     .flex_1()
                     .min_w_0()
-                    .when(!full, |el| el.truncate())
+                    .map(|el| match (narrow, full) {
+                        (true, _) => el.line_clamp(2).text_ellipsis().line_height(scaled(20.)),
+                        (_, true) => el,
+                        _ => el.truncate(),
+                    })
                     .relative()
                     .child(name.clone())
                     .when(reveal == Reveal::Focused && cfg!(desktop), |el| {
@@ -1300,6 +1310,33 @@ impl Kernel {
                     el.child(self.session_tools(e, stop, cx).my(px(-6.)))
                 })
         });
+        let actions = (self.panel == Panel::Archive && search).then(|| {
+            let (id, restored) = (key.clone(), key.clone());
+            row()
+                .flex_none()
+                .gap(px(8.))
+                .child(button("restore-archived", "Restore").on_click(cx.listener(
+                    move |a, _, w, cx| {
+                        cx.stop_propagation();
+                        a.set_archived(&restored, false);
+                        a.sync(w, cx);
+                    },
+                )))
+                .child(
+                    button("remove-archived", "Delete…")
+                        .label(format!("Delete {name}"))
+                        .text_color(rgb(RED))
+                        .on_click(cx.listener(move |a, _, w, cx| {
+                            cx.stop_propagation();
+                            a.show(Panel::Delete(id.clone()), w, cx);
+                        })),
+                )
+        });
+        let (actions, actions_below) = if narrow {
+            (None, actions)
+        } else {
+            (actions, None)
+        };
         ui::control(("session", i), Role::Button, spoken.join(", "))
             .stop(stop)
             .when_some(focus, |el, focus| el.handle(&focus.handle))
@@ -1312,7 +1349,10 @@ impl Kernel {
             }))
             .unfaded()
             .relative()
+            // The list gives every row the height of the first one.
+            .when(narrow, |el| el.items_start().py(px(10.)))
             .map(|el| match (full, two_lines) {
+                _ if narrow => el,
                 (true, _) => el.min_h(row_height()).py(px(8.)),
                 (_, true) => el.h(scaled(TALL_ROW)),
                 _ => el.h(row_height()),
@@ -1350,30 +1390,27 @@ impl Kernel {
                     .into_any_element(),
                 None => self.sidebar_mark(e, 16.),
             })
-            .child(col().flex_1().min_w_0().child(line).children(second))
+            .child(
+                col()
+                    .flex_1()
+                    .min_w_0()
+                    .child(line.when(narrow, |el| el.h(scaled(40.)).items_start()))
+                    .map(|el| match actions_below {
+                        Some(actions) => el.child(
+                            row()
+                                .w_full()
+                                .gap(px(8.))
+                                .child(col().flex_1().min_w_0().children(second))
+                                .child(actions),
+                        ),
+                        None => el.children(second),
+                    }),
+            )
             .when(
                 self.audio.as_ref().is_some_and(|t| t.playing_in(&key)),
                 |row| row.child(content::file_icon("music", audio::color())),
             )
-            .when(self.panel == Panel::Archive && search, |row| {
-                let id = key.clone();
-                let restored = key.clone();
-                row.child(button("restore-archived", "Restore").on_click(cx.listener(
-                    move |a, _, w, cx| {
-                        cx.stop_propagation();
-                        a.set_archived(&restored, false);
-                        a.sync(w, cx);
-                    },
-                )))
-                .child(
-                    button("remove-archived", "Delete…")
-                        .text_color(rgb(RED))
-                        .on_click(cx.listener(move |a, _, w, cx| {
-                            cx.stop_propagation();
-                            a.show(Panel::Delete(id.clone()), w, cx);
-                        })),
-                )
-            })
+            .children(actions)
             .hover(|s| s.bg(rgb(HOVER)).text_color(rgb(TX)))
             .on_click(cx.listener(move |a, event: &ClickEvent, w, cx| {
                 if active && rename && event.click_count() == 2 {

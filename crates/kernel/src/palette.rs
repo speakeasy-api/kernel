@@ -687,6 +687,8 @@ impl Kernel {
         let narrow = width < 1024.;
         let (items, hidden) = self.palette(narrow, cx);
         self.selected = self.selected.min(items.len().saturating_sub(1));
+        // Titles are what people look for, so other details go below them here.
+        let stacked = cfg!(mobile) || width < 760.;
         let row_height = if narrow || cfg!(mobile) { 44. } else { 34. };
         // One direct child per command, including its optional group caption.
         // The shared archive scroll handle receives selection and query resets.
@@ -717,6 +719,24 @@ impl Kernel {
         let mut previous = None;
         for (i, item) in items.into_iter().enumerate() {
             let active = i == self.selected;
+            let detail = (!item.detail.is_empty()).then(|| {
+                mono()
+                    .truncate()
+                    .text_color(rgb(DIM))
+                    .child(item.detail.clone())
+            });
+            let hint = mono()
+                .flex_none()
+                .text_color(rgb(if active { MUTED } else { DIM }))
+                .child(item.hint.clone());
+            let (below, beside) = if stacked && detail.is_some() {
+                let line = row().w_full().justify_between().gap(px(12.));
+                let detail = detail.map(|detail| detail.flex_1().min_w_0());
+                (Some(line.children(detail).child(hint)), None)
+            } else {
+                let detail = detail.map(|detail| detail.max_w(relative(0.34)));
+                (None, Some((detail, hint)))
+            };
             let mut group = col().flex_none().w_full();
             if previous != Some(item.group) {
                 group = group.child(
@@ -743,7 +763,7 @@ impl Kernel {
                         .id(("command", i))
                         .w_full()
                         .min_h(px(row_height))
-                        .when(item.snippet.is_some(), |s| s.py(px(6.)))
+                        .when(item.snippet.is_some() || below.is_some(), |s| s.py(px(6.)))
                         .px(px(14.))
                         .gap(px(16.))
                         .cursor_pointer()
@@ -767,7 +787,15 @@ impl Kernel {
                             col()
                                 .flex_1()
                                 .min_w_0()
-                                .child(div().truncate().child(item.label))
+                                .child(
+                                    div()
+                                        .when_else(
+                                            stacked,
+                                            |s| s.line_clamp(2).text_ellipsis(),
+                                            |s| s.truncate(),
+                                        )
+                                        .child(item.label),
+                                )
                                 .when_some(item.snippet, |s, (line, range)| {
                                     let mark = HighlightStyle {
                                         color: Some(rgb(TX).into()),
@@ -787,23 +815,10 @@ impl Kernel {
                                                 (!range.is_empty()).then_some((range, mark)),
                                             )),
                                     )
-                                }),
+                                })
+                                .children(below),
                         )
-                        .when(!item.detail.is_empty(), |s| {
-                            s.child(
-                                mono()
-                                    .max_w(relative(0.34))
-                                    .truncate()
-                                    .text_color(rgb(DIM))
-                                    .child(item.detail),
-                            )
-                        })
-                        .child(
-                            mono()
-                                .flex_none()
-                                .text_color(rgb(if active { MUTED } else { DIM }))
-                                .child(item.hint),
-                        )
+                        .when_some(beside, |s, (detail, hint)| s.children(detail).child(hint))
                         .on_mouse_move(cx.listener(move |app, _, _, cx| {
                             if app.selected != i {
                                 app.selected = i;

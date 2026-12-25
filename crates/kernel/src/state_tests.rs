@@ -7,9 +7,9 @@ use runtime::Job;
 use sidebar::Activity;
 use tokio::sync::mpsc::UnboundedReceiver;
 
-type Jobs = UnboundedReceiver<Job>;
+pub(super) type Jobs = UnboundedReceiver<Job>;
 
-fn serve(app: &mut Kernel) -> Jobs {
+pub(super) fn serve(app: &mut Kernel) -> Jobs {
     let (service, jobs) = Runtime::fake();
     app.service = Some(service);
     jobs
@@ -30,7 +30,7 @@ fn calls(jobs: &mut Jobs) -> Vec<(String, Value, runtime::Callback)> {
     calls
 }
 
-fn take(jobs: &mut Jobs, name: &str) -> Vec<(Value, runtime::Callback)> {
+pub(super) fn take(jobs: &mut Jobs, name: &str) -> Vec<(Value, runtime::Callback)> {
     calls(jobs)
         .into_iter()
         .filter(|(n, ..)| n == name)
@@ -39,7 +39,7 @@ fn take(jobs: &mut Jobs, name: &str) -> Vec<(Value, runtime::Callback)> {
 }
 
 /// Kit takes messages into a running turn and can give them back.
-fn kit(app: &mut Kernel, key: &str) {
+pub(super) fn kit(app: &mut Kernel, key: &str) {
     let s = app.sessions.get_mut(key).unwrap();
     s.wire["info"] = json!({"name":"kit"});
     s.wire["capabilities"]["session"]["prompt"] = json!({"delivery":{"steer":{}}});
@@ -443,7 +443,7 @@ fn stopping_in_the_background_asks_for_nothing(cx: &mut TestAppContext) {
         assert_eq!(activity(app, &key), Activity::Ready);
         assert!(!asks(app, &key, w, cx));
         // Neither does closing it.
-        app.close_now(&key, false);
+        app.close_now(&key, false, false);
         event(app, "a", "exit", json!({"message":"closed"}), w, cx);
         assert!(!asks(app, &key, w, cx));
     });

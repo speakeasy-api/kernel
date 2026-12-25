@@ -7,6 +7,12 @@ use std::{collections::VecDeque, time::Instant};
 
 // Only the desktop app can create this viewer. Mesh client IDs must be UUIDs.
 pub(super) const LOCAL: &str = "local";
+// Viewers read what the owner of a process can do from this. An owner that says
+// nothing is older than v9.
+#[cfg(unix)]
+const PROTOCOL: u32 = keeper::HOST_PROTOCOL;
+#[cfg(not(unix))]
+const PROTOCOL: u32 = 9;
 const REPLAY_BYTES: usize = 16 * 1024 * 1024;
 
 const VIEWER_GRACE: Duration = Duration::from_secs(120);
@@ -473,6 +479,7 @@ impl Sessions {
                 for (_, _, event) in &session.replay {
                     session.activity.update(&wire["sessionId"], event);
                 }
+                wire["hostProtocol"] = json!(PROTOCOL);
                 session.wire = Some(wire.clone());
                 session.log(&id, "session_started", None);
                 wire["connectionId"] = json!(alias);
@@ -571,6 +578,10 @@ impl Sessions {
                 .iter_mut()
                 .find(|(_, s)| s.viewers.get(&client).is_some_and(|v| v.alias == alias))
                 .ok_or("Session is not attached on this device")?;
+            // How many other devices would lose the session.
+            if command == "acp_viewers" {
+                return Ok(json!(session.viewers.len() - 1));
+            }
             let id = id.clone();
             // V1 has no turn-start notification or user echo. The initiating
             // viewer renders these optimistically; retain them for new viewers.
@@ -595,10 +606,13 @@ impl Sessions {
             if command == "acp_disconnect" {
                 session.log(&id, "viewer_disconnected", Some(&client));
                 session.viewers.remove(&client);
-                if !session.viewers.is_empty() {
+                if session.viewers.is_empty() {
+                    live.remove(&id);
+                } else if args["end"] != true {
                     return Ok(Value::Null);
                 }
-                live.remove(&id);
+                // The other viewers learn that it ended from its exit event,
+                // which also forgets the session.
             }
             id
         };
@@ -642,6 +656,10 @@ impl Sessions {
             && matches!(command, "acp_permission" | "acp_elicitation" | "acp_cancel")
         {
             self.backend.resolve_action(id, request, decision);
+        }
+        // Tells it apart from only leaving a session that others still view.
+        if command == "acp_disconnect" {
+            return result.map(|_| json!({"ended":true}));
         }
         result
     }

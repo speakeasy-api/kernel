@@ -123,7 +123,7 @@ impl Kernel {
             Panel::Rename(_) => "Rename session",
             Panel::Delete(_) => "Delete archived session?",
             Panel::HideWorkspace { .. } => "Hide workspace?",
-            Panel::Dock => "Agents and tasks",
+            Panel::Dock => "Agents",
             Panel::Preferences => "Session settings",
             Panel::Settings => "Settings",
             Panel::Shortcuts => "Keyboard shortcuts",
@@ -1434,7 +1434,7 @@ impl Kernel {
             .p(px(10.))
             .gap(px(4.));
         match &self.panel {
-            Panel::Dock => pane = pane.h(px(limit)).child(self.dock_panel(w, cx)),
+            Panel::Dock => pane = pane.h(px(limit)).child(self.dock_panel(cx)),
             Panel::Preferences => {
                 pane = pane
                     .w(px(width.min(480.)))
@@ -1453,6 +1453,9 @@ impl Kernel {
             Panel::Search => unreachable!("palette has its own layout"),
             Panel::Archive => {
                 let ids = self.archive_matches(cx);
+                let narrow =
+                    cfg!(mobile) || width < f32::from(scaled(560.).to_pixels(w.rem_size()));
+                let most = if narrow { limit } else { 360. };
                 if ids.is_empty() {
                     pane = pane.child(
                         div()
@@ -1471,7 +1474,7 @@ impl Kernel {
                                         a.session_row(
                                             &ids[i],
                                             i,
-                                            sidebar::Place::Found,
+                                            sidebar::Place::Found { narrow },
                                             sidebar::Reveal::Nothing,
                                             None,
                                             cx,
@@ -1482,7 +1485,7 @@ impl Kernel {
                         )
                         .track_scroll(&self.palette_scroll)
                         .w_full()
-                        .h(px((limit - 120.).clamp(48., 360.))),
+                        .h(px((limit - 120.).min(most).max(48.))),
                     );
                 }
             }

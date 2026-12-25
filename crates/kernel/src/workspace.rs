@@ -505,6 +505,12 @@ fn label(host: &str) -> String {
 }
 
 // Remote paths use the destination's separator even when the controller runs another OS.
+/// The last part of a path, which names the project in it.
+fn folder_name(path: &str) -> &str {
+    let mut parts = path.rsplit(['/', '\\']);
+    parts.find(|part| !part.is_empty()).unwrap_or(path)
+}
+
 fn split_path(path: &str) -> (&str, String) {
     let (sep, root) = if path.starts_with('/') {
         ('/', 1)
@@ -567,9 +573,22 @@ pub(super) struct Origin {
     host: String,
     machine: String,
     folder: String,
-    /// Start in a copy of that folder instead of a folder already there.
-    copy: bool,
+    place: Place,
 }
+/// Where the project is on a machine that was chosen for it. Kernel neither
+/// guesses a folder nor copies one, so the user settles this.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Place {
+    Undecided,
+    /// In the folder that the form shows.
+    There,
+    Copy,
+}
+/// What a copy takes along, and what it does to the folder it comes from.
+const COPIES: &str = "Takes the current commit with its history, your uncommitted changes and new files. \
+    Files that Git ignores, such as installed dependencies, are left out. \
+    A folder without Git is copied whole. \
+    The original stays as it is, and the two are not kept in sync.";
 
 /// The settings that the start form offers besides the harness's own setup.
 const SETTINGS: [(&str, &str); 2] = [("model", "Model"), ("mode", "Mode")];
@@ -692,7 +711,7 @@ impl Workspace {
         });
         cx.subscribe(&cwd, |this, _, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Change) {
-                this.keep_folder();
+                this.keep_folder(cx);
                 this.edited(cx);
                 this.watch_folder(cx);
             }
@@ -952,6 +971,7 @@ impl Workspace {
             w,
             cx,
         );
+        self.keep_folder(cx);
     }
 
     /// Fill in the form for a demo scene. No id means a custom command.
@@ -1183,13 +1203,19 @@ impl Workspace {
     }
 
     fn copying(&self) -> Option<&Origin> {
-        self.origin.as_ref().filter(|origin| origin.copy)
+        let origin = self.origin.as_ref();
+        origin.filter(|origin| origin.place == Place::Copy)
     }
 
-    /// The user chose a folder that is already on this machine.
-    fn keep_folder(&mut self) {
+    /// The form names a folder on this machine, or none yet.
+    fn keep_folder(&mut self, cx: &App) {
+        let empty = self.cwd.read(cx).value().trim().is_empty();
         if let Some(origin) = &mut self.origin {
-            origin.copy = false;
+            origin.place = if empty {
+                Place::Undecided
+            } else {
+                Place::There
+            };
         }
     }
 
@@ -1205,13 +1231,13 @@ impl Workspace {
         if self.origin.as_ref().is_some_and(|o| o.host == host) {
             self.origin = None;
         } else if let Some(origin) = &mut self.origin {
-            origin.copy = false;
+            origin.place = Place::Undecided;
         } else if absolute(&folder) {
             self.origin = Some(Origin {
                 host: self.host.clone(),
                 machine: self.machine_mention(&self.host),
                 folder: folder.clone(),
-                copy: false,
+                place: Place::Undecided,
             });
         }
         cx.emit(WorkspaceEvent::Machine { host, folder });
@@ -1468,9 +1494,15 @@ impl Workspace {
             return Err("Select an online machine.".into());
         }
         let copying = self.copying();
-        let folder = match copying {
-            Some(origin) => Ok(origin.folder.clone()),
-            None => self.cwd(cx),
+        let folder = match &self.origin {
+            Some(origin) if origin.place == Place::Copy => Ok(origin.folder.clone()),
+            Some(origin) if origin.place == Place::Undecided => Err(format!(
+                "Choose a folder on {}, or copy {} from {}.",
+                self.machine_mention(&self.host),
+                folder_name(&origin.folder),
+                origin.machine
+            )),
+            _ => self.cwd(cx),
         };
         let mut harness = self.agent(folder.as_deref().unwrap_or_default(), cx)?;
         let cwd = folder?;
@@ -1503,7 +1535,7 @@ impl Workspace {
 
     fn select_path(&mut self, path: String, w: &mut Window, cx: &mut Context<Self>) {
         set(&self.cwd, path, w, cx);
-        self.keep_folder();
+        self.keep_folder(cx);
         self.page = Page::Form;
         self.edited(cx);
         self.watch_folder(cx);
@@ -2380,7 +2412,11 @@ impl Workspace {
     }
 
     fn welcome_needed(&self) -> bool {
-        self.used.is_empty() && self.recent.is_empty() && self.profiles.is_empty()
+        // Whoever brings a project from another machine knows all this.
+        self.origin.is_none()
+            && self.used.is_empty()
+            && self.recent.is_empty()
+            && self.profiles.is_empty()
     }
 
     /// Shown until this machine has a session, and only as long as it helps.
@@ -2413,6 +2449,7 @@ impl Workspace {
             self.harness_open = true;
         }
         self.harness_open |= self.unready(cx);
+        self.folder_open |= self.origin.is_some();
         if self.copying().is_some() {
             return;
         }
@@ -2456,7 +2493,10 @@ impl Workspace {
                     .min_h(px(if cfg!(mobile) { ui::TOUCH } else { 32. }))
                     .max_w_full()
                     .px(px(12.))
-                    .gap(px(6.))
+                    .py(px(2.))
+                    // A value without room beside the name goes below it whole.
+                    .flex_wrap()
+                    .gap_x(px(6.))
                     .border_1()
                     .border_color(rgb(if shown { MUTED } else { EDGE }))
                     .hover(|s| s.bg(rgb(HOVER)).border_color(rgb(MUTED)))
@@ -2466,10 +2506,10 @@ impl Workspace {
                             .text_color(rgb(MUTED))
                             .child(name.to_owned()),
                     )
-                    .child(div().min_w_0().child(value))
+                    .child(div().max_w_full().child(value))
                     .children(last.map(|last| {
                         div()
-                            .min_w_0()
+                            .max_w_full()
                             .text_color(rgb(MUTED))
                             .child(format!("last time {last}"))
                     }))
@@ -2551,23 +2591,6 @@ impl Workspace {
             .gap(px(10.))
             .child(caption("Machine"))
             .child(choices)
-            .when_some(self.origin.as_ref(), |el, origin| {
-                let folder = origin.folder.rsplit(['/', '\\']).next().unwrap_or_default();
-                let copy = origin.copy;
-                el.child(
-                    ui::checkbox(
-                        "copy-folder",
-                        format!("Start in a copy of {folder} from {}", origin.machine),
-                        copy,
-                    )
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        if let Some(origin) = &mut this.origin {
-                            origin.copy = !copy;
-                        }
-                        this.edited(cx);
-                    })),
-                )
-            })
     }
 
     fn setting_choices(&self, index: usize, cx: &Context<Self>) -> Div {
@@ -2694,21 +2717,13 @@ impl Workspace {
         let settings = group()
             .gap(px(8.))
             .when(!self.folder_open, |el| {
-                let name = folder
-                    .rsplit(['/', '\\'])
-                    .find(|part| !part.is_empty())
-                    .unwrap_or(&folder);
+                let name = folder_name(&folder);
                 let extra = self.extra_count(cx);
                 let value = match extra {
                     0 => name.to_owned(),
                     1 => format!("{name} and 1 more folder"),
                     _ => format!("{name} and {extra} more folders"),
                 };
-                let copied = self.copying().map(|origin| {
-                    let name = origin.folder.rsplit(['/', '\\']).next();
-                    format!("Copy of {}", name.unwrap_or_default())
-                });
-                let value = copied.unwrap_or(value);
                 el.child(
                     closed("change-folder", "Project folder", "folder", value)
                         .when(cfg!(desktop), |el| {
@@ -2780,10 +2795,106 @@ impl Workspace {
     }
 
     fn folder_choices(&self, cx: &Context<Self>) -> Div {
+        let Some(origin) = &self.origin else {
+            return col()
+                .mt(px(10.))
+                .gap(px(10.))
+                .child(caption("Project folder"))
+                .child(self.folder_fields(cx))
+                .child(self.extra_directories(cx));
+        };
+        let project = folder_name(&origin.folder);
+        let here = self.machine_mention(&self.host);
+        let option = |id: &'static str, place: Place, title: String, about: &'static str| {
+            let selected = origin.place == place;
+            let label = if about.is_empty() {
+                title.clone()
+            } else {
+                format!("{title}. {about}")
+            };
+            ui::control(id, Role::RadioButton, label)
+                .toggled(selected)
+                .w_full()
+                .min_h(px(if cfg!(mobile) { ui::TOUCH } else { 32. }))
+                .items_start()
+                .gap(px(9.))
+                .px(px(12.))
+                .py(px(if cfg!(mobile) { 12. } else { 7. }))
+                .hover(|s| s.bg(rgb(HOVER)))
+                .child(ui::radio_mark(selected).mt(px(3.)))
+                .child(
+                    col()
+                        .flex_1()
+                        .min_w_0()
+                        .gap(px(2.))
+                        .child(div().line_height(scaled(20.)).child(title))
+                        .when(!about.is_empty(), |el| {
+                            el.child(
+                                div()
+                                    .text_size(scaled(12.))
+                                    .line_height(scaled(17.))
+                                    .text_color(rgb(MUTED))
+                                    .child(about),
+                            )
+                        }),
+                )
+                .on_click(cx.listener(move |this, _, w, cx| {
+                    if let Some(origin) = &mut this.origin {
+                        origin.place = place;
+                    }
+                    if cfg!(desktop) && place == Place::There {
+                        this.cwd.update(cx, |input, cx| input.focus(w, cx));
+                    }
+                    this.edited(cx);
+                }))
+        };
+        let copying = origin.place == Place::Copy;
         col()
             .mt(px(10.))
             .gap(px(10.))
             .child(caption("Project folder"))
+            .child(div().line_height(scaled(20.)).child(if origin.place == Place::Undecided {
+                format!("{project} has no session on {here} yet, so Kernel does not know its folder there.")
+            } else {
+                format!("Where {project} is on {here}:")
+            }))
+            .child(
+                ui::radio_group("project-place", "Project folder")
+                    .flex()
+                    .flex_col()
+                    .border_1()
+                    .border_color(rgb(EDGE))
+                    .child(option(
+                        "folder-there",
+                        Place::There,
+                        format!("Use a folder that is already on {here}"),
+                        "",
+                    ))
+                    .when(!copying, |el| {
+                        let fields = self.folder_fields(cx);
+                        el.child(fields.pl(px(35.)).pr(px(12.)).pb(px(12.)))
+                    })
+                    .child(
+                        option(
+                            "folder-copy",
+                            Place::Copy,
+                            format!("Copy {project} from {}", origin.machine),
+                            COPIES,
+                        )
+                        .border_t_1()
+                        .border_color(rgb(EDGE)),
+                    ),
+            )
+            // A copy cannot take them along, so they stay visible to be removed.
+            .when(!copying || self.extra_count(cx) > 0, |el| {
+                el.child(self.extra_directories(cx))
+            })
+    }
+
+    /// The path, with folders used before.
+    fn folder_fields(&self, cx: &Context<Self>) -> Div {
+        col()
+            .gap(px(10.))
             .child(
                 row()
                     .items_end()
@@ -2810,11 +2921,7 @@ impl Workspace {
                     group()
                         .mt(px(2.))
                         .children(self.recent.iter().enumerate().map(|(i, path)| {
-                            let name = path
-                                .rsplit(['/', '\\'])
-                                .find(|p| !p.is_empty())
-                                .unwrap_or(path)
-                                .to_owned();
+                            let name = folder_name(path).to_owned();
                             let hint = path.clone();
                             button(("recent", i), name, false, cx, move |this, w, cx| {
                                 this.select_path(this.recent[i].clone(), w, cx)
@@ -2837,7 +2944,6 @@ impl Workspace {
                         })),
                 )
             })
-            .child(self.extra_directories(cx))
     }
 
     fn harness_choices(&self, width: f32, cx: &Context<Self>) -> Div {
@@ -3588,6 +3694,8 @@ impl Render for Workspace {
                     "Checking folder…"
                 } else if empty && ready {
                     "Start without a task"
+                } else if ready && self.copying().is_some() {
+                    "Copy and start"
                 } else {
                     "Start session"
                 },
@@ -4147,7 +4255,7 @@ mod tests {
     fn the_machine_model_and_mode_are_chosen_before_a_task_is_sent(
         cx: &mut gpui_kit::TestAppContext,
     ) {
-        use super::{Choice, Workspace, WorkspaceEvent, preferences::Profile};
+        use super::{Choice, PRESETS, Place, Workspace, WorkspaceEvent, preferences::Profile};
         use gpui_kit::{AppContext as _, VisualTestContext};
         cx.update(gpui_kit::init);
         let heard = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
@@ -4183,7 +4291,7 @@ mod tests {
             p.picks.insert("mode", Some(option("mode", "plan")));
             assert_eq!(p.launch_options().unwrap(), [option("mode", "plan")]);
             // A profile gives the rest. What was changed here goes first.
-            let mut profile = Profile::sample("Deep", harness);
+            let mut profile = Profile::sample("Deep", harness.clone());
             profile.options = vec![option("model", "big"), option("mode", "auto")];
             p.profiles = vec![profile];
             p.selection = Choice::Profile(0);
@@ -4197,15 +4305,45 @@ mod tests {
             // Another machine keeps the task and can take a copy of the folder.
             p.set_task("Go", w, cx);
             p.move_to(1, cx);
-            let origin = p.origin.as_mut().unwrap();
-            assert_eq!((origin.machine.as_str(), origin.copy), ("this computer", false));
-            origin.copy = true;
+            // The app answers with a form for that machine, which knows no folder.
+            let template = json!({"cwd":""});
+            p.open("peer".into(), vec!["".into(), "peer".into()], template, w, cx);
+            assert_eq!(p.origin.as_ref().unwrap().place, Place::Undecided, "nothing is copied unasked");
+            p.paths = json!({"kit":"/bin/kit"});
+            p.selection = Choice::Preset(PRESETS.iter().position(|p| p.id == "kit").unwrap());
+            let name = super::folder_name(&path);
+            assert_eq!(
+                p.blocked(cx).unwrap(),
+                format!("Choose a folder on Studio, or copy {name} from this computer.")
+            );
+            p.reveal_missing(cx);
+            assert!(p.folder_open && p.welcome().is_none());
+            p.origin.as_mut().unwrap().place = Place::Copy;
+            assert_eq!(p.harness(cx).unwrap()["cwd"], path, "what is copied");
+            assert!(p.blocked(cx).is_none());
+            super::set(&p.cwd, "/srv/project", w, cx);
+            p.keep_folder(cx);
+            assert_eq!(p.origin.as_ref().unwrap().place, Place::There);
+            assert_eq!(p.harness(cx).unwrap()["cwd"], "/srv/project");
+            p.selection = Choice::Custom;
+            super::set(&p.executable, "agent", w, cx);
+            p.origin.as_mut().unwrap().place = Place::Copy;
             assert_eq!(p.harness(cx).err().unwrap(), "A custom command can’t start in a copy. Choose a harness.");
-            p.keep_folder();
-            assert!(p.copying().is_none() && p.task(cx) == "Go");
+            assert_eq!(p.task(cx), "Go");
+            p.move_to(0, cx);
+            assert!(p.origin.is_none(), "back where the project is");
+            p.open("".into(), vec!["".into(), "peer".into()], harness, w, cx);
+            p.learn(cx);
+            p.picks.insert("mode", Some(option("mode", "plan")));
         });
         cx.run_until_parked();
-        assert_eq!(heard.take(), [("peer".to_owned(), json!(path))]);
+        assert_eq!(
+            heard.take(),
+            [
+                ("peer".to_owned(), json!(path)),
+                (String::new(), json!(path))
+            ]
+        );
         form.update_in(cx, |p, w, cx| p.submit(w, cx));
         cx.run_until_parked();
         assert_eq!(

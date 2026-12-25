@@ -33,7 +33,8 @@ pub(super) struct Environment {
     list: ListState,
     names: UniformListScrollHandle,
     names_folded: bool,
-    others: bool,
+    /// What is compared, in full, with the other worktrees.
+    about: bool,
     /// The pointer went down on a line number and picks lines until it goes up.
     picking: bool,
     transfer: Option<Transfer>,
@@ -60,7 +61,7 @@ impl Default for Environment {
             names: UniformListScrollHandle::new(),
             // A phone needs the room for the lines.
             names_folded: cfg!(mobile),
-            others: false,
+            about: false,
             picking: false,
             transfer: None,
             transfer_error: None,
@@ -891,7 +892,8 @@ impl Kernel {
         let entries = review.names().len();
         // Short enough to leave most of the page to the lines.
         // A row cut in half shows that more follow.
-        let limit = f32::from(w.viewport_size().height) * 0.3 / height;
+        let page = f32::from(w.viewport_size().height);
+        let limit = page * if page < 760. { 0.2 } else { 0.3 } / height;
         let rows = if entries as f32 <= limit {
             entries as f32
         } else {
@@ -1033,7 +1035,7 @@ impl Kernel {
         }
         let content = match item {
             Item::Intro => self.changes_intro(cx).into_any_element(),
-            Item::Group(origin) => group(origin).into_any_element(),
+            Item::Group(origin) => group(origin, self.environment.names_folded).into_any_element(),
             Item::File(file) => self.change_header(file, cx).into_any_element(),
             Item::Row(file, row) => self.change_line(file, row, cx).into_any_element(),
             Item::Message(file) => self.change_message(file, cx).into_any_element(),
@@ -1047,17 +1049,18 @@ impl Kernel {
             .into_any_element()
     }
 
-    /// What is compared, and what this list cannot know.
+    /// What is compared, in one line, so that the changes follow at once. What
+    /// limits the list always shows. The rest opens on request.
     fn changes_intro(&self, cx: &mut Context<Self>) -> Div {
         let env = &self.environment;
-        let body = col().w_full().py(px(12.)).gap(px(8.)).child(
-            mono().child(SelectableText::new("review-path", env.path.clone()).in_paint_order()),
-        );
+        let path =
+            || mono().child(SelectableText::new("review-path", env.path.clone()).in_paint_order());
+        let body = col().w_full().gap(px(8.));
         let Some(review) = &env.review else {
-            return body;
+            return body.py(px(12.)).child(path());
         };
         if !review.git {
-            return body.child(
+            return body.py(px(12.)).child(path()).child(
                 "This folder isn’t in a Git repository, so there is nothing to compare it with.",
             );
         }
@@ -1067,39 +1070,56 @@ impl Kernel {
                 .text_color(rgb(MUTED))
                 .child(text)
         };
+        // A copy under way is of the folder that is shown.
         let others: Vec<_> = review
             .worktrees
             .iter()
-            .filter(|path| **path != env.path)
+            .filter(|path| **path != env.path && !env.locked())
             .cloned()
             .collect();
+        let mut summary = review.summary.to_owned();
+        match others.len() {
+            0 => (),
+            1 => summary.push_str(" · 1 other worktree"),
+            n => summary.push_str(&format!(" · {n} other worktrees")),
+        }
         let hint = if cfg!(mobile) {
             "Tap a line, then another, to write to the agent about them."
         } else {
             "Click a line number, or press N, to write to the agent about those lines."
         };
-        body.when(review.files.is_empty(), |body| body.child("No changes."))
-            .child(caption(review.against.clone()))
-            .children(review.limits.iter().cloned().map(caption))
-            .when(!review.files.is_empty(), |body| {
-                body.child(caption(hint.into()))
-            })
-            // A copy under way is of the folder that is shown.
-            .when(!others.is_empty() && !env.locked(), |body| {
+        let empty = review.files.is_empty();
+        let about = env.about || empty;
+        body.py(px(if empty { 12. } else { 4. }))
+            .when(empty, |body| body.child("No changes."))
+            .when(!empty, |body| {
                 body.child(
-                    ui::control("other-worktrees", Role::Button, "Other worktrees")
-                        .aria_expanded(env.others)
+                    ui::control("about-changes", Role::Button, summary.clone())
+                        .aria_expanded(env.about)
+                        .w_full()
                         .min_h(px(if cfg!(mobile) { ui::TOUCH } else { 28. }))
                         .gap(px(8.))
-                        .child(chevron(env.others))
-                        .child(format!("Other worktrees ({})", others.len()))
+                        .text_size(scaled(12.))
+                        .text_color(rgb(MUTED))
+                        .hover(|s| s.text_color(rgb(TX)))
+                        .child(chevron(env.about))
+                        .child(div().flex_1().min_w_0().child(summary))
                         .on_click(cx.listener(|app, _, _, cx| {
-                            app.environment.others ^= true;
+                            app.environment.about ^= true;
                             cx.notify();
                         })),
                 )
-                .when(env.others, |body| {
-                    body.children(others.into_iter().enumerate().map(|(index, path)| {
+            })
+            .children(review.limits.iter().cloned().map(caption))
+            // Another worktree than the one that the session works in.
+            .when(about || env.path != env.home, |body| body.child(path()))
+            .when(about, |body| {
+                body.child(caption(review.against.clone()))
+                    .when(!empty, |body| body.child(caption(hint.into())))
+                    .when(!others.is_empty(), |body| {
+                        body.child(caption("Other worktrees:".into()))
+                    })
+                    .children(others.into_iter().enumerate().map(|(index, path)| {
                         ui::control(("worktree", index), Role::Button, format!("Review {path}"))
                             .font_family(MONO)
                             .text_size(scaled(12.))
@@ -1114,7 +1134,6 @@ impl Kernel {
                                 cx.listener(move |app, _, _, cx| app.review_worktree(&path, cx)),
                             )
                     }))
-                })
             })
     }
 
@@ -1124,7 +1143,7 @@ impl Kernel {
             return;
         }
         env.path = path.to_owned();
-        (env.review, env.review_error, env.others) = (None, None, false);
+        (env.review, env.review_error, env.about) = (None, None, false);
         self.review_environment(cx);
     }
 
@@ -1467,18 +1486,24 @@ fn chevron(open: bool) -> Svg {
     icon(if open { "chevron-down" } else { "chevron" }, 12., MUTED)
 }
 
-fn group(origin: Origin) -> Div {
+/// Says what the files below have in common. The list of files has the names of
+/// the groups, so they show here only while it is folded.
+fn group(origin: Origin, named: bool) -> Div {
     col()
         .w_full()
-        .pt(px(16.))
-        .gap(px(2.))
-        .child(div().font_weight(FontWeight::MEDIUM).child(origin.title()))
-        .child(
-            div()
-                .text_size(scaled(12.))
-                .text_color(rgb(MUTED))
-                .child(origin.detail()),
-        )
+        .pt(px(8.))
+        .pb(px(4.))
+        .text_size(scaled(12.))
+        .text_color(rgb(MUTED))
+        .when(named, |s| {
+            s.child(
+                div()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(rgb(TX))
+                    .child(origin.title()),
+            )
+        })
+        .child(origin.detail())
 }
 
 fn button(id: &'static str, label: &'static str) -> ui::Control {

@@ -221,7 +221,13 @@ pub(super) struct Lifecycle {
     local: Value,
     polling: bool,
     focus: Option<FocusHandle>,
+    // How many other devices have the session open whose end is being asked about.
+    others: Option<u64>,
 }
+
+/// From this version, a host ends a process that other devices still view, and
+/// can say how many those are.
+const ENDS_FOR_ALL: u64 = 9;
 
 impl Kernel {
     // The second value is whether this window can stop the work itself.
@@ -239,6 +245,12 @@ impl Kernel {
         local[id].as_str().filter(|_| entry.host.is_empty())
     }
 
+    /// Whether the conversation can go on after its agent process ends.
+    pub(super) fn resumes(&self, key: &str) -> bool {
+        let entry = self.catalog.get(key);
+        entry.is_some_and(|e| resumable(e, self.sessions.get(key)))
+    }
+
     fn named(&self, key: &str) -> String {
         self.catalog
             .get(key)
@@ -248,6 +260,7 @@ impl Kernel {
 
     /// Queued messages wait for the user instead of the agent.
     pub(super) fn hold_queue(&mut self, key: &str) {
+        self.edit_moved(key, self.unsent.count(key));
         if let Some(s) = self.sessions.get_mut(key)
             && !s.queued.is_empty()
         {
@@ -429,7 +442,8 @@ impl Kernel {
 
     // End the process
 
-    /// Ends the agent process. Another device viewing the session keeps it alive.
+    /// Ends the agent process with everything it runs, for every device that has
+    /// the session open.
     pub(super) fn close_session(&mut self, key: &str, w: &mut Window, cx: &mut Context<Self>) {
         let (Some(entry), Some(s)) = (self.catalog.get(key), self.sessions.get(key)) else {
             return;
@@ -442,27 +456,103 @@ impl Kernel {
         } else if !s.connected() {
             self.drop_session(key, cx);
         } else if self.work(entry).0 > Work::Idle || !resumable(entry, Some(s)) {
-            self.ask(Action::Close(key.into()), w, cx);
+            self.ask_to_end(key, None, w, cx);
+            if self.ends_for_all(key) {
+                self.rpc(key, "acp_viewers", json!({}), |app, key, others, _, cx| {
+                    if app.panel == Panel::Confirm(Action::Close(key)) {
+                        app.lifecycle.others = others.ok().and_then(|n| n.as_u64());
+                        cx.notify();
+                    }
+                });
+            }
+        } else if self.ends_for_all(key) {
+            // Nothing is lost here, but another device may be using it.
+            self.rpc(key, "acp_viewers", json!({}), |app, key, others, w, cx| {
+                let others = others.ok().and_then(|n| n.as_u64());
+                let idle = |e| app.work(e).0 == Work::Idle;
+                if others == Some(0) && app.catalog.get(&key).is_some_and(idle) {
+                    app.close_now(&key, true, false);
+                } else {
+                    app.ask_to_end(&key, others, w, cx);
+                }
+                cx.notify();
+            });
         } else {
-            self.close_now(key, true);
+            self.close_now(key, true, false);
         }
         cx.notify();
     }
 
-    pub(super) fn close_now(&mut self, key: &str, announce: bool) {
+    fn ask_to_end(
+        &mut self,
+        key: &str,
+        others: Option<u64>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.lifecycle.others = others;
+        self.ask(Action::Close(key.into()), w, cx);
+    }
+
+    fn ends_for_all(&self, key: &str) -> bool {
+        let s = self.sessions.get(key);
+        s.is_some_and(|s| s.wire["hostProtocol"].as_u64() >= Some(ENDS_FOR_ALL))
+    }
+
+    /// Without other machines, nobody else can have a session open.
+    fn shared(&self) -> bool {
+        self.mesh["network"].as_str().is_some_and(|n| !n.is_empty())
+    }
+
+    /// What ending the process means for other devices.
+    fn others_lose(&self, key: &str) -> Option<String> {
+        if !self.ends_for_all(key) {
+            return self.shared().then(|| "It runs in an older version of Kernel. If another device has it open, the agent goes on until you end it there too.".into());
+        }
+        match self.lifecycle.others {
+            Some(0) => None,
+            Some(1) => Some("Another device has this session open and loses it too.".into()),
+            Some(n) => Some(format!(
+                "{n} other devices have this session open and lose it too."
+            )),
+            None => self
+                .shared()
+                .then(|| "Any other device that has it open loses it too.".into()),
+        }
+    }
+
+    /// Leaves the session, which ends its process unless another device has it
+    /// open. With `end`, which only the user may confirm, it ends in any case.
+    pub(super) fn close_now(&mut self, key: &str, announce: bool, end: bool) {
         self.hold_queue(key);
+        let known = self.ends_for_all(key);
         if let Some(s) = self.sessions.get_mut(key) {
             s.closing = true;
         }
         self.rpc(
             key,
             "acp_disconnect",
-            json!({}),
+            if end && known {
+                json!({"end":true})
+            } else {
+                json!({})
+            },
             move |app, key, result, w, cx| match result {
-                Ok(_) => {
+                Ok(reply) => {
                     let title = app.named(&key);
+                    // The host tells ending the process from only leaving it.
+                    let ended = reply["ended"] == true || !known && !app.shared();
+                    if announce && !ended {
+                        let why = if known {
+                            "Its agent goes on, because another device has it open."
+                        } else {
+                            "It runs in an older version of Kernel, so its agent goes on if another device has it open."
+                        };
+                        app.inform(None, format!("Closed “{title}” on this device. {why}"));
+                    }
                     app.drop_session(&key, cx);
                     if announce
+                        && ended
                         && let Some(entry) = app.catalog.get(&key)
                         && resumable(entry, None)
                     {
@@ -490,6 +580,7 @@ impl Kernel {
     /// Forget a connection but keep everything the user has not sent.
     pub(super) fn drop_session(&mut self, key: &str, cx: &App) {
         self.leave_preview(key);
+        self.hold_undelivered(key);
         self.hold_queue(key);
         self.stash_draft_files(key, cx);
         if let Some(s) = self.sessions.remove(key) {
@@ -615,7 +706,7 @@ impl Kernel {
             }
         }
         for key in end {
-            self.close_now(&key, true);
+            self.close_now(&key, true, true);
         }
         for (key, reopen) in stopped {
             let left = self.archive_family(&key, "Stopped and archived “{}”.", reopen);
@@ -828,15 +919,16 @@ impl Kernel {
                 let title = self.named(key);
                 if work > Work::Idle {
                     lines.push(format!("“{title}” {}.", work.says(self.background(key))));
-                    lines.push("Ending the process stops it.".into());
+                    lines.push("Ending the process stops all of its work.".into());
                 } else {
                     lines.push(format!("This ends the agent process of “{title}”."));
                 }
+                lines.extend(self.others_lose(key));
                 lines.push(
-                    if entry.is_some_and(|e| resumable(e, self.sessions.get(key))) {
+                    if self.resumes(key) {
                         "The conversation is saved. Select it in the sidebar to resume."
                     } else {
-                        "This agent cannot resume conversations. You will not be able to continue this one unless it is open on another device."
+                        "This agent cannot resume conversations. You will not be able to continue this one."
                     }
                     .into(),
                 );
@@ -901,7 +993,7 @@ impl Kernel {
                 if self.catalog.get(&key).is_some_and(busy) {
                     self.begin_stop(&key, vec![key.clone()], false, cx);
                 } else {
-                    self.close_now(&key, true);
+                    self.close_now(&key, true, true);
                 }
             }
             Action::Quit => cx.quit(),
@@ -925,6 +1017,7 @@ impl Kernel {
         if held.is_empty() && agents == 0 {
             return None;
         }
+        let editing = self.edited_held(&key);
         let ending = self.is_stopping(&key);
         let ready = session.connected() && !ending && session.stopping.is_none();
         let says = if session.stopping.is_some() || ending {
@@ -987,7 +1080,7 @@ impl Kernel {
                             .text_color(rgb(MUTED))
                             .child(says),
                     )
-                    .when(ready && certain > 1, |el| {
+                    .when(ready && certain > 1 && editing.is_none(), |el| {
                         el.child(ui::button("send-all", "Send all", Kind::Quiet).on_click(
                             cx.listener(move |app, _, _, cx| {
                                 for message in app.unsent.take_all(&all) {
@@ -1004,6 +1097,11 @@ impl Kernel {
                     }),
             );
         for (index, (text, blocks)) in held.iter().enumerate() {
+            // Stop came while this message was being edited.
+            if editing == Some(index) {
+                list = list.children(self.edit_form(&key, cx));
+                continue;
+            }
             let files = blocks.iter().filter(|b| b["type"] != "text").count();
             let files = match files {
                 0 => String::new(),
@@ -1042,7 +1140,10 @@ impl Kernel {
                     |app, key, _, message, _, cx| app.send(key, message.0, message.1, cx);
                 tools.push(tool("send", "Send", send));
             }
-            tools.push(tool("edit", "Edit", Self::edit_held));
+            // One at a time, or the words typed in the other would be lost.
+            if editing.is_none() {
+                tools.push(tool("edit", "Edit", Self::edit_held));
+            }
             tools.push(tool("remove", "Remove", Self::remove_held));
             list = list
                 .child(waiting_message(w, text.trim(), note, tools).id(("held-message", index)));
@@ -1077,8 +1178,14 @@ impl Kernel {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let (text, mut blocks) = message.clone();
-        unsent::settle(&mut blocks);
+        // A draft would look as if the agent never had it.
+        if unsent::doubted(&message.1) {
+            let text = message.0.clone();
+            self.unsent.insert(key, index, message);
+            self.start_edit(key, true, index, text, w, cx);
+            return;
+        }
+        let (text, blocks) = message.clone();
         let views = self.sessions.get(key).and_then(|s| s.views.as_ref());
         let restored = views.and_then(|views| {
             views
@@ -1171,6 +1278,7 @@ type Run = fn(&mut Kernel, &str, usize, Message, &mut Window, &mut Context<Kerne
 pub(super) mod tests {
     use super::*;
     // GPUI's glob would shadow the standard attribute.
+    use crate::state_tests::{serve, take};
     use ::core::prelude::v1::test;
     use gpui_kit::{KeyUpEvent, TestAppContext, VisualTestContext, component::Root};
 
@@ -1583,6 +1691,130 @@ pub(super) mod tests {
             let fragile = add(app, "c", false, w, cx);
             app.close_session(&fragile, w, cx);
             assert!(asks(app), "its conversation cannot be resumed");
+        });
+    }
+
+    /// A host that can end a session for everybody.
+    fn hosted(app: &mut Kernel, key: &str) {
+        app.mesh["network"] = json!("net");
+        app.sessions.get_mut(key).unwrap().wire["hostProtocol"] = json!(ENDS_FOR_ALL);
+    }
+
+    #[gpui_kit::test]
+    fn only_a_confirmed_end_takes_the_session_from_other_devices(cx: &mut TestAppContext) {
+        let (app, cx) = open(cx);
+        app.update_in(cx, |app, w, cx| {
+            let mut jobs = serve(app);
+            // Nobody else has it open, so nothing is asked and nobody is cut off.
+            let key = add(app, "a", true, w, cx);
+            hosted(app, &key);
+            app.close_session(&key, w, cx);
+            let (_, done) = take(&mut jobs, "acp_viewers").remove(0);
+            done(app, Ok(json!(0)), w, cx);
+            assert!(!asks(app));
+            let (args, done) = take(&mut jobs, "acp_disconnect").remove(0);
+            assert!(args["end"].is_null());
+            // A device that opened it in the meantime keeps it.
+            done(app, Ok(Value::Null), w, cx);
+            assert!(!app.sessions.contains_key(&key) && app.has_notices());
+
+            // Another device has the idle session open.
+            let key = add(app, "b", true, w, cx);
+            hosted(app, &key);
+            app.close_session(&key, w, cx);
+            let (_, done) = take(&mut jobs, "acp_viewers").remove(0);
+            done(app, Ok(json!(1)), w, cx);
+            assert!(asks(app));
+            assert!(app.others_lose(&key).unwrap().contains("Another device"));
+            app.show(Panel::None, w, cx);
+            assert!(take(&mut jobs, "acp_disconnect").is_empty(), "kept");
+            app.confirmed(Action::Close(key.clone()), w, cx);
+            let (args, done) = take(&mut jobs, "acp_disconnect").remove(0);
+            assert_eq!(args["end"], true);
+            done(app, Ok(json!({"ended":true})), w, cx);
+            assert!(!app.sessions.contains_key(&key));
+
+            // Work that stops only with the process asks at once.
+            let key = add(app, "c", true, w, cx);
+            hosted(app, &key);
+            work_on(app, &key);
+            app.close_session(&key, w, cx);
+            assert!(asks(app));
+            assert!(app.others_lose(&key).unwrap().contains("Any other device"));
+            let (_, done) = take(&mut jobs, "acp_viewers").remove(0);
+            done(app, Ok(json!(2)), w, cx);
+            assert!(app.others_lose(&key).unwrap().contains("2 other devices"));
+
+            // An older host is not told what it would ignore.
+            app.sessions.get_mut(&key).unwrap().wire["hostProtocol"] = Value::Null;
+            assert!(app.others_lose(&key).unwrap().contains("older version"));
+            app.close_now(&key, true, true);
+            let (args, _) = take(&mut jobs, "acp_disconnect").remove(0);
+            assert!(args["end"].is_null());
+        });
+    }
+
+    #[gpui_kit::test]
+    fn archiving_switching_and_reconnecting_never_end_a_process(cx: &mut TestAppContext) {
+        let (app, cx) = open(cx);
+        app.update_in(cx, |app, w, cx| {
+            let mut jobs = serve(app);
+            let online = json!({"network":"net", "hosts":{"peer":["peer"]}});
+            app.apply_status(online.clone(), w, cx);
+            let first = add(app, "a", true, w, cx);
+            let second = add(app, "b", true, w, cx);
+            for key in [&first, &second] {
+                hosted(app, key);
+            }
+            app.select(&first, w, cx);
+            app.select(&second, w, cx);
+            app.archive_session(&first, w, cx);
+            work_on(app, &second);
+            app.confirmed(Action::Archive(second.clone()), w, cx);
+            finish(app, &second);
+            app.advance_stops(w, cx);
+            assert!(archived(app, &first) && archived(app, &second));
+            app.apply_status(json!({"network":"net", "hosts":{}}), w, cx);
+            app.apply_status(online, w, cx);
+            app.lifecycle_tick(w, cx);
+            app.ask(Action::Quit, w, cx);
+            assert!(take(&mut jobs, "acp_disconnect").is_empty());
+        });
+    }
+
+    #[gpui_kit::test]
+    fn a_session_ended_elsewhere_is_never_started_again_by_itself(cx: &mut TestAppContext) {
+        let (app, cx) = open(cx);
+        app.update_in(cx, |app, w, cx| {
+            let mut jobs = serve(app);
+            let online = json!({"network":"net", "hosts":{"peer":["peer"]}});
+            app.apply_status(online.clone(), w, cx);
+            let key = add(app, "a", true, w, cx);
+            let entry = app.catalog.get_mut(&key).unwrap();
+            entry.host = "peer".into();
+            entry.network = "net".into();
+            app.sessions.get_mut(&key).unwrap().route = "peer".into();
+            app.catalog.active = Some(key.clone());
+            let s = app.sessions.get_mut(&key).unwrap();
+            s.queued.push_back(message("next"));
+            let gone =
+                json!([{"connectionId":s.alias.clone(), "kind":"exit", "data":{"message":"gone"}}]);
+            app.events("mesh-events-peer", gone, w, cx);
+            assert!(!app.sessions[&key].connected());
+            assert_eq!(held(app, &key), ["next"]);
+            assert!(take(&mut jobs, "acp_connect").is_empty(), "it stays ended");
+
+            // Coming back online only looks for a process that still runs.
+            app.apply_status(json!({"network":"net", "hosts":{}}), w, cx);
+            app.apply_status(online, w, cx);
+            app.lifecycle_tick(w, cx);
+            let tries = take(&mut jobs, "acp_connect");
+            assert!(tries.iter().all(|(args, _)| args["reattachOnly"] == true));
+            for (_, done) in tries {
+                done(app, Err("Session is no longer running".into()), w, cx);
+            }
+            assert!(take(&mut jobs, "acp_connect").is_empty());
+            assert!(!app.sessions[&key].connected());
         });
     }
 

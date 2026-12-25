@@ -88,6 +88,12 @@ impl Queue {
         let place = self.now();
         self.insert(place, message);
     }
+    /// Put a message back among those for now. Returns where it went.
+    pub(super) fn put_now(&mut self, place: usize, message: Message) -> usize {
+        let place = place.min(self.now());
+        self.insert(place, message);
+        place
+    }
     pub(super) fn push_later(&mut self, message: Message) {
         self.push_back(message);
         self.later += 1;
