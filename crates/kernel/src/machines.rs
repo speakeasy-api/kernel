@@ -1361,6 +1361,11 @@ impl Machines {
 
     /// A pairing request floats over the window. It must be noticed, but it
     /// never takes focus or replaces what the user is doing.
+    /// Whether a computer waits for permission to connect.
+    pub(super) fn asked(&self) -> bool {
+        !self.requests.is_empty()
+    }
+
     pub(super) fn approval(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let r = self.requests.front()?;
         let age = r.received.elapsed();

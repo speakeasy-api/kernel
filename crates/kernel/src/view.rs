@@ -933,17 +933,18 @@ impl Render for Kernel {
         } else {
             (available * 0.38).clamp(340., 600.)
         };
-        // The form has no header, so the strip clears the window controls itself.
-        let alerts = self.alerts(w, cx).map(|strip| {
-            let top = if !launching || cfg!(mobile) {
-                0.
-            } else if side == 0. {
-                48.
-            } else {
-                10.
-            };
-            div().flex_none().w_full().pt(px(top)).child(strip)
-        });
+        // The form has no header, so the strip or a full-width form clears the
+        // window controls and the sidebar button itself.
+        let top = if !launching || cfg!(mobile) {
+            0.
+        } else if side == 0. {
+            48.
+        } else {
+            10.
+        };
+        let alerts = self.alerts(w, cx);
+        let clear = alerts.is_none() && launching && cfg!(desktop) && self.compact;
+        let alerts = alerts.map(|strip| div().flex_none().w_full().pt(px(top)).child(strip));
         let body = col()
             .relative()
             .flex_1()
@@ -968,11 +969,12 @@ impl Render for Kernel {
             })
             .when(!launching && (!self.benchmarking || cfg!(mobile)), |el| {
                 let page = available - side - inspector_width;
-                el.child(self.header(side, cfg!(mobile) || page < 620., w, cx))
+                el.child(self.header(side, cfg!(mobile) || page < 760., w, cx))
             })
             .when(!launching, |el| el.children(self.approval_strip(cx)))
             .when(self.benchmarking && cfg!(desktop), |el| el.pt(px(52.)))
             .children(alerts)
+            .when(clear, |el| el.pt(px(40.)))
             .child(
                 self.main_view(w, cx)
                     .relative()

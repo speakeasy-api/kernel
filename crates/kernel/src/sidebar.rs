@@ -166,6 +166,8 @@ struct CatalogList {
     kernel: Entity<Kernel>,
     rows: Vec<SidebarRow>,
     active: Option<(String, usize)>,
+    /// All rows are in view, so the list is as high as they are.
+    whole: bool,
 }
 
 impl RenderOnce for CatalogList {
@@ -233,7 +235,8 @@ impl RenderOnce for CatalogList {
             expanded: window.use_state(cx, |_, _| HashSet::new()),
             list: state.clone(),
         });
-        let rows = list(state.clone(), move |i, w, cx| {
+        let whole = self.whole;
+        let render = move |i: usize, w: &mut Window, cx: &mut App| {
             let focus = match &self.rows[i] {
                 SidebarRow::Session { key, .. } => {
                     let id = SharedString::from(format!("row-focus:{key}"));
@@ -273,10 +276,15 @@ impl RenderOnce for CatalogList {
                     }))
                     .into_any_element()
             })
-        })
-        .pt(px(2.))
-        .pb(px(12.))
-        .size_full();
+        };
+        if whole {
+            let rows: Vec<_> = (0..count).map(|i| render(i, window, cx)).collect();
+            return col().w_full().pt(px(2.)).pb(px(12.)).children(rows);
+        }
+        let rows = list(state.clone(), render)
+            .pt(px(2.))
+            .pb(px(12.))
+            .size_full();
         view::virtual_list(&state, px(38.), rows)
             .min_h_0()
             .flex_1()
@@ -710,10 +718,15 @@ impl Kernel {
         };
         let remote = self.remote(e);
         let offline = self.offline(e);
+        let (status, color) = self.session_status(e);
+        // A state such as "Working" would cost a single line most of its title.
+        let stated = !status.is_empty() && color != DIM;
         let label = if remote {
             self.machine_label(&e.host)
         } else if search || waiting {
             workspace(e)
+        } else if stated {
+            workspace::harness_name(&e.harness).to_owned()
         } else {
             String::new()
         };
@@ -721,7 +734,6 @@ impl Kernel {
         let name = self.session_title(e);
         let rename = row_actions(e)[0] && !search;
         let activity = self.activity(e);
-        let (status, color) = self.session_status(e);
         let mut spoken = vec![
             name.clone(),
             workspace::harness_name(&e.harness).to_owned(),
@@ -737,7 +749,7 @@ impl Kernel {
         }
         if remote {
             spoken.push(format!("on {}", self.machine_label(&e.host)));
-        } else if !label.is_empty() {
+        } else if search || waiting {
             spoken.push(label.clone());
         }
         let full = reveal == Reveal::All;
@@ -752,8 +764,7 @@ impl Kernel {
         } else {
             status
         };
-        // The title comes first. A state such as "Disconnected" is long, so it sits
-        // beside the workspace or machine when there is a second line.
+        // The title comes first, so a state sits on the second line.
         let state = (!status.is_empty()).then(|| {
             mono()
                 .when(cfg!(mobile), |el| el.text_size(scaled(12.)))
@@ -761,11 +772,7 @@ impl Kernel {
                 .text_color(rgb(color))
                 .child(status)
         });
-        let (state, state_below) = if two_lines && color != DIM {
-            (None, state)
-        } else {
-            (state, None)
-        };
+        let (state, state_below) = if stated { (None, state) } else { (state, None) };
         let line = row()
             .w_full()
             .gap(px(10.))
@@ -1333,7 +1340,8 @@ impl Kernel {
             waiting_count: total,
             count,
         } = self.sidebar_rows();
-        let catalog = |rows: Vec<SidebarRow>, cx: &mut Context<Self>| CatalogList {
+        let catalog = |rows: Vec<SidebarRow>, whole: bool, cx: &mut Context<Self>| CatalogList {
+            whole,
             kernel: cx.entity(),
             active: rows.iter().enumerate().find_map(|(i, row)| match row {
                 SidebarRow::Session { key, .. } if self.active() == Some(key) => {
@@ -1366,20 +1374,18 @@ impl Kernel {
                 )
                 .when(total > 0, |el| {
                     // A half row shows that a long list scrolls.
-                    let visible = if waiting.len() > WAITING_ROWS {
-                        WAITING_ROWS as f32 + 0.5
-                    } else {
-                        waiting.len() as f32
-                    };
+                    let whole = waiting.len() <= WAITING_ROWS;
                     el.child(
                         col()
                             .w_full()
-                            .h(scaled(TALL_ROW * visible + 14.))
-                            .child(catalog(waiting, cx)),
+                            .when(!whole, |el| {
+                                el.h(scaled(TALL_ROW * (WAITING_ROWS as f32 + 0.5) + 14.))
+                            })
+                            .child(catalog(waiting, whole, cx)),
                     )
                 })
         });
-        let list = catalog(rows, cx);
+        let list = catalog(rows, false, cx);
         let machine = if self.machine_visible("")
             && (self.hosts.is_empty() || self.hosts.keys().any(|host| self.machine_visible(host)))
         {

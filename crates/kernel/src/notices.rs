@@ -711,6 +711,7 @@ impl Kernel {
         if cards.is_empty() {
             return None;
         }
+        let pairing = self.machines.read(cx).asked();
         let open = self.notices.open.get();
         if !open {
             cards.truncate(limit);
@@ -726,14 +727,20 @@ impl Kernel {
                 .when(hidden > 0, |stack| {
                     let label = if open {
                         "Show fewer".to_owned()
-                    } else {
+                    } else if limit > 0 {
                         format!("Show {hidden} more")
+                    } else if pairing {
+                        "Pairing request waiting. Show".to_owned()
+                    } else if hidden == 1 {
+                        "Show 1 alert".to_owned()
+                    } else {
+                        format!("Show {hidden} alerts")
                     };
                     stack.child(
                         ui::button("more-notices", label, ui::Kind::Quiet)
                             .aria_expanded(open)
                             .bg(rgb(PANEL))
-                            .text_color(rgb(MUTED))
+                            .text_color(rgb(if pairing && limit == 0 { AMBER } else { MUTED }))
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                             .on_click(cx.listener(move |app, _, _, cx| {
                                 app.notices.open.set(!open);
@@ -776,8 +783,15 @@ impl Kernel {
         cards.extend(outcomes);
         let height = w.viewport_size().height;
         // The request on screen and the composer need the room of a short window.
-        let short = self.question.is_some() || height < px(760.);
-        let stack = self.stack(cards, if short { 1 } else { SHOWN }, cx)?;
+        let asking = self.question.is_some();
+        let short = asking || height < px(760.);
+        let limit = match (asking, height < px(760.)) {
+            // Even one card would push the composer and its Stop button away.
+            (true, true) => 0,
+            (false, false) => SHOWN,
+            _ => 1,
+        };
+        let stack = self.stack(cards, limit, cx)?;
         Some(
             stack
                 .id("alerts")

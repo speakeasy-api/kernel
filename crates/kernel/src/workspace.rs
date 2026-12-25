@@ -2240,6 +2240,7 @@ impl Workspace {
             .child(
                 Textarea::new(&self.task)
                     .aria_label("Task")
+                    .rounded(px(0.))
                     .text_size(scaled(14.)),
             )
             .when(!self.folder_open || !self.harness_open, |el| {

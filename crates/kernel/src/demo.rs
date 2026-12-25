@@ -1862,7 +1862,6 @@ fn request(app: &mut Kernel, key: &str, data: Value, w: &mut Window, cx: &mut Co
 fn stage(app: &mut Kernel, scene: &str, w: &mut Window, cx: &mut Context<Kernel>) {
     // On a narrow window the sidebar scenes show it open over the page.
     app.fit_sidebar(f32::from(w.viewport_size().width));
-    app.sidebar |= scene.starts_with("sidebar") || scene == "focus-sidebar";
     if scene != "sidebar-quiet"
         && let Some(entry) = app.catalog.get_mut("contrast")
     {
@@ -1871,6 +1870,7 @@ fn stage(app: &mut Kernel, scene: &str, w: &mut Window, cx: &mut Context<Kernel>
     if let Some(key) = World::new(scene).active {
         app.select(key, w, cx);
     }
+    app.sidebar |= scene.starts_with("sidebar") || scene == "focus-sidebar";
     let draft = |app: &mut Kernel, text: &str, w: &mut Window, cx: &mut Context<Kernel>| {
         let Some(key) = app.catalog.active.clone() else {
             return;
@@ -1892,7 +1892,10 @@ fn stage(app: &mut Kernel, scene: &str, w: &mut Window, cx: &mut Context<Kernel>
         "setup" | "setup-adapter" | "sign-in" => form(app, "claude", FERRY, w, cx),
         "blocked" => form(app, "kit", "/Users/maya/code/ferry-ap", w, cx),
         "custom" => form(app, "", FERRY, w, cx),
-        "focus-form" => form(app, "kit", FERRY, w, cx),
+        "focus-form" => {
+            form(app, "kit", FERRY, w, cx);
+            app.workspace.update(cx, |form, cx| form.open_settings(cx));
+        }
         "unpaired" if cfg!(desktop) => app.show(Panel::Machines, w, cx),
         "focus-sidebar" => w.blur(cx),
         "tools" => {
