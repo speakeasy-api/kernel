@@ -15,7 +15,7 @@ mod actions;
 mod palette;
 mod settings;
 mod shortcuts;
-use settings::{is_light, rgb};
+use settings::{is_light, rgb, scaled};
 mod attention;
 mod audio;
 mod branches;
@@ -344,16 +344,24 @@ impl Kernel {
             dirty: false,
             search_sequence: 0,
             benchmarking,
-            reduced_motion: false,
+            reduced_motion: cx.reduce_motion(),
             management: Default::default(),
             dispatch: Default::default(),
         };
-        app.reduced_motion = app.catalog.reduced_motion;
+        app.catalog.settings.motion.apply(cx);
         app.management.enabled = cfg!(desktop) && app.catalog.management_enabled;
         if !benchmarking {
             app.sidebar = cfg!(desktop) && !app.catalog.settings.sidebar_hidden;
             app.width = app.catalog.settings.sidebar_width.clamp(256., 520.);
             app.apply_theme(w, cx);
+            // The user returns from the system settings to an active window.
+            cx.observe_window_activation(w, |app, w, cx| {
+                if w.is_window_active() {
+                    app.catalog.settings.motion.apply(cx);
+                    app.apply_text_size(cx);
+                }
+            })
+            .detach();
             cx.observe_window_appearance(w, |app, w, cx| app.apply_theme(w, cx))
                 .detach();
             let (service, rx) = Runtime::start();
@@ -580,6 +588,7 @@ fn main() {
                 ])
                 .unwrap();
             gpui_kit::init(cx);
+            attention::init(cx);
             Theme::change(ThemeMode::Dark, None, cx);
             let theme = Theme::global_mut(cx);
             theme.font_family = SANS.into();

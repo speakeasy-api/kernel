@@ -99,3 +99,14 @@ void kernel_notification_send(const char *title, const char *body, const char *t
                                                                         content:content trigger:nil];
     [center() addNotificationRequest:request withCompletionHandler:nil];
 }
+
+#if !TARGET_OS_OSX
+bool kernel_reduce_motion(void) {
+    return UIAccessibilityIsReduceMotionEnabled();
+}
+
+// Dynamic Type relative to the default Large category.
+float kernel_text_scale(void) {
+    return [[UIFontMetrics metricsForTextStyle:UIFontTextStyleBody] scaledValueForValue:100] / 100;
+}
+#endif

@@ -58,8 +58,9 @@ pub struct Catalog {
     recent_web: Option<String>,
     pub sessions: Vec<Entry>,
     pub active: Option<String>,
-    #[serde(default)]
-    pub reduced_motion: bool,
+    // Older catalogs had only on and off. Off was also the untouched default.
+    #[serde(default, skip_serializing)]
+    reduced_motion: bool,
     #[serde(default)]
     pub management_enabled: bool,
     #[serde(default)]
@@ -148,7 +149,10 @@ impl Catalog {
             let path = root.join(name);
             match fs::read(path) {
                 Ok(bytes) => {
-                    if let Ok(catalog) = serde_json::from_slice::<Self>(&bytes) {
+                    if let Ok(mut catalog) = serde_json::from_slice::<Self>(&bytes) {
+                        if std::mem::take(&mut catalog.reduced_motion) {
+                            catalog.settings.motion = crate::settings::Motion::Reduce;
+                        }
                         return Ok(Some(catalog));
                     }
                 }
@@ -621,6 +625,22 @@ mod tests {
 
     fn row() -> Value {
         json!({"sessionId":"42", "cwd":"/demo", "executable":"kit", "args":["acp"], "additionalDirectories":null})
+    }
+
+    #[test]
+    fn old_reduce_motion_choice_becomes_an_explicit_setting() {
+        use crate::settings::Motion;
+        let dir = tempfile::tempdir().unwrap();
+        for (old, motion) in [(true, Motion::Reduce), (false, Motion::System)] {
+            let bytes = json!({"sessions":[], "active":null, "reducedMotion":old}).to_string();
+            fs::write(dir.path().join(FILE), bytes).unwrap();
+            let catalog = Catalog::load_native(dir.path()).unwrap().unwrap();
+            assert_eq!(catalog.settings.motion, motion);
+            let saved = serde_json::to_value(&catalog).unwrap();
+            assert!(saved.get("reducedMotion").is_none());
+            let again: Catalog = serde_json::from_value(saved).unwrap();
+            assert_eq!(again.settings.motion, motion);
+        }
     }
 
     #[test]

@@ -37,46 +37,180 @@ pub(crate) fn raise_descriptor_limit() {
 
 /// Apps opened from Finder or the Dock get launchd's bare PATH, which has none
 /// of the places a shell would find `kit` in (`~/.cargo/bin`, Homebrew, ...).
-/// Ask the user's login shell for its PATH once, before any thread exists.
-#[cfg(all(desktop, unix))]
-pub(crate) fn adopt_shell_path() {
-    use std::io::Read;
-    use std::process::{Command, Stdio};
-    const MARK: &str = "__KERNEL_PATH__";
-    let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/zsh".into());
-    let Ok(mut child) = Command::new(shell)
-        .args(["-ilc", &format!("printf '{MARK}%s{MARK}' \"$PATH\"")])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-    else {
-        return;
-    };
-    // A slow or hanging shell profile must not keep the window from opening.
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-    loop {
-        match child.try_wait() {
-            Ok(Some(_)) => break,
-            Ok(None) if std::time::Instant::now() < deadline => {
-                std::thread::sleep(std::time::Duration::from_millis(20));
+/// The login shell knows, but its profile may take seconds, so it is asked in
+/// the background. The environment is never changed: other threads read it.
+#[cfg(desktop)]
+mod shell_path {
+    use std::{ffi::OsString, sync::OnceLock};
+
+    static PROBE: OnceLock<OnceLock<Option<OsString>>> = OnceLock::new();
+
+    /// The login shell's PATH, or the inherited one where no probe was started,
+    /// it failed or it took too long. Waits for a probe that is still running.
+    pub fn get() -> OsString {
+        let shell = PROBE.get().and_then(|probe| {
+            if probe.get().is_none() {
+                use tokio::runtime::{Handle, RuntimeFlavor::MultiThread};
+                // Let the runtime move other tasks off this worker first.
+                match Handle::try_current() {
+                    Ok(h) if h.runtime_flavor() == MultiThread => {
+                        tokio::task::block_in_place(|| probe.wait());
+                    }
+                    _ => {
+                        probe.wait();
+                    }
+                }
             }
-            _ => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return;
+            probe.get()?.clone()
+        });
+        shell
+            .or_else(|| std::env::var_os("PATH"))
+            .unwrap_or_default()
+    }
+
+    #[cfg(unix)]
+    pub use unix::start;
+
+    #[cfg(unix)]
+    mod unix {
+        use super::{OnceLock, OsString, PROBE};
+        use std::{
+            ffi::OsStr,
+            io::{self, Read},
+            os::unix::{ffi::OsStringExt, process::CommandExt},
+            process::{Command, Stdio},
+            sync::mpsc,
+            time::Duration,
+        };
+
+        const MARK: &str = "__KERNEL_PATH__";
+
+        pub fn start() {
+            let probe = PROBE.get_or_init(OnceLock::new);
+            let started = std::thread::Builder::new()
+                .name("shell-path".into())
+                .spawn(move || {
+                    let shell = std::env::var_os("SHELL").unwrap_or_else(|| "/bin/zsh".into());
+                    // Waiters must be released even if this thread panics.
+                    let path = std::panic::catch_unwind(|| ask(&shell, Duration::from_secs(5)));
+                    let _ = probe.set(path.ok().flatten());
+                });
+            if started.is_err() {
+                let _ = probe.set(None);
             }
         }
+
+        /// Profiles may print banners; only the text between the markers is the PATH.
+        pub(super) fn parse(output: &[u8]) -> Option<OsString> {
+            let mark = MARK.as_bytes();
+            let find = |bytes: &[u8]| bytes.windows(mark.len()).position(|w| w == mark);
+            let rest = &output[find(output)? + mark.len()..];
+            let path = &rest[..find(rest)?];
+            (!path.is_empty()).then(|| OsString::from_vec(path.to_vec()))
+        }
+
+        pub(super) fn ask(shell: &OsStr, limit: Duration) -> Option<OsString> {
+            let mut command = Command::new(shell);
+            command
+                .args(["-ilc", &format!("printf '{MARK}%s{MARK}' \"$PATH\"")])
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null());
+            // Its own session: an interactive shell must not take over the
+            // terminal Kernel was started from, and a hung one is killed whole.
+            unsafe {
+                command.pre_exec(|| {
+                    if libc::setsid() == -1 {
+                        return Err(io::Error::last_os_error());
+                    }
+                    Ok(())
+                });
+            }
+            let mut child = command.spawn().ok()?;
+            let mut stdout = child.stdout.take()?;
+            let (tx, rx) = mpsc::channel();
+            // Stop at the closing marker, not at end of file: programs started
+            // by the profile can keep the pipe open after the shell exits.
+            std::thread::spawn(move || {
+                let mut output = Vec::new();
+                let mut chunk = [0; 4096];
+                let path = loop {
+                    match stdout.read(&mut chunk) {
+                        Ok(n) if n > 0 => output.extend_from_slice(&chunk[..n]),
+                        Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                        _ => break None,
+                    }
+                    if let Some(path) = parse(&output) {
+                        break Some(path);
+                    }
+                };
+                let _ = tx.send(path);
+            });
+            let answer = rx.recv_timeout(limit);
+            if answer.is_err() {
+                // SAFETY: the unreaped child leads the process group it created.
+                unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL) };
+            }
+            std::thread::spawn(move || {
+                let _ = child.wait();
+            });
+            answer.ok().flatten()
+        }
     }
-    let mut output = String::new();
-    if let Some(mut stdout) = child.stdout.take() {
-        let _ = stdout.read_to_string(&mut output);
-    }
-    // Profiles may print banners; only the text between the markers is the PATH.
-    if let Some(path) = output.split(MARK).nth(1).filter(|path| !path.is_empty()) {
-        std::env::set_var("PATH", path);
+
+    #[cfg(all(test, unix))]
+    mod tests {
+        use super::unix::{ask, parse};
+        use std::time::{Duration, Instant};
+        use std::{ffi::OsStr, os::unix::ffi::OsStrExt, os::unix::fs::PermissionsExt};
+
+        #[test]
+        fn path_is_read_between_markers_only() {
+            let m = "__KERNEL_PATH__";
+            let ok = |s: String| parse(s.as_bytes());
+            assert_eq!(
+                ok(format!("Welcome!\n{m}/a b:/c{m}\nbye")).as_deref(),
+                Some(OsStr::new("/a b:/c"))
+            );
+            assert_eq!(ok(format!("{m}{m}")), None);
+            assert_eq!(ok(format!("{m}/partial")), None);
+            assert_eq!(ok("no marker".into()), None);
+            let raw = [m.as_bytes(), b"/caf\xe9", m.as_bytes()].concat();
+            assert_eq!(parse(&raw).unwrap().as_bytes(), b"/caf\xe9");
+        }
+
+        fn shell(body: &str) -> (tempfile::TempDir, std::path::PathBuf) {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("shell");
+            std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            (dir, path)
+        }
+
+        #[test]
+        fn probe_survives_noisy_lingering_and_hanging_profiles() {
+            // Over a pipe buffer of banner, then a background job holding stdout.
+            let (_dir, noisy) =
+                shell("yes banner | head -c 200000; sleep 3 & PATH=/probed:/bin; eval \"$2\"");
+            let start = Instant::now();
+            assert_eq!(
+                ask(noisy.as_os_str(), Duration::from_secs(20)).as_deref(),
+                Some(OsStr::new("/probed:/bin"))
+            );
+            assert!(start.elapsed() < Duration::from_secs(3));
+
+            let (_dir, hung) = shell("sleep 30");
+            let start = Instant::now();
+            assert_eq!(ask(hung.as_os_str(), Duration::from_millis(200)), None);
+            assert!(start.elapsed() < Duration::from_secs(5));
+            assert_eq!(ask(OsStr::new("/missing"), Duration::from_secs(1)), None);
+        }
     }
 }
+#[cfg(desktop)]
+pub(crate) use shell_path::get as inherited_path;
+#[cfg(all(desktop, unix))]
+pub(crate) use shell_path::start as probe_shell_path;
 
 #[cfg(desktop)]
 pub fn daemon() -> Result<(), String> {

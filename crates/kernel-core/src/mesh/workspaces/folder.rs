@@ -245,6 +245,8 @@ fn unpack(file: File, dest: &Path) -> io::Result<()> {
                 }
                 #[cfg(unix)]
                 file.set_permissions(std::os::unix::fs::PermissionsExt::from_mode(mode & 0o777))?;
+                #[cfg(not(unix))]
+                let _ = mode;
             }
         }
     }

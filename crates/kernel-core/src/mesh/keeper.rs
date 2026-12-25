@@ -100,16 +100,12 @@ fn previous_hosts(current: &Path) -> io::Result<Vec<PathBuf>> {
     Ok(paths)
 }
 
-async fn connect(path: &Path, legacy: bool) -> io::Result<UnixStream> {
-    if legacy {
-        return UnixStream::connect(path).await;
-    }
-    if let Ok(stream) = UnixStream::connect(path).await {
-        return Ok(stream);
-    }
+fn host_command() -> io::Result<std::process::Command> {
     let mut command = std::process::Command::new(std::env::current_exe()?);
     command
         .arg("--session-host")
+        // The host outlives this window and starts every local harness.
+        .env("PATH", crate::discovery::search_path())
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
@@ -121,7 +117,17 @@ async fn connect(path: &Path, legacy: bool) -> io::Result<UnixStream> {
             Ok(())
         });
     }
-    let mut child = command.spawn()?;
+    Ok(command)
+}
+
+async fn connect(path: &Path, legacy: bool) -> io::Result<UnixStream> {
+    if legacy {
+        return UnixStream::connect(path).await;
+    }
+    if let Ok(stream) = UnixStream::connect(path).await {
+        return Ok(stream);
+    }
+    let mut child = host_command()?.spawn()?;
     std::thread::spawn(move || {
         let _ = child.wait();
     });
@@ -464,6 +470,13 @@ async fn serve_at(path: PathBuf) -> io::Result<()> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn detached_host_receives_the_harness_search_path() {
+        let command = host_command().unwrap();
+        let path = command.get_envs().find(|(key, _)| *key == "PATH").unwrap();
+        assert_eq!(path.1, Some(crate::discovery::search_path().as_os_str()));
+    }
 
     #[test]
     fn discovers_only_previous_protocols_in_the_same_namespace() {

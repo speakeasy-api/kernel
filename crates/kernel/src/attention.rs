@@ -1,6 +1,9 @@
 use super::*;
 use serde::{Deserialize, Serialize};
 
+mod native;
+pub(super) use native::init;
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct Target {
     host: String,
@@ -153,7 +156,7 @@ impl Kernel {
             if !self.attention.requested {
                 self.notification_setting(cx);
             }
-            native::send(&format!("{label} · {title}"), &text, &target);
+            native::send(&format!("{label} · {title}"), &text, &target, cx);
             return;
         }
         let a = &mut self.attention;
@@ -242,7 +245,7 @@ impl Kernel {
             })
             .count();
         if a.badge != Some(count) {
-            native::badge(count);
+            native::badge(count, w);
             a.badge = Some(count);
         }
     }
@@ -330,58 +333,6 @@ impl Kernel {
             );
         }
         Some(stack.into_any_element())
-    }
-}
-
-#[cfg(any(target_os = "ios", target_os = "macos"))]
-mod native {
-    use super::Target;
-    use std::ffi::{CStr, CString, c_char};
-    unsafe extern "C" {
-        fn kernel_notification_request();
-        fn kernel_notification_send(
-            title: *const c_char,
-            body: *const c_char,
-            target: *const c_char,
-        );
-        fn kernel_notification_take() -> *mut c_char;
-        fn kernel_notification_badge(count: usize);
-    }
-    pub fn request() {
-        unsafe { kernel_notification_request() }
-    }
-    pub fn badge(count: usize) {
-        unsafe { kernel_notification_badge(count) }
-    }
-    pub fn send(title: &str, body: &str, target: &Target) {
-        let title = CString::new(title.replace('\0', " ")).unwrap();
-        let body = CString::new(body.replace('\0', " ")).unwrap();
-        let target = CString::new(serde_json::to_vec(target).unwrap()).unwrap();
-        // The bridge copies all strings before returning.
-        unsafe { kernel_notification_send(title.as_ptr(), body.as_ptr(), target.as_ptr()) }
-    }
-    pub fn take() -> Option<Target> {
-        // Ownership of a strdup buffer passes to this caller.
-        unsafe {
-            let p = kernel_notification_take();
-            if p.is_null() {
-                return None;
-            }
-            let target = serde_json::from_slice(CStr::from_ptr(p).to_bytes()).ok();
-            libc::free(p.cast());
-            target
-        }
-    }
-}
-
-#[cfg(not(any(target_os = "ios", target_os = "macos")))]
-mod native {
-    use super::Target;
-    pub fn request() {}
-    pub fn badge(_: usize) {}
-    pub fn send(_: &str, _: &str, _: &Target) {}
-    pub fn take() -> Option<Target> {
-        None
     }
 }
 

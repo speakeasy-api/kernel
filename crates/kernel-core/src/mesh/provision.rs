@@ -152,6 +152,8 @@ fn ssh(ip: &str, user: &str) -> Result<Command, String> {
         return Err("Enter a valid SSH username.".into());
     }
     let mut cmd = Command::new("ssh");
+    // ssh may run its own helpers, such as a ProxyCommand from the user's PATH.
+    cmd.env("PATH", crate::discovery::search_path());
     cmd.args([
         "-T",
         "-oBatchMode=yes",

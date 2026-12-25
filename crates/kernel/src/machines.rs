@@ -673,7 +673,7 @@ impl Machines {
             .child(
                 row()
                     .id("select")
-                    .h(px(55.))
+                    .min_h(px(55.))
                     .min_w_0()
                     .flex_1()
                     .gap(px(12.))
@@ -835,7 +835,7 @@ impl Machines {
         row()
             .id(SharedString::from(format!("peer:{}", peer.ip)))
             .flex_none()
-            .h(px(56.))
+            .min_h(px(56.))
             .px(px(8.))
             .gap(px(12.))
             .when(!peer.online, |el| el.text_color(rgb(MUTED)))

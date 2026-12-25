@@ -1710,7 +1710,7 @@ impl Workspace {
                     .toggled(selected)
                     .flex_none()
                     .w(px(222f32.min(width * 0.75)))
-                    .h(px(94.))
+                    .min_h(px(94.))
                     .items_start()
                     .p(px(13.))
                     .gap(px(9.))

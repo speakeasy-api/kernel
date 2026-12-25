@@ -36,6 +36,7 @@ pub(super) fn stage(root: &Path, mut args: Value) -> Result<Value, String> {
         .as_array_mut()
         .ok_or("Missing prompt")?;
     fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    #[cfg_attr(not(unix), allow(unused_mut))]
     let mut builder = tempfile::Builder::new();
     #[cfg(unix)]
     {

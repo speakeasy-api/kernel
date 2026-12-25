@@ -547,6 +547,7 @@ pub(super) struct Timeline {
     collapse_activity: bool,
     expand_thoughts: bool,
     reduced_motion: bool,
+    rem_size: Pixels,
     copied: Option<(usize, Option<usize>, Instant)>,
 }
 
@@ -592,6 +593,7 @@ impl Timeline {
             collapse_activity: false,
             expand_thoughts: false,
             reduced_motion: false,
+            rem_size: px(0.),
             copied: None,
         }
     }
@@ -1914,6 +1916,10 @@ impl Render for Inspector {
 }
 impl Render for Timeline {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // Heights measured at the previous text size are stale.
+        if std::mem::replace(&mut self.rem_size, window.rem_size()) != window.rem_size() {
+            self.list.remeasure_items(0..self.turns.len());
+        }
         if self.unread {
             // GPUI resumes tail following during layout, after the scroll event.
             let timeline = cx.weak_entity();

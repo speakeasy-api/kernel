@@ -68,7 +68,7 @@ struct Column {
 }
 
 impl Table {
-    // Compute intrinsic sizes once per parsed table. Use the same flex bases in
+    // Compute intrinsic sizes at the default text size once per parsed table. Use the same flex bases in
     // every row so wrapped prose cannot push a numeric column out of alignment.
     fn measure(&self, window: &Window) -> Vec<Column> {
         let Some(headers) = self.rows.first() else {
@@ -118,7 +118,7 @@ impl Table {
         let columns = self.columns.get_or_init(|| self.measure(window));
         let mut table = col()
             .w_full()
-            .min_w(px(columns.iter().map(|c| c.minimum).sum::<f32>()))
+            .min_w(scaled(columns.iter().map(|c| c.minimum).sum::<f32>()))
             .text_size(px(13.5))
             .line_height(px(21.));
         for (r, cells) in self.rows.iter().enumerate() {
@@ -134,7 +134,7 @@ impl Table {
             for (i, (cell, column)) in cells.iter().zip(columns).enumerate() {
                 let cell = prose(cell, source, cx)
                     .id(("cell", i))
-                    .flex_basis(px(column.minimum))
+                    .flex_basis(scaled(column.minimum))
                     .flex_grow(column.growth)
                     .flex_shrink_0()
                     .pr(px(16.))

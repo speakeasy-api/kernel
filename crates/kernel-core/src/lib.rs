@@ -57,7 +57,7 @@ pub fn bootstrap() -> bool {
             #[cfg(all(desktop, unix))]
             {
                 startup::raise_descriptor_limit();
-                startup::adopt_shell_path();
+                startup::probe_shell_path();
             }
             return false;
         }

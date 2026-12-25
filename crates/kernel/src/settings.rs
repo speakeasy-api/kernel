@@ -10,10 +10,89 @@ pub(super) enum Appearance {
     Dark,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(super) enum Motion {
+    #[default]
+    System,
+    Reduce,
+    Allow,
+}
+impl Motion {
+    /// GPUI's own flag also covers library components. Reads the system
+    /// preference again when following it.
+    pub(super) fn apply(self, cx: &mut App) {
+        use gpui_kit::base::{ReduceMotionPreference as Choice, set_reduce_motion_preference};
+        #[cfg(target_os = "ios")]
+        if self == Motion::System {
+            // GPUI Kit reads the preference on desktop only.
+            unsafe extern "C" {
+                fn kernel_reduce_motion() -> bool;
+            }
+            // SAFETY: a UIKit query without arguments, on the main thread.
+            cx.set_reduce_motion(unsafe { kernel_reduce_motion() });
+            return;
+        }
+        let choice = match self {
+            Motion::System => Choice::System,
+            Motion::Reduce => Choice::Reduce,
+            Motion::Allow => Choice::Allow,
+        };
+        set_reduce_motion_preference(choice, cx);
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(super) enum TextSize {
+    Small,
+    #[default]
+    Default,
+    Large,
+    Larger,
+}
+impl TextSize {
+    // Beyond this range single-line controls with a fixed height would clip.
+    const RANGE: (f32, f32) = (0.9, 1.25);
+
+    fn scale(self, system: f32) -> f32 {
+        let own = match self {
+            TextSize::Small => 0.9,
+            TextSize::Default => 1.,
+            TextSize::Large => 1.12,
+            TextSize::Larger => 1.25,
+        };
+        (own * system).clamp(Self::RANGE.0, Self::RANGE.1)
+    }
+}
+
+/// Dynamic Type on iOS. Desktop systems scale the whole window instead.
+fn system_text_scale() -> f32 {
+    #[cfg(target_os = "ios")]
+    {
+        unsafe extern "C" {
+            fn kernel_text_scale() -> f32;
+        }
+        // SAFETY: a UIKit query without arguments, on the main thread.
+        unsafe { kernel_text_scale() }
+    }
+    #[cfg(not(target_os = "ios"))]
+    1.
+}
+
+const REM: f32 = 16.;
+/// A font size or line height in design pixels that follows the text size
+/// setting. Use `px` only for boxes, icons and gaps.
+pub(super) fn scaled(size: f32) -> Rems {
+    rems(size / REM)
+}
+
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub(super) struct Settings {
     pub theme: Appearance,
+    pub motion: Motion,
+    pub text_size: TextSize,
     pub notifications: bool,
     pub inline: bool,
     pub collapse_activity: bool,
@@ -27,6 +106,8 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             theme: Appearance::System,
+            motion: Motion::System,
+            text_size: TextSize::Default,
             notifications: true,
             inline: false,
             collapse_activity: false,
@@ -76,6 +157,17 @@ pub(super) fn rgb(color: u32) -> Rgba {
     })
 }
 impl Kernel {
+    /// GPUI Kit sets the window's rem size from the theme before each frame,
+    /// so library controls and `scaled` text grow together.
+    pub(super) fn apply_text_size(&self, cx: &mut Context<Self>) {
+        let size = px(REM * self.catalog.settings.text_size.scale(system_text_scale()));
+        if Theme::global(cx).font_size != size {
+            let theme = Theme::global_mut(cx);
+            theme.font_size = size;
+            theme.mono_font_size = size * (13. / REM);
+            cx.refresh_windows();
+        }
+    }
     pub(super) fn apply_theme(&self, w: &mut Window, cx: &mut Context<Self>) {
         let light = match self.catalog.settings.theme {
             Appearance::Light => true,
@@ -108,6 +200,7 @@ impl Kernel {
                 StatusBarContentStyle::Light
             });
         }
+        self.apply_text_size(cx);
         cx.refresh_windows();
     }
     pub(super) fn set_theme(&mut self, mode: Appearance, w: &mut Window, cx: &mut Context<Self>) {
@@ -127,6 +220,21 @@ impl Kernel {
             ],
             cx,
             Kernel::set_theme,
+        );
+        let text = segmented(
+            "Text size",
+            settings.text_size,
+            [
+                ("Small", TextSize::Small),
+                ("Default", TextSize::Default),
+                ("Large", TextSize::Large),
+                ("Larger", TextSize::Larger),
+            ],
+            cx,
+            |app, value, _, cx| {
+                app.catalog.settings.text_size = value;
+                app.apply_text_size(cx);
+            },
         );
         let diffs = segmented(
             "Diffs",
@@ -154,12 +262,16 @@ impl Kernel {
         );
         let motion = segmented(
             "Reduce motion",
-            self.reduced_motion,
-            ON_OFF,
+            settings.motion,
+            [
+                ("System", Motion::System),
+                ("On", Motion::Reduce),
+                ("Off", Motion::Allow),
+            ],
             cx,
-            |app, value, _, _| {
-                app.reduced_motion = value;
-                app.catalog.reduced_motion = value;
+            |app, value, _, cx| {
+                app.catalog.settings.motion = value;
+                value.apply(cx);
                 app.slide = None;
             },
         );
@@ -171,6 +283,10 @@ impl Kernel {
             .pt(px(8.))
             .pb(px(6.))
             .child(theme)
+            .child(text.mt(px(16.)))
+            .when(cfg!(target_os = "ios"), |body| {
+                body.child(hint("Adds to the text size chosen in iOS Settings.").mt(px(14.)))
+            })
             .child(diffs.mt(px(16.)))
             .child(hint("Narrow windows always show diffs inline.").mt(px(14.)))
             .child(collapse.mt(px(16.)))
@@ -450,8 +566,8 @@ impl RenderOnce for ApprovalSettings {
 #[cfg(test)]
 mod tests {
     use super::{
-        AMBER, Appearance, BG, DIM, GREEN, HOVER, LIGHT, MUTED, ON_AMBER, PANEL, RED, Settings, TX,
-        json, rgb, rule_name,
+        AMBER, Appearance, BG, DIM, GREEN, HOVER, LIGHT, MUTED, Motion, ON_AMBER, PANEL, RED,
+        Settings, TX, TextSize, json, rgb, rule_name,
     };
     use gpui_kit::Rgba;
     fn luminance(color: Rgba) -> f32 {
@@ -502,6 +618,28 @@ mod tests {
     fn rule_labels_match_known_harnesses_and_keep_invalid_rules_removable() {
         assert_eq!(rule_name(r#"["/bin/kit",["acp"]]"#), "Kit");
         assert_eq!(rule_name("invalid"), "Unknown harness");
+    }
+    #[test]
+    fn text_size_combines_with_the_system_within_a_safe_range() {
+        assert_eq!(TextSize::Default.scale(1.), 1.);
+        assert_eq!(TextSize::Large.scale(1.), 1.12);
+        assert!(TextSize::Default.scale(1.18) > 1.);
+        assert_eq!(TextSize::Larger.scale(3.), 1.25);
+        assert_eq!(TextSize::Small.scale(0.5), 0.9);
+        let old: Settings = serde_json::from_value(json!({"theme":"dark"})).unwrap();
+        assert_eq!(
+            (old.motion, old.text_size),
+            (Motion::System, TextSize::Default)
+        );
+    }
+    #[gpui_kit::test]
+    fn motion_choice_reaches_library_components(cx: &mut gpui_kit::TestAppContext) {
+        cx.update(|cx| {
+            for (choice, reduced) in [(Motion::Reduce, true), (Motion::Allow, false)] {
+                choice.apply(cx);
+                assert_eq!(cx.reduce_motion(), reduced);
+            }
+        });
     }
     #[test]
     fn imports_web_settings_without_granting_management() {

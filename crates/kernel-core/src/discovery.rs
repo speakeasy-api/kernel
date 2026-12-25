@@ -7,6 +7,8 @@ use std::{
 
 /// Preserve the user's PATH order. GUI launches may lack paths to package
 /// managers and standalone CLI installs, even after startup's login-shell probe.
+/// The probe runs in the background; the first caller may wait for its answer.
+/// Child processes need this explicitly: Kernel's own environment is unchanged.
 /// Never resolve a harness relative to a workspace.
 pub(crate) fn search_path() -> OsString {
     let mut dirs = Vec::new();
@@ -15,7 +17,8 @@ pub(crate) fn search_path() -> OsString {
             dirs.push(dir);
         }
     };
-    for dir in env::split_paths(&env::var_os("PATH").unwrap_or_default()) {
+    let inherited = crate::startup::inherited_path();
+    for dir in env::split_paths(&inherited) {
         add(dir);
     }
     for var in ["PNPM_HOME", "NVM_BIN"] {
@@ -63,7 +66,7 @@ pub(crate) fn search_path() -> OsString {
             add(PathBuf::from(base).join(path));
         }
     }
-    env::join_paths(dirs).unwrap_or_else(|_| env::var_os("PATH").unwrap_or_default())
+    env::join_paths(dirs).unwrap_or(inherited)
 }
 
 fn executable(path: &Path) -> bool {

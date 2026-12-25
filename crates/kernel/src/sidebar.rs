@@ -100,13 +100,14 @@ struct CatalogList {
 impl RenderOnce for CatalogList {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let count = self.rows.len();
-        let state = window.use_state(cx, |_, _| {
+        let state = window.use_state(cx, |window, _| {
             (
                 ListState::new(count, ListAlignment::Top, px(228.)),
                 std::cell::RefCell::new(None::<String>),
+                std::cell::Cell::new(window.rem_size()),
             )
         });
-        let (list_state, previous_active) = state.read(cx);
+        let (list_state, previous_active, rem_size) = state.read(cx);
         let state = list_state.clone();
         let previous = state.item_count();
         if previous != count {
@@ -114,6 +115,9 @@ impl RenderOnce for CatalogList {
                 count.min(previous)..previous,
                 count.saturating_sub(previous),
             );
+            state.remeasure();
+        }
+        if rem_size.replace(window.rem_size()) != window.rem_size() {
             state.remeasure();
         }
         // Follow the selected session, not its index: state changes reorder rows

@@ -721,6 +721,8 @@ impl Kernel {
 }
 impl Render for Kernel {
     fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // Linux reports a change of the system preference at any time.
+        self.reduced_motion = cx.reduce_motion();
         let insets = w.insets().effective();
         let size = w.viewport_size();
         let available = f32::from(size.width - insets.left - insets.right);

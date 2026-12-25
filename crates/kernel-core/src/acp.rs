@@ -553,6 +553,7 @@ fn spawn(
         .map_err(|e| {
             format!("Cannot launch {executable}: {e}. Check the executable path and arguments.")
         })?;
+    #[cfg(unix)]
     let pid = child.id();
     let stdout = child.stdout.take().unwrap();
     let mut stderr = child.stderr.take().unwrap();
