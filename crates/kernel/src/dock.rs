@@ -774,7 +774,7 @@ impl Kernel {
                 }
                 self.tool_action(&key, &id, true, cx);
             }
-            "g" if k.modifiers.control && !self.has_inspector(w) => {
+            "g" if k.modifiers.control && !self.has_inspector(w, cx) => {
                 if !self.has_roster() {
                     return false;
                 }
@@ -813,7 +813,7 @@ impl Kernel {
         true
     }
     pub(super) fn show_dock(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        if !self.has_inspector(w) {
+        if !self.has_inspector(w, cx) {
             if self.panel != Panel::None {
                 self.show(Panel::None, w, cx);
             }
@@ -1203,7 +1203,7 @@ impl Kernel {
                         .into_any_element(),
                 );
             }
-            if !live.agents.is_empty() && !self.has_inspector(w) {
+            if !live.agents.is_empty() && !self.has_inspector(w, cx) {
                 let working = live.agents.values().filter(|a| a.working()).count();
                 let idle = live.agents.len() - working;
                 rows.push(
@@ -1315,7 +1315,8 @@ impl Kernel {
                 .into_any_element(),
             );
         }
-        let roster = self.dock.roster_key.is_some() && !self.has_inspector(w) && self.has_roster();
+        let roster =
+            self.dock.roster_key.is_some() && !self.has_inspector(w, cx) && self.has_roster();
         if rows.is_empty() && !roster {
             return None;
         }

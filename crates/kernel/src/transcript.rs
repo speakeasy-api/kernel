@@ -901,7 +901,7 @@ impl Transcript {
                 .unwrap_or_default();
             let landed = Tool {
                 category: "landed",
-                title: format!("↩ {} {outcome}{elapsed}", row.title),
+                title: format!("{} {outcome} in the background{elapsed}", row.title),
                 status: row.status.clone(),
                 session_id: session.to_owned(),
                 ..Tool::default()

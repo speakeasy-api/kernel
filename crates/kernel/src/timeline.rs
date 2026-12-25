@@ -2,9 +2,18 @@
 //! overscan. A row's identity is its stable turn index, not its revision.
 use super::*;
 use crate::transcript::{Media, Tool, Turn};
+use content::CopyButton;
+use find::Place;
 use gpui_kit::base::SelectableText;
 
+mod find;
+
+/// Shared with the composer, so both columns line up.
+const COLUMN: f32 = 780.;
+
 pub(super) enum TimelineEvent {
+    /// The inspector opened or closed. True returns typing to the composer.
+    Inspect(bool),
     Rewind(String),
     Send(String),
     Error(String),
@@ -251,6 +260,45 @@ impl Activity {
         matches!(self.status.as_str(), "failed" | "error")
     }
 
+    fn running(&self) -> bool {
+        matches!(self.status.as_str(), "in_progress" | "running")
+    }
+
+    /// The state in words. Some harnesses never report one.
+    fn state(&self) -> Option<&'static str> {
+        Some(match self.status.as_str() {
+            "completed" | "done" => "Done",
+            "failed" | "error" => "Failed",
+            "stopped" | "cancelled" => "Stopped",
+            "in_progress" | "running" => "Running",
+            "pending" | "scheduled" => "Waiting",
+            _ => return None,
+        })
+    }
+
+    /// What a screen reader says for the row.
+    fn spoken(&self) -> String {
+        let mut text = if self.category == "tool_call" {
+            format!("{} {}", self.kind, self.title)
+        } else {
+            self.title.clone()
+        };
+        if self.stats != (0, 0) {
+            text.push_str(&format!(
+                ", {} added, {} removed",
+                self.stats.0, self.stats.1
+            ));
+        }
+        if self.approved {
+            text.push_str(", approved automatically");
+        }
+        if let Some(state) = self.state() {
+            text.push_str(", ");
+            text.push_str(state);
+        }
+        text
+    }
+
     fn tabs(&self) -> Vec<&'static str> {
         let mut tabs = Vec::new();
         if !self.diff.is_empty() {
@@ -294,6 +342,8 @@ impl Activity {
         for label in tabs {
             bar = bar.child(
                 action(label)
+                    .role(Role::Tab)
+                    .aria_selected(label == tab)
                     .when(label == tab, |s| s.text_color(rgb(TX)).bg(rgb(HOVER)))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         if let Some(entry) =
@@ -338,7 +388,11 @@ impl Activity {
         } else {
             body.clone()
         };
-        detail = detail.child(bar.child(div().flex_1()).child(copy_button(&copy)));
+        detail = detail.child(bar.child(div().flex_1()).child(CopyButton::icon(
+            "copy",
+            format!("Copy {}", tab.to_lowercase()),
+            copy,
+        )));
         let key = format!("detail-{turn}-{i}-{tab}");
         if rich && !body.starts_with("diff --git ") && !body.starts_with("@@ ") {
             detail = detail.child(content::render_acp(
@@ -346,6 +400,7 @@ impl Activity {
                 &body,
                 &self.media,
                 |id| timeline.terminal(&self.session_id, id),
+                None,
                 window,
                 cx,
             ));
@@ -549,7 +604,14 @@ pub(super) struct Timeline {
     expand_thoughts: bool,
     reduced_motion: bool,
     rem_size: Pixels,
-    copied: Option<(usize, Option<usize>, Instant)>,
+    find: Option<find::Find>,
+    // The end of the conversation is out of sight.
+    away: bool,
+    // The list reports its scrolling to this view.
+    watched: bool,
+    // Keep this row under the pointer while the column changes width.
+    hold: Option<(usize, usize, Pixels)>,
+    row_at: std::rc::Rc<std::cell::Cell<Option<Pixels>>>,
 }
 
 impl EventEmitter<TimelineEvent> for Timeline {}
@@ -596,7 +658,11 @@ impl Timeline {
             expand_thoughts: false,
             reduced_motion: false,
             rem_size: px(0.),
-            copied: None,
+            find: None,
+            away: false,
+            watched: false,
+            hold: None,
+            row_at: Default::default(),
         }
     }
 
@@ -648,7 +714,55 @@ impl Timeline {
             .map(|t| format!("$ {}\n{}\n{}", t.title, t.body, t.status).into())
     }
 
-    fn select(&mut self, index: usize, i: usize, cx: &mut Context<Self>) {
+    /// Whether the inspector has something to show.
+    pub(super) fn inspecting(&self) -> bool {
+        self.selected.is_some() || (self.agents_tab && !self.agents.is_empty())
+    }
+
+    fn latest_inspectable(&self) -> Option<(usize, usize)> {
+        self.turns.iter().enumerate().rev().find_map(|(t, turn)| {
+            let i = turn
+                .tools
+                .iter()
+                .rposition(|tool| tool.category == "tool_call" && !tool.tabs().is_empty())?;
+            Some((t, i))
+        })
+    }
+
+    pub(super) fn inspectable(&self) -> bool {
+        !self.agents.is_empty() || self.latest_inspectable().is_some()
+    }
+
+    /// Open the inspector on the latest tool call, or close it.
+    pub(super) fn toggle_inspector(&mut self, cx: &mut Context<Self>) {
+        if self.inspecting() {
+            self.close_inspector(true, cx);
+            return;
+        }
+        self.selected = self.latest_inspectable();
+        self.agents_tab = self.selected.is_none();
+        cx.emit(TimelineEvent::Inspect(false));
+        cx.notify();
+    }
+
+    /// Focus inside the inspector has nowhere to stay, so it moves to the composer.
+    fn close_inspector(&mut self, compose: bool, cx: &mut Context<Self>) {
+        self.hold_row(self.row_at.get());
+        self.selected = None;
+        self.agents_tab = false;
+        cx.emit(TimelineEvent::Inspect(compose));
+        cx.notify();
+    }
+
+    fn hold_row(&mut self, at: Option<Pixels>) {
+        let view = self.list.viewport_bounds();
+        self.hold = self
+            .selected
+            .zip(at.filter(|y| (view.top()..view.bottom()).contains(y)))
+            .map(|((turn, i), y)| (turn, i, y));
+    }
+
+    fn select(&mut self, index: usize, i: usize, at: Option<Pixels>, cx: &mut Context<Self>) {
         let Some(tool) = self
             .turns
             .get_mut(index)
@@ -662,7 +776,13 @@ impl Timeline {
             return;
         }
         let old = self.selected;
-        self.selected = (!self.inline || old != Some((index, i))).then_some((index, i));
+        let close = old == Some((index, i)) && !self.agents_tab;
+        if !self.inline && self.inspecting() == close {
+            self.selected = Some((index, i));
+            self.hold_row(at);
+            cx.emit(TimelineEvent::Inspect(false));
+        }
+        self.selected = (!close).then_some((index, i));
         self.agents_tab = false;
         if self.inline {
             if let Some((previous, _)) = old
@@ -684,18 +804,41 @@ impl Timeline {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let tool = &self.turns[index].tools[i];
-        let (glyph, color) = match tool.status.as_str() {
-            "completed" | "done" => ("✓", GREEN),
-            "error" | "failed" | "stopped" => ("×", RED),
-            "pending" | "in_progress" | "running" | "warning" | "scheduled" => ("●", AMBER),
-            _ => ("·", MUTED),
+        let (mark, color) = match tool.state() {
+            Some("Done") => ("check", GREEN),
+            Some("Failed") => ("x", RED),
+            Some("Stopped") => ("stop", RED),
+            Some("Running") => ("", TX),
+            _ => ("", MUTED),
         };
         let open = if tool.category == "tool_call" {
             self.selected == Some((index, i))
         } else {
             tool.open
         };
+        let marks = self.marks(index, Place::Tool(i), cx);
+        let visit = marks
+            .as_ref()
+            .and_then(|m| m.current)
+            .map(|spot| spot.visit);
+        let held = self.hold.is_some_and(|(t, j, _)| (t, j) == (index, i));
         let mut panel = col()
+            .when(open || held || visit.is_some(), |s| {
+                let this = cx.weak_entity();
+                let row_at = self.row_at.clone();
+                s.on_children_prepainted(move |rows, window, _| {
+                    let Some(line) = rows.first().copied() else {
+                        return;
+                    };
+                    row_at.set(Some(line.center().y));
+                    if held {
+                        Timeline::settle_row(&this, line, window);
+                    }
+                    if let Some(visit) = visit {
+                        Timeline::show_match(&this, visit, line, window);
+                    }
+                })
+            })
             .id(("entry", i))
             .w_full()
             .min_w_0()
@@ -712,6 +855,11 @@ impl Timeline {
                 && index + 1 == self.turns.len()
                 && i + 1 == self.turns[index].tools.len()
                 && tool.ended.is_none();
+            let color = match tool.status.as_str() {
+                "error" | "failed" | "stopped" => RED,
+                "warning" | "scheduled" => AMBER,
+                _ => MUTED,
+            };
             return panel
                 .gap(px(4.))
                 .child(
@@ -721,78 +869,122 @@ impl Timeline {
                 )
                 .child(SelectableText::new("description", tool.body.clone()).in_paint_order());
         }
-        let title = div()
-            .flex_1()
-            .min_w_0()
-            .truncate()
-            .child(tool.title.clone());
+        let title = div().flex_1().min_w_0().truncate().child(match &marks {
+            Some(marks) => marks.title(tool.title.clone()),
+            None => StyledText::new(tool.title.clone()),
+        });
+        let click = cx.listener(move |this, event: &ClickEvent, _, cx| {
+            this.select(index, i, Some(event.position().y), cx)
+        });
         let line = if tool.category == "tool_call" {
-            let selectable = !tool.tabs().is_empty();
-            row()
-                .id("toggle")
-                .w_full()
-                .border_l_1()
-                .border_color(rgb(if open { AMBER } else { EDGE }))
-                .min_h(px(if compact(window) { 44. } else { 26. }))
-                .font_family(MONO)
-                .text_size(scaled(12.5))
-                .text_color(rgb(if open { TX } else { MUTED }))
-                .child(
-                    div()
-                        .w(px(72.))
-                        .pl(px(12.))
-                        .text_color(rgb(if open { AMBER } else { DIM }))
-                        .child(tool.kind.clone()),
-                )
-                .when(tool.approved, |row| row.child(approval_bolt(true)))
-                .child(title.pr(px(16.)))
-                .when(tool.stats != (0, 0), |row| row.child(stats(tool.stats)))
-                .child(row().w(px(24.)).justify_center().when_else(
-                    tool.status == "in_progress",
-                    |row| row.child(spinner()),
-                    |row| row.child(div().text_color(rgb(color)).child(glyph)),
-                ))
-                .when(selectable, |row| {
-                    row.cursor_pointer()
-                        .hover(|s| s.bg(rgb(PANEL)).text_color(rgb(TX)))
-                        .on_click(cx.listener(move |this, _, _, cx| this.select(index, i, cx)))
-                })
-                .into_any_element()
+            // Success is quiet. Anything else says so in words.
+            let state = row()
+                .min_w(px(24.))
+                .flex_none()
+                .gap(px(6.))
+                .justify_end()
+                .pr(px(6.))
+                .text_size(scaled(11.5))
+                .text_color(rgb(color))
+                .when_some(tool.state(), |s, state| {
+                    s.when(state != "Done", |s| s.child(state))
+                        .child(if tool.running() {
+                            spinner().into_any_element()
+                        } else if mark.is_empty() {
+                            div().size(px(6.)).bg(rgb(color)).into_any_element()
+                        } else {
+                            icon(mark, 12., color).into_any_element()
+                        })
+                });
+            let content = [div()
+                .w(px(72.))
+                .flex_none()
+                .pl(px(12.))
+                .text_color(rgb(if open { TX } else { DIM }))
+                .child(tool.kind.clone())
+                .into_any_element()]
+            .into_iter()
+            .chain(
+                tool.approved
+                    .then(|| approval_bolt(true).into_any_element()),
+            )
+            .chain([title.pr(px(16.)).into_any_element()])
+            .chain((tool.stats != (0, 0)).then(|| stats(tool.stats).into_any_element()))
+            .chain([state.into_any_element()]);
+            let height = px(if compact(window) { 44. } else { 28. });
+            if tool.tabs().is_empty() {
+                row()
+                    .id("toggle")
+                    .role(Role::Group)
+                    .aria_label(tool.spoken())
+                    .w_full()
+                    .border_l_2()
+                    .border_color(rgb(if tool.failed() { RED } else { EDGE }))
+                    .min_h(height)
+                    .font_family(MONO)
+                    .text_size(scaled(12.5))
+                    .text_color(rgb(MUTED))
+                    .children(content)
+                    .into_any_element()
+            } else {
+                ui::control("toggle", Role::Button, tool.spoken())
+                    .aria_expanded(open)
+                    .w_full()
+                    .border_l_2()
+                    .border_color(rgb(if open {
+                        TX
+                    } else if tool.failed() {
+                        RED
+                    } else {
+                        EDGE
+                    }))
+                    .min_h(height)
+                    .font_family(MONO)
+                    .text_size(scaled(12.5))
+                    .text_color(rgb(if open { TX } else { MUTED }))
+                    .when(open, |s| s.bg(rgb(PANEL)))
+                    .hover(|s| s.bg(rgb(PANEL)).text_color(rgb(TX)))
+                    .children(content)
+                    .on_click(click)
+                    .into_any_element()
+            }
         } else if tool.category == "compaction" {
-            row()
-                .id("toggle")
+            ui::control("toggle", Role::Button, tool.spoken())
+                .aria_expanded(open)
                 .w_full()
+                .min_h(px(if compact(window) { 44. } else { 32. }))
                 .border_l_2()
                 .border_color(rgb(if tool.failed() { RED } else { EDGE }))
-                .px(px(14.))
-                .py(px(8.))
-                .gap(px(5.))
+                .px(px(12.))
+                .gap(px(8.))
                 .text_size(scaled(13.))
                 .text_color(rgb(if tool.failed() { RED } else { MUTED }))
-                .cursor_pointer()
-                .child(if open { "▼" } else { "▶" })
-                .when(!tool.failed(), |s| s.child("⇅"))
+                .hover(|s| s.bg(rgb(HOVER)))
+                .child(fold_mark(open))
                 .child(title)
-                .on_click(cx.listener(move |this, _, _, cx| this.select(index, i, cx)))
+                .on_click(click)
                 .into_any_element()
         } else if tool.category == "thought" {
-            row()
-                .id("toggle")
-                .w_full()
-                .gap(px(5.))
-                .min_h(px(if compact(window) { 44. } else { 22. }))
+            ui::control("toggle", Role::Button, format!("Thought: {}", tool.title))
+                .aria_expanded(open)
+                .mx(px(-6.))
+                .px(px(6.))
+                .gap(px(6.))
+                .min_h(px(if compact(window) { 44. } else { 24. }))
                 .text_size(scaled(13.5))
                 .text_color(rgb(DIM))
-                .cursor_pointer()
-                .child(mono().child(if open { "−" } else { "+" }))
+                .hover(|s| s.text_color(rgb(TX)))
+                .child(fold_mark(open))
                 .child(title)
-                .on_click(cx.listener(move |this, _, _, cx| this.select(index, i, cx)))
+                .on_click(click)
                 .into_any_element()
         } else {
-            disclosure("toggle", tool.title.clone(), open)
-                .child(mono().text_color(rgb(color)).child(glyph))
+            disclosure("toggle", tool.spoken(), open)
                 .child(title)
-                .on_click(cx.listener(move |this, _, _, cx| this.select(index, i, cx)))
+                .when_some(tool.state(), |s, state| {
+                    s.child(mono().text_color(rgb(color)).child(state))
+                })
+                .on_click(click)
                 .into_any_element()
         };
         panel = panel.child(line);
@@ -806,6 +998,7 @@ impl Timeline {
                         &tool.body,
                         &tool.media,
                         |id| self.terminal(&tool.session_id, id),
+                        None,
                         window,
                         cx,
                     )),
@@ -832,7 +1025,7 @@ impl Timeline {
         context: bool,
         window: &Window,
         cx: &mut Context<Self>,
-    ) -> (Stateful<Div>, bool) {
+    ) -> (ui::Control, bool) {
         let tools = &self.turns[index].tools[start..end];
         let first = &tools[0];
         let selected = self.inline
@@ -856,6 +1049,9 @@ impl Timeline {
             .iter()
             .filter(|t| t.parent.is_none() && t.failed())
             .count();
+        let running = tools
+            .iter()
+            .any(|t| t.parent.is_none() && t.running() && t.category == "tool_call");
         let counts = calls
             .iter()
             .fold((0, 0), |(a, d), t| (a + t.stats.0, d + t.stats.1));
@@ -912,15 +1108,29 @@ impl Timeline {
                 .text_color(rgb(DIM))
         };
         let when = message_time(first.arrival);
-        let header = row()
-            .id("fold")
+        let calls = format!("{count} tool call{}", if count == 1 { "" } else { "s" });
+        let mut spoken = if context {
+            format!("{title}. {summary}")
+        } else {
+            format!("{calls}: {title}")
+        };
+        if failed > 0 {
+            spoken.push_str(&format!(", {failed} failed"));
+        }
+        if running {
+            spoken.push_str(", running");
+        }
+        let narrow = compact(window);
+        let header = ui::control("fold", Role::Button, spoken)
+            .aria_expanded(open)
             .when(cfg!(desktop), |row| {
                 row.tooltip(move |w, cx| {
                     gpui_kit::component::tooltip::Tooltip::new(when.clone()).build(w, cx)
                 })
             })
-            .w_full()
-            .cursor_pointer()
+            // Room for the focus ring without moving the text.
+            .mx(px(-6.))
+            .px(px(6.))
             .font_family(MONO)
             .text_size(scaled(12.5))
             .text_color(rgb(if live { TX } else { MUTED }))
@@ -928,7 +1138,7 @@ impl Timeline {
             .when_else(
                 context,
                 |row| {
-                    row.h(px(26.))
+                    row.h(px(if narrow { 44. } else { 26. }))
                         .line_height(scaled(26.))
                         .gap(px(12.))
                         .child(activity_stack(live, self.reduced_motion))
@@ -946,13 +1156,10 @@ impl Timeline {
                         )
                 },
                 |row| {
-                    row.h(px(22.))
+                    row.h(px(if narrow { 44. } else { 26. }))
                         .gap(px(10.))
                         .child(icon(chevron, 12., DIM))
-                        .child(format!(
-                            "{count} tool call{}",
-                            if count == 1 { "" } else { "s" }
-                        ))
+                        .child(calls)
                         .child(
                             mono()
                                 .flex_1()
@@ -971,9 +1178,11 @@ impl Timeline {
                         .child(format!("{failed} failed")),
                 )
             })
-            .when(context && !compact(window), |s| {
-                s.child(small().child(summary))
+            .when(running, |s| {
+                s.child(small().text_color(rgb(TX)).child("Running"))
+                    .when(!live, |s| s.child(spinner()))
             })
+            .when(context && !narrow, |s| s.child(small().child(summary)))
             .when_some(elapsed.filter(|_| context), |s, label| {
                 s.child(small().child(label))
             })
@@ -1030,9 +1239,9 @@ impl Timeline {
                     let mut history = col().id(("retry", first)).child(
                         disclosure("history", format!("{} earlier attempts", i - first), open)
                             .child(mono().child(format!("{} earlier attempts", i - first)))
-                            .on_click(
-                                cx.listener(move |this, _, _, cx| this.select(index, first, cx)),
-                            ),
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.select(index, first, None, cx)
+                            })),
                     );
                     if open {
                         for j in first..i {
@@ -1092,7 +1301,12 @@ impl Timeline {
     }
 
     pub(super) fn sync(&mut self, transcript: &Transcript, cx: &mut Context<Self>) {
+        let inspecting = self.inspecting();
         if self.reconcile(transcript) {
+            if self.inspecting() != inspecting {
+                cx.emit(TimelineEvent::Inspect(false));
+            }
+            self.refind(cx);
             if !self.running {
                 self.clock = None;
                 self.started = None;
@@ -1166,6 +1380,7 @@ impl Timeline {
             };
             self.list = ListState::new(old, alignment, px(400.));
             self.list.set_follow_mode(FollowMode::Tail);
+            self.watched = false;
         }
         self.truncated = transcript.truncated;
         let animate = self.revision.is_some() && len == old + 1;
@@ -1219,8 +1434,56 @@ impl Timeline {
         cx.notify();
     }
 
+    // The row reports itself during layout, so scrolling waits for the frame.
+    fn settle_row(this: &WeakEntity<Self>, line: Bounds<Pixels>, window: &mut Window) {
+        let this = this.clone();
+        window.on_next_frame(move |_, cx| {
+            let _ = this.update(cx, |this, cx| {
+                if let Some((_, _, y)) = this.hold.take()
+                    && !(line.top()..=line.bottom()).contains(&y)
+                {
+                    this.list.scroll_by(line.center().y - y);
+                    cx.notify();
+                }
+            });
+        });
+    }
+
+    // Reading the offset while rendering would redraw every row on each
+    // scrolled frame, so follow it from the outside.
+    fn watch(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        fn check(this: &WeakEntity<Timeline>, cx: &mut App) {
+            let _ = this.update(cx, |this, cx| {
+                let following = this.list.is_following_tail();
+                let below = this.list.max_offset_for_scrollbar().y
+                    + this.list.scroll_px_offset_for_scrollbar().y;
+                let state = (
+                    !following && below > px(48.),
+                    this.unread && !following && below > px(1.),
+                );
+                if (this.away, this.unread) != state {
+                    (this.away, this.unread) = state;
+                    cx.notify();
+                }
+            });
+        }
+        let this = cx.weak_entity();
+        // GPUI resumes tail following during layout, after the scroll event.
+        window.on_next_frame({
+            let this = this.clone();
+            move |_, cx| check(&this, cx)
+        });
+        if !std::mem::replace(&mut self.watched, true) {
+            self.list.set_scroll_handler(move |_, window, _| {
+                let this = this.clone();
+                window.on_next_frame(move |_, cx| check(&this, cx));
+            });
+        }
+    }
+
     pub(super) fn bottom(&mut self, cx: &mut Context<Self>) {
         self.unread = false;
+        self.away = false;
         self.list.set_follow_mode(FollowMode::Tail);
         cx.notify();
     }
@@ -1247,7 +1510,7 @@ impl Timeline {
                 for (j, entry) in entries.iter().enumerate() {
                     let (marker, color) = match entry["status"].as_str() {
                         Some("completed") => ("✓".to_owned(), GREEN),
-                        Some("in_progress") => ("●".to_owned(), AMBER),
+                        Some("in_progress") => ("●".to_owned(), TX),
                         _ => (format!("{:02}", j + 1), MUTED),
                     };
                     panel = panel.child(
@@ -1337,6 +1600,7 @@ impl Timeline {
                                 if activity.category == "tool_call" {
                                     this.selected = Some((index, tool));
                                     this.agents_tab = false;
+                                    cx.emit(TimelineEvent::Inspect(false));
                                 }
                                 activity.open = true;
                                 this.resize(index, cx);
@@ -1380,8 +1644,22 @@ impl Timeline {
                     })),
             );
         }
+        tabs = tabs.child(div().flex_1()).child(
+            row().h_full().mr(px(-14.)).child(
+                ui::icon_button("close-inspector", "x", "Close inspector")
+                    .on_click(cx.listener(|this, _, _, cx| this.close_inspector(true, cx))),
+            ),
+        );
         let frame = col()
             .id("inspector")
+            .role(Role::Complementary)
+            .aria_label("Inspector")
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                if event.keystroke.key == "escape" {
+                    this.close_inspector(true, cx);
+                    cx.stop_propagation();
+                }
+            }))
             .bg(rgb(PANEL))
             .border_color(rgb(LINE))
             .min_h_0()
@@ -1419,22 +1697,14 @@ impl Timeline {
                         .id(format!("inspected-{index}-{i}"))
                         .child(tool.detail(index, i, self, window, cx)),
                 );
-        } else {
-            panel = panel.child(
-                div()
-                    .text_color(rgb(MUTED))
-                    .text_size(scaled(12.5))
-                    .line_height(scaled(20.))
-                    .child("Select a tool call to see its diff, input, and output."),
-            );
         }
-        frame.child(panel).child(self.plans(window, cx))
+        frame.child(panel)
     }
 
     fn footer(&self, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let mut footer = col().w_full().gap(px(8.));
-        // Inline agent status already lives in the dock above the composer.
-        if self.inline && !self.plan.is_empty() {
+        // Agent status already lives in the dock above the composer.
+        if !self.plan.is_empty() {
             footer = footer.child(self.plans(window, cx));
         }
         if let Some(error) = self.error.as_ref().filter(|_| !self.disconnected) {
@@ -1443,6 +1713,13 @@ impl Timeline {
         if (self.running || self.compacting) && !self.awaiting && !self.live_context() {
             footer = footer.child(
                 row()
+                    .id("working")
+                    .role(Role::Status)
+                    .aria_label(if self.compacting {
+                        "Compacting context"
+                    } else {
+                        "Working"
+                    })
                     .mt(px(4.))
                     .gap(px(10.))
                     .text_color(rgb(MUTED))
@@ -1475,41 +1752,6 @@ impl Timeline {
         footer
     }
 
-    fn message_copy(
-        &self,
-        index: usize,
-        part: Option<usize>,
-        text: &SharedString,
-        cx: &mut Context<Self>,
-    ) -> Stateful<Div> {
-        let copied = self.copied.is_some_and(|(i, p, _)| (i, p) == (index, part));
-        let text = text.clone();
-        div()
-            .id("copy-message")
-            .cursor_pointer()
-            .hover(|s| s.text_color(rgb(TX)))
-            .child(if copied { "Copied" } else { "Copy" })
-            .on_click(cx.listener(move |this, _, _, cx| {
-                cx.stop_propagation();
-                cx.write_to_clipboard(ClipboardItem::new_string(text.to_string()));
-                let token = (index, part, Instant::now());
-                this.copied = Some(token);
-                cx.notify();
-                cx.spawn(async move |this, cx| {
-                    cx.background_executor()
-                        .timer(Duration::from_millis(1200))
-                        .await;
-                    let _ = this.update(cx, |this, cx| {
-                        if this.copied == Some(token) {
-                            this.copied = None;
-                            cx.notify();
-                        }
-                    });
-                })
-                .detach();
-            }))
-    }
-
     fn turn(&self, index: usize, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let message = &self.turns[index];
         let last = index + 1 == self.turns.len();
@@ -1522,8 +1764,8 @@ impl Timeline {
         }
         let mut body = col()
             .w_full()
-            .max_w(px(780.))
-            .gap(px(14.))
+            .max_w(px(COLUMN))
+            .gap(px(16.))
             .relative()
             .top(px(3. * (1. - progress)))
             .opacity(progress);
@@ -1541,42 +1783,37 @@ impl Timeline {
                         .text_color(rgb(MUTED))
                         .child(format!("Message from agent {sender}")),
                 )
-                .child(content::render(("agent-notice", index), text, window, cx));
+                .child(content::render_acp(
+                    format!("agent-notice-{index}"),
+                    text,
+                    &[],
+                    |_| None,
+                    self.marks(index, Place::Prompt, cx).as_ref(),
+                    window,
+                    cx,
+                ));
         } else if !message.prompt.is_empty() {
             let mut actions = row().child(message.prompt_time.clone());
             if !self.running
                 && let Some(id) = message.rewind_id()
             {
                 let id = id.clone();
-                let branch = row()
-                    .id("edit-from-here")
-                    .group("edit-from-here")
-                    .justify_center()
-                    .w(px(if narrow { 40. } else { 26. }))
-                    .h_full()
-                    .cursor_pointer()
-                    .hover(|s| s.bg(rgb(HOVER)))
-                    .when(cfg!(desktop), |s| {
-                        s.tooltip(|w, cx| {
-                            gpui_kit::component::tooltip::Tooltip::new(
-                                "Edit from here. Sending creates a branch. Files stay unchanged.",
-                            )
-                            .build(w, cx)
-                        })
-                    })
-                    .child(
-                        icon("fork", 14., DIM)
-                            .group_hover("edit-from-here", |s| s.text_color(rgb(TX))),
-                    )
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        if this.turns.get(index).and_then(Message::rewind_id) == Some(&id) {
-                            cx.emit(TimelineEvent::Rewind(id.clone()));
-                        } else {
-                            cx.emit(TimelineEvent::Error(
-                                "This message is no longer available.".into(),
-                            ));
-                        }
-                    }));
+                let branch = ui::icon_button(
+                    "edit-from-here",
+                    "fork",
+                    "Edit from here. Sending creates a branch. Files stay unchanged.",
+                )
+                .w(px(if narrow { 44. } else { 26. }))
+                .h_full()
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if this.turns.get(index).and_then(Message::rewind_id) == Some(&id) {
+                        cx.emit(TimelineEvent::Rewind(id.clone()));
+                    } else {
+                        cx.emit(TimelineEvent::Error(
+                            "This message is no longer available.".into(),
+                        ));
+                    }
+                }));
                 actions = actions.child(branch);
             }
             let mut prompt = col()
@@ -1596,6 +1833,7 @@ impl Timeline {
                 &message.prompt,
                 &message.prompt_media,
                 |id| self.terminal("", id),
+                self.marks(index, Place::Prompt, cx).as_ref(),
                 window,
                 cx,
             ));
@@ -1607,13 +1845,24 @@ impl Timeline {
                     .items_end()
                     .child(prompt)
                     .child(message_actions(
-                        actions.child(self.message_copy(index, None, &message.prompt, cx)),
+                        ("prompt-actions", index),
+                        actions.child(message_copy("Copy message", &message.prompt)),
                         narrow,
+                        false,
+                        window,
+                        cx,
                     )),
             );
         }
         let mut next = 0;
+        // Text after the last activity is the answer. Earlier replies narrate.
+        let answer = message
+            .replies
+            .iter()
+            .rposition(|(_, text, _)| !text.is_empty())
+            .filter(|&i| message.replies[i].0 >= message.tools.len());
         for (i, (position, reply, media)) in message.replies.iter().enumerate() {
+            let after_activity = *position > next;
             if *position > next {
                 body = body.child(self.activity(index, next, *position, window, cx));
                 next = *position;
@@ -1622,23 +1871,34 @@ impl Timeline {
                 body = body.child(
                     col()
                         .id(("assistant", i))
-                        .text_color(rgb(if is_light() { 0x343432 } else { 0xcccccb }))
+                        .text_color(rgb(match (answer == Some(i), is_light()) {
+                            (true, true) => 0x232322,
+                            (true, false) => 0xdededc,
+                            (false, true) => 0x4a4843,
+                            (false, false) => 0xb8b8b5,
+                        }))
                         .group("message")
                         .w_full()
+                        .when(after_activity && answer == Some(i), |s| s.mt(px(8.)))
                         .child(content::render_acp(
                             format!("reply-{index}-{i}"),
                             reply,
                             media,
                             |id| self.terminal("", id),
+                            self.marks(index, Place::Reply(i), cx).as_ref(),
                             window,
                             cx,
                         ))
                         .child(
                             message_actions(
+                                SharedString::from(format!("reply-actions-{index}-{i}")),
                                 row()
                                     .child(message.reply_times[i].clone())
-                                    .child(self.message_copy(index, Some(i), reply, cx)),
+                                    .child(message_copy("Copy reply", reply)),
                                 narrow,
+                                last && answer == Some(i) && !self.running,
+                                window,
+                                cx,
                             )
                             .mb(px(-8.)),
                         ),
@@ -1656,7 +1916,7 @@ impl Timeline {
             && message.prompt_media.is_empty();
         if last
             && (self.error.is_some()
-                || (self.inline && !self.plan.is_empty())
+                || !self.plan.is_empty()
                 || retry
                 || ((self.running || self.compacting) && !self.awaiting && !self.live_context()))
         {
@@ -1670,9 +1930,11 @@ impl Timeline {
             .pt(px(if index == 0 {
                 if narrow { 16. } else { 24. }
             } else if message.prompt.is_empty() {
-                14.
+                16.
+            } else if narrow {
+                32.
             } else {
-                28.
+                40.
             }))
             .when(last, |s| s.pb(px(if narrow { 16. } else { 28. })))
             .child(body)
@@ -1748,14 +2010,35 @@ fn message_time(at: Option<Instant>) -> SharedString {
         .into()
 }
 
-fn message_actions(actions: Div, narrow: bool) -> Div {
+fn message_copy(label: &'static str, text: &SharedString) -> CopyButton {
+    CopyButton::icon("copy-message", label, text.clone()).words("Copy")
+}
+
+/// Shown under the pointer, while a button inside has focus, and always on
+/// touch screens and below the latest answer.
+fn message_actions(
+    id: impl Into<ElementId>,
+    actions: Div,
+    narrow: bool,
+    shown: bool,
+    window: &mut Window,
+    cx: &mut App,
+) -> Div {
+    // Tells whether focus is on an action inside. It is not a tab stop itself.
+    let within = window
+        .use_keyed_state(id, cx, |_, cx| cx.focus_handle().tab_stop(false))
+        .read(cx)
+        .clone();
+    let focused = within.contains_focused(window, cx);
     actions
+        .track_focus(&within)
+        .on_mouse_down(MouseButton::Left, |_, w, _| w.prevent_default())
         .font_family(MONO)
         .text_size(scaled(10.5))
         .text_color(rgb(DIM))
         .gap(px(6.))
-        .h(px(if narrow { 40. } else { 22. }))
-        .when(!narrow, |row| {
+        .h(px(if narrow { 44. } else { 24. }))
+        .when(!narrow && !shown && !focused, |row| {
             row.opacity(0.).group_hover("message", |s| s.opacity(1.))
         })
 }
@@ -1891,11 +2174,13 @@ fn disclosure(id: &'static str, label: impl Into<SharedString>, open: bool) -> u
         ))
 }
 
-fn copy_button(text: &SharedString) -> ui::Control {
-    let copy = text.clone();
-    control("copy").on_click(move |_, _, cx| {
-        cx.write_to_clipboard(ClipboardItem::new_string(copy.to_string()))
-    })
+fn fold_mark(open: bool) -> Svg {
+    let name = if open {
+        "chevron-down"
+    } else {
+        "chevron-right"
+    };
+    icon(name, 12., DIM)
 }
 
 /// The inspector shares selection and content with the transcript but owns
@@ -1923,20 +2208,8 @@ impl Render for Timeline {
         if std::mem::replace(&mut self.rem_size, window.rem_size()) != window.rem_size() {
             self.list.remeasure_items(0..self.turns.len());
         }
-        if self.unread {
-            // GPUI resumes tail following during layout, after the scroll event.
-            let timeline = cx.weak_entity();
-            window.on_next_frame(move |_, cx| {
-                let _ = timeline.update(cx, |this, cx| {
-                    if this.unread && this.list.is_following_tail() {
-                        this.unread = false;
-                        cx.notify();
-                    }
-                });
-            });
-        }
-        div()
-            .flex()
+        self.watch(window, cx);
+        col()
             .size_full()
             .min_w_0()
             .min_h_0()
@@ -1944,6 +2217,7 @@ impl Render for Timeline {
             .font_family(SANS)
             .text_size(scaled(14.))
             .line_height(scaled(22.5))
+            .children(self.find_bar(window, cx))
             .child(self.thread(window, cx))
     }
 }
@@ -1953,6 +2227,12 @@ impl Timeline {
         let narrow = compact(window);
         let frame = col()
             .id("timeline")
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                if event.keystroke.key == "escape" && this.inspecting() {
+                    this.close_inspector(false, cx);
+                    cx.stop_propagation();
+                }
+            }))
             .min_w_0()
             .relative()
             .flex_1()
@@ -1965,12 +2245,8 @@ impl Timeline {
             .line_height(scaled(if narrow { 25.5 } else { 24.65 }));
         if self.turns.is_empty() {
             let frame = frame.px(edge(window)).items_center();
-            let content = col().w_full().max_w(px(780.));
-            if self.running
-                || self.compacting
-                || self.error.is_some()
-                || (self.inline && !self.plan.is_empty())
-            {
+            let content = col().w_full().max_w(px(COLUMN));
+            if self.running || self.compacting || self.error.is_some() || !self.plan.is_empty() {
                 return frame
                     .overflow_y_scroll()
                     .pt(px(24.))
@@ -2024,19 +2300,34 @@ impl Timeline {
                 )
                 .size_full(),
             )
-            .when(self.unread && !self.list.is_following_tail(), |frame| {
+            .when(self.away || self.unread, |frame| {
+                let latest = if self.unread {
+                    "New activity"
+                } else {
+                    "Latest"
+                };
                 frame.child(
-                    row()
+                    col()
                         .absolute()
                         .bottom(px(14.))
                         .w_full()
-                        .justify_center()
+                        .items_center()
+                        .gap(px(8.))
                         .child(
-                            control("arrow-down")
-                                .size(px(if narrow { 42. } else { 30. }))
+                            ui::control("latest", Role::Button, "Jump to latest")
+                                .aria_description(latest)
+                                .h(px(if narrow { ui::TOUCH } else { 32. }))
+                                .px(px(12.))
+                                .gap(px(6.))
                                 .bg(rgb(PANEL))
                                 .border_1()
-                                .border_color(rgb(EDGE))
+                                .border_color(rgb(if self.unread { MUTED } else { EDGE }))
+                                .text_size(scaled(12.5))
+                                .text_color(rgb(if self.unread { TX } else { MUTED }))
+                                .hover(|s| s.bg(rgb(HOVER)).text_color(rgb(TX)))
+                                .occlude()
+                                .child(latest)
+                                .child(icon("arrow-down", 13., MUTED))
                                 .on_click(cx.listener(|this, _, _, cx| this.bottom(cx))),
                         ),
                 )
@@ -2354,5 +2645,103 @@ mod tests {
         assert!(first.continues_retry(&retry(2, "succeeded")));
         assert!(!first.continues_retry(&retry(1, "scheduled")));
         assert!(first.continues_retry(&retry(1, "stopped")));
+    }
+}
+
+#[cfg(test)]
+mod window_tests {
+    // A glob would shadow the standard #[test] with GPUI's.
+    use super::{Timeline, Transcript, col};
+    use gpui_kit::{Context, Entity, FocusHandle, Window, div, prelude::*, px};
+    use serde_json::json;
+
+    struct Page {
+        composer: FocusHandle,
+        timeline: Entity<Timeline>,
+    }
+    impl Render for Page {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            col()
+                .size_full()
+                .child(self.timeline.clone())
+                .child(div().h(px(40.)).track_focus(&self.composer))
+        }
+    }
+
+    #[gpui_kit::test]
+    fn search_jump_and_inspector_follow_the_reader(cx: &mut gpui_kit::TestAppContext) {
+        use gpui_kit::VisualTestContext;
+        cx.update(gpui_kit::init);
+        let mut transcript = Transcript::default();
+        transcript.connected(&json!({"sessionId":"root"}));
+        for i in 0..60 {
+            transcript.submit(format!("Question {i}"), false);
+            transcript.event(&json!({"kind":"update","data":{"sessionId":"root","update":{
+                "sessionUpdate":"tool_call","toolCallId":format!("t{i}"),"title":format!("Tool {i}"),
+                "status":"completed","rawInput":{"path":"list.rs"}
+            }}}));
+            transcript.finish(Ok("done".into()));
+        }
+        let mut page = None;
+        let window = cx.add_window(|w, cx| {
+            let timeline = cx.new(|cx| {
+                let mut view = Timeline::new();
+                view.sync(&transcript, cx);
+                view
+            });
+            let composer = cx.focus_handle();
+            w.focus(&composer, cx);
+            page = Some((composer.clone(), timeline.clone()));
+            let page = cx.new(|_| Page { composer, timeline });
+            gpui_kit::component::Root::new(page, w, cx)
+        });
+        let (composer, timeline) = page.unwrap();
+        let cx = VisualTestContext::from_window(window.into(), cx).into_mut();
+        let settle = |cx: &mut VisualTestContext| {
+            for _ in 0..6 {
+                cx.run_until_parked();
+                cx.update(|w, cx| {
+                    w.simulate_next_frame(cx);
+                    w.refresh();
+                });
+            }
+            cx.run_until_parked();
+        };
+        settle(cx);
+        timeline.read_with(cx, |t, _| {
+            assert!(!t.away && !t.inspecting() && t.inspectable())
+        });
+
+        timeline.update_in(cx, |t, w, cx| t.find(w, cx));
+        settle(cx);
+        cx.simulate_input("question 3");
+        settle(cx);
+        cx.simulate_keystrokes("enter");
+        settle(cx);
+        // 3 and 30 to 39 match. Search starts at the end, so it wraps to 3 first.
+        timeline.read_with(cx, |t, _| {
+            assert!(t.away, "the way back shows without new activity");
+            assert!(!t.unread);
+            let view = t.list.viewport_bounds();
+            let shown = (0..60).any(|i| {
+                (i == 3 || i / 10 == 3)
+                    && t.list
+                        .bounds_for_item(i)
+                        .is_some_and(|b| b.top() >= view.top() && b.top() < view.bottom())
+            });
+            assert!(shown, "the match is on screen");
+        });
+        cx.simulate_keystrokes("escape");
+        settle(cx);
+        cx.update(|w, _| assert!(composer.is_focused(w), "focus returns where it was"));
+
+        timeline.update_in(cx, |t, _, cx| t.bottom(cx));
+        settle(cx);
+        timeline.read_with(cx, |t, _| assert!(!t.away));
+
+        timeline.update_in(cx, |t, _, cx| t.toggle_inspector(cx));
+        timeline.read_with(cx, |t, _| assert_eq!(t.selected, Some((59, 0))));
+        timeline.update_in(cx, |t, _, cx| t.toggle_inspector(cx));
+        timeline.read_with(cx, |t, _| assert!(!t.inspecting()));
     }
 }

@@ -16,6 +16,7 @@ gpui-kit = "=1.1.0"
 image = { version = "0.25", default-features = false, features = ["gif", "jpeg", "png", "webp"] }
 libc.workspace = true
 pulldown-cmark = "0.13"
+regex = "1"
 serde.workspace = true
 serde_json.workspace = true
 two-face = { version = "0.5.2", default-features = false, features = ["syntect-fancy"] }

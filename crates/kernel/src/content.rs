@@ -6,11 +6,12 @@ use base64::{Engine as _, engine::general_purpose::STANDARD};
 use gpui_kit::base::{
     SelectableText,
     text::{
-        MarkdownNode, MarkdownParseContext, MarkdownPlugin, SelectionFormat, TextView,
-        TextViewStyle, markdown_ast,
+        MarkdownNode, MarkdownParseContext, MarkdownPlugin, RangeHighlight, RenderedText,
+        SelectionFormat, TextView, TextViewState, TextViewStyle, markdown_ast,
     },
 };
 use pulldown_cmark::{CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
+use regex::Regex;
 use std::{collections::HashMap, ops::Range, sync::Arc};
 
 pub(super) mod syntax;
@@ -27,8 +28,195 @@ struct Rich {
     inline_code: bool,
     definitions: Vec<(String, String)>,
     depth: usize,
-    marker: Option<String>,
+    marker: Option<Marker>,
 }
+
+// Drawn, or plain digits. iOS substitutes emoji for many geometric symbols.
+#[derive(Debug, PartialEq)]
+enum Marker {
+    Bullet,
+    Number(String),
+    Task(bool),
+}
+
+impl Marker {
+    fn element(&self) -> AnyElement {
+        let line = row().h(scaled(24.65)).justify_center();
+        match self {
+            Marker::Bullet => line
+                .child(div().size(px(4.)).bg(rgb(MUTED)))
+                .into_any_element(),
+            Marker::Number(text) => div()
+                .text_center()
+                .whitespace_nowrap()
+                .text_color(rgb(MUTED))
+                .child(text.clone())
+                .into_any_element(),
+            Marker::Task(done) => line
+                .child(
+                    row()
+                        .id("task")
+                        .role(Role::Image)
+                        .aria_label(if *done { "Done" } else { "Not done" })
+                        .size(px(13.))
+                        .justify_center()
+                        .border_1()
+                        .border_color(rgb(MUTED))
+                        .when(*done, |s| s.child(icon("check", 11., TX))),
+                )
+                .into_any_element(),
+        }
+    }
+}
+
+/// Every occurrence of a search in one piece of rendered text, and which of
+/// them, if any, is the match the reader is on.
+#[derive(Clone)]
+pub(super) struct Marks {
+    pub pattern: Regex,
+    pub current: Option<Spot>,
+    pub owner: WeakEntity<Timeline>,
+}
+
+/// Leaves are counted in document order, before media splits a message into
+/// several documents and within each of them.
+#[derive(Clone, Copy, PartialEq)]
+pub(super) struct Spot {
+    pub doc: usize,
+    pub leaf: usize,
+    pub nth: usize,
+    /// Changes whenever the reader asks to see the match again.
+    pub visit: u64,
+}
+
+impl Marks {
+    fn document(&self, doc: usize) -> Marks {
+        Marks {
+            current: self.current.filter(|spot| spot.doc == doc),
+            ..self.clone()
+        }
+    }
+
+    fn leaf(&self, leaf: usize) -> Marks {
+        Marks {
+            current: self.current.filter(|spot| spot.leaf == leaf),
+            ..self.clone()
+        }
+    }
+
+    fn ranges(&self, text: &str) -> (Vec<Range<usize>>, Option<usize>) {
+        let ranges: Vec<_> = self.pattern.find_iter(text).map(|m| m.range()).collect();
+        let current = self
+            .current
+            .filter(|_| !ranges.is_empty())
+            .map(|spot| spot.nth.min(ranges.len() - 1));
+        (ranges, current)
+    }
+
+    // The active match is inverted, so it doesn't rely on hue.
+    fn colors(current: bool) -> (Rgba, Option<Rgba>) {
+        if current {
+            (rgb(TX), Some(rgb(BG)))
+        } else {
+            (rgb(EDGE), None)
+        }
+    }
+
+    fn styles(ranges: &[Range<usize>], current: Option<usize>) -> Highlights {
+        ranges
+            .iter()
+            .cloned()
+            .enumerate()
+            .map(|(i, range)| {
+                let (background, color) = Marks::colors(current == Some(i));
+                let style = HighlightStyle {
+                    background_color: Some(background.into()),
+                    color: color.map(Into::into),
+                    ..Default::default()
+                };
+                (range, style)
+            })
+            .collect()
+    }
+
+    /// A one-line title. Its row reports the position instead of the text.
+    pub(super) fn title(&self, text: String) -> StyledText {
+        let (ranges, current) = self.ranges(&text);
+        StyledText::new(text).with_highlights(Marks::styles(&ranges, current))
+    }
+
+    /// Text that shows its matches and reports where the active one landed.
+    pub(super) fn text(
+        this: Option<&Marks>,
+        id: &'static str,
+        text: SharedString,
+        spans: impl IntoIterator<Item = (Range<usize>, HighlightStyle)>,
+    ) -> SelectableText {
+        let found = this.map(|marks| (marks, marks.ranges(&text)));
+        let Some((marks, (ranges, current))) = found.filter(|(_, (r, _))| !r.is_empty()) else {
+            return SelectableText::new(id, text)
+                .in_paint_order()
+                .highlights(spans);
+        };
+        let hits = Marks::styles(&ranges, current);
+        // A new identity repeats the reveal when the same match is visited again.
+        let visit = marks.current.map_or(0, |spot| spot.visit);
+        let id: ElementId = if current.is_some() {
+            (id, visit as usize).into()
+        } else {
+            id.into()
+        };
+        let mut element = SelectableText::new(id, text)
+            .in_paint_order()
+            .highlights(combine_highlights(spans, hits));
+        if let Some(current) = current {
+            let owner = marks.owner.clone();
+            element =
+                element
+                    .reveal_range(ranges[current].clone())
+                    .on_reveal(move |line, window, _| {
+                        Timeline::show_match(&owner, visit, line, window)
+                    });
+        }
+        element
+    }
+}
+
+/// The text a reader can find in a message, in the order [`render_acp`] draws it.
+pub(super) fn leaves(text: &str, media: &[Media]) -> Vec<(usize, usize, String)> {
+    let mut found = Vec::new();
+    let mut add = |doc, source: &str| {
+        let mut leaf = 0;
+        for block in parse(source) {
+            let mut push = |text| {
+                found.push((doc, leaf, text));
+                leaf += 1;
+            };
+            match block {
+                Block::Prose { body, .. } => push(body.text),
+                Block::Code((_, code)) => push(code.to_string()),
+                Block::Table(table) => table
+                    .rows
+                    .into_iter()
+                    .flatten()
+                    .for_each(|cell| push(cell.text)),
+                Block::Image { .. } | Block::Rule => {}
+            }
+        }
+    };
+    let mut offset = 0;
+    for (doc, item) in media.iter().enumerate() {
+        if let Some(before) = text.get(offset..item.range.start) {
+            add(doc, before);
+        }
+        offset = item.range.end;
+    }
+    if let Some(rest) = text.get(offset..) {
+        add(media.len(), rest);
+    }
+    found
+}
+
 impl Rich {
     fn markdown(&self, source: &str) -> Option<String> {
         if !self.inline_code && self.links.is_empty() {
@@ -114,7 +302,14 @@ impl Table {
             .collect()
     }
 
-    fn render(&self, source: &str, window: &Window, cx: &Context<Timeline>) -> Stateful<Div> {
+    fn render(
+        &self,
+        source: &str,
+        marks: Option<&Marks>,
+        leaf: &mut usize,
+        window: &Window,
+        cx: &Context<Timeline>,
+    ) -> Stateful<Div> {
         let columns = self.columns.get_or_init(|| self.measure(window));
         let mut table = col()
             .w_full()
@@ -132,7 +327,8 @@ impl Table {
                     s.font_weight(FontWeight::BOLD).text_color(rgb(TX))
                 });
             for (i, (cell, column)) in cells.iter().zip(columns).enumerate() {
-                let cell = prose(cell, source, cx)
+                let marks = marks.map(|m| m.leaf(*leaf + i));
+                let cell = prose(cell, source, marks.as_ref(), cx)
                     .id(("cell", i))
                     .flex_basis(scaled(column.minimum))
                     .flex_grow(column.growth)
@@ -145,6 +341,7 @@ impl Table {
                     _ => cell,
                 });
             }
+            *leaf += cells.len();
             table = table.child(tr);
         }
         div().id("table").w_full().overflow_x_scroll().child(table)
@@ -220,12 +417,12 @@ fn parse(markdown: &str) -> Vec<Block> {
                 body.marker = Some(if let Some(Some(n)) = lists.last_mut() {
                     let marker = format!("{n}.");
                     *n = n.saturating_add(1);
-                    marker
+                    Marker::Number(marker)
                 } else {
-                    "▪".into()
+                    Marker::Bullet
                 });
             }
-            Event::TaskListMarker(done) => body.marker = Some(if done { "☑" } else { "☐" }.into()),
+            Event::TaskListMarker(done) => body.marker = Some(Marker::Task(done)),
             Event::Start(Tag::Strong) => {
                 strong_depth += 1;
                 style.font_weight = Some(FontWeight::BOLD);
@@ -592,8 +789,7 @@ impl RenderOnce for FileChip {
             .flex_none()
             .line_height(scaled(20.))
             .child(
-                row()
-                    .id("open-file")
+                ui::control("open-file", Role::Link, format!("Open {label}"))
                     .gap(px(4.))
                     .pl(px(3.))
                     .pr(px(5.))
@@ -606,7 +802,6 @@ impl RenderOnce for FileChip {
                     .bg(rgb(color).opacity(0.1))
                     .text_color(rgb(color))
                     .hover(move |s| s.border_color(rgb(color)))
-                    .cursor_pointer()
                     .when(kind == "audio", |row| {
                         row.child(audio::Button {
                             owner: owner.clone(),
@@ -622,11 +817,13 @@ impl RenderOnce for FileChip {
                     }),
             )
             .child(
-                mono()
-                    .id("copy-path")
+                ui::control("copy-path", Role::Button, "Copy path")
+                    .when(copying, |s| s.label("Copied"))
+                    .mx(px(-4.))
+                    .px(px(4.))
+                    .font_family(MONO)
                     .text_size(scaled(11.6))
                     .text_color(rgb(MUTED))
-                    .cursor_pointer()
                     .hover(|s| s.text_color(rgb(TX)))
                     .child(if copying { "Copied" } else { "Copy path" })
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -664,6 +861,52 @@ impl RenderOnce for FileChip {
 struct InlineProse {
     markdown: String,
     links: FileLinks,
+    marks: Option<Marks>,
+}
+
+// Matches can only be painted on a text view whose state we hold. Ordinary
+// reading keeps the view's own state.
+struct Found {
+    source: String,
+    state: Entity<TextViewState>,
+    painted: Option<(String, Option<Spot>, bool, RenderedText)>,
+}
+
+impl Found {
+    fn paint(&mut self, source: &str, marks: &Marks, cx: &mut Context<Self>) {
+        if self.source != source {
+            source.clone_into(&mut self.source);
+            self.state
+                .update(cx, |state, cx| state.set_text(source, cx));
+        }
+        let text = self.state.read(cx).rendered_text();
+        let painted = (
+            marks.pattern.as_str().to_owned(),
+            marks.current,
+            is_light(),
+            text,
+        );
+        if self.painted.as_ref() == Some(&painted) {
+            return;
+        }
+        let revealed = self.painted.as_ref().and_then(|p| p.1) == marks.current;
+        let (ranges, current) = marks.ranges(painted.3.as_str());
+        self.state.update(cx, |state, cx| {
+            let highlights = ranges.iter().cloned().enumerate().map(|(i, range)| {
+                let (background, color) = Marks::colors(current == Some(i));
+                let highlight = RangeHighlight::new(range, background);
+                match color {
+                    Some(color) => highlight.with_foreground(color),
+                    None => highlight,
+                }
+            });
+            let _ = state.set_range_highlights(highlights, cx);
+            if let Some(current) = current.filter(|_| !revealed) {
+                let _ = state.reveal_range(ranges[current].clone(), cx);
+            }
+        });
+        self.painted = Some(painted);
+    }
 }
 
 impl RenderOnce for InlineProse {
@@ -688,8 +931,25 @@ impl RenderOnce for InlineProse {
                     .p_0(),
             );
         let owner = self.links.owner.clone();
-        TextView::markdown("rich", self.markdown)
-            .selection_format(SelectionFormat::Plain)
+        let view = if let Some(marks) = &self.marks {
+            let found = window.use_keyed_state("found", cx, |_, cx| {
+                let state = cx.new(|cx| TextViewState::markdown(&self.markdown, cx));
+                cx.observe(&state, |_, _, cx| cx.notify()).detach();
+                Found {
+                    source: self.markdown.clone(),
+                    state,
+                    painted: None,
+                }
+            });
+            found.update(cx, |found, cx| found.paint(&self.markdown, marks, cx));
+            let view = TextView::new(&found.read(cx).state);
+            let owner = marks.owner.clone();
+            let visit = marks.current.map_or(0, |spot| spot.visit);
+            view.on_reveal(move |line, window, _| Timeline::show_match(&owner, visit, line, window))
+        } else {
+            TextView::markdown("rich", self.markdown)
+        };
+        view.selection_format(SelectionFormat::Plain)
             .style(style)
             .plugin(self.links)
             .markdown_raw_html(false)
@@ -703,7 +963,7 @@ impl RenderOnce for InlineProse {
     }
 }
 
-fn prose(body: &Rich, source: &str, cx: &Context<Timeline>) -> Div {
+fn prose(body: &Rich, source: &str, marks: Option<&Marks>, cx: &Context<Timeline>) -> Div {
     let mut line = col().min_w_0();
     if let Some(markdown) = body.markdown(source) {
         line = line.child(InlineProse {
@@ -712,13 +972,15 @@ fn prose(body: &Rich, source: &str, cx: &Context<Timeline>) -> Div {
                 owner: cx.weak_entity(),
                 definitions: body.definitions.clone(),
             },
+            marks: marks.filter(|m| m.pattern.is_match(&body.text)).cloned(),
         });
     } else {
-        line = line.child(
-            SelectableText::new("text", body.text.clone())
-                .in_paint_order()
-                .highlights(body.spans.iter().cloned()),
-        );
+        line = line.child(Marks::text(
+            marks,
+            "text",
+            body.text.clone().into(),
+            body.spans.iter().cloned(),
+        ));
     }
     if body.depth == 0 {
         return line;
@@ -729,13 +991,12 @@ fn prose(body: &Rich, source: &str, cx: &Context<Timeline>) -> Div {
         .pl(px(20. * (body.depth - 1) as f32))
         .child(
             div()
-                .w(px(20.))
+                .min_w(px(22.))
+                .pr(px(6.))
                 .flex_none()
-                .text_center()
-                .text_color(rgb(DIM))
-                .child(body.marker.clone().unwrap_or_default()),
+                .children(body.marker.as_ref().map(Marker::element)),
         )
-        .child(line.flex_1())
+        .child(line.flex_1().min_w_0())
 }
 
 // Never hand a transcript-provided resource name, path or URL to GPUI's
@@ -888,17 +1149,25 @@ pub(super) fn render_acp(
     text: &str,
     media: &[Media],
     terminal: impl Fn(&str) -> Option<SharedString>,
+    marks: Option<&Marks>,
     window: &mut Window,
     cx: &mut Context<Timeline>,
 ) -> AnyElement {
     if media.is_empty() {
-        return render(key, text, window, cx);
+        return render_marked(key, text, marks, window, cx);
     }
     let mut view = col().id(key.clone()).gap(px(10.875)).w_full().min_w_0();
     let mut offset = 0;
     for (i, item) in media.iter().enumerate() {
         if let Some(before) = text.get(offset..item.range.start).filter(|s| !s.is_empty()) {
-            view = view.child(render(format!("{key}-text-{i}"), before, window, cx));
+            let marks = marks.map(|m| m.document(i));
+            view = view.child(render_marked(
+                format!("{key}-text-{i}"),
+                before,
+                marks.as_ref(),
+                window,
+                cx,
+            ));
         }
         offset = item.range.end;
         let label = item.label.clone();
@@ -989,7 +1258,14 @@ pub(super) fn render_acp(
         };
     }
     if let Some(rest) = text.get(offset..).filter(|s| !s.is_empty()) {
-        view = view.child(render(format!("{key}-end"), rest, window, cx));
+        let marks = marks.map(|m| m.document(media.len()));
+        view = view.child(render_marked(
+            format!("{key}-end"),
+            rest,
+            marks.as_ref(),
+            window,
+            cx,
+        ));
     }
     view.into_any_element()
 }
@@ -997,6 +1273,19 @@ pub(super) fn render_acp(
 pub(super) fn render(
     id: impl Into<ElementId>,
     text: &str,
+    window: &mut Window,
+    cx: &mut Context<Timeline>,
+) -> AnyElement {
+    render_marked(id, text, None, window, cx)
+}
+
+// Long lines of prose are hard to track. Code and tables keep the full column.
+const MEASURE: f32 = 660.;
+
+fn render_marked(
+    id: impl Into<ElementId>,
+    text: &str,
+    marks: Option<&Marks>,
     window: &mut Window,
     cx: &mut Context<Timeline>,
 ) -> AnyElement {
@@ -1009,7 +1298,8 @@ pub(super) fn render(
         state.update(cx, |doc, cx| doc.replace(text, cx));
     }
     let doc = state.read(cx);
-    let mut view = col().id(id).w_full().gap(px(9.));
+    let mut view = col().id(id).w_full().gap(px(10.));
+    let mut leaf = 0;
     for (i, block) in doc.blocks.iter().enumerate() {
         let list_spacing = matches!(block, Block::Prose {body, ..} if body.depth > 0)
             && matches!(i.checked_sub(1).and_then(|prev| doc.blocks.get(prev)), Some(Block::Prose {body, ..}) if body.depth > 0);
@@ -1018,7 +1308,8 @@ pub(super) fn render(
                 body,
                 heading,
                 quote,
-            } => prose(body, &doc.source, cx)
+            } => prose(body, &doc.source, next_leaf(marks, &mut leaf).as_ref(), cx)
+                .max_w(scaled(MEASURE))
                 .when(*heading != 0, |el| {
                     let size = match heading {
                         1 => 17.,
@@ -1029,7 +1320,7 @@ pub(super) fn render(
                         .text_color(rgb(TX))
                         .text_size(scaled(size))
                         .line_height(scaled(size * 1.45))
-                        .when(i > 0, |s| s.mt(px(5.)))
+                        .when(i > 0, |s| s.mt(px(8.)))
                 })
                 .when(*quote, |el| {
                     el.pl(px(12.))
@@ -1044,9 +1335,11 @@ pub(super) fn render(
             }
             .into_any_element(),
             Block::Rule => div().h(px(1.)).bg(rgb(EDGE)).into_any_element(),
-            Block::Table(table) => table.render(&doc.source, window, cx).into_any_element(),
+            Block::Table(table) => table
+                .render(&doc.source, marks, &mut leaf, window, cx)
+                .into_any_element(),
             Block::Code(code) => {
-                let copy = code.1.clone();
+                let marks = next_leaf(marks, &mut leaf);
                 let spans = doc.colors.get(code).into_iter().flatten().cloned();
                 col()
                     .bg(rgb(PANEL))
@@ -1066,9 +1359,7 @@ pub(super) fn render(
                                     .text_color(rgb(DIM))
                                     .child(code.0.clone()),
                             )
-                            .child(control("copy").on_click(move |_, _, cx| {
-                                cx.write_to_clipboard(ClipboardItem::new_string(copy.to_string()))
-                            })),
+                            .child(CopyButton::icon("copy", "Copy code", code.1.clone())),
                     )
                     .child(
                         div()
@@ -1080,11 +1371,12 @@ pub(super) fn render(
                             .whitespace_nowrap()
                             .py(px(12.))
                             .px(px(14.))
-                            .child(
-                                SelectableText::new("snippet", code.1.clone())
-                                    .in_paint_order()
-                                    .highlights(spans),
-                            ),
+                            .child(Marks::text(
+                                marks.as_ref(),
+                                "snippet",
+                                code.1.clone(),
+                                spans,
+                            )),
                     )
                     .into_any_element()
             }
@@ -1098,6 +1390,100 @@ pub(super) fn render(
         );
     }
     view.into_any_element()
+}
+
+fn next_leaf(marks: Option<&Marks>, leaf: &mut usize) -> Option<Marks> {
+    let marks = marks.map(|m| m.leaf(*leaf));
+    *leaf += 1;
+    marks
+}
+
+/// Copies text and says so. Every copy control in the app reads the same way.
+#[derive(IntoElement)]
+pub(super) struct CopyButton {
+    id: &'static str,
+    label: SharedString,
+    text: SharedString,
+    // Visible words, or an icon when there is no room for them.
+    words: Option<SharedString>,
+}
+
+impl CopyButton {
+    pub(super) fn icon(
+        id: &'static str,
+        label: impl Into<SharedString>,
+        text: SharedString,
+    ) -> Self {
+        Self {
+            id,
+            label: label.into(),
+            text,
+            words: None,
+        }
+    }
+
+    pub(super) fn words(mut self, words: impl Into<SharedString>) -> Self {
+        self.words = Some(words.into());
+        self
+    }
+}
+
+impl RenderOnce for CopyButton {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let state = window.use_keyed_state(self.id, cx, |_, _| None::<Instant>);
+        let copied = state.read(cx).is_some();
+        let text = self.text;
+        let button = match self.words {
+            Some(words) => ui::control(self.id, Role::Button, self.label.clone())
+                .flex_none()
+                .when(cfg!(mobile), |s| s.min_h(px(ui::TOUCH)))
+                .px(px(4.))
+                .text_color(rgb(MUTED))
+                .hover(|s| s.text_color(rgb(TX)))
+                .tooltip({
+                    let label = self.label;
+                    move |w, cx| {
+                        gpui_kit::component::tooltip::Tooltip::new(label.clone()).build(w, cx)
+                    }
+                })
+                .child(if copied { "Copied".into() } else { words }),
+            None => ui::icon_button(
+                self.id,
+                if copied { "check" } else { "copy" },
+                self.label.clone(),
+            )
+            .when(copied, |s| {
+                s.w_auto()
+                    .px(px(7.))
+                    .gap(px(5.))
+                    .child(mono().text_color(rgb(MUTED)).child("Copied"))
+            }),
+        };
+        button
+            .when(copied, |s| s.label("Copied"))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(move |_, _, cx| {
+                cx.stop_propagation();
+                cx.write_to_clipboard(ClipboardItem::new_string(text.to_string()));
+                let token = Some(Instant::now());
+                state.update(cx, |state, cx| {
+                    *state = token;
+                    cx.notify();
+                    cx.spawn(async move |state, cx| {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(1500))
+                            .await;
+                        let _ = state.update(cx, |state, cx| {
+                            if *state == token {
+                                *state = None;
+                                cx.notify();
+                            }
+                        });
+                    })
+                    .detach();
+                });
+            })
+    }
 }
 
 #[cfg(test)]
@@ -1216,7 +1602,7 @@ mod tests {
         assert!(
             bodies
                 .iter()
-                .all(|body| body.marker.as_deref() == Some("▪"))
+                .all(|body| body.marker == Some(Marker::Bullet))
         );
         assert_eq!(
             bodies[0].markdown(source).as_deref(),

@@ -27,6 +27,9 @@ pub(super) enum Command {
     Step(bool),
     Jump(usize),
     Copy,
+    Find,
+    /// The next match, or the one before it.
+    FindStep(bool),
     Thoughts,
     Roster,
     Model,
@@ -453,6 +456,9 @@ impl Kernel {
                         "Reconnect session"
                     },
                 );
+            }
+            if !s.state.turns.is_empty() {
+                add(Find, "Find in conversation");
             }
         }
 
@@ -899,6 +905,20 @@ impl Kernel {
                 {
                     cx.write_to_clipboard(ClipboardItem::new_string(turn.reply.clone()));
                     self.inform(None, "Copied the last reply.");
+                } else {
+                    self.warn(None, "There is no reply to copy yet.");
+                }
+            }
+            Command::Find => {
+                if let Some(v) = self.session().and_then(|s| s.views.as_ref()) {
+                    v.timeline.clone().update(cx, |t, cx| t.find(w, cx));
+                }
+            }
+            Command::FindStep(forward) => {
+                if let Some(v) = self.session().and_then(|s| s.views.as_ref()) {
+                    v.timeline
+                        .clone()
+                        .update(cx, |t, cx| t.find_step(forward, w, cx));
                 }
             }
             Command::Thoughts => {

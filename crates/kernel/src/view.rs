@@ -47,6 +47,14 @@ pub(super) fn button(id: &'static str, label: impl Into<SharedString>) -> ui::Co
         .h(px(if cfg!(mobile) { ui::TOUCH } else { 38. }))
         .justify_start()
 }
+fn shell_word(text: &str) -> String {
+    let plain = |c: char| c.is_ascii_alphanumeric() || "/._-+:@%".contains(c);
+    if !text.is_empty() && text.chars().all(plain) {
+        text.to_owned()
+    } else {
+        format!("'{}'", text.replace('\'', r"'\''"))
+    }
+}
 fn progress(since: Instant, duration: f32, w: &mut Window) -> f32 {
     let t = (since.elapsed().as_secs_f32() / duration).min(1.);
     if t < 1. {
@@ -408,7 +416,7 @@ impl Kernel {
             .unwrap_or_else(|| title(entry))
     }
 
-    fn header(&self, width: f32, narrow: bool, cx: &mut Context<Self>) -> Div {
+    fn header(&self, width: f32, narrow: bool, w: &Window, cx: &mut Context<Self>) -> Div {
         let (Some(entry), Some(session)) = (self.current(), self.session()) else {
             return div();
         };
@@ -498,36 +506,31 @@ impl Kernel {
             .gap(px(5.))
             .child(mono().text_color(rgb(DIM)).truncate().child(metadata))
             .when_some(entry.session_id.as_ref(), |info, id| {
-                let copy = if session.wire["info"]["name"] == "kit"
-                    && session.wire["capabilities"]["session"]["resume"].is_object()
-                {
-                    format!(
-                        "kit tui --root {} --resume {id}",
-                        entry.harness["cwd"].as_str().unwrap_or_default()
+                let resume = session.wire["info"]["name"] == "kit"
+                    && session.wire["capabilities"]["session"]["resume"].is_object();
+                let (words, label, copy) = if resume {
+                    let root = entry.harness["cwd"].as_str().unwrap_or_default();
+                    (
+                        "Copy resume command",
+                        "Copy the command that resumes this session in a terminal",
+                        format!(
+                            "kit tui --root {} --resume {}",
+                            shell_word(root),
+                            shell_word(id)
+                        ),
                     )
                 } else {
-                    id.clone()
+                    ("Copy session ID", "Copy this session’s ID", id.clone())
                 };
                 info.child(
-                    mono()
-                        .id("session-id")
-                        .text_color(rgb(DIM))
-                        .cursor_pointer()
-                        .truncate()
-                        .child(format!("· {}", id.chars().take(12).collect::<String>()))
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .on_click(cx.listener(move |app, _, _, cx| {
-                            cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()));
-                            app.inform(
-                                None,
-                                if copy.starts_with("kit ") {
-                                    "Copied the command that opens this session in Kit."
-                                } else {
-                                    "Copied the session ID."
-                                },
-                            );
-                            cx.notify();
-                        })),
+                    div()
+                        .flex_none()
+                        .font_family(MONO)
+                        .text_size(scaled(11.))
+                        .child(
+                            content::CopyButton::icon("session-id", label, copy.into())
+                                .words(words),
+                        ),
                 )
             });
         let labels = div()
@@ -593,43 +596,66 @@ impl Kernel {
                 control("search").on_click(cx.listener(|a, _, w, cx| a.show(Panel::Search, w, cx))),
             );
         }
-        header
-            .child(
+        // The inspector preference is in Settings. This opens and closes it.
+        let inspector = session
+            .views
+            .as_ref()
+            .filter(|_| self.docks_inspector(w))
+            .map(|views| {
+                let timeline = views.timeline.read(cx);
+                let (open, any) = (timeline.inspecting(), timeline.inspectable());
+                let timeline = views.timeline.clone();
                 control("panel-right")
+                    .label(if open {
+                        "Close inspector"
+                    } else {
+                        "Open inspector"
+                    })
+                    .aria_expanded(open)
                     .size(px(26.))
-                    .toggled(!self.catalog.settings.inline)
-                    .when(!self.catalog.settings.inline, |b| b.bg(rgb(HOVER)))
-                    .on_click(cx.listener(|a, _, w, cx| a.execute(Command::Diffs, w, cx))),
+                    .when(open, |b| b.bg(rgb(HOVER)))
+                    .blocked((!open && !any).then_some("There is no tool call to inspect yet"))
+                    .on_click(move |_, _, cx| {
+                        timeline.update(cx, |t, cx| t.toggle_inspector(cx));
+                    })
+            });
+        header.children(inspector).child(
+            ui::control(
+                "close-session",
+                Role::Button,
+                format!("Close session {}, {status}", self.session_title(entry)),
             )
-            .child(
-                ui::control(
-                    "close-session",
-                    Role::Button,
-                    format!("Close session {}, {status}", self.session_title(entry)),
+            .flex_none()
+            .h(px(26.))
+            .px(px(6.))
+            .font_family(MONO)
+            .text_size(scaled(11.))
+            .text_color(rgb(DIM))
+            .hover(|s| s.text_color(rgb(TX)))
+            .child("Close session")
+            .disabled(!session.connected())
+            .on_click(cx.listener(|a, _, w, cx| {
+                a.execute(
+                    Command::Session(palette::SessionAction::Connection, None),
+                    w,
+                    cx,
                 )
-                .flex_none()
-                .h(px(26.))
-                .px(px(6.))
-                .font_family(MONO)
-                .text_size(scaled(11.))
-                .text_color(rgb(DIM))
-                .hover(|s| s.text_color(rgb(TX)))
-                .child("Close session")
-                .disabled(!session.connected())
-                .on_click(cx.listener(|a, _, w, cx| {
-                    a.execute(
-                        Command::Session(palette::SessionAction::Connection, None),
-                        w,
-                        cx,
-                    )
-                })),
-            )
+            })),
+        )
     }
-    pub(super) fn has_inspector(&self, w: &Window) -> bool {
+    /// Whether tool details open beside the conversation instead of inside it.
+    fn docks_inspector(&self, w: &Window) -> bool {
         cfg!(desktop)
             && w.viewport_size().width >= px(1024.)
             && !self.catalog.settings.inline
             && self.session().is_some_and(Session::connected)
+    }
+    pub(super) fn has_inspector(&self, w: &Window, cx: &App) -> bool {
+        self.docks_inspector(w)
+            && self
+                .session()
+                .and_then(|s| s.views.as_ref())
+                .is_some_and(|v| v.timeline.read(cx).inspecting())
     }
     fn main_view(&mut self, w: &mut Window, cx: &mut Context<Self>) -> Div {
         let mut body = col().min_h_0().flex_1().w_full();
@@ -672,7 +698,7 @@ impl Kernel {
             // Resizing across the inspector breakpoint need not produce a session event.
             v.timeline.update(cx, |timeline, cx| {
                 timeline.preferences(
-                    !self.has_inspector(w),
+                    !self.docks_inspector(w),
                     self.catalog.settings.collapse_activity,
                     self.reduced_motion,
                     cx,
@@ -805,7 +831,7 @@ impl Render for Kernel {
                 self.slide = None;
             }
         }
-        let inspector = self.panel != Panel::Workspace && self.has_inspector(w);
+        let inspector = self.panel != Panel::Workspace && self.has_inspector(w, cx);
         let width = if inspector {
             self.side_width().min(available - 720.)
         } else {
@@ -824,15 +850,19 @@ impl Render for Kernel {
         } else {
             (available * 0.38).clamp(340., 600.)
         };
-        // Anchored under the header and approval strip, so neither is covered.
+        // Anchored under the header, approval strip and search, so none is covered.
         let form = launching && cfg!(desktop);
+        let searching = self
+            .session()
+            .and_then(|s| s.views.as_ref())
+            .map_or(0., |v| v.timeline.read(cx).find_inset(w));
         let alerts = (!self.dialog_open()).then(|| {
             let side = if cfg!(mobile) { 0. } else { width };
             // The form has no header. Its sidebar button sits above 60.
             let top = match form {
                 true if side == 0. => 60.,
                 true => 10.,
-                false => 12.,
+                false => 12. + searching,
             };
             let alerts = self.alerts(available - side - inspector_width, top, form, cx);
             let anchor = if form {
@@ -865,7 +895,7 @@ impl Render for Kernel {
                 )
             })
             .when(!launching && (!self.benchmarking || cfg!(mobile)), |el| {
-                el.child(self.header(width, available < 1024., cx))
+                el.child(self.header(width, available < 1024., w, cx))
             })
             .when(!launching, |el| el.children(self.approval_strip(cx)))
             .when(self.benchmarking && cfg!(desktop), |el| el.pt(px(52.)))
@@ -1263,5 +1293,15 @@ impl Kernel {
                 cx.listener(|a, _, w, cx| a.show(Panel::None, w, cx)),
             )
             .child(pane)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[::core::prelude::v1::test]
+    fn resume_command_survives_spaces_and_quotes() {
+        assert_eq!(super::shell_word("/a/b-1.0"), "/a/b-1.0");
+        assert_eq!(super::shell_word("/a b/it's"), r"'/a b/it'\''s'");
+        assert_eq!(super::shell_word(""), "''");
     }
 }

@@ -120,6 +120,28 @@ pub(super) fn all() -> Vec<Shortcut> {
         );
     }
     add(
+        Command::Find,
+        "Find in conversation",
+        SESSION,
+        const { &[primary!("f")] },
+    );
+    add(
+        Command::FindStep(true),
+        "Next match",
+        SESSION,
+        if APPLE { &["cmd-g"] } else { &["f3"] },
+    );
+    add(
+        Command::FindStep(false),
+        "Previous match",
+        SESSION,
+        if APPLE {
+            &["cmd-shift-g"]
+        } else {
+            &["shift-f3"]
+        },
+    );
+    add(
         Command::Copy,
         "Copy the last reply",
         SESSION,
@@ -333,6 +355,10 @@ fn menus() -> Vec<Menu> {
         ]),
         Menu::new("View").items([
             item("Search…", Command::Panel(Panel::Search)),
+            MenuItem::separator(),
+            item("Find in Conversation…", Command::Find),
+            item("Find Next", Command::FindStep(true)),
+            item("Find Previous", Command::FindStep(false)),
             MenuItem::separator(),
             item("Show or Hide Sidebar", Command::Sidebar),
             item("Show or Hide Agents and Tasks", Command::Roster),

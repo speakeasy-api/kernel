@@ -123,6 +123,11 @@ impl Kernel {
         }
         match event {
             TimelineEvent::Rewind(message) => self.preview_rewind(key, message, w, cx),
+            TimelineEvent::Inspect(compose) => {
+                if *compose && cfg!(desktop) {
+                    self.focus(w, cx);
+                }
+            }
             TimelineEvent::Error(e) => self.fail(Some(key), "", e),
             TimelineEvent::Send(text) => self.send(
                 key,

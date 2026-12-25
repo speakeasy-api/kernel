@@ -4501,6 +4501,7 @@ dependencies = [
  "libc",
  "pulldown-cmark",
  "qrcode",
+ "regex",
  "rodio",
  "rusqlite",
  "serde",
