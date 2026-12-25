@@ -11,6 +11,11 @@ const SHOW_FAMILIES: usize = 6;
 
 enum SidebarRow {
     Active(usize),
+    HiddenWorkspaces(usize),
+    RestoreWorkspace {
+        id: String,
+        template: String,
+    },
     Workspace {
         id: String,
         template: String,
@@ -643,7 +648,15 @@ impl Kernel {
         let mut count = 0;
         let mut rows = Vec::new();
         let mut busy = Vec::new();
+        let mut removed = Vec::new();
         for (id, mut families) in groups(entries) {
+            if self.catalog.settings.hidden_workspaces.contains(&id) {
+                removed.push(SidebarRow::RestoreWorkspace {
+                    id,
+                    template: families[0][0].key.clone(),
+                });
+                continue;
+            }
             let closed = self.folded.contains(&id);
             let expanded = self.folded.contains(&format!("expanded:{id}"));
             let template = families
@@ -716,6 +729,12 @@ impl Kernel {
             active.append(&mut rows);
             rows = active;
         }
+        if !removed.is_empty() {
+            rows.push(SidebarRow::HiddenWorkspaces(removed.len()));
+            if self.show_hidden_workspaces {
+                rows.extend(removed);
+            }
+        }
         (rows, count)
     }
 
@@ -743,6 +762,53 @@ impl Kernel {
                 } else {
                     session
                 }
+            }
+            SidebarRow::HiddenWorkspaces(count) => row()
+                .id("hidden-workspaces")
+                .h(row_height())
+                .px(px(14.))
+                .gap(px(8.))
+                .cursor_pointer()
+                .text_color(rgb(DIM))
+                .hover(|s| s.bg(rgb(HOVER)))
+                .child(icon(
+                    if self.show_hidden_workspaces {
+                        "chevron-down"
+                    } else {
+                        "chevron-right"
+                    },
+                    10.,
+                    MUTED,
+                ))
+                .child(format!("Hidden workspaces ({count})"))
+                .on_click(cx.listener(|app, _, _, cx| {
+                    app.show_hidden_workspaces = !app.show_hidden_workspaces;
+                    cx.notify();
+                }))
+                .into_any_element(),
+            SidebarRow::RestoreWorkspace { id, template } => {
+                let Some(entry) = self.catalog.get(template) else {
+                    return div().into_any_element();
+                };
+                let id = id.clone();
+                row()
+                    .id(("restore-workspace", i))
+                    .h(row_height())
+                    .px(px(18.))
+                    .gap(px(8.))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(rgb(HOVER)))
+                    .when(cfg!(desktop), |s| {
+                        s.tooltip(hint(checkout(entry).1.to_owned()))
+                    })
+                    .child(div().flex_1().min_w_0().truncate().child(workspace(entry)))
+                    .child(div().text_color(rgb(DIM)).child("Restore"))
+                    .on_click(cx.listener(move |app, _, _, cx| {
+                        app.catalog.settings.hidden_workspaces.remove(&id);
+                        app.dirty = true;
+                        cx.notify();
+                    }))
+                    .into_any_element()
             }
             SidebarRow::Active(count) => row()
                 .h(row_height())
@@ -779,6 +845,22 @@ impl Kernel {
                 let host = entry.host.clone();
                 let name = workspace(entry);
                 let cwd = checkout(entry).1.to_owned();
+                let remove_id = id.clone();
+                let action = |action: &'static str, label: String| {
+                    row()
+                        .id(action)
+                        .group(action)
+                        .size(px(if cfg!(mobile) { 42. } else { 26. }))
+                        .flex_none()
+                        .justify_center()
+                        .when(cfg!(desktop), |s| {
+                            s.tooltip(hint(label)).when(!hovered, |s| {
+                                s.opacity(0.)
+                                    .group_hover("workspace-header", |s| s.opacity(1.))
+                            })
+                        })
+                        .hover(|s| s.bg(rgb(HOVER)))
+                };
                 row()
                     .id(("group", i))
                     .group("workspace-header")
@@ -819,22 +901,24 @@ impl Kernel {
                             ),
                     )
                     .child(
-                        row()
-                            .id("new-in-workspace")
-                            .group("new-in-workspace")
-                            .size(px(if cfg!(mobile) { 42. } else { 26. }))
-                            .flex_none()
-                            .justify_center()
-                            .when(cfg!(desktop), |s| {
-                                s.tooltip(hint(format!("New session in {name}"))).when(
-                                    !hovered,
-                                    |s| {
-                                        s.opacity(0.)
-                                            .group_hover("workspace-header", |s| s.opacity(1.))
-                                    },
-                                )
-                            })
-                            .hover(|s| s.bg(rgb(HOVER)))
+                        action("remove-workspace", format!("Remove {name} from sidebar"))
+                            .child(
+                                icon("x", 14., DIM)
+                                    .group_hover("remove-workspace", |s| s.text_color(rgb(TX))),
+                            )
+                            .on_click(cx.listener(move |app, _, _, cx| {
+                                cx.stop_propagation();
+                                app.catalog
+                                    .settings
+                                    .hidden_workspaces
+                                    .insert(remove_id.clone());
+                                app.show_hidden_workspaces = false;
+                                app.dirty = true;
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        action("new-in-workspace", format!("New session in {name}"))
                             .child(
                                 icon("plus", 14., DIM)
                                     .group_hover("new-in-workspace", |s| s.text_color(rgb(TX))),
@@ -1134,6 +1218,32 @@ mod tests {
         );
         remove_mirrors(&mut selected, Some("host"), Some("own"));
         assert_eq!(selected[0].key, "own");
+    }
+
+    #[test]
+    fn hidden_workspace_survives_reload_and_can_be_restored() {
+        let mut settings: crate::settings::Settings = serde_json::from_value(json!({})).unwrap();
+        let mut tagged = entry("", "tagged");
+        tagged.harness["workspaceId"] = json!("first");
+        let legacy = entry("", "legacy");
+        let peer = entry("peer", "peer");
+        let id = groups(vec![&tagged]).pop().unwrap().0;
+        settings.hidden_workspaces.insert(id.clone());
+
+        let mut loaded: crate::settings::Settings =
+            serde_json::from_value(json!(settings)).unwrap();
+        let workspaces = groups(vec![&legacy, &tagged, &peer]);
+        let visible = |settings: &crate::settings::Settings| {
+            workspaces
+                .iter()
+                .filter(|(key, _)| !settings.hidden_workspaces.contains(key))
+                .flat_map(|(_, families)| families.iter().flatten())
+                .map(|entry| entry.key.as_str())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(visible(&loaded), ["peer"]);
+        loaded.hidden_workspaces.remove(&id);
+        assert_eq!(visible(&loaded).len(), 3);
     }
 
     #[test]
