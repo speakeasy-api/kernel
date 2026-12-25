@@ -554,7 +554,16 @@ impl Transcript {
                     if let Some((_, over)) = self.answering.get_mut(id).filter(|_| !known) {
                         *over = true;
                     } else {
-                        self.decide(id, d);
+                        let mut decision = d.clone();
+                        // Older hosts say who answered but not what. This window
+                        // knows its own answer.
+                        if let Some((own, _)) = self.answering.get(id)
+                            && d["content"].is_null()
+                            && own["by"] == d["by"]
+                        {
+                            decision["content"] = own["content"].clone();
+                        }
+                        self.decide(id, &decision);
                     }
                 }
                 None => self.unanswered("stopped"),
@@ -657,14 +666,14 @@ impl Transcript {
             let name = self.agents.get(session).and_then(|a| a["name"].as_str());
             name.filter(|n| !n.trim().is_empty()).unwrap_or(session)
         });
-        let title = super::questions::record(
+        let (title, body) = super::questions::record(
             &event,
             decision,
             call.map_or(&Value::Null, |t| &t.metadata),
             agent,
             self.replay_at.is_some(),
         );
-        self.note(request.to_owned(), title, Value::Null);
+        self.note(request.to_owned(), title, body, Value::Null);
     }
 
     fn unanswered(&mut self, why: &str) {
@@ -700,11 +709,11 @@ impl Transcript {
             row.title = title;
             row.metadata = count;
         } else {
-            self.note(id, title, count);
+            self.note(id, title, String::new(), count);
         }
     }
 
-    fn note(&mut self, id: String, title: String, metadata: Value) {
+    fn note(&mut self, id: String, title: String, body: String, metadata: Value) {
         let turn = self.current();
         let session_id = self.root.clone().unwrap_or_default();
         self.touch(turn).tools.push(Tool {
@@ -712,6 +721,7 @@ impl Transcript {
             status: "completed".into(),
             id,
             title,
+            body,
             session_id,
             metadata,
             ..Tool::default()
@@ -1782,6 +1792,40 @@ mod tests {
         let mut t = session();
         t.replay(&[asked("a"), resolved("a", json!({}))]);
         assert_eq!(decisions(&t), ["Answered earlier: npm test"]);
+    }
+
+    #[test]
+    fn an_answer_can_be_read_whoever_gave_it_and_on_replay() {
+        let ask = json!({"kind":"elicitation","data":{"requestId":"q","sessionId":"root","message":"Which port?",
+            "requestedSchema":{"properties":{"port":{"type":"string","title":"Port"}}}}});
+        let theirs = json!({"by":"device","action":"accept","content":{"port":"1"}});
+        let mut t = session();
+        t.event(&ask);
+        t.event(&resolved("q", theirs.clone()));
+        assert_eq!(decisions(&t), ["Another device answered “Which port?”: 1"]);
+        let mut t = session();
+        t.replay(&[ask.clone(), resolved("q", theirs)]);
+        assert_eq!(decisions(&t), ["Another device answered “Which port?”: 1"]);
+        // A host that reports only who answered. This window knows its own answer.
+        let mut t = session();
+        t.event(&ask);
+        t.answer(
+            "q",
+            json!({"by":"you","action":"accept","content":{"port":"2"}}),
+        );
+        t.event(&resolved("q", json!({"by":"you","action":"accept"})));
+        assert_eq!(decisions(&t), ["You answered “Which port?”: 2"]);
+        // But not one that another device gave at the same moment.
+        let mut t = session();
+        t.event(&ask);
+        t.answer(
+            "q",
+            json!({"by":"you","action":"accept","content":{"port":"2"}}),
+        );
+        t.event(&resolved("q", json!({"by":"device","action":"accept"})));
+        assert_eq!(decisions(&t), ["Another device answered: Which port?"]);
+        let row = t.turns.iter().flat_map(|t| &t.tools).next().unwrap();
+        assert!(row.body.contains("were not reported"));
     }
 
     #[test]

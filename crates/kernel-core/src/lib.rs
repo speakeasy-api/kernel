@@ -6,6 +6,7 @@ pub use acp::management::management_stdio;
 pub mod auth;
 #[cfg(desktop)]
 mod discovery;
+pub mod elicitation;
 #[cfg(desktop)]
 mod host;
 #[cfg(desktop)]

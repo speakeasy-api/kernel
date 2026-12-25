@@ -351,7 +351,8 @@ impl Kernel {
                     .unwrap()
                     .resource_uri();
                 let alias = self.sessions[&key].alias.clone();
-                let decision = json!({"by":"agent","action":response["action"]});
+                let decision = json!({"by":"agent","action":response["action"],
+                    "content":response["content"]});
                 let state = &mut self.sessions.get_mut(&key).unwrap().state;
                 state.answer(&request_id, decision);
                 let args = json!({"connectionId":alias,"requestId":request_id,"response":response,"by":"agent"});

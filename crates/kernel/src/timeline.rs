@@ -1017,7 +1017,7 @@ impl Timeline {
                 )
                 .child(SelectableText::new("description", tool.body.clone()).in_paint_order());
         }
-        if tool.category == "decision" {
+        if tool.category == "decision" && tool.body.is_empty() {
             let line = tool.preview_title();
             return panel.child(
                 // Like other records, and unlike what the agent says.
@@ -1128,6 +1128,20 @@ impl Timeline {
                 .child(title)
                 .on_click(click)
                 .into_any_element()
+        } else if tool.category == "decision" {
+            ui::control("toggle", Role::Button, tool.title.clone())
+                .aria_expanded(open)
+                .w_full()
+                .gap(px(6.))
+                .min_h(px(if compact(window) { 44. } else { 24. }))
+                .font_family(MONO)
+                .text_size(scaled(11.))
+                .text_color(rgb(MUTED))
+                .hover(|s| s.text_color(rgb(TX)))
+                .child(fold_mark(open))
+                .child(title)
+                .on_click(click)
+                .into_any_element()
         } else if tool.category == "thought" {
             ui::control("toggle", Role::Button, format!("Thought: {}", tool.title))
                 .aria_expanded(open)
@@ -1166,6 +1180,15 @@ impl Timeline {
                         window,
                         cx,
                     )),
+            );
+        } else if open && tool.category == "decision" {
+            // What the user wrote, exactly. Never read as Markdown.
+            panel = panel.child(
+                div()
+                    .pl(px(18.))
+                    .py(px(4.))
+                    .text_color(rgb(TX))
+                    .child(SelectableText::new("answers", tool.body.clone()).in_paint_order()),
             );
         } else if open && (tool.category != "tool_call" || self.inline) {
             panel = panel.child(tool.detail(index, i, self, window, cx));

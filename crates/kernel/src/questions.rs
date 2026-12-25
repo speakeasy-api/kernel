@@ -208,6 +208,39 @@ impl Field {
             self.value = Value::String(text)
         }
     }
+    /// What was sent for this question, in the words the user saw.
+    fn given(&self, content: &Value, hidden: &HashSet<String>) -> Given {
+        let other = self.other.as_deref();
+        let mut both = std::iter::once(self).chain(other);
+        if both.any(|f| hidden.contains(&f.name)) {
+            return Given::Hidden;
+        }
+        let word = |value: &Value| {
+            let choice = self.choices.iter().find(|c| c.value == *value);
+            choice.map_or_else(
+                || match value {
+                    Value::String(text) => text.trim().to_owned(),
+                    value => value.to_string(),
+                },
+                |c| c.label.clone(),
+            )
+        };
+        let mut parts: Vec<_> = match &content[&self.name] {
+            Value::Null => vec![],
+            Value::Array(values) => values.iter().map(word).collect(),
+            value => vec![word(value)],
+        };
+        parts.retain(|part| !part.is_empty());
+        let typed = other.and_then(|other| content[&other.name].as_str());
+        if let Some(text) = typed.map(str::trim).filter(|text| !text.is_empty()) {
+            parts.push(format!("Other: {text}"));
+        }
+        if parts.is_empty() {
+            Given::Skipped
+        } else {
+            Given::Text(visible(&parts.join(", ")))
+        }
+    }
     fn content(&self, into: &mut Value) -> Result<(), String> {
         if self.blank() {
             if self.required && self.other.as_ref().is_none_or(|v| v.blank()) {
@@ -411,16 +444,123 @@ pub(super) fn target(data: &Value) -> String {
     details(data, &Value::Null, "", "").target
 }
 
-/// One line on how a request ended, for the conversation. `earlier` is what is
-/// known of its tool call, and `replayed` means it happened before this window
-/// was attached. Never claims more than the host reported.
+enum Given {
+    Text(String),
+    Skipped,
+    /// Marked as secret, so neither shown nor sent here.
+    Hidden,
+}
+
+impl Given {
+    fn brief(&self) -> String {
+        match self {
+            Self::Text(text) => brief(text),
+            Self::Skipped => "Skipped".into(),
+            Self::Hidden => "Hidden".into(),
+        }
+    }
+}
+
+/// A question of the agent, and what was answered.
+struct Told {
+    question: String,
+    context: String,
+    given: Given,
+}
+
+/// Enough of an answer to recognise it. The rest is one click away.
+fn brief(text: &str) -> String {
+    const LONG: usize = 80;
+    let line = text.trim().lines().next().unwrap_or_default();
+    let short: String = line.chars().take(LONG).collect();
+    if short.len() < text.trim().len() {
+        format!("{}…", short.trim_end())
+    } else {
+        short
+    }
+}
+
+fn told(data: &Value, content: &Value) -> Vec<Told> {
+    let schema = &data["requestedSchema"];
+    let hidden = kernel_core::elicitation::secrets(schema);
+    // Claude Code asks for “Other” in a field of its own, named after the question.
+    let mut all = fields(schema);
+    let names: Vec<_> = all
+        .iter()
+        .filter(|f| f.other.is_none())
+        .map(|f| format!("{}_custom", f.name))
+        .collect();
+    let others: Vec<_> = all.extract_if(.., |f| names.contains(&f.name)).collect();
+    for other in others {
+        let whose = other.name.strip_suffix("_custom").unwrap_or_default();
+        if let Some(field) = all.iter_mut().find(|f| f.name == whose) {
+            field.other = Some(Box::new(other));
+        }
+    }
+    let message = data["message"].as_str().unwrap_or_default().trim();
+    let one = all.len() == 1;
+    all.iter()
+        .map(|f| {
+            let title = f.schema["title"].as_str().unwrap_or_default().trim();
+            let about = f.schema["description"].as_str().unwrap_or_default().trim();
+            // Agents put the question itself in any of these.
+            let texts = [about, title, if one { message } else { "" }];
+            let question = texts.iter().find(|t| t.ends_with('?'));
+            let question = question.copied().unwrap_or(match (one, title) {
+                (true, _) if !message.is_empty() => message,
+                (_, "") => f.name.as_str(),
+                _ => title,
+            });
+            let context = [title, about]
+                .into_iter()
+                .filter(|t| !t.is_empty() && *t != question)
+                .collect::<Vec<_>>()
+                .join("\n");
+            Told {
+                question: visible(question),
+                context: visible(&context),
+                given: f.given(content, &hidden),
+            }
+        })
+        .collect()
+}
+
+/// The questions with their answers, for whoever opens the line about them.
+/// `reported` is `None` when the host did not say what was answered, and false
+/// when nothing was.
+fn answers(message: &str, told: &[Told], reported: Option<bool>) -> String {
+    let mut out = vec![];
+    if !message.is_empty() && told.iter().all(|t| t.question != message) {
+        out.push(message.to_owned());
+    }
+    for t in told {
+        let mut lines = vec![t.question.clone()];
+        lines.extend((!t.context.is_empty()).then(|| t.context.clone()));
+        if reported == Some(true) {
+            lines.push(match &t.given {
+                Given::Text(text) => format!("Answer: {text}"),
+                Given::Skipped => "Skipped".into(),
+                Given::Hidden => "The answer is marked as secret, so it is not shown.".into(),
+            });
+        }
+        out.push(lines.join("\n"));
+    }
+    if reported.is_none() {
+        out.push("The answers were not reported. The session may run in an older version of Kernel, which does not pass them on.".into());
+    }
+    out.join("\n\n")
+}
+
+/// One line on how a request ended, for the conversation, and what it leaves out.
+/// `earlier` is what is known of its tool call, and `replayed` means it happened
+/// before this window was attached. Never claims more than the host reported.
 pub(super) fn record(
     event: &Value,
     decision: &Value,
     earlier: &Value,
     agent: Option<&str>,
     replayed: bool,
-) -> String {
+) -> (String, String) {
     let data = &event["data"];
     let permission = event["kind"] == "permission";
     let subject = if permission {
@@ -429,10 +569,9 @@ pub(super) fn record(
         data["message"].as_str().unwrap_or("a question").to_owned()
     };
     let subject = self::subject(&subject);
-    let subject = match agent {
-        Some(agent) => format!("{subject} (for {})", first_line(&visible(agent))),
-        None => subject,
-    };
+    let child = agent.map(|agent| format!(" (for {})", first_line(&visible(agent))));
+    let child = child.unwrap_or_default();
+    let subject = format!("{subject}{child}");
     let who = match decision["by"].as_str() {
         Some("you") => "You",
         Some("agent") => "The parent agent",
@@ -494,7 +633,71 @@ pub(super) fn record(
             (None, _) => format!("{who} cancelled the request"),
         },
     };
-    format!("{what}: {subject}")
+    let line = format!("{what}: {subject}");
+    if permission {
+        return (line, String::new());
+    }
+    let message = visible(data["message"].as_str().unwrap_or_default().trim());
+    let told = told(data, &decision["content"]);
+    let known = !who.is_empty() || !decision["withdrawn"].is_null();
+    let accepted = decision["action"] == "accept";
+    if !accepted || !decision["content"].is_object() {
+        // Known to have no answers, or possibly answered without saying what.
+        let reported = (known && !accepted).then_some(false);
+        // A single question is the line itself.
+        let whole = told.len() < 2 && first_line(&message) == message && reported.is_some();
+        let body = if whole || told.is_empty() {
+            String::new()
+        } else {
+            answers(&message, &told, reported)
+        };
+        return (line, body);
+    }
+    let count = told.len();
+    let given = told.iter().filter(|t| !matches!(t.given, Given::Skipped));
+    let given = given.count();
+    let line = match &told[..] {
+        [] => line,
+        [one] => {
+            let question = first_line(&one.question);
+            match &one.given {
+                Given::Skipped => format!("{who} skipped “{question}”{child}"),
+                Given::Hidden => format!("{who} answered “{question}”{child}: Hidden"),
+                Given::Text(text) => format!("{who} answered “{question}”{child}: {}", brief(text)),
+            }
+        }
+        _ if given == 0 => format!("{who} skipped all {count} questions{child}"),
+        _ => {
+            let some = if given < count {
+                format!("{given} of {count}")
+            } else {
+                count.to_string()
+            };
+            let all: Vec<_> = told.iter().map(|t| t.given.brief()).collect();
+            format!(
+                "{who} answered {some} questions{child}: {}",
+                all.join(" · ")
+            )
+        }
+    };
+    let whole = match &told[..] {
+        [] => true,
+        [one] => {
+            first_line(&one.question) == one.question
+                && match &one.given {
+                    Given::Text(text) => brief(text) == text.trim(),
+                    Given::Skipped => true,
+                    Given::Hidden => false,
+                }
+        }
+        _ => false,
+    };
+    let body = if whole {
+        String::new()
+    } else {
+        answers(&message, &told, Some(true))
+    };
+    (line, body)
 }
 
 /// What Kernel's own rule covers.
@@ -587,6 +790,29 @@ struct Details {
     /// Tool input that is not already shown in full above, and its field names.
     input: String,
     fields: String,
+    /// Files, added lines, removed lines and rows of the diff.
+    extent: (usize, usize, usize, usize),
+    /// What is being approved is too long to be put on the card at once.
+    cut: bool,
+}
+
+impl Details {
+    /// With nothing else to judge by, the input is the request.
+    fn input_is_request(&self) -> bool {
+        self.action == "use a tool" && self.diff.is_empty()
+    }
+    fn measure(mut self) -> Self {
+        let cut = |text: &str| excerpt(&visible(text), false).1.is_some();
+        if self.diff.is_empty() {
+            self.cut = cut(&self.target) || self.input_is_request() && cut(&self.input);
+        } else {
+            let parsed = diff::Diff::parse(&self.diff);
+            let (files, added, removed) = parsed.totals();
+            self.extent = (files, added, removed, parsed.len());
+            self.cut = cut(&self.diff);
+        }
+        self
+    }
 }
 
 /// `earlier` and `edits` come from the tool call the request refers to. Agents
@@ -695,7 +921,9 @@ fn details(data: &Value, earlier: &Value, edits: &str, cwd: &str) -> Details {
         note,
         input,
         fields,
+        ..Details::default()
     }
+    .measure()
 }
 
 /// Shorten a long path in the middle. The start says which disk or user it is on
@@ -720,8 +948,12 @@ fn shorten(path: &str, max: usize) -> String {
     format!("{head}{sep}…{sep}{tail}")
 }
 
-/// The longest path shown beside a decision. It wraps on narrow screens.
-const PATH: usize = 48;
+/// The longest path shown beside a decision. It wraps on narrow screens. Hardly
+/// any path is longer, so the folder is in full view next to the decision.
+const PATH: usize = 120;
+
+/// The longest diff that scrolls with the card and not inside itself.
+const ROWS: usize = 1000;
 
 fn is_folder(label: &str) -> bool {
     matches!(label, "Folder" | "Session folder")
@@ -735,6 +967,13 @@ fn persistent(option: &Value) -> bool {
     option["kind"]
         .as_str()
         .is_some_and(|k| k.ends_with("_always"))
+}
+
+/// Anything that is not known to refuse may let the agent go on.
+fn grants(option: &Value) -> bool {
+    !option["kind"]
+        .as_str()
+        .is_some_and(|k| k.starts_with("reject"))
 }
 
 /// The option to emphasise. A lasting grant never qualifies.
@@ -814,6 +1053,11 @@ pub(super) struct Questions {
     // and coming back must not allow a second one.
     sent: HashSet<(String, String)>,
     below: bool,
+    // How far down the request was in view, whether part of what is being approved
+    // was not, and whether a first approval has shown the rest already.
+    seen: Pixels,
+    unseen: bool,
+    revealed: bool,
     show_all: bool,
     show_input: bool,
     expanded: bool,
@@ -828,6 +1072,8 @@ pub(super) struct Questions {
     entered: Guard,
     text: Option<Entity<TextareaState>>,
     input: Option<Entity<InputState>>,
+    // Fields whose values are masked and never kept.
+    secrets: HashSet<String>,
 }
 
 impl Questions {
@@ -860,6 +1106,9 @@ impl Questions {
             armed: None,
             sent: HashSet::new(),
             below: false,
+            seen: px(0.),
+            unseen: false,
+            revealed: false,
             show_all: false,
             show_input: false,
             expanded: false,
@@ -872,6 +1121,7 @@ impl Questions {
             entered: Guard::new(Instant::now()),
             text: None,
             input: None,
+            secrets: HashSet::new(),
         }
     }
     fn settle(&mut self, cx: &mut Context<Self>) {
@@ -925,7 +1175,9 @@ impl Questions {
         };
         let mut values = serde_json::Map::new();
         for f in &self.fields {
-            for f in std::iter::once(f).chain(f.other.as_deref()) {
+            let both = std::iter::once(f).chain(f.other.as_deref());
+            // These values are stored on disk.
+            for f in both.filter(|f| !self.secrets.contains(&f.name)) {
                 values.insert(f.name.clone(), f.value.clone());
             }
         }
@@ -962,6 +1214,41 @@ impl Questions {
             self.answer(json!({"action":"decline"}), cx);
         }
         self.sent()
+    }
+    /// Something else is being asked, and none of it has been in view.
+    fn unread(&mut self) {
+        self.scroll = ScrollHandle::new();
+        self.show_all = false;
+        self.seen = px(0.);
+        self.unseen = false;
+        self.revealed = false;
+    }
+    /// Note what is in view. The first child of the body is what gets approved.
+    /// Before layout nothing counts as seen.
+    fn look(&mut self) -> bool {
+        let view = self.scroll.bounds();
+        let Some(asked) = self.scroll.bounds_for_item(0) else {
+            return false;
+        };
+        self.seen = self.seen.max(view.size.height - self.scroll.offset().y);
+        let left_out =
+            !self.show_all && self.details.cut || self.show_all && self.details.extent.3 > ROWS;
+        !left_out && asked.bottom() - view.top() <= self.seen + px(2.)
+    }
+    /// The first approval of a request that is not all in view shows more of it
+    /// instead. That happens once, however long the request is: the point is that
+    /// nobody approves without knowing there is more, not that everybody scrolls.
+    fn reveal(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.revealed || self.look() {
+            return false;
+        }
+        self.revealed = true;
+        self.show_all = true;
+        // A line of overlap, so that the eye finds its place. Layout limits it.
+        let y = (self.seen - px(24.)).max(px(0.));
+        self.scroll.set_offset(point(px(0.), -y));
+        self.settle(cx);
+        true
     }
     fn refresh_when_open(&self, cx: &mut Context<Self>) {
         cx.notify();
@@ -1043,6 +1330,7 @@ impl Questions {
                 self.earlier = (meta.clone(), diff.to_owned());
                 if self.details != details {
                     self.details = details;
+                    self.unread();
                     self.settle(cx);
                 }
             }
@@ -1055,12 +1343,13 @@ impl Questions {
         }
         self.permission = permission;
         self.data = data.clone();
-        self.show_all = false;
+        self.unread();
         self.expanded = false;
         self.force = None;
         // With nothing else to judge by, the input is the request.
-        self.show_input = self.details.action == "use a tool" && self.details.diff.is_empty();
+        self.show_input = self.details.input_is_request();
         self.fields = fields(&data["requestedSchema"]);
+        self.secrets = kernel_core::elicitation::secrets(&data["requestedSchema"]);
         self.visited = 0;
         let step = partial.map_or(0, |partial| self.restore(partial));
         let focus = w.focused(cx).is_none() || self.focus.contains_focused(w, cx);
@@ -1087,7 +1376,8 @@ impl Questions {
         self.text = None;
         self.input = None;
         if let Some(f) = self.fields.get(step) {
-            if f.kind == Kind::Text {
+            let secret = self.secrets.contains(&f.name);
+            if f.kind == Kind::Text && !secret {
                 let value = f.value.as_str().unwrap_or_default().to_owned();
                 let text = cx.new(|cx| {
                     let end = value.len();
@@ -1119,14 +1409,16 @@ impl Questions {
                 })
                 .detach();
                 self.text = Some(text);
-            } else if f.other.is_some() || matches!(f.kind, Kind::Integer | Kind::Number) {
+            } else if f.other.is_some()
+                || matches!(f.kind, Kind::Text | Kind::Integer | Kind::Number)
+            {
                 let v = &f.other.as_deref().unwrap_or(f).value;
                 let value = if v.is_number() {
                     v.to_string()
                 } else {
                     v.as_str().unwrap_or_default().to_owned()
                 };
-                let placeholder = if f.other.is_some() {
+                let placeholder = if f.other.is_some() || f.kind == Kind::Text {
                     "Type your answer…"
                 } else {
                     "Enter a number…"
@@ -1135,6 +1427,7 @@ impl Questions {
                     InputState::new(w, cx)
                         .placeholder(placeholder)
                         .default_value(value)
+                        .masked(secret)
                 });
                 cx.subscribe_in(&input, w, |this, e, event: &InputEvent, w, cx| {
                     if this.input.as_ref() != Some(e) {
@@ -1202,6 +1495,10 @@ impl Questions {
         if self.sent() || !self.guard.open(Instant::now()) {
             return;
         }
+        // Refusing never waits.
+        if index.is_some_and(|i| grants(&items(&self.data["options"])[i])) && self.reveal(cx) {
+            return;
+        }
         let options = items(&self.data["options"]);
         let mut args = json!({
             "requestId": self.data["requestId"],
@@ -1234,6 +1531,9 @@ impl Questions {
             return self.permission(Some(index), None, cx);
         }
         if self.sent() || !self.guard.open(Instant::now()) {
+            return;
+        }
+        if grants(&items(&self.data["options"])[index]) && self.reveal(cx) {
             return;
         }
         // Enter must confirm this option, not press a focused button.
@@ -1284,6 +1584,11 @@ impl Questions {
     #[cfg(test)]
     pub(super) fn settled(&mut self) {
         self.guard = Guard(Instant::now());
+    }
+    /// As if all of the request had been in view.
+    #[cfg(test)]
+    fn read(&mut self) {
+        self.revealed = true;
     }
     #[cfg(test)]
     pub(super) fn scrolled(&self) -> bool {
@@ -1493,11 +1798,14 @@ fn hint(label: impl Into<SharedString>) -> Div {
         .child(label.into())
 }
 fn keycap(index: usize) -> Div {
-    mono().text_color(rgb(MUTED)).child(if index < 9 {
-        (index + 1).to_string()
-    } else {
-        String::new()
-    })
+    // A phone has no number keys to press.
+    mono()
+        .text_color(rgb(MUTED))
+        .child(if index < 9 && cfg!(desktop) {
+            (index + 1).to_string()
+        } else {
+            String::new()
+        })
 }
 
 impl Questions {
@@ -1522,7 +1830,6 @@ impl Questions {
     /// The changes. They scroll with the card, which then knows whether all of
     /// them were in view. Only a very long diff scrolls inside itself.
     fn changes(&self, w: &mut Window, cx: &mut Context<Self>) -> Div {
-        const ROWS: usize = 1000;
         let text = visible(&self.details.diff);
         let (shown, note) = excerpt(&text, self.show_all);
         let diff = diff::Diff::parse(shown);
@@ -1589,14 +1896,31 @@ impl Questions {
                 visible(&self.machine),
                 visible(&self.machine),
             ))
+            .when(!self.details.diff.is_empty(), |s| {
+                // How much there is to approve, before anyone scrolls.
+                let (files, added, removed, _) = self.details.extent;
+                let files = format!("{files} file{}", if files == 1 { "" } else { "s" });
+                s.child(fact(
+                    "Changes",
+                    format!("{files}, +{added} −{removed}"),
+                    format!("{files}, {added} lines added, {removed} removed"),
+                ))
+            })
     }
-    fn request(&self, w: &mut Window, cx: &mut Context<Self>) -> Div {
+    /// What is being approved, and what the agent says about it. Only the first
+    /// has to be in view before an approval goes out.
+    fn request(&self, w: &mut Window, cx: &mut Context<Self>) -> (Div, Div) {
         let d = &self.details;
+        let runs = d.action == "run a command";
         // The folder is above, but maybe shortened. Files and purpose are here.
-        let facts = d.facts.iter().filter(|(label, value)| {
-            !is_folder(label) || shorten(&visible(value), PATH) != visible(value)
-        });
-        let facts = facts.map(|(label, value)| {
+        let (asked, about): (Vec<_>, Vec<_>) = d
+            .facts
+            .iter()
+            .filter(|(label, value)| {
+                !is_folder(label) || shorten(&visible(value), PATH) != visible(value)
+            })
+            .partition(|(label, _)| is_folder(label) || *label == "Files" && !runs);
+        let fact = |(label, value): &(&'static str, String)| {
             div()
                 .flex()
                 .items_start()
@@ -1609,25 +1933,12 @@ impl Questions {
                         .text_size(scaled(12.5))
                         .child(visible(value)),
                 )
-        });
+        };
         // A diff says more than a title such as “Edit 2 files”, so it leads.
         let edits = !d.diff.is_empty();
         let toggle = |open: bool| if open { "▾" } else { "▸" };
-        col()
-            .gap(px(10.))
-            .child(if edits {
-                self.changes(w, cx)
-            } else {
-                self.block("", &d.target, cx)
-            })
-            .when(edits, |s| {
-                s.child(div().text_size(scaled(12.5)).child(visible(&d.target)))
-            })
-            .child(col().gap(px(3.)).children(facts))
-            .when(!d.note.trim().is_empty(), |s| {
-                s.child(self.block("Details", d.note.trim(), cx))
-            })
-            .when(!d.input.is_empty(), |s| {
+        let input = |s: Div, cx: &mut Context<Self>| {
+            s.when(!d.input.is_empty(), |s| {
                 let label = if d.fields.is_empty() {
                     "Tool input".to_owned()
                 } else {
@@ -1648,6 +1959,69 @@ impl Questions {
                 )
                 .when(self.show_input, |s| s.child(self.block("", &d.input, cx)))
             })
+        };
+        let facts = |facts: Vec<_>| col().gap(px(3.)).children(facts.into_iter().map(fact));
+        let mut request = col()
+            .flex_none()
+            .gap(px(10.))
+            .child(if edits {
+                self.changes(w, cx)
+            } else {
+                self.block("", &d.target, cx)
+            })
+            .when(!asked.is_empty(), |s| s.child(facts(asked)));
+        let mut rest = col()
+            .flex_none()
+            .gap(px(10.))
+            .when(edits, |s| {
+                s.child(div().text_size(scaled(12.5)).child(visible(&d.target)))
+            })
+            .when(!about.is_empty(), |s| s.child(facts(about)))
+            .when(!d.note.trim().is_empty(), |s| {
+                s.child(self.block("Details", d.note.trim(), cx))
+            });
+        if d.input_is_request() {
+            request = input(request, cx);
+        } else {
+            rest = input(rest, cx);
+        }
+        (request, rest)
+    }
+    /// What part of the request is out of view, and what an approval does about it.
+    fn out_of_view(&self) -> Option<Stateful<Div>> {
+        let what = if !self.details.diff.is_empty() {
+            "The diff"
+        } else if self.details.action == "run a command" {
+            "The command"
+        } else {
+            "The request"
+        };
+        let (text, color) = match (self.revealed, self.unseen, self.below) {
+            _ if self.sent() || self.armed.is_some() && !self.unseen => return None,
+            (false, true, _) => (
+                format!("↓ {what} goes on below. The first approval only shows more of it."),
+                AMBER,
+            ),
+            (true, true, _) => (
+                format!(
+                    "Not approved yet. {what} is longer than this. Approve again to go ahead without the rest."
+                ),
+                AMBER,
+            ),
+            (true, false, _) => (
+                "Not approved yet. You can now see the rest. Approve again to go ahead.".into(),
+                AMBER,
+            ),
+            (false, false, true) => ("↓ More details below.".into(), MUTED),
+            _ => return None,
+        };
+        Some(
+            hint(text.clone())
+                .id("out-of-view")
+                .role(Role::Status)
+                .aria_label(text)
+                .text_color(rgb(color)),
+        )
     }
     /// The decisions. This stays in view while the request above it scrolls.
     fn decisions(&self, w: &Window, cx: &mut Context<Self>) -> Div {
@@ -1896,6 +2270,7 @@ impl Questions {
         };
         let heading = format!("{who} wants to {}", self.details.action);
         let request = self.data["requestId"].as_str().unwrap_or_default();
+        let (asked, about) = self.request(w, cx);
         // Keyed by request: a press that starts on one prompt cannot finish as a
         // click on the next.
         col()
@@ -1932,7 +2307,9 @@ impl Questions {
                     .overflow_y_scroll()
                     .track_scroll(&self.scroll)
                     .p(px(12.))
-                    .child(self.request(w, cx).flex_none()),
+                    .gap(px(10.))
+                    .child(asked)
+                    .child(about),
             )
             .child(
                 col()
@@ -1941,12 +2318,7 @@ impl Questions {
                     .p(px(12.))
                     .border_t_1()
                     .border_color(rgb(EDGE))
-                    .when(self.below, |s| {
-                        s.child(
-                            hint("↓ Not all of it fits. Scroll to read the rest first.")
-                                .text_color(rgb(AMBER)),
-                        )
-                    })
+                    .children(self.out_of_view())
                     .child(match (force, self.force) {
                         _ if !self.expanded => self.decisions(w, cx),
                         (Some(index), Some(scope)) => self.force_review(index, scope, cx),
@@ -1982,6 +2354,7 @@ impl Questions {
         let count = self.fields.len();
         let limit = w.viewport_size().height * share(w);
         let narrow = w.viewport_size().width <= px(520.);
+        let keys = cfg!(desktop) && !narrow;
         let header = col()
             .flex_none()
             .px(px(18.))
@@ -2207,9 +2580,15 @@ impl Questions {
                 .get(self.step)
                 .is_some_and(|f| !f.required && f.empty());
         let error = error.map(|err| hint(err).text_color(rgb(RED)));
-        let warning = error
-            .is_none()
-            .then(|| hint("Do not enter passwords, API keys, or other credentials here."));
+        let secret = self.fields.get(self.step);
+        let secret = secret.is_some_and(|f| self.secrets.contains(&f.name));
+        let warning = error.is_none().then(|| {
+            hint(if secret {
+                "Marked as secret. Kernel sends the answer to the agent and does not show or keep it."
+            } else {
+                "Do not enter passwords, API keys, or other credentials here."
+            })
+        });
         // ACP keeps these apart. Kit reports both to its model and goes on. Claude
         // Code goes on without answers after a decline but stops after a cancel.
         let refusals = hint(format!(
@@ -2217,7 +2596,7 @@ impl Questions {
         ));
         let dismiss = button("dismiss-question", "Dismiss", false)
             .aria_description(format!("Gives no reply. {agent} may stop."))
-            .when(!narrow, |s| {
+            .when(keys, |s| {
                 s.child(
                     mono()
                         .text_color(rgb(MUTED))
@@ -2248,9 +2627,7 @@ impl Questions {
         .border_color(rgb(AMBER))
         .font_weight(FontWeight::MEDIUM)
         .text_color(rgb(ON_AMBER))
-        .when(!narrow, |s| {
-            s.child(mono().child(shortcuts::format("enter")))
-        })
+        .when(keys, |s| s.child(mono().child(shortcuts::format("enter"))))
         .on_click(cx.listener(|this, _, w, cx| this.advance(w, cx)));
         let short = short(w);
         let (inside, below) = if short {
@@ -2322,8 +2699,9 @@ impl Render for Questions {
         // Whether text is cut off is known only after layout.
         cx.on_next_frame(w, |this, _, cx| {
             let below = this.scroll.max_offset().y + this.scroll.offset().y > px(2.);
-            if this.below != below {
-                this.below = below;
+            let unseen = this.permission && !this.look();
+            if (this.below, this.unseen) != (below, unseen) {
+                (this.below, this.unseen) = (below, unseen);
                 cx.notify();
             }
         });
@@ -2424,6 +2802,7 @@ mod tests {
                     {"kind":"allow_always","optionId":"a"},
                     {"kind":"allow_once","optionId":"o"},
                 ]});
+                q.read();
                 q.guard = Guard(past);
                 q.choose(0, w, cx);
                 assert_eq!((q.armed, q.sent()), (Some(0), false));
@@ -2542,6 +2921,7 @@ mod tests {
                     q.show(event, &wire, &state, i, "Studio", None, true, w, cx);
                 };
                 show(q, 0, w, cx);
+                q.read();
                 // A new request never takes a decision at once.
                 q.permission(Some(0), None, cx);
                 assert!(!q.sent());
@@ -2554,6 +2934,7 @@ mod tests {
                 assert!(q.sent());
                 q.undelivered(&json!("a"), cx);
                 assert!(!q.sent());
+                q.read();
                 // A limit is never sent to a host that would ignore it.
                 q.guard = Guard(past);
                 q.permission(Some(0), Some(("session", Some(60))), cx);
@@ -2598,6 +2979,67 @@ mod tests {
         out = json!({});
         f.content(&mut out).unwrap();
         assert_eq!(out, json!({"b":"dog"}));
+    }
+    #[test]
+    fn the_record_has_each_question_with_its_answer() {
+        let schema = json!({"properties":{
+            "db":{"type":"string","title":"Database","description":"Which database?","oneOf":[{"const":"pg","title":"Postgres"}]},
+            "db_other":{"type":"string"},
+            "env":{"type":"array","title":"Where?","items":{"anyOf":[{"const":"s","title":"Staging"},{"const":"p","title":"Production"}]}},
+            "note":{"type":"string","title":"Anything else?"},
+            "token":{"type":"string","title":"Token?","writeOnly":true}},
+            "_meta":{"kit/questions":{"order":["db","env","note","token"],"require_answer":[{"selection":"db","custom":"db_other"}]}}});
+        let event =
+            json!({"kind":"elicitation","data":{"message":"Two things.","requestedSchema":schema}});
+        let told = |decision: Value| super::record(&event, &decision, &Value::Null, None, false);
+        let (line, body) = told(json!({"by":"device","action":"accept",
+            "content":{"db":"pg","env":["s","p"],"token":"hunter2"}}));
+        assert_eq!(
+            line,
+            "Another device answered 3 of 4 questions: Postgres · Staging, Production · Skipped · Hidden"
+        );
+        assert_eq!(
+            body,
+            "Two things.\n\nWhich database?\nDatabase\nAnswer: Postgres\n\nWhere?\nAnswer: Staging, Production\n\nAnything else?\nSkipped\n\nToken?\nThe answer is marked as secret, so it is not shown."
+        );
+        let (line, body) =
+            told(json!({"by":"you","action":"accept","content":{"db_other":"SQLite\nfor now"}}));
+        assert!(line.contains(": Other: SQLite… · Skipped"), "{line}");
+        assert!(body.contains("Answer: Other: SQLite\nfor now"));
+        // An older host names whoever answered, but not what.
+        let (line, body) = told(json!({"by":"device","action":"accept"}));
+        assert_eq!(line, "Another device answered: Two things.");
+        assert!(body.contains("Which database?") && body.contains("were not reported"));
+        // Nothing was answered, and nothing claims that it was.
+        let (_, body) = told(json!({"by":"you","action":"decline"}));
+        assert!(body.contains("Where?") && !body.contains("reported") && !body.contains("Skipped"));
+    }
+    #[test]
+    fn a_short_answer_to_one_question_needs_only_its_line() {
+        // The shape Claude Code sends: “Other” is a field of its own.
+        let event = json!({"kind":"elicitation","data":{"message":"Which port?","requestedSchema":{"properties":{
+            "question_0":{"type":"string","title":"Port","oneOf":[{"const":"4321","title":"4321"}]},
+            "question_0_custom":{"type":"string","title":"Other"}}}}});
+        let told = |content: Value| {
+            let decision = json!({"by":"you","action":"accept","content":content});
+            super::record(&event, &decision, &Value::Null, Some("Load"), false)
+        };
+        let line = |text: &str| (text.to_owned(), String::new());
+        assert_eq!(
+            told(json!({"question_0":"4321"})),
+            line("You answered “Which port?” (for Load): 4321")
+        );
+        assert_eq!(
+            told(json!({"question_0_custom":"8080"})),
+            line("You answered “Which port?” (for Load): Other: 8080")
+        );
+        assert_eq!(
+            told(json!({})),
+            line("You skipped “Which port?” (for Load)")
+        );
+        let long = "word ".repeat(40);
+        let (line, body) = told(json!({"question_0_custom":long}));
+        assert!(line.ends_with('…') && body.contains(long.trim()));
     }
     #[test]
     fn typed_defaults_and_limits() {

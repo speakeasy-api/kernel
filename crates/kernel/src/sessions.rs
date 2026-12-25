@@ -1071,7 +1071,8 @@ impl Kernel {
         let key = key.clone();
         let id = request.as_str().unwrap_or_default().to_owned();
         let args = &answer.args;
-        let mut decision = json!({"by":"you","action":args["response"]["action"]});
+        let mut decision = json!({"by":"you","action":args["response"]["action"],
+            "content":args["response"]["content"]});
         for field in ["optionId", "forceScope", "forceMinutes"] {
             decision[field] = args[field].clone();
         }

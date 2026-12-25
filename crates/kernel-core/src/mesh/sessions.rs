@@ -197,7 +197,9 @@ impl Live {
 
 /// What was decided, for the record that each viewer keeps. The parent agent
 /// answers its children through the desktop, so only that may name it.
-fn decision(client: &str, command: &str, args: &Value) -> Value {
+/// `question` is the schema that was answered. Answers go to every viewer, so fields
+/// marked as secret stay out. Without the schema nobody can tell, so none are sent.
+fn decision(client: &str, command: &str, args: &Value, question: Option<&Value>) -> Value {
     let agent = client == LOCAL && args["by"] == "agent";
     let mut decision = json!({"by":if agent { "agent" } else { client }, "device":!agent});
     match command {
@@ -206,7 +208,13 @@ fn decision(client: &str, command: &str, args: &Value) -> Value {
                 decision[key] = args[key].clone();
             }
         }
-        "acp_elicitation" => decision["action"] = args["response"]["action"].clone(),
+        "acp_elicitation" => {
+            let response = &args["response"];
+            decision["action"] = response["action"].clone();
+            if let Some(schema) = question.filter(|_| response["action"] == "accept") {
+                decision["content"] = crate::elicitation::shareable(schema, &response["content"]);
+            }
+        }
         _ => {}
     }
     decision
@@ -595,7 +603,12 @@ impl Sessions {
         };
         args["connectionId"] = json!(id);
         let request = args.get("requestId").cloned();
-        let decision = decision(&client, command, &args);
+        let question = request.as_ref().and_then(|request| {
+            let live = self.live.lock().unwrap();
+            let asked = live.get(&id)?.activity.pending.get(request.as_str()?)?;
+            asked["data"].get("requestedSchema").cloned()
+        });
+        let decision = decision(&client, command, &args, question.as_ref());
         let configure = command == "acp_request" && args["method"] == "session/set_config_option";
         let result = host::dispatch(&self.backend, command, args).await;
         if configure {
@@ -1004,8 +1017,7 @@ while read line; do echo '{"jsonrpc":"2.0","id":7,"result":{}}'; done"#
     #[test]
     fn each_viewer_learns_who_decided_but_not_which_device() {
         let args = json!({"optionId":"once","forceScope":"session","by":"agent"});
-        let mut mine =
-            json!({"kind":"action-resolved","data":decision("phone", "acp_permission", &args)});
+        let mut mine = json!({"kind":"action-resolved","data":decision("phone", "acp_permission", &args, None)});
         let mut theirs = mine.clone();
         name_decider(&mut mine, "phone");
         name_decider(&mut theirs, LOCAL);
@@ -1016,10 +1028,17 @@ while read line; do echo '{"jsonrpc":"2.0","id":7,"result":{}}'; done"#
             json!({"by":"device","optionId":"once","forceScope":"session","forceMinutes":null})
         );
         let args = json!({"response":{"action":"accept","content":{"q":"secret"}},"by":"agent"});
-        let mut agent =
-            json!({"kind":"action-resolved","data":decision(LOCAL, "acp_elicitation", &args)});
+        let mut agent = json!({"kind":"action-resolved","data":decision(LOCAL, "acp_elicitation", &args, None)});
         name_decider(&mut agent, LOCAL);
         assert_eq!(agent["data"], json!({"by":"agent","action":"accept"}));
+        // Every viewer learns the answers, except those marked as secret.
+        let schema = json!({"properties":{"q":{"writeOnly":true},"port":{}}});
+        let answer = |action: &str| {
+            let args = json!({"response":{"action":action,"content":{"q":"secret","port":"1"}}});
+            decision("phone", "acp_elicitation", &args, Some(&schema))
+        };
+        assert_eq!(answer("accept")["content"], json!({"port":"1"}));
+        assert!(answer("decline").get("content").is_none());
         // A subagent that was stopped says nothing about a device.
         let mut stopped = json!({"kind":"action-resolved","data":{"withdrawn":"stopped"}});
         name_decider(&mut stopped, LOCAL);

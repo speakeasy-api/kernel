@@ -1751,6 +1751,57 @@ pub(super) mod tests {
     }
 
     #[gpui_kit::test]
+    fn a_first_approval_shows_the_rest_of_the_command_and_a_second_sends_it(
+        cx: &mut TestAppContext,
+    ) {
+        let sent = |app: &Entity<Kernel>, cx: &mut VisualTestContext| {
+            app.read_with(cx, |app, cx| app.questions.read(cx).filled().2)
+        };
+        let scrolled = |app: &Entity<Kernel>, cx: &mut VisualTestContext| {
+            app.read_with(cx, |app, cx| app.questions.read(cx).scrolled())
+        };
+        let (app, cx) = open(cx);
+        // Lines of the command, lines of the agent's note, the key, what it needs.
+        for (id, (lines, note, key, steps)) in [
+            (1, 1, "y", 1),
+            // Only what the agent says about it is out of view.
+            (1, 150, "y", 1),
+            // However long the rest is, one more step is all it takes.
+            (60, 1, "y", 2),
+            (5000, 1, "y", 2),
+            // Refusing never waits.
+            (5000, 1, "n", 1),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            app.update_in(cx, |app, w, cx| {
+                let a = add(app, &format!("s{id}"), true, w, cx);
+                app.select(&a, w, cx);
+                let mut request = ask(&id.to_string());
+                request["sessionId"] = json!(format!("s{id}"));
+                request["subject"]["command"] = "ls\n".repeat(lines).into();
+                request["description"] = "Because\n".repeat(note).into();
+                event(app, &format!("s{id}"), "permission", request, w, cx);
+                app.execute(palette::Command::Answer, w, cx);
+            });
+            cx.run_until_parked();
+            for step in 1..=steps {
+                assert!(!sent(&app, cx), "{id} before step {step}");
+                app.update(cx, |app, cx| {
+                    app.questions.update(cx, |q, _| q.settled());
+                });
+                cx.simulate_keystrokes(key);
+                cx.run_until_parked();
+                // A step that only shows more asks to wait again.
+                cx.simulate_keystrokes(key);
+                assert_eq!(scrolled(&app, cx), steps > 1, "{id}");
+            }
+            assert!(sent(&app, cx), "{id}");
+        }
+    }
+
+    #[gpui_kit::test]
     fn page_keys_scroll_the_request_that_has_the_keyboard(cx: &mut TestAppContext) {
         let (app, cx) = open(cx);
         app.update_in(cx, |app, w, cx| {

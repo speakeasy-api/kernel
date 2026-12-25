@@ -469,7 +469,6 @@ impl Diff {
     }
 
     /// Files, added lines and removed lines.
-    #[cfg(test)]
     pub(super) fn totals(&self) -> (usize, usize, usize) {
         self.rows.iter().fold((0, 0, 0), |sum, row| match row {
             Row::File { stats, .. } => (sum.0 + 1, sum.1 + stats.0, sum.2 + stats.1),
