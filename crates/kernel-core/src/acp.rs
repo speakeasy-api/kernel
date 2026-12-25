@@ -470,9 +470,25 @@ impl Connection {
     async fn cancel_elicitations(&self) -> Result<(), String> {
         let ids: Vec<_> = self.elicitations.lock().unwrap().keys().cloned().collect();
         for id in ids {
-            self.elicitation(&id, json!({"action":"cancel"})).await?;
+            self.drop_request(&id).await?;
         }
         Ok(())
+    }
+    /// Tell the agent that nobody answers this request. Returns whether it was still
+    /// open: an answer can settle it at any moment, which is no error here.
+    async fn drop_request(&self, id: &str) -> Result<bool, String> {
+        let permission = self.permissions.lock().unwrap().remove(id);
+        if let Some(permission) = permission {
+            self.permission_reply(&permission.rpc_id, None).await?;
+            return Ok(true);
+        }
+        let question = self.elicitations.lock().unwrap().remove(id);
+        let Some((_, rpc_id)) = question else {
+            return Ok(false);
+        };
+        self.send(json!({"jsonrpc":"2.0","id":rpc_id,"result":{"action":"cancel"}}))
+            .await?;
+        Ok(true)
     }
     async fn permission(
         &self,
@@ -542,17 +558,13 @@ impl Connection {
             .filter(|(_, permission)| asked(&permission.session))
             .map(|(id, _)| id.clone())
             .collect();
-        for id in &questions {
-            self.elicitation(id, json!({"action":"cancel"})).await?;
-        }
-        for id in &permissions {
-            self.permission(id, None, None).await?;
-        }
         for id in questions.iter().chain(&permissions) {
-            (self.emit)(
-                "action-resolved",
-                json!({"requestId":id, "withdrawn":"stopped"}),
-            );
+            if self.drop_request(id).await? {
+                (self.emit)(
+                    "action-resolved",
+                    json!({"requestId":id, "withdrawn":"stopped"}),
+                );
+            }
         }
         Ok(())
     }
@@ -573,25 +585,21 @@ impl Connection {
             .iter()
             .find(|(_, (_, rpc))| rpc == rpc_id)
             .map(|(id, _)| id.clone());
-        let id = if let Some(id) = permission {
-            self.permission(&id, None, None).await?;
-            id
-        } else if let Some(id) = question {
-            self.elicitation(&id, json!({"action":"cancel"})).await?;
-            id
-        } else {
+        let Some(id) = permission.or(question) else {
             return Ok(());
         };
-        (self.emit)(
-            "action-resolved",
-            json!({"requestId":id, "withdrawn":"agent"}),
-        );
+        if self.drop_request(&id).await? {
+            (self.emit)(
+                "action-resolved",
+                json!({"requestId":id, "withdrawn":"agent"}),
+            );
+        }
         Ok(())
     }
     async fn cancel_permissions(&self) -> Result<(), String> {
         let ids: Vec<_> = self.permissions.lock().unwrap().keys().cloned().collect();
         for id in ids {
-            self.permission(&id, None, None).await?;
+            self.drop_request(&id).await?;
         }
         Ok(())
     }
@@ -2114,6 +2122,7 @@ done"#).await;
             .await
             .is_err());
         assert_eq!(c.permissions.lock().unwrap().len(), 2);
+        assert!(!c.drop_request("answered meanwhile").await.unwrap());
         c.cancel_permissions().await.unwrap();
         assert!(c.permissions.lock().unwrap().is_empty());
         assert!(c.permission(&id, Some("yes".into()), None).await.is_err());
