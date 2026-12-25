@@ -44,6 +44,15 @@ const SCENES: &[(&str, &str)] = &[
         "working",
         "Agent running with a typed draft and queued messages",
     ),
+    ("attachments", "Composer with image and file attachments"),
+    (
+        "send-blocked",
+        "Send blocked by an image the agent cannot accept",
+    ),
+    (
+        "compact",
+        "Running turn, draft and attachments in a narrow window",
+    ),
     ("agents", "Subagent roster"),
     ("permission", "Permission prompt"),
     ("question", "Three-step question"),
@@ -74,6 +83,8 @@ const SCENES: &[(&str, &str)] = &[
 struct Options {
     scene: &'static str,
     theme: &'static str,
+    // A phone window always fills the screen.
+    #[cfg_attr(target_os = "ios", allow(dead_code))]
     size: Option<(f32, f32)>,
     background: bool,
     keys: Vec<Keystroke>,
@@ -161,7 +172,9 @@ pub(super) fn background() -> bool {
 }
 #[cfg(not(target_os = "ios"))]
 pub(super) fn window_size() -> Option<Size<Pixels>> {
-    let (w, h) = options()?.size?;
+    let options = options()?;
+    let preset = (options.scene == "compact").then_some((520., 760.));
+    let (w, h) = options.size.or(preset)?;
     Some(size(px(w), px(h)))
 }
 
@@ -489,7 +502,8 @@ impl World {
             _ if quiet => None,
             "archived" => Some("old-stripe"),
             "empty" => None,
-            "working" => Some("steer"),
+            "working" | "compact" => Some("steer"),
+            "send-blocked" => Some("contrast"),
             "agents" => Some("roster"),
             "permission" => Some("permission"),
             "question" => Some("question"),
@@ -1189,6 +1203,9 @@ impl Demo {
         };
         // Only Kit steers mid-turn; the others show Kernel's own queue.
         let mut prompt = json!({"image":{}});
+        if name == "claude" && options().is_some_and(|o| o.scene == "send-blocked") {
+            prompt = json!({});
+        }
         if name == "kit" {
             prompt["delivery"] = json!({"steer":{}});
         }
@@ -1385,6 +1402,41 @@ fn live(
     }
 }
 
+/// An invented screenshot, drawn here so the demo reads no files.
+fn picture(name: &str, width: u32, height: u32, accent: [u8; 3]) -> Value {
+    use base64::Engine;
+    let art = image::RgbImage::from_fn(width, height, |x, y| {
+        let bar = y > 60 && (y / 24) % 2 == 0 && x > 24 && x < width - 24 - (y * 7) % 120;
+        image::Rgb(if y < 40 || bar {
+            accent
+        } else {
+            [236, 233, 226]
+        })
+    });
+    let mut png = std::io::Cursor::new(vec![]);
+    if let Err(error) = art.write_to(&mut png, image::ImageFormat::Png) {
+        eprintln!("Could not draw {name}: {error}");
+    }
+    json!({"type":"image", "name":name, "mimeType":"image/png",
+        "data":base64::engine::general_purpose::STANDARD.encode(png.into_inner())})
+}
+
+fn attach(
+    app: &mut Kernel,
+    text: &str,
+    blocks: Vec<Value>,
+    w: &mut Window,
+    cx: &mut Context<Kernel>,
+) {
+    // The composer learns what the agent accepts before it receives the files.
+    app.sync(w, cx);
+    if let Some(views) = app.session().and_then(|s| s.views.as_ref()) {
+        views.editor.update(cx, |ed, cx| {
+            ed.restore_prompt(text.into(), blocks, w, cx);
+        });
+    }
+}
+
 fn stage(app: &mut Kernel, scene: &str, w: &mut Window, cx: &mut Context<Kernel>) {
     if scene != "sidebar-quiet"
         && let Some(session) = app.sessions.get_mut("contrast")
@@ -1478,12 +1530,39 @@ fn stage(app: &mut Kernel, scene: &str, w: &mut Window, cx: &mut Context<Kernel>
                 cx,
             );
         }
+        "attachments" => attach(
+            app,
+            "The timetable overlaps the map on small screens. Here is before and after.",
+            vec![
+                picture("before.png", 480, 300, [196, 84, 58]),
+                picture("after.png", 300, 480, [46, 112, 168]),
+                json!({"type":"resource_link", "name":"timetable-layout-notes-from-the-harbour-office.md",
+                    "uri":"file:///Users/maya/Desktop/timetable-layout-notes-from-the-harbour-office.md"}),
+            ],
+            w,
+            cx,
+        ),
+        "send-blocked" => attach(
+            app,
+            "Match the blue in this screenshot.",
+            vec![picture("brand-blue.png", 480, 300, [46, 112, 168])],
+            w,
+            cx,
+        ),
+        "compact" => attach(
+            app,
+            "Keep the old lock metrics so the dashboard still works",
+            vec![picture("dashboard.png", 480, 300, [46, 112, 168])],
+            w,
+            cx,
+        ),
         "agents" => app.show_dock(w, cx),
         "start-error" => app.select("broken", w, cx),
         "connecting" => app.select("logs", w, cx),
         "disconnected" => {
             let message = "Kit exited unexpectedly (signal 9).";
             live(app, "exited", "exit", json!({"message":message}), w, cx);
+            draft(app, "Add the size limit next", w, cx);
         }
         "toasts" => {
             let command = "terraform apply -target module.queue";

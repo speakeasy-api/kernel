@@ -132,4 +132,19 @@ Optional live Kit smoke check (temporary workspace; creates, forks, renames, and
 cargo test -p kernel-core --locked --lib real_kit_v2_new_resume_list_steer_smoke -- --ignored
 ```
 
+To look at a screen without real sessions, run a demo scene. It shows the real interface with invented data and stays interactive, but never starts the service or touches your sessions, keychain, notifications or network:
+
+```sh
+cargo run -p kernel -- --demo list
+cargo run -p kernel -- --demo permission --theme light --size 900x700
+cargo run -p kernel -- --demo launch --keys "tab tab enter"
+```
+
+On macOS, save scenes as PNG files in `target/demo` (the screen must be unlocked):
+
+```sh
+scripts/demo-shots.sh all
+scripts/demo-shots.sh --theme dark --out /tmp/shots palette settings
+```
+
 The protocol tests use scripted ACP peers, without model/API calls. For manual verification: start Kit, send a prompt, inspect streamed tool activity, approve/deny a permission when requested, cancel a turn, close the session, and resume a recent session. Repeat with another ACP harness to check interoperability.

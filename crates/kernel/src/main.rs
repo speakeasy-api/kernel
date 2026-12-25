@@ -685,7 +685,7 @@ fn main() {
                         WindowKind::Normal
                     },
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
-                    window_min_size: Some(size(px(680.), px(600.))),
+                    window_min_size: Some(demo::window_size().unwrap_or(size(px(680.), px(600.)))),
                     titlebar: Some(TitlebarOptions {
                         title: Some("Kernel".into()),
                         appears_transparent: true,

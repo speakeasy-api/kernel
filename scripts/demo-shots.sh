@@ -110,6 +110,10 @@ if [[ $ios == 1 ]]; then
 fi
 
 [[ $(uname) == Darwin ]] || { echo "Window capture needs macOS." >&2; exit 1; }
+if ioreg -n Root -d1 -a | grep -A1 CGSSessionScreenIsLocked | grep -q true; then
+    echo "The screen is locked, so windows cannot be captured." >&2
+    exit 1
+fi
 cat > "$work/window.swift" <<'SWIFT'
 import CoreGraphics
 let pid = Int(CommandLine.arguments[1])!
