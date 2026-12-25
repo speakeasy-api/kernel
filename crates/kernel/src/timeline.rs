@@ -1997,9 +1997,14 @@ impl Timeline {
         }
         frame
             .child(
-                list(
-                    self.list.clone(),
-                    cx.processor(|this, index, window, cx| this.turn(index, window, cx)),
+                view::virtual_list(
+                    &self.list,
+                    px(160.),
+                    list(
+                        self.list.clone(),
+                        cx.processor(|this, index, window, cx| this.turn(index, window, cx)),
+                    )
+                    .size_full(),
                 )
                 .size_full(),
             )

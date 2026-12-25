@@ -2,6 +2,21 @@ use super::*;
 use gpui_kit::base::SelectableText;
 use palette::Command;
 
+// GPUI clears all height hints on first layout and on width changes. Without
+// hints a pixel seek past the measured buffer can skip the entire gap between
+// two visited regions. Seed that gap after layout, retaining actual sizes as
+// hints. Ordinary scroll frames never rebuild the height index.
+pub(super) fn virtual_list(state: &ListState, estimate: Pixels, list: impl IntoElement) -> Div {
+    let previous_width = std::cell::Cell::new(state.viewport_bounds().size.width);
+    let state = state.clone();
+    div().child(list).on_children_prepainted(move |_, _, _| {
+        let width = state.viewport_bounds().size.width;
+        if width != previous_width.replace(width) && width > px(0.) {
+            state.clone().with_uniform_item_height(estimate);
+        }
+    })
+}
+
 pub(super) fn title(e: &Entry) -> String {
     let title = e.display_title();
     if !title.trim().is_empty() && e.session_id.as_deref() != Some(title) {
@@ -308,10 +323,17 @@ impl Kernel {
                         match key.key.as_str() {
                             "end" => t.bottom(cx),
                             "home" => t.top(cx),
-                            other => t.list.scroll_by(
-                                t.list.viewport_bounds().size.height
-                                    * if other == "pageup" { -0.8 } else { 0.8 },
-                            ),
+                            other => {
+                                let height = t.list.viewport_bounds().size.height;
+                                // A bottom-aligned replay anchors past the final item.
+                                let at_end =
+                                    t.list.logical_scroll_top().item_ix == t.list.item_count();
+                                if other == "pageup" {
+                                    t.list.scroll_by(height * if at_end { -1.8 } else { -0.8 });
+                                } else if !at_end {
+                                    t.list.scroll_by(height * 0.8);
+                                }
+                            }
                         }
                         cx.notify();
                     });

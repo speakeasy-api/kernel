@@ -122,7 +122,7 @@ impl RenderOnce for CatalogList {
             expanded: window.use_state(cx, |_, _| HashSet::new()),
             list: state.clone(),
         });
-        list(state, move |i, _, cx| {
+        let rows = list(state.clone(), move |i, _, cx| {
             self.kernel.update(cx, |app, cx| {
                 let session = matches!(self.rows[i], SidebarRow::Session { .. });
                 let tools = over == Some(i);
@@ -153,9 +153,11 @@ impl RenderOnce for CatalogList {
         })
         .pt(px(2.))
         .pb(px(12.))
-        .min_h_0()
-        .flex_1()
-        .w_full()
+        .size_full();
+        view::virtual_list(&state, px(38.), rows)
+            .min_h_0()
+            .flex_1()
+            .w_full()
     }
 }
 

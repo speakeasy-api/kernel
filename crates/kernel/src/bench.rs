@@ -165,7 +165,32 @@ impl Run {
             self.phase += 1;
             self.start = now;
             match self.phase {
-                1 => println!("READY"),
+                1 => {
+                    // A one-pixel adjustment inside unvisited history must not
+                    // jump to the measured tail, even after a distant seek.
+                    let list = &self
+                        .app
+                        .read(cx)
+                        .session()
+                        .unwrap()
+                        .views
+                        .as_ref()
+                        .unwrap()
+                        .timeline
+                        .read(cx)
+                        .list;
+                    let middle = list.item_count() / 2;
+                    list.scroll_to(ListOffset {
+                        item_ix: middle,
+                        offset_in_item: px(4.),
+                    });
+                    list.scroll_by(px(1.));
+                    let position = list.logical_scroll_top();
+                    assert_eq!(position.item_ix, middle);
+                    assert_eq!(position.offset_in_item, px(5.));
+                    list.set_follow_mode(FollowMode::Tail);
+                    println!("READY");
+                }
                 2 => self.app.update(cx, |a, cx| {
                     let list = &a
                         .session()
