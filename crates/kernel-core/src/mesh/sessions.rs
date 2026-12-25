@@ -120,7 +120,8 @@ impl Live {
     // A viewer lease only controls event delivery. Start a separate clock once
     // the last viewer is gone AND the harness is no longer doing work.
     fn idle_expired(&mut self, now: Instant) -> bool {
-        if !self.viewers.is_empty() || self.wire.is_none() || self.activity.state().is_some() {
+        let working = self.activity.state().is_some() || !self.activity.children.is_empty();
+        if !self.viewers.is_empty() || self.wire.is_none() || working {
             self.unattended_since = None;
             return false;
         }
@@ -768,6 +769,10 @@ impl Sessions {
             }
             if let Some(settled) = settled {
                 session.background = !settled;
+                if settled {
+                    // The agent knows best, even if a subagent never reported its end.
+                    session.activity.children.clear();
+                }
             }
             if settled != Some(true) {
                 session.unattended_since = None;
@@ -905,6 +910,35 @@ while read line; do echo '{"jsonrpc":"2.0","id":7,"result":{}}'; done"#
                 _ => assert!(sessions.empty()),
             }
         }
+    }
+
+    #[test]
+    fn a_working_subagent_keeps_an_unattended_session() {
+        let mut live = Live {
+            unattended_since: None,
+            checking: false,
+            background: false,
+            activity: Activity::default(),
+            launch: Value::Null,
+            wire: Some(json!({"sessionId":"root"})),
+            viewers: HashMap::new(),
+            replay: VecDeque::new(),
+            size: 0,
+            truncated: false,
+        };
+        let child = |state| {
+            json!({"kind":"update","data":{"sessionId":"root",
+            "update":{"sessionUpdate":"subagent_update","sessionId":"child",
+            "state":{"state":state}}}})
+        };
+        let now = Instant::now();
+        live.remember(&child("running"));
+        assert_eq!(live.state(), Some("working"));
+        assert!(!live.idle_expired(now));
+        assert!(!live.idle_expired(now + IDLE_GRACE));
+        live.remember(&child("idle"));
+        assert!(!live.idle_expired(now + IDLE_GRACE));
+        assert!(live.idle_expired(now + IDLE_GRACE * 2));
     }
 
     #[tokio::test]
