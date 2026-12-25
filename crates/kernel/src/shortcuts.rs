@@ -153,7 +153,7 @@ pub(super) fn all() -> Vec<Shortcut> {
                 "Enter or exit full screen",
                 &["ctrl-cmd-f"],
             ),
-            (Command::CloseWindow, "Close window", &["cmd-w"]),
+            (Command::CloseView, "Close what is open", &["cmd-w"]),
             (Command::Quit, "Quit Kernel", &["cmd-q"]),
         ] {
             add(command, label, "Window", keys);
@@ -320,7 +320,7 @@ fn menus() -> Vec<Menu> {
             MenuItem::separator(),
             item("Archived Sessions…", Command::Panel(Panel::Archive)),
             MenuItem::separator(),
-            item("Close Window", Command::CloseWindow),
+            item("Close View", Command::CloseView),
         ]),
         Menu::new("Edit").items([
             MenuItem::os_action("Undo", Undo, OsAction::Undo),
@@ -351,7 +351,7 @@ fn menus() -> Vec<Menu> {
             session("Rename…", SessionAction::Rename),
             session("Fork", SessionAction::Fork),
             session("Archive", SessionAction::Archive),
-            session("Disconnect or Reconnect", SessionAction::Connection),
+            session("Close or Reconnect", SessionAction::Connection),
         ]),
         Menu::new("Window").items([
             item("Minimize", Command::Minimize),

@@ -7,6 +7,14 @@ fn attach_args(entry: &Entry, alias: &str, attach: Value, only: bool) -> Value {
         "connectionId":alias,"sessionId":entry.session_id,"attach":attach,"reattachOnly":only})
 }
 
+pub(super) fn prompt_title(text: &str) -> String {
+    if text.trim().is_empty() {
+        "Attachment".into()
+    } else {
+        first_line(text)
+    }
+}
+
 fn first_line(text: &str) -> String {
     let line = text.trim().lines().next().unwrap_or_default();
     if line.chars().count() > 80 {
@@ -59,11 +67,7 @@ fn update_title(entry: &mut Entry, state: &Transcript) -> bool {
         }
         entry.title.clone()
     } else if let Some(turn) = first() {
-        if turn.prompt.trim().is_empty() {
-            "Attachment".into()
-        } else {
-            first_line(&turn.prompt)
-        }
+        prompt_title(&turn.prompt)
     } else {
         return false;
     };
@@ -581,6 +585,7 @@ impl Kernel {
                 s.alias.clear();
                 s.connecting = false;
             }
+            let active = !s.state.pending.is_empty() || (!busy && s.state.running);
             if (busy && !s.state.running || !s.state.pending.is_empty()) && inactive {
                 s.unread = true;
             }
@@ -590,7 +595,14 @@ impl Kernel {
                     self.preferences_updated(&key);
                 }
             }
+            if event["kind"] == "exit" {
+                // Reconnecting must not resend anything by itself.
+                self.hold_queue(&key);
+            }
             self.dock_event(&key, event);
+            if active {
+                self.resurface(&key, cx);
+            }
             self.attend(&key, event, w, cx);
             changed.insert(key);
         }
@@ -632,6 +644,10 @@ impl Kernel {
         });
     }
     pub(super) fn dequeue(&mut self, key: &str, cx: &mut Context<Self>) {
+        if self.is_stopping(key) {
+            self.hold_queue(key);
+            return;
+        }
         if self.dock_dequeue(key, cx) {
             return;
         }
@@ -654,13 +670,26 @@ impl Kernel {
         blocks: Vec<Value>,
         cx: &mut Context<Self>,
     ) {
+        if self.is_stopping(key) {
+            self.unsent.hold(key, [(text, blocks)]);
+            return;
+        }
         // A working session must be able to reach you, which archived ones cannot.
         if self.catalog.get(key).is_some_and(|e| e.archived) {
             self.set_archived(key, false);
         }
+        // The user is still working here, so the agent may not archive it.
+        if let Some(s) = self.sessions.get(key) {
+            self.dispatch.cancel_archive(&s.alias);
+        }
+        // Record that this message left the composer or queue before it can
+        // reach the agent. A crash must not offer to send it again.
+        self.save_unsent(cx);
+        self.flush();
         if !self.dock_submit(key, &text, &blocks, cx) {
             self.submit_prompt(key, text, blocks, false, cx);
         }
+        self.save_unsent(cx);
     }
 
     pub(super) fn send_managed(&mut self, key: &str, text: String, cx: &mut Context<Self>) {
@@ -714,15 +743,18 @@ impl Kernel {
             if !managed
                 && result.is_err()
                 && let Some(e) = app.catalog.get_mut(&key)
-                && e.draft.is_empty()
             {
-                if let Some(view) = &s.views
-                    && view
-                        .editor
-                        .update(cx, |ed, cx| ed.restore_prompt(text.clone(), blocks, w, cx))
+                if e.draft.is_empty()
+                    && let Some(view) = &s.views
+                    && view.editor.update(cx, |ed, cx| {
+                        ed.restore_prompt(text.clone(), blocks.clone(), w, cx)
+                    })
                 {
                     e.draft = text;
                     app.dirty = true;
+                } else {
+                    // The composer holds something newer. Keep both.
+                    app.unsent.hold(&key, [(text, blocks)]);
                 }
             }
             s.state.finish(result);

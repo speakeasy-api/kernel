@@ -8,6 +8,8 @@ pub(super) type Response = Result<Value, String>;
 pub(super) type Callback =
     Box<dyn FnOnce(&mut Kernel, Response, &mut Window, &mut Context<Kernel>) + Send>;
 
+type Task = Box<dyn FnOnce() -> Result<(), String> + Send>;
+
 pub(super) enum Message {
     Event(String, Value),
     Result(Callback, Response),
@@ -17,6 +19,7 @@ pub(super) enum Message {
 enum Job {
     Call(String, String, Value, Callback),
     Save(Catalog),
+    Write(Task, Callback),
     Shutdown,
 }
 
@@ -45,6 +48,10 @@ impl Runtime {
                                 let _ = out.try_send(Message::Error(e));
                             }
                         }
+                        Job::Write(task, done) => {
+                            let result = task().map(|_| Value::Null);
+                            let _ = out.try_send(Message::Result(done, result));
+                        }
                         Job::Call(host, command, args, done) => {
                             let service = service.clone();
                             let out = out.clone();
@@ -69,6 +76,10 @@ impl Runtime {
     }
     pub fn call(&self, host: String, command: String, args: Value, done: Callback) {
         let _ = self.tx.send(Job::Call(host, command, args, done));
+    }
+    /// Runs on the worker before any job queued after it.
+    pub fn write(&self, task: Task, done: Callback) {
+        let _ = self.tx.send(Job::Write(task, done));
     }
     pub fn save(&self, catalog: &Catalog) {
         let _ = self.tx.send(Job::Save(catalog.clone()));

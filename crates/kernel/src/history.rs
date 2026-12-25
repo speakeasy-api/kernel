@@ -29,6 +29,8 @@ pub struct Entry {
     pub branch: Option<Value>,
     pub features: Option<Value>,
     pub workspace_draft: bool,
+    // The files themselves are in the unsent store.
+    pub draft_files: usize,
     #[serde(skip)]
     pub running: bool,
     // session/list only enriches known references; never sync these fields back.
@@ -206,6 +208,27 @@ impl Catalog {
         self.sessions.iter_mut().find(|e| e.key == key)
     }
 
+    /// Every version of a conversation. They are archived together.
+    pub(super) fn family(&self, key: &str) -> Vec<String> {
+        let Some(entry) = self.get(key) else {
+            return Vec::new();
+        };
+        let root = entry.archive_root();
+        self.sessions
+            .iter()
+            .filter(|e| {
+                e.key == key
+                    // Sessions that never started have no conversation to share.
+                    || (entry.session_id.is_some()
+                        && e.session_id.is_some()
+                        && e.host == entry.host
+                        && e.network == entry.network
+                        && e.archive_root() == root)
+            })
+            .map(|e| e.key.clone())
+            .collect()
+    }
+
     pub(super) fn remove_version(&mut self, key: &str) {
         if self.active.as_deref() == Some(key) {
             self.active = None;
@@ -225,7 +248,7 @@ impl Catalog {
             entry.matches(host, &self.network)
                 && entry.workspace_draft
                 && !entry.archived
-                && !entry.draft.is_empty()
+                && (!entry.draft.is_empty() || entry.draft_files > 0)
                 && entry.harness["cwd"] == harness["cwd"]
                 && entry.harness["executable"] == harness["executable"]
                 && entry.harness["args"] == harness["args"]
@@ -660,6 +683,10 @@ mod tests {
         let restored = catalog.workspace_draft("peer", &launch).unwrap();
         assert_eq!(restored.key, key);
         assert_eq!(restored.draft, "unfinished\nmessage");
+        let entry = catalog.get_mut(&key).unwrap();
+        (entry.draft, entry.draft_files) = (String::new(), 1);
+        assert_eq!(catalog.workspace_draft("peer", &launch).unwrap().key, key);
+        catalog.get_mut(&key).unwrap().draft = "unfinished".into();
         assert!(catalog.workspace_draft("other", &launch).is_none());
         for (field, value) in [
             ("cwd", json!("/other")),
@@ -680,6 +707,37 @@ mod tests {
         entry.archived = false;
         entry.workspace_draft = false;
         assert!(catalog.workspace_draft("peer", &launch).is_none());
+    }
+
+    #[test]
+    fn a_family_shares_one_conversation_on_one_host() {
+        let mut catalog = Catalog::default();
+        let mut edit = row();
+        edit["sessionId"] = json!("edit");
+        edit["branch"] = json!({"root":"42","path":[[0,1]]});
+        let mut other = row();
+        other["sessionId"] = json!("43");
+        for host in ["", "peer"] {
+            catalog.merge_remote(host, &json!([row(), edit, other]));
+        }
+        let key = |catalog: &Catalog, id: &str| {
+            let mut found = catalog.sessions.iter();
+            found
+                .find(|e| e.host.is_empty() && e.session_id.as_deref() == Some(id))
+                .unwrap()
+                .key
+                .clone()
+        };
+        let mut family = catalog.family(&key(&catalog, "42"));
+        family.sort();
+        let mut expected = vec![key(&catalog, "42"), key(&catalog, "edit")];
+        expected.sort();
+        assert_eq!(family, expected);
+        // Two blank sessions in one checkout are not versions of each other.
+        let blank = catalog.create(String::new(), row());
+        catalog.create(String::new(), row());
+        assert_eq!(catalog.family(&blank), [blank]);
+        assert!(catalog.family("missing").is_empty());
     }
 
     #[test]

@@ -1,0 +1,1551 @@
+//! Ending work: archiving and closing sessions, leaving a view and quitting.
+//! Reversible steps happen at once and offer an undo. Anything that would stop
+//! an agent or lose a conversation asks first.
+use super::*;
+use notices::Severity;
+use ui::Kind;
+use unsent::Message;
+
+// The detached session host only exists on Unix desktops.
+const QUIT_ENDS_AGENTS: bool = cfg!(not(unix));
+const STOP_GRACE: Duration = Duration::from_secs(8);
+const NOTICE_TIME: Duration = Duration::from_secs(12);
+// Archive changes and remote activity arrive in separate polls. Wait for them to
+// agree before undoing an archive made on another device.
+const REMOTE_SETTLE: Duration = Duration::from_secs(12);
+const LIVE_SETTLE: Duration = Duration::from_secs(2);
+
+#[derive(Clone, PartialEq)]
+pub(super) enum Action {
+    Archive(String),
+    Close(String),
+    Quit,
+}
+impl Action {
+    pub(super) fn heading(&self) -> &'static str {
+        match self {
+            Action::Archive(_) => "Archive active session?",
+            Action::Close(_) => "Close session?",
+            Action::Quit => "Quit Kernel?",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Work {
+    Idle,
+    Background,
+    Working,
+    Question,
+    Approval,
+}
+impl Work {
+    fn of(session: &Session, background: usize) -> Self {
+        if let Some(request) = session.state.pending.first() {
+            if request["kind"] == "permission" {
+                Work::Approval
+            } else {
+                Work::Question
+            }
+        } else if session.state.running || session.state.compacting {
+            Work::Working
+        } else if background > 0 {
+            Work::Background
+        } else {
+            Work::Idle
+        }
+    }
+    fn reported(state: Option<&str>) -> Self {
+        match state {
+            Some("attention" | "waiting") => Work::Question,
+            Some("working") => Work::Working,
+            _ => Work::Idle,
+        }
+    }
+    fn says(self) -> &'static str {
+        match self {
+            Work::Idle => "is idle",
+            Work::Background => "still has background tasks running",
+            Work::Working => "is still working",
+            Work::Question => "is waiting for your answer",
+            Work::Approval => "is waiting for your approval",
+        }
+    }
+}
+
+// Agents that cannot resume keep their conversation only while they run.
+fn resumable(entry: &Entry, session: Option<&Session>) -> bool {
+    match session.filter(|s| s.connected()) {
+        Some(s) => s.wire["capabilities"]["session"]["resume"].is_object(),
+        None => entry
+            .features
+            .as_ref()
+            .is_none_or(|features| features["resume"] != false),
+    }
+}
+
+struct Stop {
+    waiting: HashSet<String>,
+    ending: HashSet<String>,
+    archive: bool,
+    // The user was looking at one of these sessions.
+    reopen: bool,
+    deadline: Instant,
+}
+
+#[derive(Debug, PartialEq)]
+enum Step {
+    Wait,
+    Done,
+    End,
+    Fail,
+}
+
+// `work` is `None` once the process has gone.
+fn step(work: Option<Work>, resumable: bool, archive: bool, ending: bool, late: bool) -> Step {
+    match work {
+        None => Step::Done,
+        Some(_) if ending => Step::Wait,
+        Some(work) if work > Work::Background && !late => Step::Wait,
+        Some(_) if resumable || !archive => Step::End,
+        // Ending this process would lose the conversation. Archiving must not.
+        Some(Work::Idle) => Step::Done,
+        Some(_) if !late => Step::Wait,
+        Some(_) => Step::Fail,
+    }
+}
+
+// Something is really lost only if Kernel cannot bring it back next time.
+#[derive(Debug, Default, PartialEq)]
+struct Losses {
+    working: usize,
+    conversations: usize,
+    messages: usize,
+    drafts: usize,
+    reports: usize,
+}
+impl Losses {
+    fn lines(&self) -> Vec<String> {
+        let line = |n: usize, one: &str, many: &str| match n {
+            0 => None,
+            1 => Some(one.to_owned()),
+            n => Some(many.replace("{n}", &n.to_string())),
+        };
+        [
+            line(
+                self.working,
+                "1 session is still working. Quitting stops it.",
+                "{n} sessions are still working. Quitting stops them.",
+            ),
+            line(
+                self.conversations,
+                "1 conversation cannot be reopened after its agent stops.",
+                "{n} conversations cannot be reopened after their agents stop.",
+            ),
+            line(
+                self.messages,
+                "1 queued message could not be saved and will be lost.",
+                "{n} queued messages could not be saved and will be lost.",
+            ),
+            line(
+                self.drafts,
+                "1 draft could not be saved and will be lost.",
+                "{n} drafts could not be saved and will be lost.",
+            ),
+            line(
+                self.reports,
+                "1 message between agents has not been delivered and will be lost.",
+                "{n} messages between agents have not been delivered and will be lost.",
+            ),
+        ]
+        .into_iter()
+        .flatten()
+        .collect()
+    }
+}
+
+fn local_losses<'a>(
+    sessions: impl Iterator<Item = (&'a Session, Work)>,
+    ends_agents: bool,
+) -> Losses {
+    let mut losses = Losses::default();
+    for (session, work) in sessions {
+        if !ends_agents || !session.route.is_empty() || !session.connected() {
+            continue;
+        }
+        losses.working += usize::from(work > Work::Idle);
+        losses.conversations += usize::from(
+            !session.state.turns.is_empty()
+                && !session.wire["capabilities"]["session"]["resume"].is_object(),
+        );
+    }
+    losses
+}
+
+pub(super) fn unsent_label(n: usize) -> String {
+    if n == 1 {
+        "1 unsent message".into()
+    } else {
+        format!("{n} unsent messages")
+    }
+}
+
+/// What the button on a notice does.
+pub(super) enum Offer {
+    Unarchive {
+        key: String,
+        before: Vec<(String, bool)>,
+        reopen: bool,
+    },
+    Open(String),
+    Restore(String, usize, Message),
+}
+impl Offer {
+    pub(super) fn label(&self) -> &'static str {
+        match self {
+            Offer::Open(_) => "Open",
+            _ => "Undo",
+        }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Lifecycle {
+    stops: HashMap<String, Stop>,
+    woken: HashMap<String, Instant>,
+    // Activity of local agents that this window has not attached to.
+    local: Value,
+    polling: bool,
+    focus: Option<FocusHandle>,
+}
+
+impl Kernel {
+    // The second value is whether this window can stop the work itself.
+    fn work(&self, entry: &Entry) -> (Work, bool) {
+        if let Some(s) = self.sessions.get(&entry.key).filter(|s| s.connected()) {
+            return (Work::of(s, self.background_work(&entry.key)), true);
+        }
+        let states = if entry.host.is_empty() {
+            Some(&self.lifecycle.local)
+        } else {
+            self.hosts.get(&entry.host).map(|host| &host["states"])
+        };
+        let state = states
+            .zip(entry.session_id.as_ref())
+            .and_then(|(states, id)| states[id].as_str());
+        (Work::reported(state), false)
+    }
+
+    fn named(&self, key: &str) -> String {
+        self.catalog
+            .get(key)
+            .map(|e| self.session_title(e))
+            .unwrap_or_else(|| "This session".into())
+    }
+
+    /// Queued messages wait for the user instead of the agent.
+    pub(super) fn hold_queue(&mut self, key: &str) {
+        if let Some(s) = self.sessions.get_mut(key)
+            && !s.queued.is_empty()
+        {
+            let queued = std::mem::take(&mut s.queued);
+            self.unsent.hold(key, queued);
+        }
+    }
+
+    pub(super) fn is_stopping(&self, key: &str) -> bool {
+        self.lifecycle
+            .stops
+            .values()
+            .any(|s| s.waiting.contains(key))
+    }
+
+    fn ask(&mut self, action: Action, w: &mut Window, cx: &mut Context<Self>) {
+        self.show(Panel::Confirm(action), w, cx);
+        // Start on the safe answer, so Enter never stops anything by default.
+        let focus = cx.focus_handle();
+        w.focus(&focus, cx);
+        self.lifecycle.focus = Some(focus);
+    }
+
+    // Archive
+
+    fn busy_family(&self, key: &str) -> Vec<(String, Work, bool)> {
+        self.catalog
+            .family(key)
+            .into_iter()
+            .filter_map(|key| {
+                let (work, attached) = self.work(self.catalog.get(&key)?);
+                (work > Work::Idle).then_some((key, work, attached))
+            })
+            .collect()
+    }
+
+    pub(super) fn archive_session(&mut self, key: &str, w: &mut Window, cx: &mut Context<Self>) {
+        if self.busy_family(key).is_empty() {
+            self.archive_now(key, w, cx);
+        } else {
+            self.ask(Action::Archive(key.into()), w, cx);
+        }
+    }
+
+    fn archive_now(&mut self, key: &str, w: &mut Window, cx: &mut Context<Self>) {
+        if self.archive_family(key, "Archived “{}”.", false) {
+            self.show(Panel::Workspace, w, cx);
+        }
+        self.sync(w, cx);
+    }
+
+    /// Returns whether the session on screen was archived.
+    fn archive_family(&mut self, key: &str, by: &'static str, reopen: bool) -> bool {
+        let title = self.named(key);
+        let before: Vec<_> = self
+            .catalog
+            .family(key)
+            .into_iter()
+            .filter_map(|key| Some((key.clone(), self.catalog.get(&key)?.archived)))
+            .collect();
+        for (key, _) in &before {
+            self.hold_queue(key);
+        }
+        self.set_archived(key, true);
+        let left = self.current().is_some_and(|entry| entry.archived);
+        if left {
+            self.catalog.active = None;
+        }
+        let waiting: usize = before.iter().map(|(key, _)| self.unsent.count(key)).sum();
+        let text = if waiting == 0 {
+            by.replace("{}", &title)
+        } else {
+            let said = by.replace("{}", &title);
+            format!("{said} {} kept with it.", unsent_label(waiting))
+        };
+        let offer = Offer::Unarchive {
+            key: key.into(),
+            before,
+            reopen: reopen || left,
+        };
+        let notices = &mut self.notices;
+        notices.offer(Severity::Info, text, offer, Some(NOTICE_TIME));
+        left
+    }
+
+    /// An agent may tidy up its own sessions, but never the user's open work.
+    pub(super) fn archive_managed(&mut self, key: &str) -> Result<(), String> {
+        for key in self.catalog.family(key) {
+            let Some(entry) = self.catalog.get(&key) else {
+                continue;
+            };
+            if self.work(entry).0 > Work::Idle {
+                return Err("A version of this session is still working.".into());
+            }
+            if self.unsent.count(&key) > 0
+                || self
+                    .sessions
+                    .get(&key)
+                    .is_some_and(|s| !s.queued.is_empty())
+                || !entry.draft.trim().is_empty()
+                || entry.draft_files > 0
+            {
+                return Err("The user has an unsent message in this session.".into());
+            }
+        }
+        self.archive_family(key, "An agent archived “{}”.", false);
+        Ok(())
+    }
+
+    fn unarchive(
+        &mut self,
+        key: &str,
+        before: Vec<(String, bool)>,
+        reopen: bool,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        for (key, archived) in before {
+            if let Some(entry) = self.catalog.get_mut(&key) {
+                entry.archived = archived;
+            }
+        }
+        self.dirty = true;
+        self.publish(key);
+        // Return to it only if the user has not opened something else.
+        if reopen && self.active().is_none() {
+            self.select(key, w, cx);
+        }
+        self.sync(w, cx);
+    }
+
+    /// Work must stay visible, whoever started it.
+    pub(super) fn resurface(&mut self, key: &str, cx: &mut Context<Self>) {
+        let Some(entry) = self.catalog.get(key).filter(|e| e.archived) else {
+            return;
+        };
+        let text = format!(
+            "Restored “{}” from the archive because it {}.",
+            self.session_title(entry),
+            self.work(entry).0.says()
+        );
+        self.set_archived(key, false);
+        let offer = Offer::Open(key.into());
+        self.notices
+            .offer(Severity::Info, text, offer, Some(NOTICE_TIME));
+        cx.notify();
+    }
+
+    fn watch_archive(&mut self, cx: &mut Context<Self>) {
+        let now = Instant::now();
+        let mut woken = std::mem::take(&mut self.lifecycle.woken);
+        let mut ready = Vec::new();
+        let mut seen = HashSet::new();
+        for entry in self.catalog.visible().into_iter().filter(|e| e.archived) {
+            let (work, attached) = self.work(entry);
+            if work == Work::Idle {
+                continue;
+            }
+            seen.insert(entry.key.clone());
+            let since = *woken.entry(entry.key.clone()).or_insert(now);
+            let settle = if attached { LIVE_SETTLE } else { REMOTE_SETTLE };
+            if now - since >= settle {
+                ready.push(entry.key.clone());
+            }
+        }
+        woken.retain(|key, _| seen.contains(key));
+        self.lifecycle.woken = woken;
+        for key in ready {
+            self.resurface(&key, cx);
+        }
+    }
+
+    // Close
+
+    /// Ends the agent process. Another device viewing the session keeps it alive.
+    pub(super) fn close_session(&mut self, key: &str, w: &mut Window, cx: &mut Context<Self>) {
+        let (Some(entry), Some(s)) = (self.catalog.get(key), self.sessions.get(key)) else {
+            return;
+        };
+        if s.connecting {
+            self.warn(
+                Some(key),
+                "This session is still connecting. Try again in a moment.",
+            );
+        } else if !s.connected() {
+            self.drop_session(key, cx);
+        } else if self.work(entry).0 > Work::Idle || !resumable(entry, Some(s)) {
+            self.ask(Action::Close(key.into()), w, cx);
+        } else {
+            self.close_now(key, true);
+        }
+        cx.notify();
+    }
+
+    pub(super) fn close_now(&mut self, key: &str, announce: bool) {
+        self.hold_queue(key);
+        self.rpc(
+            key,
+            "acp_disconnect",
+            json!({}),
+            move |app, key, result, w, cx| match result {
+                Ok(_) => {
+                    let title = app.named(&key);
+                    app.drop_session(&key, cx);
+                    if announce
+                        && let Some(entry) = app.catalog.get(&key)
+                        && resumable(entry, None)
+                    {
+                        let mut text = format!("Closed “{title}”. The conversation is saved.");
+                        let waiting = app.unsent.count(&key);
+                        if waiting > 0 {
+                            text = format!("{text} {} kept.", unsent_label(waiting));
+                        }
+                        let offer = Offer::Open(key);
+                        app.notices
+                            .offer(Severity::Info, text, offer, Some(NOTICE_TIME));
+                    }
+                    app.advance_stops(w, cx);
+                }
+                Err(e) => {
+                    app.lifecycle.stops.retain(|_, s| !s.waiting.contains(&key));
+                    app.fail(Some(&key), "Could not close the session.", &e);
+                }
+            },
+        );
+    }
+
+    /// Forget a connection but keep everything the user has not sent.
+    pub(super) fn drop_session(&mut self, key: &str, cx: &App) {
+        self.leave_preview(key);
+        self.hold_queue(key);
+        self.stash_draft_files(key, cx);
+        if let Some(s) = self.sessions.remove(key) {
+            self.aliases.remove(&s.alias);
+        }
+        // The last poll can still describe the process that just ended.
+        if let Some(entry) = self.catalog.get(key)
+            && let Some(id) = &entry.session_id
+        {
+            let states = if entry.host.is_empty() {
+                Some(&mut self.lifecycle.local)
+            } else {
+                self.hosts
+                    .get_mut(&entry.host)
+                    .and_then(|host| host.get_mut("states"))
+            };
+            if let Some(states) = states.and_then(Value::as_object_mut) {
+                states.remove(id);
+            }
+        }
+        if self.active() == Some(key) {
+            self.catalog.active = None;
+            self.dirty = true;
+        }
+    }
+
+    // Stop first, then close or archive
+
+    fn begin_stop(&mut self, key: &str, busy: Vec<String>, archive: bool) {
+        if self.lifecycle.stops.contains_key(key) {
+            return;
+        }
+        for key in &busy {
+            // An idle agent would otherwise start on the next queued message.
+            self.hold_queue(key);
+            if self
+                .sessions
+                .get(key)
+                .is_some_and(|s| s.state.running || !s.state.pending.is_empty())
+            {
+                self.cancel(key);
+            }
+        }
+        self.lifecycle.stops.insert(
+            key.into(),
+            Stop {
+                reopen: self
+                    .active()
+                    .is_some_and(|active| busy.iter().any(|key| key == active)),
+                waiting: busy.into_iter().collect(),
+                ending: HashSet::new(),
+                archive,
+                deadline: Instant::now() + STOP_GRACE,
+            },
+        );
+    }
+
+    pub(super) fn advance_stops(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        let now = Instant::now();
+        let mut end = Vec::new();
+        let mut stopped = Vec::new();
+        for (origin, mut stop) in std::mem::take(&mut self.lifecycle.stops) {
+            let mut failed = false;
+            for key in stop.waiting.clone() {
+                let session = self.sessions.get(&key).filter(|s| s.connected());
+                let work = session.map(|s| Work::of(s, self.background_work(&key)));
+                let resumable = self
+                    .catalog
+                    .get(&key)
+                    .is_some_and(|e| resumable(e, session));
+                let ending = stop.ending.contains(&key);
+                match step(work, resumable, stop.archive, ending, now >= stop.deadline) {
+                    Step::Wait => (),
+                    Step::Done => {
+                        stop.waiting.remove(&key);
+                    }
+                    Step::End => {
+                        stop.ending.insert(key.clone());
+                        end.push((key, !stop.archive));
+                    }
+                    Step::Fail => failed = true,
+                }
+            }
+            if failed {
+                let title = self.named(&origin);
+                self.warn(
+                    None,
+                    format!("“{title}” did not stop, so it was not archived."),
+                );
+            } else if !stop.waiting.is_empty() {
+                self.lifecycle.stops.insert(origin, stop);
+            } else if stop.archive {
+                stopped.push((origin, stop.reopen));
+            }
+        }
+        for (key, announce) in end {
+            self.close_now(&key, announce);
+        }
+        for (key, reopen) in stopped {
+            let left = self.archive_family(&key, "Stopped and archived “{}”.", reopen);
+            if left && self.panel == Panel::None {
+                self.show(Panel::Workspace, w, cx);
+            }
+            cx.notify();
+        }
+    }
+
+    // Leave and quit
+
+    /// Step back one view. The agent keeps working.
+    pub(super) fn leave_view(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        cx.notify();
+        match self.panel {
+            Panel::None => {
+                if self.cancel_preview(w, cx) || self.close_roster() || self.active().is_none() {
+                    return;
+                }
+                self.catalog.active = None;
+                self.restore_key = None;
+                self.dirty = true;
+                self.show(Panel::Workspace, w, cx);
+                self.sync(w, cx);
+            }
+            Panel::Workspace if self.session().is_none() => (),
+            _ => self.show(Panel::None, w, cx),
+        }
+    }
+
+    fn losses(&self, cx: &App) -> Losses {
+        let mut losses = local_losses(
+            self.sessions
+                .iter()
+                .map(|(key, s)| (s, Work::of(s, self.background_work(key)))),
+            QUIT_ENDS_AGENTS,
+        );
+        losses.messages = self.unsent.unsaved(&self.sessions);
+        losses.drafts = self
+            .catalog
+            .sessions
+            .iter()
+            .filter(|e| {
+                let files = || {
+                    let views = self.sessions.get(&e.key).and_then(|s| s.views.as_ref());
+                    views.is_some_and(|v| v.editor.read(cx).draft_stamp() != 0)
+                };
+                !self.can_save && !e.draft.trim().is_empty()
+                    || !self.unsent.saves(&e.key) && files()
+            })
+            .count();
+        losses.reports = self.dispatch.undelivered();
+        losses
+    }
+
+    /// Whether the window may close now. Otherwise asks the user first.
+    pub(super) fn may_quit(&mut self, w: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.benchmarking || self.losses(cx) == Losses::default() {
+            return true;
+        }
+        // Holding the shortcut repeats it, so asking again is not an answer.
+        if self.panel != Panel::Confirm(Action::Quit) {
+            self.ask(Action::Quit, w, cx);
+            cx.notify();
+        }
+        false
+    }
+
+    // Periodic work
+
+    pub(super) fn lifecycle_tick(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if self.benchmarking {
+            return;
+        }
+        if self.tick % 4 == 0 {
+            self.open_unsent(cx);
+        }
+        self.check_offers(cx);
+        self.advance_stops(w, cx);
+        self.watch_archive(cx);
+        if cfg!(desktop)
+            && self.tick % 8 == 0
+            && !self.lifecycle.polling
+            && self
+                .catalog
+                .sessions
+                .iter()
+                .any(|e| e.archived && e.host.is_empty())
+        {
+            self.lifecycle.polling = true;
+            self.call("", "acp_states", json!({}), |app, result, _, _| {
+                app.lifecycle.polling = false;
+                app.lifecycle.local = result.unwrap_or_default();
+            });
+        }
+        self.save_unsent(cx);
+    }
+
+    // Notices
+
+    fn check_offers(&mut self, cx: &mut Context<Self>) {
+        let catalog = &self.catalog;
+        let open = self.session().and(self.active()).map(str::to_owned);
+        let changed = self.notices.retain_offers(|offer| match offer {
+            Offer::Unarchive { key, .. } => catalog.get(key).is_some_and(|e| e.archived),
+            Offer::Open(key) => open.as_ref() != Some(key) && catalog.get(key).is_some(),
+            Offer::Restore(key, ..) => catalog.get(key).is_some(),
+        });
+        if changed {
+            cx.notify();
+        }
+    }
+
+    pub(super) fn unsent_notice(&mut self, restored: &[(String, usize)]) {
+        let Some((key, _)) = restored.first() else {
+            return;
+        };
+        let total = restored.iter().map(|(_, n)| n).sum();
+        let place = if restored.len() == 1 {
+            format!("“{}”", self.named(key))
+        } else {
+            format!("{} sessions", restored.len())
+        };
+        let text = format!(
+            "{} from last time in {place}. Nothing is sent until you choose.",
+            unsent_label(total)
+        );
+        let offer = Offer::Open(key.clone());
+        self.notices.offer(Severity::Warning, text, offer, None);
+    }
+
+    pub(super) fn accept(&mut self, id: usize, w: &mut Window, cx: &mut Context<Self>) {
+        match self.notices.take_offer(id) {
+            Some(Offer::Unarchive {
+                key,
+                before,
+                reopen,
+            }) => self.unarchive(&key, before, reopen, w, cx),
+            Some(Offer::Open(key)) => self.select(&key, w, cx),
+            Some(Offer::Restore(key, index, message)) => self.unsent.insert(&key, index, message),
+            None => (),
+        }
+        cx.notify();
+    }
+
+    fn undoable(&self) -> Option<(usize, &Offer)> {
+        self.notices
+            .latest_offer(|offer| !matches!(offer, Offer::Open(_)))
+    }
+    pub(super) fn undo_label(&self) -> Option<&'static str> {
+        Some(match self.undoable()?.1 {
+            Offer::Restore(..) => "Undo removing the message",
+            _ => "Undo archive",
+        })
+    }
+    pub(super) fn undo(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if let Some(id) = self.undoable().map(|(id, _)| id) {
+            self.accept(id, w, cx);
+        }
+    }
+
+    pub(super) fn stopping(&self) -> impl Iterator<Item = String> + '_ {
+        self.lifecycle.stops.keys().map(|key| self.named(key))
+    }
+
+    // Confirmation
+
+    pub(super) fn confirm_body(&self, action: &Action, cx: &mut Context<Self>) -> Div {
+        let mut lines = Vec::new();
+        let mut kind = Kind::Danger;
+        let (keep, go) = match action {
+            Action::Archive(key) => {
+                let busy = self.busy_family(key);
+                for (key, work, _) in &busy {
+                    lines.push(format!("“{}” {}.", self.named(key), work.says()));
+                }
+                if busy.is_empty() {
+                    kind = Kind::Primary;
+                    lines.push("It has finished. You can restore it from Archived.".into());
+                    ("Keep", "Archive")
+                } else if busy.iter().any(|(_, _, attached)| !attached) {
+                    kind = Kind::Primary;
+                    lines.push(
+                        "Kernel is not connected to it. Open it to stop it before archiving."
+                            .into(),
+                    );
+                    ("Cancel", "Open session")
+                } else {
+                    lines.push("Stopping interrupts the work. The conversation and any unsent messages are kept, and you can restore it from Archived.".into());
+                    ("Keep working", "Stop and archive")
+                }
+            }
+            Action::Close(key) => {
+                let entry = self.catalog.get(key);
+                let work = entry.map_or(Work::Idle, |e| self.work(e).0);
+                let title = self.named(key);
+                if work > Work::Idle {
+                    lines.push(format!("“{title}” {}.", work.says()));
+                    lines.push("Closing stops it and ends its agent process.".into());
+                } else {
+                    lines.push(format!("Closing “{title}” ends its agent process."));
+                }
+                lines.push(
+                    if entry.is_some_and(|e| resumable(e, self.sessions.get(key))) {
+                        "The conversation is saved. Select it in the sidebar to resume."
+                    } else {
+                        "This agent cannot resume conversations. You will not be able to continue this one unless it is open on another device."
+                    }
+                    .into(),
+                );
+                let queued = self.sessions.get(key).map_or(0, |s| s.queued.len());
+                let waiting = self.unsent.count(key) + queued;
+                if waiting > 0 {
+                    lines.push(format!("{} will be kept.", unsent_label(waiting)));
+                }
+                if work > Work::Idle {
+                    ("Keep working", "Stop and close")
+                } else {
+                    ("Keep open", "Close session")
+                }
+            }
+            Action::Quit => {
+                lines = self.losses(cx).lines();
+                if lines.is_empty() {
+                    kind = Kind::Primary;
+                    lines.push("Nothing will be lost.".into());
+                }
+                ("Cancel", "Quit")
+            }
+        };
+        let action = action.clone();
+        col()
+            .child(
+                col()
+                    .p(px(14.))
+                    .gap(px(8.))
+                    .line_height(scaled(20.))
+                    .children(lines.into_iter().map(|line| div().child(line))),
+            )
+            .child(
+                row()
+                    .justify_end()
+                    .flex_wrap()
+                    .p(px(14.))
+                    .pt_0()
+                    .gap(px(8.))
+                    .child(
+                        ui::button("keep", keep, Kind::Secondary)
+                            .when_some(self.lifecycle.focus.as_ref(), |el, focus| {
+                                el.track_focus(focus)
+                            })
+                            .on_click(cx.listener(|app, _, w, cx| app.show(Panel::None, w, cx))),
+                    )
+                    .child(ui::button("confirm", go, kind).on_click(
+                        cx.listener(move |app, _, w, cx| app.confirmed(action.clone(), w, cx)),
+                    )),
+            )
+    }
+
+    // The agent may have finished while the question was open. Decide again.
+    fn confirmed(&mut self, action: Action, w: &mut Window, cx: &mut Context<Self>) {
+        self.show(Panel::None, w, cx);
+        match action {
+            Action::Archive(key) => {
+                let busy = self.busy_family(&key);
+                if let Some((other, _, _)) = busy.iter().find(|(_, _, attached)| !attached) {
+                    self.select(other, w, cx);
+                } else if busy.is_empty() {
+                    self.archive_now(&key, w, cx);
+                } else {
+                    let busy = busy.into_iter().map(|(key, _, _)| key).collect();
+                    self.begin_stop(&key, busy, true);
+                }
+            }
+            Action::Close(key) => {
+                let busy = |e| self.work(e).0 > Work::Idle;
+                if self.catalog.get(&key).is_some_and(busy) {
+                    self.begin_stop(&key, vec![key.clone()], false);
+                } else {
+                    self.close_now(&key, true);
+                }
+            }
+            Action::Quit => cx.quit(),
+        }
+        self.advance_stops(w, cx);
+        cx.notify();
+    }
+
+    // Held messages
+
+    pub(super) fn held_view(&self, w: &Window, cx: &mut Context<Self>) -> Option<Div> {
+        let key = self.active()?.to_owned();
+        let held = self.unsent.held(&key)?;
+        let session = self.session()?;
+        let ready = session.connected() && !self.is_stopping(&key);
+        let all = key.clone();
+        let mut list = col()
+            .id("held")
+            .role(Role::Group)
+            .aria_label("Messages that were not sent")
+            .w_full()
+            .max_w(px(780.))
+            .max_h(px(if cfg!(mobile) { 180. } else { 156. }))
+            .overflow_y_scroll()
+            .px(px(14.))
+            .py(px(6.))
+            .border_t_1()
+            .border_l_1()
+            .border_r_1()
+            .border_color(rgb(EDGE))
+            .text_size(scaled(12.5))
+            .child(
+                row()
+                    .flex_none()
+                    .min_h(px(28.))
+                    .gap(px(8.))
+                    .child(
+                        mono()
+                            .flex_none()
+                            .text_color(rgb(AMBER))
+                            .child(format!("{} · paused", unsent_label(held.len()))),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_color(rgb(MUTED))
+                            .child(if ready {
+                                "Nothing is sent until you choose."
+                            } else {
+                                "Reconnect to send."
+                            }),
+                    )
+                    .when(ready && held.len() > 1, |el| {
+                        el.child(ui::button("send-all", "Send all", Kind::Quiet).on_click(
+                            cx.listener(move |app, _, _, cx| {
+                                for (text, blocks) in app.unsent.take_all(&all) {
+                                    app.send(&all, text, blocks, cx);
+                                }
+                                cx.notify();
+                            }),
+                        ))
+                    }),
+            );
+        for (index, (text, blocks)) in held.iter().enumerate() {
+            let files = blocks.iter().filter(|b| b["type"] != "text").count();
+            let files = match files {
+                0 => String::new(),
+                1 => "1 attachment".into(),
+                n => format!("{n} attachments"),
+            };
+            let tool = |id: &'static str, label: &'static str, run: Run| {
+                let (key, text) = (key.clone(), text.clone());
+                ui::button(id, label, Kind::Quiet).on_click(cx.listener(move |app, _, w, cx| {
+                    if let Some(message) = app.unsent.take(&key, index, &text) {
+                        run(app, &key, index, message, w, cx);
+                    }
+                    cx.notify();
+                }))
+            };
+            list = list.child(
+                row()
+                    .id(("held-message", index))
+                    .flex_none()
+                    .min_h(px(if cfg!(mobile) { ui::TOUCH } else { 32. }))
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .child(text.trim().to_owned()),
+                    )
+                    .when(!files.is_empty(), |el| {
+                        el.child(mono().flex_none().text_color(rgb(MUTED)).child(files))
+                    })
+                    .when(ready, |el| {
+                        el.child(tool("send", "Send", |app, key, _, message, _, cx| {
+                            app.send(key, message.0, message.1, cx)
+                        }))
+                    })
+                    .child(tool("edit", "Edit", Self::edit_held))
+                    .child(tool("remove", "Remove", Self::remove_held)),
+            );
+        }
+        Some(
+            col()
+                .w_full()
+                .flex_none()
+                .items_center()
+                .px(editor::composer_edge(w))
+                .child(list),
+        )
+    }
+
+    fn remove_held(
+        &mut self,
+        key: &str,
+        index: usize,
+        message: Message,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) {
+        let text = format!(
+            "Removed “{}”. It was not sent.",
+            sessions::prompt_title(&message.0)
+        );
+        let offer = Offer::Restore(key.into(), index, message);
+        self.notices
+            .offer(Severity::Info, text, offer, Some(NOTICE_TIME));
+    }
+
+    fn edit_held(
+        &mut self,
+        key: &str,
+        index: usize,
+        message: Message,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (text, blocks) = message.clone();
+        let views = self.sessions.get(key).and_then(|s| s.views.as_ref());
+        let restored = views.is_some_and(|views| {
+            views
+                .editor
+                .update(cx, |ed, cx| ed.restore_prompt(text.clone(), blocks, w, cx))
+        });
+        if !restored {
+            self.unsent.insert(key, index, message);
+            self.warn(
+                Some(key),
+                "Send or clear the current draft before editing this one.",
+            );
+            return;
+        }
+        if let Some(entry) = self.catalog.get_mut(key) {
+            entry.draft = text;
+            self.dirty = true;
+        }
+        self.focus(w, cx);
+    }
+}
+
+type Run = fn(&mut Kernel, &str, usize, Message, &mut Window, &mut Context<Kernel>);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    // GPUI's glob would shadow the standard attribute.
+    use ::core::prelude::v1::test;
+    use gpui_kit::{KeyUpEvent, TestAppContext, VisualTestContext, component::Root};
+
+    fn session(id: &str, resume: bool) -> Session {
+        let mut session = Session {
+            alias: format!("alias-{id}"),
+            wire: json!({"sessionId":id,"capabilities":{"session":
+                if resume { json!({"resume":{}}) } else { json!({}) }}}),
+            ..Default::default()
+        };
+        session.state.connected(&json!({"sessionId":id}));
+        session
+    }
+    fn message(text: &str) -> Message {
+        (text.into(), vec![json!({"type":"text","text":text})])
+    }
+
+    // Rules
+
+    #[test]
+    fn work_reports_what_most_needs_the_user() {
+        let mut s = session("a", true);
+        assert_eq!(Work::of(&s, 0), Work::Idle);
+        assert_eq!(Work::of(&s, 2), Work::Background);
+        s.state.compacting = true;
+        assert_eq!(Work::of(&s, 2), Work::Working);
+        s.state.running = true;
+        s.state.pending = vec![json!({"kind":"elicitation"})];
+        assert_eq!(Work::of(&s, 0), Work::Question);
+        s.state.pending = vec![json!({"kind":"permission"})];
+        assert_eq!(Work::of(&s, 0), Work::Approval);
+
+        assert_eq!(Work::reported(Some("attention")), Work::Question);
+        assert_eq!(Work::reported(Some("working")), Work::Working);
+        assert_eq!(Work::reported(Some("ready")), Work::Idle);
+        assert_eq!(Work::reported(None), Work::Idle);
+    }
+
+    #[test]
+    fn stopping_waits_for_the_agent_and_never_loses_a_conversation() {
+        use Work::*;
+        // A gone process is finished, whatever else is true.
+        assert_eq!(step(None, false, true, true, true), Step::Done);
+        // Give the turn time to end, then end the process once.
+        assert_eq!(step(Some(Working), true, true, false, false), Step::Wait);
+        assert_eq!(step(Some(Approval), true, false, false, false), Step::Wait);
+        assert_eq!(step(Some(Working), true, true, false, true), Step::End);
+        assert_eq!(step(Some(Idle), true, true, false, false), Step::End);
+        assert_eq!(step(Some(Background), true, true, false, false), Step::End);
+        assert_eq!(step(Some(Idle), true, true, true, true), Step::Wait);
+        // Closing was confirmed with the loss spelled out.
+        assert_eq!(step(Some(Idle), false, false, false, false), Step::End);
+        // Archiving promised to keep the conversation.
+        assert_eq!(step(Some(Idle), false, true, false, false), Step::Done);
+        assert_eq!(step(Some(Working), false, true, false, false), Step::Wait);
+        assert_eq!(step(Some(Working), false, true, false, true), Step::Fail);
+        assert_eq!(step(Some(Background), false, true, false, true), Step::Fail);
+    }
+
+    #[test]
+    fn quitting_counts_only_work_that_ends_with_the_app() {
+        let mut lost = session("a", false);
+        lost.state.submit("hello".into(), false);
+        let busy = session("b", true);
+        let mut remote = session("c", false);
+        remote.route = "desk".into();
+        let closed = Session::default();
+        let rows = || {
+            [
+                (&lost, Work::Idle),
+                (&busy, Work::Working),
+                (&remote, Work::Working),
+                (&closed, Work::Working),
+            ]
+            .into_iter()
+        };
+        assert_eq!(local_losses(rows(), false), Losses::default());
+        let losses = local_losses(rows(), true);
+        assert_eq!((losses.working, losses.conversations), (1, 1));
+        assert_eq!(losses.lines().len(), 2);
+        assert!(Losses::default().lines().is_empty());
+    }
+
+    // The app, without a service or saved state
+
+    fn open(cx: &mut TestAppContext) -> (Entity<Kernel>, &mut VisualTestContext) {
+        cx.update(gpui_kit::init);
+        let mut kernel = None;
+        let window = cx.add_window(|w, cx| {
+            let app = cx.new(|cx| Kernel::build(true, w, cx));
+            app.update(cx, |app, _| {
+                app.benchmarking = false;
+                app.can_save = true;
+            });
+            kernel = Some(app.clone());
+            Root::new(app, w, cx)
+        });
+        let cx = VisualTestContext::from_window(window.into(), cx).into_mut();
+        cx.run_until_parked();
+        (kernel.unwrap(), cx)
+    }
+    fn add(
+        app: &mut Kernel,
+        id: &str,
+        resume: bool,
+        w: &mut Window,
+        cx: &mut Context<Kernel>,
+    ) -> String {
+        let harness = json!({"executable":"agent","args":[],"cwd":format!("/work/{id}")});
+        let key = app.catalog.create(String::new(), harness);
+        let entry = app.catalog.get_mut(&key).unwrap();
+        entry.title = format!("Task {id}");
+        entry.session_id = Some(id.into());
+        entry.features = Some(json!({"resume":resume}));
+        app.sessions.insert(key.clone(), session(id, resume));
+        app.aliases.insert(format!("alias-{id}"), key.clone());
+        app.mount(&key, w, cx);
+        app.sync(w, cx);
+        key
+    }
+    fn event(
+        app: &mut Kernel,
+        id: &str,
+        kind: &str,
+        data: Value,
+        w: &mut Window,
+        cx: &mut Context<Kernel>,
+    ) {
+        let event = json!([{"connectionId":format!("alias-{id}"),"kind":kind,"data":data}]);
+        app.events("acp-events", event, w, cx);
+        app.sync(w, cx);
+    }
+    fn work_on(app: &mut Kernel, key: &str) {
+        let s = app.sessions.get_mut(key).unwrap();
+        s.state.submit("Do it".into(), false);
+    }
+    fn finish(app: &mut Kernel, key: &str) {
+        let s = app.sessions.get_mut(key).unwrap();
+        s.state.finish(Ok(json!({"stopReason":"cancelled"})));
+        assert!(!s.state.running);
+    }
+    fn archived(app: &Kernel, key: &str) -> bool {
+        app.catalog.get(key).unwrap().archived
+    }
+    fn held(app: &Kernel, key: &str) -> Vec<String> {
+        let held = app.unsent.held(key);
+        held.map(|q| q.iter().map(|m| m.0.clone()).collect())
+            .unwrap_or_default()
+    }
+    fn asks(app: &Kernel) -> bool {
+        matches!(app.panel, Panel::Confirm(_))
+    }
+
+    #[gpui_kit::test]
+    fn an_idle_archive_is_immediate_and_can_be_undone(cx: &mut TestAppContext) {
+        let (app, cx) = open(cx);
+        app.update_in(cx, |app, w, cx| {
+            let key = add(app, "a", true, w, cx);
+            app.archive_session(&key, w, cx);
+            assert!(archived(app, &key) && !asks(app) && app.active().is_none());
+            assert_eq!(app.undo_label(), Some("Undo archive"));
+            app.undo(w, cx);
+            assert!(!archived(app, &key));
+            assert_eq!(app.active(), Some(key.as_str()));
+            assert_eq!(app.undo_label(), None, "undo works once");
+        });
+    }
+
+    #[gpui_kit::test]
+    fn undo_does_not_leave_a_session_opened_since(cx: &mut TestAppContext) {
+        let (app, cx) = open(cx);
+        app.update_in(cx, |app, w, cx| {
+            let first = add(app, "a", true, w, cx);
+            app.archive_session(&first, w, cx);
+            let second = add(app, "b", true, w, cx);
+            app.undo(w, cx);
+            assert!(!archived(app, &first));
+            assert_eq!(app.active(), Some(second.as_str()));
+        });
+    }
+
+    #[gpui_kit::test]
+    fn archiving_a_working_session_asks_and_stops_it_first(cx: &mut TestAppContext) {
+        let (app, cx) = open(cx);
+        app.update_in(cx, |app, w, cx| {
+            let key = add(app, "a", true, w, cx);
+            work_on(app, &key);
+            let s = app.sessions.get_mut(&key).unwrap();
+            s.queued.push_back(message("next"));
+            app.archive_session(&key, w, cx);
+            assert!(asks(app) && !archived(app, &key));
+            app.show(Panel::None, w, cx);
+            assert!(!app.is_stopping(&key), "keeping it changes nothing");
+            assert_eq!(app.sessions[&key].queued.len(), 1);
+
+            app.confirmed(Action::Archive(key.clone()), w, cx);
+            assert!(app.is_stopping(&key) && !archived(app, &key));
+            assert_eq!(held(app, &key), ["next"]);
+            app.send(&key, "late".into(), vec![], cx);
+            assert_eq!(held(app, &key), ["next", "late"], "nothing restarts it");
+
+            finish(app, &key);
+            app.dequeue(&key, cx);
+            app.advance_stops(w, cx);
+            assert!(!app.sessions[&key].state.running);
+            assert!(!archived(app, &key), "its process has not ended yet");
+            app.drop_session(&key, cx);
+            app.advance_stops(w, cx);
+            assert!(archived(app, &key) && !app.is_stopping(&key));
+            assert_eq!(held(app, &key), ["next", "late"]);
+            app.undo(w, cx);
+            assert!(!archived(app, &key));
+            assert_eq!(held(app, &key), ["next", "late"]);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn a_busy_version_of_the_same_conversation_blocks_archiving(cx: &mut TestAppContext) {
+        let (app, cx) = open(cx);
+        app.update_in(cx, |app, w, cx| {
+            let old = add(app, "a", true, w, cx);
+            let new = add(app, "b", true, w, cx);
+            let harness = app.catalog.get(&old).unwrap().harness.clone();
+            let version = app.catalog.get_mut(&new).unwrap();
+            version.harness = harness;
+            version.branch = Some(json!({"root":"a"}));
+            assert_eq!(app.catalog.family(&new).len(), 2);
+            work_on(app, &old);
+            app.archive_session(&new, w, cx);
+            assert!(asks(app) && !archived(app, &new) && !archived(app, &old));
+            assert!(app.archive_managed(&new).is_err());
+            assert!(!archived(app, &new) && !archived(app, &old));
+            finish(app, &old);
+            assert!(app.archive_managed(&new).is_ok());
+            assert!(archived(app, &new) && archived(app, &old));
+            app.undo(w, cx);
+            assert!(!archived(app, &new) && !archived(app, &old));
+        });
+    }
+
+    #[gpui_kit::test]
+    fn an_agent_cannot_archive_unsent_user_work(cx: &mut TestAppContext) {
+        let (app, cx) = open(cx);
+        app.update_in(cx, |app, w, cx| {
+            let key = add(app, "a", true, w, cx);
+            app.catalog.get_mut(&key).unwrap().draft = "Wait".into();
+            assert!(app.archive_managed(&key).is_err());
+            app.catalog.get_mut(&key).unwrap().draft.clear();
+            app.unsent.hold(&key, [message("Wait")]);
+            assert!(app.archive_managed(&key).is_err());
+            assert!(!archived(app, &key));
+            app.unsent.take_all(&key);
+            assert!(app.archive_managed(&key).is_ok());
+        });
+    }
+
+    #[gpui_kit::test]
+    fn an_archived_session_returns_when_it_becomes_active(cx: &mut TestAppContext) {
+        let (app, cx) = open(cx);
+        app.update_in(cx, |app, w, cx| {
+            let key = add(app, "a", true, w, cx);
+            app.set_archived(&key, true);
+            let title = json!({"update":{"sessionUpdate":"session_info_update","title":"New"}});
+            event(app, "a", "update", title, w, cx);
+            assert!(archived(app, &key), "a title is not activity");
+            event(app, "a", "turn-state", json!({"active":true}), w, cx);
+            assert!(!archived(app, &key));
+
+            app.set_archived(&key, true);
+            event(app, "a", "permission", json!({"requestId":"1"}), w, cx);
+            assert!(!archived(app, &key));
+        });
+    }
+
+    #[gpui_kit::test]
+    fn activity_seen_from_afar_must_last_before_it_undoes_an_archive(cx: &mut TestAppContext) {
+        let (app, cx) = open(cx);
+        app.update_in(cx, |app, w, cx| {
+            let key = add(app, "a", true, w, cx);
+            app.drop_session(&key, cx);
+            app.set_archived(&key, true);
+            app.lifecycle.local = json!({"a":"attention"});
+            app.watch_archive(cx);
+            assert!(archived(app, &key), "the poll may predate the archive");
+            let since = app.lifecycle.woken.get_mut(&key).unwrap();
+            *since = since.checked_sub(REMOTE_SETTLE).unwrap();
+            app.lifecycle.local = json!({"a":"ready"});
+            app.watch_archive(cx);
+            assert!(archived(app, &key) && app.lifecycle.woken.is_empty());
+            app.lifecycle.local = json!({"a":"working"});
+            app.watch_archive(cx);
+            let since = app.lifecycle.woken.get_mut(&key).unwrap();
+            *since = since.checked_sub(REMOTE_SETTLE).unwrap();
+            app.watch_archive(cx);
+            assert!(!archived(app, &key));
+        });
+    }
+
+    #[gpui_kit::test]
+    fn closing_asks_only_when_something_stops_or_is_lost(cx: &mut TestAppContext) {
+        let (app, cx) = open(cx);
+        app.update_in(cx, |app, w, cx| {
+            let idle = add(app, "a", true, w, cx);
+            let s = app.sessions.get_mut(&idle).unwrap();
+            s.queued.push_back(message("next"));
+            app.close_session(&idle, w, cx);
+            assert!(!asks(app));
+            assert_eq!(held(app, &idle), ["next"], "queued messages are kept");
+
+            let busy = add(app, "b", true, w, cx);
+            work_on(app, &busy);
+            app.close_session(&busy, w, cx);
+            assert!(asks(app));
+            app.show(Panel::None, w, cx);
+
+            let fragile = add(app, "c", false, w, cx);
+            app.close_session(&fragile, w, cx);
+            assert!(asks(app), "its conversation cannot be resumed");
+        });
+    }
+
+    #[gpui_kit::test]
+    fn every_way_to_close_a_working_session_asks(cx: &mut TestAppContext) {
+        use palette::{Command, SessionAction};
+        let (app, cx) = open(cx);
+        app.update_in(cx, |app, w, cx| {
+            let key = add(app, "a", true, w, cx);
+            work_on(app, &key);
+            for (action, expected) in [
+                (SessionAction::Connection, Action::Close(key.clone())),
+                (SessionAction::Archive, Action::Archive(key.clone())),
+            ] {
+                for target in [None, Some(key.clone())] {
+                    app.show(Panel::Actions, w, cx);
+                    app.execute(Command::Session(action, target), w, cx);
+                    assert!(app.panel == Panel::Confirm(expected.clone()));
+                    app.show(Panel::None, w, cx);
+                }
+            }
+            assert!(app.sessions[&key].state.running && !app.is_stopping(&key));
+        });
+    }
+
+    #[gpui_kit::test]
+    fn closing_the_view_leaves_the_agent_and_the_window(cx: &mut TestAppContext) {
+        let (app, cx) = open(cx);
+        app.update_in(cx, |app, w, cx| {
+            let key = add(app, "a", true, w, cx);
+            work_on(app, &key);
+            app.show(Panel::Settings, w, cx);
+            app.run(palette::Command::CloseView, w, cx);
+            assert!(app.panel == Panel::None);
+            assert_eq!(app.active(), Some(key.as_str()));
+            for _ in 0..3 {
+                app.run(palette::Command::CloseView, w, cx);
+                assert!(app.active().is_none());
+            }
+            assert!(app.sessions[&key].state.running);
+        });
+        cx.run_until_parked();
+        assert_eq!(cx.windows().len(), 1);
+    }
+
+    #[gpui_kit::test]
+    fn quitting_asks_only_about_real_losses(cx: &mut TestAppContext) {
+        let (app, cx) = open(cx);
+        app.update_in(cx, |app, w, cx| {
+            let key = add(app, "a", true, w, cx);
+            assert!(app.may_quit(w, cx));
+            // Without its file, this message exists only in memory.
+            app.unsent.hold(&key, [message("next")]);
+            assert!(!app.may_quit(w, cx) && asks(app));
+            assert!(!app.may_quit(w, cx), "a held shortcut does not answer");
+            app.unsent.take_all(&key);
+            assert!(app.may_quit(w, cx));
+        });
+    }
+
+    #[gpui_kit::test]
+    fn an_agent_that_exits_leaves_its_queue_paused(cx: &mut TestAppContext) {
+        let (app, cx) = open(cx);
+        app.update_in(cx, |app, w, cx| {
+            let key = add(app, "a", true, w, cx);
+            work_on(app, &key);
+            let s = app.sessions.get_mut(&key).unwrap();
+            s.queued.push_back(message("next"));
+            event(app, "a", "exit", json!({"message":"gone"}), w, cx);
+            assert!(app.sessions[&key].queued.is_empty());
+            assert_eq!(held(app, &key), ["next"]);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn held_messages_can_be_edited_or_removed_without_losing_a_draft(cx: &mut TestAppContext) {
+        let (app, cx) = open(cx);
+        let key = app.update_in(cx, |app, w, cx| {
+            let key = add(app, "a", true, w, cx);
+            app.unsent.hold(&key, [message("one"), message("two")]);
+            let one = app.unsent.take(&key, 0, "one").unwrap();
+            app.remove_held(&key, 0, one, w, cx);
+            assert_eq!(held(app, &key), ["two"]);
+            app.undo(w, cx);
+            assert_eq!(held(app, &key), ["one", "two"], "back in its place");
+
+            let image = json!({"type":"image","mimeType":"image/png","data":"YQ=="});
+            let mut two = app.unsent.take(&key, 1, "two").unwrap();
+            two.1.push(image);
+            app.edit_held(&key, 1, two, w, cx);
+            assert_eq!(held(app, &key), ["one"]);
+            assert_eq!(app.catalog.get(&key).unwrap().draft, "two");
+            let one = app.unsent.take(&key, 0, "one").unwrap();
+            app.edit_held(&key, 0, one, w, cx);
+            assert_eq!(held(app, &key), ["one"], "the draft is not replaced");
+            assert!(app.has_notices());
+            key
+        });
+        cx.run_until_parked();
+        app.update_in(cx, |app, w, cx| {
+            let files = |app: &Kernel, cx: &App| {
+                let views = app.sessions[&key].views.as_ref().unwrap();
+                views.editor.read(cx).draft_files().count()
+            };
+            assert_eq!(files(app, cx), 1);
+            // Closing and reopening rebuilds the composer.
+            app.drop_session(&key, cx);
+            app.mount(&key, w, cx);
+            assert_eq!(files(app, cx), 1);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn a_draft_that_follows_a_harness_switch_exists_once(cx: &mut TestAppContext) {
+        let (app, cx) = open(cx);
+        app.update_in(cx, |app, w, cx| {
+            let key = add(app, "a", true, w, cx);
+            app.catalog.get_mut(&key).unwrap().workspace_draft = true;
+            let mut draft = message("look");
+            draft
+                .1
+                .push(json!({"type":"image","mimeType":"image/png","data":"YQ=="}));
+            app.edit_held(&key, 0, draft, w, cx);
+            let other = json!({"executable":"other","args":[],"cwd":"/work/a"});
+            app.switch_harness(other, w, cx);
+            let next = app.active().unwrap().to_owned();
+            assert_ne!(next, key);
+            let files = |key: &str| {
+                let views = app.sessions[key].views.as_ref().unwrap();
+                views.editor.read(cx).draft_files().count()
+            };
+            assert_eq!((files(&key), files(&next)), (0, 1));
+            assert!(app.catalog.get(&key).unwrap().draft.is_empty());
+            assert_eq!(app.catalog.get(&next).unwrap().draft, "look");
+        });
+    }
+
+    fn press(cx: &mut VisualTestContext, key: &'static str) {
+        let keystroke = Keystroke::parse(key).unwrap();
+        cx.simulate_event(KeyDownEvent {
+            keystroke: keystroke.clone(),
+            is_held: false,
+            prefer_character_input: false,
+        });
+        cx.simulate_event(KeyUpEvent { keystroke });
+        cx.run_until_parked();
+    }
+
+    #[gpui_kit::test]
+    fn the_keyboard_starts_on_the_safe_answer(cx: &mut TestAppContext) {
+        let (app, cx) = open(cx);
+        let key = app.update_in(cx, |app, w, cx| {
+            let key = add(app, "a", true, w, cx);
+            work_on(app, &key);
+            key
+        });
+        for (keys, stops) in [
+            (&["enter"][..], false),
+            (&["escape"], false),
+            (&["tab", "escape"], false),
+            (&["tab", "enter"], true),
+        ] {
+            app.update_in(cx, |app, w, cx| {
+                app.show(Panel::None, w, cx);
+                app.close_session(&key, w, cx);
+            });
+            cx.run_until_parked();
+            app.update_in(cx, |app, w, cx| {
+                assert!(asks(app) && app.dialog.handle.contains_focused(w, cx));
+            });
+            for key in keys {
+                press(cx, key);
+            }
+            app.update_in(cx, |app, _, _| {
+                assert!(!asks(app), "{keys:?} did not answer");
+                assert_eq!(app.is_stopping(&key), stops, "{keys:?}");
+            });
+        }
+    }
+
+    #[gpui_kit::test]
+    fn offers_survive_moving_on_and_end_when_they_no_longer_apply(cx: &mut TestAppContext) {
+        let (app, cx) = open(cx);
+        app.update_in(cx, |app, w, cx| {
+            let key = add(app, "a", true, w, cx);
+            for _ in 0..2 {
+                app.remove_held(&key, 0, message("same"), w, cx);
+            }
+            app.notices
+                .navigated(Instant::now() + Duration::from_secs(60));
+            app.undo(w, cx);
+            app.undo(w, cx);
+            assert_eq!(held(app, &key), ["same", "same"]);
+            app.archive_session(&key, w, cx);
+            app.set_archived(&key, false);
+            app.check_offers(cx);
+            assert_eq!(app.undo_label(), None);
+
+            app.catalog.active = None;
+            app.unsent_notice(&[(key.clone(), 2)]);
+            app.check_offers(cx);
+            assert!(app.has_notices(), "it waits for the user");
+            app.select(&key, w, cx);
+            app.check_offers(cx);
+            assert!(!app.has_notices(), "the messages are on screen now");
+        });
+    }
+}

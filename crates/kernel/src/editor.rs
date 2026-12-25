@@ -127,13 +127,44 @@ pub(super) fn accepts(wire: &Value, kind: &str) -> bool {
 
 pub(super) use kernel_core::file_uri;
 
-#[derive(Clone)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 struct Attachment {
     key: String,
     name: String,
     size: usize,
     block: Value,
+    #[serde(skip)]
     thumbnail: Option<Arc<RenderImage>>,
+}
+
+// The catalog keeps the text of a draft. This is everything else in it.
+#[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub(super) struct DraftFiles {
+    attachments: Vec<Attachment>,
+    mentions: Vec<String>,
+}
+impl DraftFiles {
+    pub(super) fn count(&self) -> usize {
+        self.attachments.len()
+    }
+    pub(super) fn stamp(&self) -> u64 {
+        draft_stamp(&self.attachments, &self.mentions)
+    }
+}
+
+// Attachments never change once added, so their keys and sizes identify them.
+fn draft_stamp(files: &[Attachment], mentions: &[String]) -> u64 {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    if files.is_empty() && mentions.is_empty() {
+        return 0;
+    }
+    let mut hash = DefaultHasher::new();
+    mentions.hash(&mut hash);
+    for file in files {
+        (&file.key, &file.name, file.size).hash(&mut hash);
+    }
+    hash.finish().max(1)
 }
 
 impl Attachment {
@@ -1273,6 +1304,26 @@ impl Editor {
         false
     }
 
+    pub(super) fn draft_stamp(&self) -> u64 {
+        draft_stamp(&self.attachments, &self.mentions)
+    }
+
+    pub(super) fn draft_files(&self) -> DraftFiles {
+        DraftFiles {
+            attachments: self.attachments.clone(),
+            mentions: self.mentions.clone(),
+        }
+    }
+
+    pub(super) fn restore_files(&mut self, files: DraftFiles, cx: &mut Context<Self>) {
+        if self.attachments.is_empty() && self.mentions.is_empty() {
+            self.attachments = files.attachments;
+            self.mentions = files.mentions;
+            self.load_thumbnails(cx);
+            cx.notify();
+        }
+    }
+
     pub(super) fn seed_history(&mut self, history: &History) {
         // The session wire (including host and cwd) arrives after mounting.
         self.web_history.clone_from(history);
@@ -1494,7 +1545,7 @@ impl Editor {
         let mut local = vec![
             ("new", "Start a new session"),
             ("sessions", "Browse sessions"),
-            ("close", "Close this session"),
+            ("close", "Close this session and end its agent process"),
         ];
         let caps = &self.wire["capabilities"]["session"];
         if caps["resume"].is_object() || self.wire["features"]["resume"] == true {

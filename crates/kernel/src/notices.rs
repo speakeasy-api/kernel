@@ -2,6 +2,7 @@
 //! whole window. Raw backend errors are explained first and kept as details.
 use super::*;
 use gpui_kit::{base::SelectableText, component::live_region::LiveRegion};
+use lifecycle::Offer;
 
 const SHOWN: usize = 3;
 const KEPT: usize = 12;
@@ -176,7 +177,10 @@ struct Notice {
     severity: Severity,
     scope: Option<String>,
     explained: Explained,
+    // One button that follows up on the message.
+    offer: Option<Offer>,
     at: Instant,
+    lifetime: Option<Duration>,
     expires: Option<Instant>,
 }
 
@@ -199,7 +203,11 @@ impl Notices {
         let same = self
             .items
             .iter()
-            .position(|n| n.scope.as_deref() == scope && n.explained.text == explained.text)
+            .position(|n| {
+                n.offer.is_none()
+                    && n.scope.as_deref() == scope
+                    && n.explained.text == explained.text
+            })
             .and_then(|i| self.items.remove(i));
         let id = same.map_or_else(
             || {
@@ -208,6 +216,19 @@ impl Notices {
             },
             |n| n.id,
         );
+        self.add(Notice {
+            id,
+            severity,
+            scope: scope.map(str::to_owned),
+            explained,
+            offer: None,
+            at: now,
+            lifetime: severity.lifetime(),
+            expires: severity.lifetime().map(|t| now + t),
+        });
+    }
+
+    fn add(&mut self, notice: Notice) {
         if self.items.len() == KEPT {
             let drop = self
                 .items
@@ -216,14 +237,52 @@ impl Notices {
                 .unwrap_or(0);
             self.items.remove(drop);
         }
-        self.items.push_back(Notice {
-            id,
+        self.items.push_back(notice);
+    }
+
+    /// `lifetime` is `None` when the message must be answered.
+    pub(super) fn offer(
+        &mut self,
+        severity: Severity,
+        text: String,
+        offer: Offer,
+        lifetime: Option<Duration>,
+    ) {
+        // Every removed message keeps its own Undo, even if two read the same.
+        if !matches!(offer, Offer::Restore(..)) {
+            self.items
+                .retain(|n| n.offer.is_none() || n.explained.text != text);
+        }
+        let now = Instant::now();
+        self.next += 1;
+        self.add(Notice {
+            id: self.next,
             severity,
-            scope: scope.map(str::to_owned),
-            explained,
+            scope: None,
+            explained: Explained {
+                text,
+                details: None,
+                machines: false,
+            },
+            offer: Some(offer),
             at: now,
-            expires: severity.lifetime().map(|t| now + t),
+            lifetime,
+            expires: lifetime.map(|t| now + t),
         });
+    }
+    /// Drop offers that no longer apply.
+    pub(super) fn retain_offers(&mut self, valid: impl Fn(&Offer) -> bool) -> bool {
+        let count = self.items.len();
+        self.items.retain(|n| n.offer.as_ref().is_none_or(&valid));
+        self.items.len() != count
+    }
+    pub(super) fn take_offer(&mut self, id: usize) -> Option<Offer> {
+        let index = self.items.iter().position(|n| n.id == id)?;
+        self.items.remove(index)?.offer
+    }
+    pub(super) fn latest_offer(&self, wanted: impl Fn(&Offer) -> bool) -> Option<(usize, &Offer)> {
+        let mut items = self.items.iter().rev();
+        items.find_map(|n| Some((n.id, n.offer.as_ref().filter(|o| wanted(o))?)))
     }
 
     /// Window-wide notices and those of the open session. Errors come first, so
@@ -251,8 +310,9 @@ impl Notices {
     }
 
     pub(super) fn navigated(&mut self, now: Instant) {
-        self.items
-            .retain(|n| n.scope.is_some() || now.saturating_duration_since(n.at) < SEEN);
+        self.items.retain(|n| {
+            n.scope.is_some() || n.offer.is_some() || now.saturating_duration_since(n.at) < SEEN
+        });
     }
 
     // Time runs only while a notice can be read, so a background session's
@@ -267,7 +327,7 @@ impl Notices {
         for n in &mut self.items {
             if n.scope.is_some()
                 && n.scope.as_deref() != active
-                && let Some(lifetime) = n.severity.lifetime()
+                && let Some(lifetime) = n.lifetime
             {
                 n.expires = Some(now + lifetime);
             }
@@ -284,10 +344,7 @@ impl Notices {
 
     fn hold(&mut self, id: usize, held: bool, now: Instant) {
         if let Some(n) = self.items.iter_mut().find(|n| n.id == id) {
-            n.expires = (!held)
-                .then(|| n.severity.lifetime())
-                .flatten()
-                .map(|t| now + t);
+            n.expires = n.lifetime.filter(|_| !held).map(|t| now + t);
         }
     }
 }
@@ -480,7 +537,7 @@ impl Kernel {
     }
 
     pub(super) fn has_notices(&self) -> bool {
-        !self.notices.visible(self.active()).is_empty()
+        !self.notices.visible(self.active()).is_empty() || self.stopping().next().is_some()
     }
 
     /// Notices float over the start of the conversation, so they never move the
@@ -496,7 +553,8 @@ impl Kernel {
             .update(cx, |machines, cx| machines.approval(cx));
         let shown = self.notices.visible(self.active());
         let total = shown.len();
-        if request.is_none() && total == 0 {
+        let stopping: Vec<_> = self.stopping().collect();
+        if request.is_none() && total == 0 && stopping.is_empty() {
             return None;
         }
         let mut stack = col()
@@ -507,78 +565,101 @@ impl Kernel {
             .items_center()
             .gap(px(8.))
             .px(px(12.))
-            .children(request);
+            .children(request)
+            .children(stopping.into_iter().enumerate().map(|(i, title)| {
+                let text = format!("Stopping “{title}”…");
+                card(("stopping", i))
+                    .role(Role::Status)
+                    .aria_label(text.clone())
+                    .p(px(12.))
+                    .child(LiveRegion::new("message", text))
+            }));
         for notice in shown.into_iter().take(SHOWN) {
             let id = notice.id;
             let (mark, color) = notice.severity.mark();
             let text = &notice.explained.text;
-            stack =
-                stack.child(
-                    card(("notice", id))
-                        .role(if notice.severity == Severity::Error {
-                            Role::Alert
-                        } else {
-                            Role::Status
-                        })
-                        .aria_label(text.clone())
-                        .flex()
-                        .items_start()
-                        .gap(px(10.))
-                        .pl(px(12.))
-                        .on_hover(cx.listener(move |app, held: &bool, _, _| {
-                            app.notices.hold(id, *held, Instant::now());
-                        }))
-                        .child(
-                            div()
-                                .flex_none()
-                                .pt(px(if cfg!(mobile) { 15. } else { 12. }))
-                                .child(icon(mark, 15., color)),
-                        )
-                        .child(
-                            col()
-                                .flex_1()
-                                .min_w_0()
-                                .py(px(if cfg!(mobile) { 12. } else { 10. }))
-                                .gap(px(4.))
-                                .child({
-                                    let region = LiveRegion::new("message", text.clone());
-                                    if notice.severity == Severity::Error {
-                                        region.assertive()
-                                    } else {
-                                        region
-                                    }
-                                })
-                                .when(
-                                    notice.explained.machines && self.panel != Panel::Machines,
-                                    |el| {
-                                        el.child(
-                                            row().child(
-                                                ui::button(
-                                                    "notice-machines",
-                                                    "Open Machines",
-                                                    ui::Kind::Secondary,
-                                                )
-                                                .on_click(cx.listener(move |app, _, w, cx| {
+            stack = stack.child(
+                card(("notice", id))
+                    .role(if notice.severity == Severity::Error {
+                        Role::Alert
+                    } else {
+                        Role::Status
+                    })
+                    .aria_label(text.clone())
+                    .flex()
+                    .items_start()
+                    .gap(px(10.))
+                    .pl(px(12.))
+                    .on_hover(cx.listener(move |app, held: &bool, _, _| {
+                        app.notices.hold(id, *held, Instant::now());
+                    }))
+                    .child(
+                        div()
+                            .flex_none()
+                            .pt(px(if cfg!(mobile) { 15. } else { 12. }))
+                            .child(icon(mark, 15., color)),
+                    )
+                    .child(
+                        col()
+                            .flex_1()
+                            .min_w_0()
+                            .py(px(if cfg!(mobile) { 12. } else { 10. }))
+                            .gap(px(4.))
+                            .child({
+                                let region = LiveRegion::new("message", text.clone());
+                                if notice.severity == Severity::Error {
+                                    region.assertive()
+                                } else {
+                                    region
+                                }
+                            })
+                            .when(
+                                notice.explained.machines && self.panel != Panel::Machines,
+                                |el| {
+                                    el.child(
+                                        row().child(
+                                            ui::button(
+                                                "notice-machines",
+                                                "Open Machines",
+                                                ui::Kind::Secondary,
+                                            )
+                                            .on_click(
+                                                cx.listener(move |app, _, w, cx| {
                                                     app.notices.dismiss(id);
                                                     app.show(Panel::Machines, w, cx);
-                                                })),
+                                                }),
                                             ),
+                                        ),
+                                    )
+                                },
+                            )
+                            .when_some(notice.offer.as_ref(), |el, offer| {
+                                el.child(
+                                    row().child(
+                                        ui::button(
+                                            "notice-offer",
+                                            offer.label(),
+                                            ui::Kind::Secondary,
                                         )
-                                    },
+                                        .on_click(
+                                            cx.listener(move |app, _, w, cx| app.accept(id, w, cx)),
+                                        ),
+                                    ),
                                 )
-                                .when_some(notice.explained.details.clone(), |el, raw| {
-                                    el.child(Details::new("details", raw))
-                                }),
-                        )
-                        .child(
-                            ui::icon_button("dismiss-notice", "x", "Dismiss")
-                                .m(px(if cfg!(mobile) { 0. } else { 4. }))
-                                .on_click(cx.listener(move |app, _, _, cx| {
-                                    app.notices.dismiss(id);
-                                    cx.notify();
-                                })),
-                        ),
-                );
+                            })
+                            .when_some(notice.explained.details.clone(), |el, raw| {
+                                el.child(Details::new("details", raw))
+                            }),
+                    )
+                    .child(
+                        ui::icon_button("dismiss-notice", "x", "Dismiss")
+                            .m(px(if cfg!(mobile) { 0. } else { 4. }))
+                            .on_click(cx.listener(move |app, _, _, cx| {
+                                app.notices.dismiss(id);
+                                cx.notify();
+                            })),
+                    ),
+            );
         }
         if total > SHOWN {
             stack = stack.child(

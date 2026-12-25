@@ -39,8 +39,10 @@ pub(super) enum Command {
     Minimize,
     Zoom,
     FullScreen,
-    CloseWindow,
+    CloseView,
     Quit,
+    /// Take back the last archive or removed message.
+    TakeBack,
 }
 // Rows are not virtual. More than this is not useful to scan by eye.
 const SESSION_LIMIT: usize = 60;
@@ -358,7 +360,7 @@ impl Kernel {
             SessionAction::Archive => self.archive_session(&key, w, cx),
             SessionAction::Connection => {
                 if self.sessions.get(&key).is_some_and(Session::connected) {
-                    self.close_session(&key)
+                    self.close_session(&key, w, cx)
                 } else {
                     self.select(&key, w, cx)
                 }
@@ -446,7 +448,7 @@ impl Kernel {
                 add(
                     Session(SessionAction::Connection, None),
                     if s.connected() {
-                        "Disconnect session"
+                        "Close session"
                     } else {
                         "Reconnect session"
                     },
@@ -456,6 +458,9 @@ impl Kernel {
 
         let mut app = Vec::new();
         let mut add = |action, label: &str| app.push((action, label.to_owned()));
+        if let Some(label) = self.undo_label() {
+            add(TakeBack, label);
+        }
         add(Panel(super::Panel::Workspace), "New session…");
         add(Waiting, "Next session that needs you");
         add(Step(true), "Next session in the sidebar");
@@ -836,7 +841,13 @@ impl Kernel {
             Command::Minimize => return w.minimize_window(),
             Command::Zoom => return w.zoom_window(),
             Command::FullScreen => return w.toggle_fullscreen(),
-            Command::CloseWindow | Command::Quit => return cx.quit(),
+            Command::CloseView => return self.leave_view(w, cx),
+            Command::Quit => {
+                if self.may_quit(w, cx) {
+                    cx.quit()
+                }
+                return;
+            }
             _ => {}
         }
         if self.panel != Panel::None {
@@ -909,6 +920,7 @@ impl Kernel {
                 }
             }
             Command::Browse => self.browse_sessions(w, cx),
+            Command::TakeBack => self.undo(w, cx),
             Command::Select(_)
             | Command::Sidebar
             | Command::Hide
@@ -917,7 +929,7 @@ impl Kernel {
             | Command::Minimize
             | Command::Zoom
             | Command::FullScreen
-            | Command::CloseWindow
+            | Command::CloseView
             | Command::Quit => unreachable!("handled above"),
         }
         cx.notify();

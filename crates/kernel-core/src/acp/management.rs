@@ -316,7 +316,7 @@ fn tools(role: Role) -> Vec<Value> {
         );
         add(
             "close_session",
-            "Disconnect an idle session without archiving it.",
+            "Close an idle session without archiving it. This ends its process; activate_session resumes it.",
             target,
             &["sessionId"],
         );

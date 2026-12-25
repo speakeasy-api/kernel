@@ -9,6 +9,12 @@ pub(super) struct Branches {
     visited: Option<String>,
 }
 
+impl Branches {
+    pub(super) fn preview_source(&self) -> Option<&str> {
+        self.preview.as_ref().map(|p| p.source.as_str())
+    }
+}
+
 struct Preview {
     source: String,
     cursor: String,
@@ -340,6 +346,13 @@ impl Kernel {
         self.notices.clear(key);
         self.sync(w, cx);
         self.focus(w, cx);
+    }
+
+    /// A session that goes away must keep its own composer, not the rewind's.
+    pub(super) fn leave_preview(&mut self, key: &str) {
+        if self.branches.preview_source() == Some(key) {
+            self.restore_source();
+        }
     }
 
     fn restore_source(&mut self) {

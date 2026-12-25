@@ -249,7 +249,7 @@ impl Kernel {
                 cx,
             ),
             "sessions" | "resume" => self.browse_sessions(w, cx),
-            "close" => self.close_session(key),
+            "close" => self.close_session(key, w, cx),
             "agents" => self.show_dock(w, cx),
             "login" if param.trim().is_empty() => {
                 let providers = ["openai", "openrouter", "speakeasy", "typesafe", "anthropic"];
@@ -294,37 +294,6 @@ impl Kernel {
             _ => self.show(Panel::Actions, w, cx),
         }
     }
-    pub(super) fn close_session(&mut self, key: &str) {
-        let Some(s) = self.sessions.get(key) else {
-            return;
-        };
-        if s.connecting || s.state.running || !s.state.pending.is_empty() {
-            self.warn(Some(key), "Finish or stop this turn before disconnecting.");
-            return;
-        }
-        let remove = |app: &mut Self, key: &str| {
-            if let Some(s) = app.sessions.remove(key) {
-                app.aliases.remove(&s.alias);
-            }
-            if app.active() == Some(key) {
-                app.catalog.active = None;
-                app.dirty = true;
-            }
-        };
-        if s.connected() {
-            self.rpc(
-                key,
-                "acp_disconnect",
-                json!({}),
-                move |app, k, r, _, _| match r {
-                    Ok(_) => remove(app, &k),
-                    Err(e) => app.fail(Some(&k), "Could not disconnect.", &e),
-                },
-            );
-        } else {
-            remove(self, key);
-        }
-    }
     pub(super) fn rename(&mut self, cx: &mut Context<Self>) {
         let Panel::Rename(key) = self.panel.clone() else {
             return;
@@ -358,39 +327,19 @@ impl Kernel {
         }
         self.publish(&key);
     }
-    pub(super) fn archive_session(&mut self, key: &str, w: &mut Window, cx: &mut Context<Self>) {
-        self.set_archived(key, true);
-        if self.current().is_some_and(|entry| entry.archived) {
-            self.catalog.active = None;
-            self.show(Panel::Workspace, w, cx);
-        }
-        self.sync(w, cx);
-    }
     // Like archiving, pinning belongs to the conversation, not one version of it.
     pub(super) fn set_pinned(&mut self, key: &str, pinned: bool) {
-        let Some(entry) = self.catalog.get(key) else {
-            return;
-        };
-        let root = entry.archive_root();
-        let host = entry.host.clone();
-        let network = entry.network.clone();
-        for e in &mut self.catalog.sessions {
-            if e.host == host && e.network == network && e.archive_root() == root {
-                e.pinned = pinned;
+        for key in self.catalog.family(key) {
+            if let Some(entry) = self.catalog.get_mut(&key) {
+                entry.pinned = pinned;
             }
         }
         self.dirty = true;
     }
     pub(super) fn set_archived(&mut self, key: &str, archived: bool) {
-        let Some(entry) = self.catalog.get(key) else {
-            return;
-        };
-        let root = entry.archive_root();
-        let host = entry.host.clone();
-        let network = entry.network.clone();
-        for e in &mut self.catalog.sessions {
-            if e.host == host && e.network == network && e.archive_root() == root {
-                e.archived = archived;
+        for key in self.catalog.family(key) {
+            if let Some(entry) = self.catalog.get_mut(&key) {
+                entry.archived = archived;
             }
         }
         self.dirty = true;
@@ -430,14 +379,13 @@ impl Kernel {
                 &e.host,
                 "acp_disconnect",
                 json!({"connectionId":alias}),
-                move |app, r, _, _| {
+                move |app, r, _, cx| {
                     if let Err(error) = r {
                         app.deleting.remove(&key);
                         app.fail(None, "Could not delete the session.", &error);
                         return;
                     }
-                    app.aliases.remove(&alias);
-                    app.sessions.remove(&key);
+                    app.drop_session(&key, cx);
                     app.delete_disconnected(&key);
                 },
             );

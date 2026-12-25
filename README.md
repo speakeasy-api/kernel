@@ -5,7 +5,7 @@ Kernel provides the window; your harness owns models, credentials, tools, execut
 
 Kernel negotiates **ACP v2 or v1** over stdio. It offers v2 first, including support for optional Kit extensions. Available commands, attachment types, steering, configuration and session actions depend on the connected harness.
 
-On macOS and Linux, quitting Kernel leaves local harnesses running in a detached session host. Reopen Kernel and select the session in the sidebar to pick up the same process, even if the harness has no resume support. The host keeps a bounded replay in memory, so older messages can be missing after reattachment. Disconnect a session to end its process when the last viewer leaves. Restarting the computer ends these processes. Windows still ends local harnesses on quit.
+On macOS and Linux, quitting Kernel leaves local harnesses running in a detached session host. Reopen Kernel and select the session in the sidebar to pick up the same process, even if the harness has no resume support. The host keeps a bounded replay in memory, so older messages can be missing after reattachment. Close a session to end its process when the last viewer leaves. Kernel saves queued messages and draft attachments. After a restart queued messages stay paused until you send, edit or remove them. Restarting the computer ends these processes. Windows still ends local harnesses on quit, so Kernel asks first if one is working or cannot resume.
 
 Compatible desktop updates reuse the same session host for your user account. After a host protocol change, older hosts keep active sessions and sessions that cannot resume. Kernel disconnects idle, resumable sessions on those hosts after a one-minute grace period unless you’re viewing them or related work is still running. Reopening a disconnected session resumes it on the current host. Each older host exits when its last session and viewer have disconnected.
 
@@ -128,4 +128,4 @@ Optional live Kit smoke check (temporary workspace; creates, forks, renames, and
 cargo test -p kernel-core --locked --lib real_kit_v2_new_resume_list_steer_smoke -- --ignored
 ```
 
-The protocol tests use scripted ACP peers, without model/API calls. For manual verification: start Kit, send a prompt, inspect streamed tool activity, approve/deny a permission when requested, cancel a turn, disconnect, and resume a recent session. Repeat with another ACP harness to check interoperability.
+The protocol tests use scripted ACP peers, without model/API calls. For manual verification: start Kit, send a prompt, inspect streamed tool activity, approve/deny a permission when requested, cancel a turn, close the session, and resume a recent session. Repeat with another ACP harness to check interoperability.

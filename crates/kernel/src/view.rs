@@ -77,6 +77,7 @@ impl Kernel {
             Panel::File => "File preview",
             Panel::Configuration => "Configuration",
             Panel::Report(ref title, _) => return title.clone().into(),
+            Panel::Confirm(ref action) => action.heading(),
             Panel::Model(..) => "Switch model?",
             _ => "Session actions",
         }
@@ -601,9 +602,9 @@ impl Kernel {
             )
             .child(
                 ui::control(
-                    "disconnect",
+                    "close-session",
                     Role::Button,
-                    format!("Disconnect {}, {status}", self.session_title(entry)),
+                    format!("Close session {}, {status}", self.session_title(entry)),
                 )
                 .flex_none()
                 .h(px(26.))
@@ -612,7 +613,7 @@ impl Kernel {
                 .text_size(scaled(11.))
                 .text_color(rgb(DIM))
                 .hover(|s| s.text_color(rgb(TX)))
-                .child("Disconnect")
+                .child("Close session")
                 .disabled(!session.connected())
                 .on_click(cx.listener(|a, _, w, cx| {
                     a.execute(
@@ -705,7 +706,9 @@ impl Kernel {
             if self.question.is_some() {
                 body = body.child(self.questions.clone());
             }
+            let held = self.held_view(w, cx);
             return body
+                .children(held)
                 .children(dock)
                 .children(branches)
                 .children(preferences)
@@ -1118,7 +1121,13 @@ impl Kernel {
                     };
                     pane = pane
                         .child(div().p(px(14.)).child(title(e)))
-                        .child(div().px(px(14.)).text_color(rgb(MUTED)).child(note));
+                        .child(div().px(px(14.)).text_color(rgb(MUTED)).child(note))
+                        .when_some(self.unsent.held(&key), |el, held| {
+                            el.child(div().px(px(14.)).pt(px(8.)).child(format!(
+                                "{} will be deleted too.",
+                                lifecycle::unsent_label(held.len())
+                            )))
+                        });
                 }
                 pane = pane.child(
                     row()
@@ -1140,6 +1149,11 @@ impl Kernel {
                             ),
                         ),
                 )
+            }
+            Panel::Confirm(action) => {
+                pane = pane
+                    .w(px(width.min(460.)))
+                    .child(self.confirm_body(action, cx))
             }
             Panel::Settings => pane = pane.child(content.child(self.settings_controls(cx))),
             Panel::Shortcuts => pane = pane.child(content.child(shortcuts::list())),
@@ -1187,7 +1201,7 @@ impl Kernel {
                 items.push((
                     Command::Session(palette::SessionAction::Connection, None),
                     if self.session().is_some_and(Session::connected) {
-                        "Disconnect"
+                        "Close session"
                     } else {
                         "Reconnect"
                     },

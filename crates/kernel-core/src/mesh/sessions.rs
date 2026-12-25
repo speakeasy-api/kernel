@@ -221,7 +221,7 @@ impl Sessions {
                         let live = sessions.live.lock().unwrap();
                         live.keys().map(|id| json!({
                             "connectionId":id, "kind":"error",
-                            "data":{"message":"Missed session updates. Disconnect and resume to refresh."}
+                            "data":{"message":"Missed session updates. Close this session and reopen it to refresh."}
                         })).collect()
                     }
                 };
@@ -388,6 +388,10 @@ impl Sessions {
                     .await
                     .map_err(|e| e.to_string())??;
             return self.dispatch_session(client, "acp_request", args).await;
+        }
+        // Older keepers already answer this query, so it is not forwarded as a command.
+        if client == LOCAL && command == "acp_states" {
+            return self.status().await;
         }
         let deleted = if command == "acp_delete_session" && args.get("connectionId").is_none() {
             args["sessionId"].as_str().map(str::to_owned)

@@ -290,7 +290,7 @@ impl Kernel {
         self.catalog.get_mut(&p.source).unwrap().draft.clear();
         self.select(key, w, cx);
         self.send(key, p.text, p.blocks, cx);
-        self.close_session(&p.source);
+        self.close_now(&p.source, false);
     }
 }
 

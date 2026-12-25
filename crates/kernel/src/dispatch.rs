@@ -46,6 +46,13 @@ impl Dispatch {
             data: data.clone(),
         });
     }
+    /// Messages between agents that only exist in this window.
+    pub(super) fn undelivered(&self) -> usize {
+        self.messages.values().map(VecDeque::len).sum()
+    }
+    pub(super) fn cancel_archive(&mut self, alias: &str) {
+        self.archives.remove(alias);
+    }
     pub(super) fn queue_message(&mut self, alias: &str, text: String) {
         self.messages
             .entry(alias.into())
@@ -243,17 +250,6 @@ impl Kernel {
         });
     }
 
-    fn archive_managed(&mut self, key: &str) {
-        if let Some(entry) = self.catalog.get_mut(key) {
-            entry.archived = true;
-            if self.active() == Some(key) {
-                self.catalog.active = None;
-            }
-            self.publish(key);
-            self.dirty = true;
-        }
-    }
-
     fn dispatch_call(&mut self, call: Call, cx: &mut Context<Self>) {
         let Some(caller) = self.aliases.get(&call.alias).cloned() else {
             return;
@@ -368,14 +364,9 @@ impl Kernel {
                     "",
                     "acp_disconnect",
                     json!({"connectionId":alias}),
-                    move |app, r, _, _| {
+                    move |app, r, _, cx| {
                         if r.is_ok() && app.sessions.get(&key).is_some_and(|s| s.alias == alias) {
-                            app.aliases.remove(&alias);
-                            app.sessions.remove(&key);
-                            if app.active() == Some(&key) {
-                                app.catalog.active = None;
-                                app.dirty = true;
-                            }
+                            app.drop_session(&key, cx);
                         }
                         app.management_reply(
                             call,
@@ -386,7 +377,9 @@ impl Kernel {
                 return;
             }
             Action::Archive(key) => {
-                self.archive_managed(&key);
+                if let Err(error) = self.archive_managed(&key) {
+                    return self.management_reply(call, Err(error));
+                }
                 json!({"sessionId":id(&key),"status":"archived"})
             }
             Action::DeferArchive(key) => {
@@ -576,7 +569,7 @@ impl Kernel {
                                 && s.state.pending.is_empty()
                         })
                     {
-                        self.close_session(&key);
+                        self.close_now(&key, false);
                     }
                     self.management_reply(task.caller, Err(error));
                 }
@@ -686,13 +679,17 @@ impl Kernel {
             let Some(s) = self.sessions.get(&key) else {
                 continue;
             };
-            if s.state.running {
+            if s.state.running
+                || self.dispatch.messages.contains_key(&alias)
+                || self.background_work(&key) > 0
+            {
                 self.dispatch.archives.insert(alias);
             } else if s.state.error.is_none()
                 && s.state.pending.is_empty()
                 && s.state.turns.last().is_some_and(|t| t.status == "Done")
             {
-                self.archive_managed(&key);
+                // The user's own work wins. The session then simply stays open.
+                let _ = self.archive_managed(&key);
             }
         }
         for (alias, mut messages) in std::mem::take(&mut self.dispatch.messages) {

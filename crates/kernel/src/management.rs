@@ -435,6 +435,10 @@ impl Management {
                 Ok(Action::Reply(json!({"sessionId":id,"status":"closed"})))
             }
             "close_session" if target.visible => Err("Cannot close a visible session.".into()),
+            "close_session" if !target.resumable() => Err(
+                "Closing this session would lose its conversation. Ask the user to close it."
+                    .into(),
+            ),
             "close_session" => Ok(Action::Close(key)),
             _ if !target.resumable() => Err("This session cannot be resumed.".into()),
             _ => Ok(Action::Archive(key)),
@@ -952,6 +956,9 @@ mod tests {
             m.handle("root", &req, &sessions),
             Ok(Action::Close(_))
         ));
+        sessions[1].features["resume"] = json!(false);
+        assert!(m.handle("root", &req, &sessions).is_err());
+        sessions[1].features["resume"] = json!(true);
         sessions[1].archived = true;
         assert!(m.handle("root", &req, &sessions).is_err());
     }

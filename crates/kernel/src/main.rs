@@ -35,6 +35,7 @@ mod files;
 mod history;
 #[cfg(target_os = "ios")]
 mod ios;
+mod lifecycle;
 mod machines;
 mod management;
 mod network;
@@ -46,6 +47,7 @@ mod sidebar;
 mod timeline;
 mod transcript;
 mod ui;
+mod unsent;
 mod view;
 mod workspace;
 use editor::{Editor, EditorEvent};
@@ -135,6 +137,10 @@ fn pulse(name: &str, size: f32) -> impl IntoElement + use<> {
 }
 
 fn storage_root() -> Result<PathBuf, String> {
+    // Tests must never open the files of an installed copy.
+    if cfg!(test) {
+        return Ok(std::env::temp_dir().join(format!("kernel-test-{}", std::process::id())));
+    }
     let home = std::env::home_dir().ok_or("Missing home directory")?;
     let base = if cfg!(target_vendor = "apple") {
         home.join("Library/Application Support")
@@ -164,7 +170,7 @@ struct Session {
     state: Transcript,
     unread: bool,
     destination: Option<String>,
-    queued: VecDeque<(String, Vec<Value>)>,
+    queued: unsent::Queue,
     views: Option<Views>,
 }
 struct Views {
@@ -211,6 +217,7 @@ enum Panel {
     Archive,
     Model(String, Value, Value),
     Report(String, String),
+    Confirm(lifecycle::Action),
 }
 struct Kernel {
     // Holds focus for dialogs without a text field, so Escape reaches them.
@@ -265,10 +272,16 @@ struct Kernel {
     reduced_motion: bool,
     management: management::Management,
     dispatch: dispatch::Dispatch,
+    lifecycle: lifecycle::Lifecycle,
+    unsent: unsent::Unsent,
 }
 impl Kernel {
     fn new(w: &mut Window, cx: &mut Context<Self>) -> Self {
         let benchmarking = std::env::args().any(|x| matches!(x.as_str(), "--bench" | "--replay"));
+        Self::build(benchmarking, w, cx)
+    }
+    // Benchmarks and tests use no saved state and start no service.
+    fn build(benchmarking: bool, w: &mut Window, cx: &mut Context<Self>) -> Self {
         let machines = cx.new(|cx| Machines::new(w, cx));
         let workspace = cx.new(|cx| Workspace::new(w, cx));
         let questions = cx.new(|cx| Questions::new(w, cx));
@@ -354,6 +367,8 @@ impl Kernel {
             reduced_motion: cx.reduce_motion(),
             management: Default::default(),
             dispatch: Default::default(),
+            lifecycle: Default::default(),
+            unsent: Default::default(),
         };
         app.catalog.settings.motion.apply(cx);
         if let Some(error) = unreadable {
@@ -388,6 +403,13 @@ impl Kernel {
                 .detach();
             let (service, rx) = Runtime::start();
             app.service = Some(service);
+            app.open_unsent(cx);
+            let kernel = cx.weak_entity();
+            w.on_window_should_close(cx, move |w, cx| {
+                kernel
+                    .update(cx, |app, cx| app.may_quit(w, cx))
+                    .unwrap_or(true)
+            });
             cx.spawn_in(w, async move |this, cx| {
                 while let Ok(first) = rx.recv().await {
                     if this
@@ -422,6 +444,7 @@ impl Kernel {
                             app.attention_tick(w, cx);
                             app.audio_tick(cx);
                             app.feedback_tick(cx);
+                            app.lifecycle_tick(w, cx);
                             app.flush();
                             app.tick += 1;
                             // Discover an already-running desktop viewer promptly;
@@ -443,7 +466,9 @@ impl Kernel {
                 }
             })
             .detach();
-            cx.on_app_quit(|app, _| {
+            cx.on_app_quit(|app, cx| {
+                app.unsent.retry_now();
+                app.save_unsent(cx);
                 app.flush();
                 let service = app.service.take();
                 async move { drop(service) }
@@ -499,7 +524,7 @@ impl Kernel {
             let editor = cx.new(|cx| Editor::new(w, cx));
             editor.update(cx, |ed, cx| {
                 ed.seed_history(&self.catalog.history);
-                ed.set_draft(entry.draft.clone(), w, cx)
+                ed.set_draft(entry.draft.clone(), w, cx);
             });
             let timeline = Timeline::for_session(key, "", cx);
             let id = key.to_owned();
@@ -513,11 +538,13 @@ impl Kernel {
             })
             .detach();
             self.sessions.get_mut(key).unwrap().views = Some(Views::new(editor, timeline, cx));
+            self.restore_draft_files(key, cx);
         }
     }
     fn sync(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         self.check_preparation(cx);
         self.poll_management(w, cx);
+        self.advance_stops(w, cx);
         let preview = self.sync_preview(w, cx);
         if let Some((key, _)) = &self.preferences.resume_picker
             && (self.active() != Some(key.as_str()) || self.panel != Panel::None)

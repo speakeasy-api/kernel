@@ -722,6 +722,20 @@ impl Kernel {
         self.send(key, text, blocks, cx);
         true
     }
+    /// Subagents and background tools that outlive the visible turn.
+    pub(super) fn background_work(&self, key: &str) -> usize {
+        let agents = self.dock.live.get(key).map_or(0, |live| {
+            live.agents.values().filter(|agent| agent.working()).count()
+        });
+        let tools = self
+            .sessions
+            .get(key)
+            .map_or(0, |s| running(s).filter(|t| background(t)).count());
+        agents + tools
+    }
+    pub(super) fn close_roster(&mut self) -> bool {
+        self.dock.roster_key.take().is_some()
+    }
     pub(super) fn dock_closed(&mut self, cx: &mut Context<Self>) {
         if let Some(view) = self.dock.inspector.take()
             && matches!(view.target, Target::Local(..))

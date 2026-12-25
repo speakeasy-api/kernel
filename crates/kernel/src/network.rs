@@ -563,6 +563,8 @@ impl Kernel {
                         || scope(&entry.network, &entry.host) != key
                         || entry.running
                         || !entry.draft.is_empty()
+                        || entry.draft_files > 0
+                        || app.unsent.keeps(&entry.key)
                         || active == Some(&entry.key)
                         || app.sessions.contains_key(&entry.key)
                         || entry.session_id.as_ref().is_none_or(|id| {
