@@ -850,6 +850,20 @@ impl Questions {
         });
         cx.notify();
     }
+    /// The first step of a lasting grant, whichever way it was chosen. It has to
+    /// settle, so a double click or a repeated key cannot confirm it.
+    fn choose(&mut self, index: usize, w: &mut Window, cx: &mut Context<Self>) {
+        if !persistent(&items(&self.data["options"])[index]) {
+            return self.permission(Some(index), None, cx);
+        }
+        if self.sent || !self.guard.open(Instant::now()) {
+            return;
+        }
+        // Enter must confirm this option, not press a focused button.
+        self.focus.focus(w, cx);
+        self.settle(cx);
+        self.armed = Some(index);
+    }
     fn answer(&mut self, response: Value, cx: &mut Context<Self>) {
         if self.sent || !self.guard.open(Instant::now()) {
             return;
@@ -914,12 +928,7 @@ impl Questions {
         if self.guard.key(press.is_some(), Instant::now()) {
             match press {
                 Some(Press::Decide(option)) => self.permission(option, None, cx),
-                Some(Press::Arm(option)) => {
-                    // Enter must confirm this option, not press a focused button.
-                    self.focus.focus(w, cx);
-                    self.settle(cx);
-                    self.armed = Some(option);
-                }
+                Some(Press::Arm(option)) => self.choose(option, w, cx),
                 _ => {}
             }
         } else {
@@ -1081,7 +1090,7 @@ impl Questions {
     fn request(&self, cx: &mut Context<Self>) -> Div {
         let d = &self.details;
         let mut facts = d.facts.clone();
-        facts.push(("Computer", self.machine.clone()));
+        facts.push(("Machine", self.machine.clone()));
         if !self.source.is_empty() {
             facts.push((
                 "Asked by",
@@ -1150,6 +1159,51 @@ impl Questions {
         } else {
             "One moment…"
         });
+        if let Some((i, option)) = self.armed.and_then(|i| Some((i, options.get(i)?))) {
+            let name = option["name"].as_str().or(option["optionId"].as_str());
+            let name = visible(name.unwrap_or_default());
+            let title = format!("Confirm “{name}”?");
+            return col()
+                .gap(px(8.))
+                .child(
+                    div()
+                        .id("confirm-lasting")
+                        .role(Role::Status)
+                        .aria_label(title.clone())
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(title),
+                )
+                .children(
+                    always_note(std::slice::from_ref(option), self.agent())
+                        .map(|note| hint(note).text_color(rgb(TX))),
+                )
+                .child(
+                    actions()
+                        .child(
+                            button("lasting-back", "Back", false)
+                                .when(keys, |b| {
+                                    b.shortcut(shortcuts::format("escape"))
+                                        .child(keycap("escape"))
+                                })
+                                .on_click(cx.listener(|this, _, w, cx| {
+                                    this.focus.focus(w, cx);
+                                    this.settle(cx);
+                                })),
+                        )
+                        .child(
+                            button("lasting-confirm", name, false)
+                                .border_color(rgb(AMBER))
+                                .blocked(wait)
+                                .when(keys, |b| {
+                                    b.shortcut(shortcuts::format("enter"))
+                                        .child(keycap("enter"))
+                                })
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.permission(Some(i), None, cx)
+                                })),
+                        ),
+                );
+        }
         let mut controls = actions();
         for i in ordered(options) {
             let option = &options[i];
@@ -1160,14 +1214,11 @@ impl Questions {
             let key = shortcut(options, i).filter(|_| keys);
             controls = controls.child(
                 button(("permission", i), label, Some(i) == primary)
-                    .when(self.armed == Some(i), |b| b.border_color(rgb(AMBER)))
                     .blocked(wait)
                     .when_some(key, |b, key| {
                         b.shortcut(shortcuts::format(key)).child(keycap(key))
                     })
-                    .on_click(
-                        cx.listener(move |this, _, _, cx| this.permission(Some(i), None, cx)),
-                    ),
+                    .on_click(cx.listener(move |this, _, w, cx| this.choose(i, w, cx))),
             );
         }
         controls = controls.child(
@@ -1183,22 +1234,6 @@ impl Questions {
         col()
             .gap(px(8.))
             .child(controls)
-            .when_some(self.armed.and_then(|i| options.get(i)), |s, option| {
-                let name = option["name"].as_str().or(option["optionId"].as_str());
-                let text = format!(
-                    "Press {} to confirm “{}”. {} goes back.",
-                    shortcuts::format("enter"),
-                    visible(name.unwrap_or_default()),
-                    shortcuts::format("escape"),
-                );
-                s.child(
-                    hint(text.clone())
-                        .id("confirm-lasting")
-                        .role(Role::Status)
-                        .aria_label(text)
-                        .text_color(rgb(AMBER)),
-                )
-            })
             .when_some(always_note(options, self.agent()), |s, note| {
                 s.child(hint(note))
             })
@@ -1448,7 +1483,7 @@ impl Questions {
                         .border_1()
                         .border_color(rgb(if selected { AMBER } else { MUTED }))
                         .when(selected, |s| {
-                            s.bg(rgb(AMBER)).child(icon("check", 12., ON_AMBER))
+                            s.bg(amber_fill()).child(icon("check", 12., ON_AMBER))
                         })
                 } else {
                     ui::radio_mark(selected)
@@ -1573,7 +1608,7 @@ impl Questions {
             },
             true,
         )
-        .bg(rgb(AMBER))
+        .bg(amber_fill())
         .border_color(rgb(AMBER))
         .font_weight(FontWeight::MEDIUM)
         .text_color(rgb(ON_AMBER))
@@ -1701,6 +1736,35 @@ mod tests {
         assert_eq!(press(&options, None, "n"), Some(Press::Decide(Some(2))));
         assert_eq!(press(&options, None, "escape"), Some(Press::Decide(None)));
         assert_eq!(press(&options, Some(0), "x"), None);
+    }
+    #[gpui_kit::test]
+    fn choosing_a_lasting_grant_only_asks_to_confirm_it(cx: &mut gpui_kit::TestAppContext) {
+        cx.update(gpui_kit::init);
+        let window = cx.add_window(super::Questions::new);
+        window
+            .update(cx, |q, w, cx| {
+                let past = Instant::now().checked_sub(SETTLE).unwrap();
+                q.data = json!({"requestId":"1","options":[
+                    {"kind":"allow_always","optionId":"a"},
+                    {"kind":"allow_once","optionId":"o"},
+                ]});
+                q.guard = Guard(past);
+                q.choose(0, w, cx);
+                assert_eq!((q.armed, q.sent), (Some(0), false));
+                // The second half of a double click is ignored.
+                q.permission(Some(0), None, cx);
+                assert!(!q.sent);
+                q.guard = Guard(past);
+                q.permission(Some(0), None, cx);
+                assert!(q.sent);
+                // A single decision needs one step.
+                q.sent = false;
+                q.settle(cx);
+                q.guard = Guard(past);
+                q.choose(1, w, cx);
+                assert_eq!((q.armed, q.sent), (None, true));
+            })
+            .unwrap();
     }
     #[test]
     fn lasting_grants_are_never_emphasised_and_are_explained() {
