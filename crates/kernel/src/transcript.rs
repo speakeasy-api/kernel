@@ -1,6 +1,7 @@
 //! ACP projections for the virtual list. Indices remain stable even when a
 //! background tool or an earlier message is patched during a later turn.
 use serde_json::Value;
+use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::Instant;
 
@@ -108,6 +109,10 @@ pub struct Tool {
     pub(super) fallback: bool,
     /// The turn ended without a final report from this tool.
     pub(super) settled: bool,
+    // Reading these takes a search through the reports, and every turn that ends
+    // asks all tools for them.
+    pub(super) parent: OnceCell<Option<String>>,
+    pub(super) background: OnceCell<bool>,
 }
 
 impl Tool {
@@ -125,22 +130,27 @@ impl Tool {
     }
 
     pub(super) fn parent(&self) -> Option<&str> {
-        self.metadata["_meta"]["kit/parentToolCallId"]
-            .as_str()
-            .filter(|id| !id.is_empty())
+        let parent = || {
+            let id = self.metadata["_meta"]["kit/parentToolCallId"].as_str();
+            id.filter(|id| !id.is_empty()).map(str::to_owned)
+        };
+        self.parent.get_or_init(parent).as_deref()
     }
 
     /// Moved to the background, where it can outlive its turn.
     pub(super) fn background(&self) -> bool {
         const MARKER: &str = "is now running in the background";
-        self.category == "tool_call"
-            && self.parent().is_none()
-            && (self.metadata["rawInput"]["background"] == true
-                || if self.metadata["rawOutput"].is_null() {
-                    self.body.contains(MARKER)
-                } else {
-                    self.metadata["rawOutput"].to_string().contains(MARKER)
-                })
+        let background = || {
+            self.category == "tool_call"
+                && self.parent().is_none()
+                && (self.metadata["rawInput"]["background"] == true
+                    || if self.metadata["rawOutput"].is_null() {
+                        self.body.contains(MARKER)
+                    } else {
+                        self.metadata["rawOutput"].to_string().contains(MARKER)
+                    })
+        };
+        *self.background.get_or_init(background)
     }
 }
 
@@ -1387,6 +1397,8 @@ impl Transcript {
                 }
             }
         }
+        // The report above can change both.
+        (row.parent, row.background) = Default::default();
         if u.get("status").is_some() || u.get("exitStatus").is_some() {
             row.settled = ended && row.unfinished() && !row.background() && row.parent().is_none();
         }
@@ -2033,6 +2045,24 @@ mod tests {
         t.compacting = true;
         t.event(&json!({"kind":"exit","data":{"message":"gone"}}));
         assert!(!t.turns[0].tools.iter().any(Tool::active) && !t.compacting);
+    }
+
+    #[test]
+    fn a_later_report_can_move_a_tool_to_the_background() {
+        let mut t = running("in_progress");
+        assert!(!t.turns[0].tools[0].background());
+        t.event(&update(
+            "root",
+            json!({"sessionUpdate":"tool_call_update","toolCallId":"a","rawInput":{"background":true}}),
+        ));
+        assert!(t.turns[0].tools[0].background());
+        t.event(&update(
+            "root",
+            json!({"sessionUpdate":"tool_call_update","toolCallId":"a",
+            "_meta":{"kit/parentToolCallId":"b"}}),
+        ));
+        let tool = &t.turns[0].tools[0];
+        assert!(!tool.background() && tool.parent() == Some("b"));
     }
 
     #[test]
