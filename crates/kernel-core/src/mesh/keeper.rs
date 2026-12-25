@@ -64,7 +64,9 @@ const PREFIX: &str = if cfg!(debug_assertions) { "dev-" } else { "" };
 // Through v8 a host keeps its own copy of the approval rules and writes all of
 // it back; v9 reads them again for each request.
 // From v9 a host can say who else views a session, and ends it for all of them.
-pub(super) const HOST_PROTOCOL: u32 = 9;
+// From v10 a host tells the desktop which ACP version an agent speaks, and steers
+// any v2 agent.
+pub(super) const HOST_PROTOCOL: u32 = 10;
 
 fn endpoint() -> io::Result<PathBuf> {
     Ok(socket_dir()?.join(format!("{PREFIX}v{HOST_PROTOCOL}.sock")))
