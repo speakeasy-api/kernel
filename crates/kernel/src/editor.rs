@@ -571,9 +571,8 @@ impl Gate {
     }
 
     pub(super) fn asking(mut self, event: Option<&Value>, session: &Session) -> Self {
-        let open = self.lock == Some(Lock::Request)
-            && self.stopping.is_none()
-            && session.redirect.is_none();
+        let open =
+            self.lock == Some(Lock::Request) && self.stopping.is_none() && !session.redirecting();
         self.asked = event.filter(|_| open).map(|event| Asked {
             question: event["kind"] != "permission",
             others: session.state.pending.len() > 1,

@@ -223,6 +223,13 @@ impl Views {
     }
 }
 impl Session {
+    /// Whether a message is on its way in place of a refused request. After the
+    /// refusal, the user can still remove or edit it in the queue.
+    fn redirecting(&self) -> bool {
+        self.redirect
+            .as_ref()
+            .is_some_and(|r| r.active(&self.queued))
+    }
     fn connected(&self) -> bool {
         !self.connecting && self.wire["sessionId"].is_string() && !self.alias.is_empty()
     }

@@ -1293,6 +1293,33 @@ fn a_message_after_a_refusal_does_not_keep_the_session_asking(cx: &mut TestAppCo
 }
 
 #[gpui_kit::test]
+fn removing_the_message_after_a_refusal_frees_the_next_request(cx: &mut TestAppContext) {
+    let (app, cx) = open(cx);
+    app.update_in(cx, |app, w, cx| {
+        let key = open_session(app, "a", w, cx);
+        work_on(app, &key);
+        let ask = |app: &mut Kernel, id: &str, w: &mut Window, cx: &mut Context<Kernel>| {
+            let options = json!([{"optionId":"r","name":"Reject","kind":"reject_once"}]);
+            let data = json!({"requestId":id,"sessionId":"a","title":"Run","options":options});
+            event(app, "a", "permission", data, w, cx);
+        };
+        ask(app, "1", w, cx);
+        let editor = app.sessions[&key].views.as_ref().unwrap().editor.clone();
+        editor.update(cx, |ed, cx| ed.set_draft("no".into(), w, cx));
+        app.questions.update(cx, |q, _| q.settled());
+        app.redirect(&key, w, cx);
+        assert!(app.sessions[&key].redirecting());
+        // Another request is open, so the message waits when the refusal is through.
+        ask(app, "2", w, cx);
+        app.answer_settled(&key, "1", Ok(()), w, cx);
+        assert_eq!(app.sessions[&key].queued.len(), 1);
+        assert!(app.sessions[&key].redirecting());
+        app.sessions.get_mut(&key).unwrap().queued.take_at(0);
+        assert!(!app.sessions[&key].redirecting());
+    });
+}
+
+#[gpui_kit::test]
 fn session_actions_start_with_the_everyday_ones(cx: &mut TestAppContext) {
     let (app, cx) = open(cx);
     app.update_in(cx, |app, w, cx| {

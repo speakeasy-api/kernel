@@ -131,6 +131,9 @@ impl Redirect {
     pub(super) fn waits(&self, running: bool) -> bool {
         !self.refused || self.after_turn && running
     }
+    pub(super) fn active(&self, queue: &unsent::Queue) -> bool {
+        !self.refused || self.sent.is_some() || queue.contains(&self.message)
+    }
 }
 
 /// How long Stop waits for an agent to give back the messages that it has not read.
@@ -1156,7 +1159,7 @@ impl Kernel {
         };
         let session = self.sessions.get(key).filter(|s| s.connected());
         let Some(editor) = session
-            .filter(|s| s.redirect.is_none())
+            .filter(|s| !s.redirecting())
             .and_then(|s| s.views.as_ref())
             .map(|v| v.editor.clone())
         else {
