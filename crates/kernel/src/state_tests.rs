@@ -87,6 +87,142 @@ fn open_session(app: &mut Kernel, id: &str, w: &mut Window, cx: &mut Context<Ker
     key
 }
 
+#[gpui_kit::test]
+fn stopped_host_resumes_the_same_conversation_and_retries_twice(cx: &mut TestAppContext) {
+    let (app, cx) = open(cx);
+    app.update_in(cx, |app, w, cx| {
+        let mut jobs = serve(app);
+        let key = open_session(app, "a", w, cx);
+        kit(app, &key);
+        say(app, &key, "next", cx);
+        for _ in 0..2 {
+            let (_, done) = take(&mut jobs, "session/prompt").remove(0);
+            done(app, Err("Kernel session host stopped".into()), w, cx);
+            assert!(app.sessions[&key].state.turns.is_empty());
+            let (args, connect) = take(&mut jobs, "acp_connect").remove(0);
+            assert_eq!(args["sessionId"], "a");
+            assert_eq!(args["attach"], "resume");
+            assert_ne!(args["connectionId"], "alias-a");
+            connect(app, Ok(json!({"sessionId":"a"})), w, cx);
+            assert_eq!(app.sessions[&key].state.turns.len(), 1);
+        }
+        let (args, done) = take(&mut jobs, "session/prompt").remove(0);
+        assert_eq!(args["params"]["prompt"], json!(message("next").1));
+        done(app, Err("Kernel session host stopped".into()), w, cx);
+        assert!(take(&mut jobs, "acp_connect").is_empty());
+        assert_eq!(app.catalog.get(&key).unwrap().draft, "next");
+        assert!(!app.sessions[&key].connected());
+        assert!(app.sessions[&key].state.turns.is_empty());
+    });
+}
+
+#[gpui_kit::test]
+fn stopped_host_only_replaces_a_missing_empty_session(cx: &mut TestAppContext) {
+    let (app, cx) = open(cx);
+    app.update_in(cx, |app, w, cx| {
+        let mut jobs = serve(app);
+        for id in ["empty", "existing"] {
+            let key = open_session(app, id, w, cx);
+            if id == "existing" {
+                say(app, &key, "earlier", cx);
+                let (_, done) = take(&mut jobs, "session/prompt").remove(0);
+                done(app, Ok(json!({"stopReason":"end_turn"})), w, cx);
+            }
+            say(app, &key, "next", cx);
+            let (_, done) = take(&mut jobs, "session/prompt").remove(0);
+            done(
+                app,
+                Err("Session is not attached on this device".into()),
+                w,
+                cx,
+            );
+            let (_, connect) = take(&mut jobs, "acp_connect").remove(0);
+            let error = json!({"code":-32002,"data":{"sessionId":id}});
+            connect(app, Err(format!("Agent error: {error}")), w, cx);
+            let mut attempts = take(&mut jobs, "acp_connect");
+            if id == "existing" {
+                assert!(attempts.is_empty());
+                assert_eq!(app.sessions[&key].state.turns[0].prompt, "earlier");
+            } else {
+                let (args, new) = attempts.remove(0);
+                assert_eq!(args["attach"], "new");
+                new(app, Ok(json!({"sessionId":"replacement"})), w, cx);
+                let prompts = take(&mut jobs, "session/prompt");
+                assert_eq!(prompts.len(), 1);
+                assert_eq!(prompts[0].0["params"]["sessionId"], "replacement");
+            }
+        }
+    });
+}
+
+#[gpui_kit::test]
+fn stopped_host_can_be_closed_but_a_lost_reply_is_not_replayed(cx: &mut TestAppContext) {
+    let (app, cx) = open(cx);
+    app.update_in(cx, |app, w, cx| {
+        let mut jobs = serve(app);
+        let key = open_session(app, "a", w, cx);
+        say(app, &key, "next", cx);
+        let (_, done) = take(&mut jobs, "session/prompt").remove(0);
+        done(app, Err("Kernel session host disconnected".into()), w, cx);
+        assert!(take(&mut jobs, "acp_connect").is_empty());
+        app.close_session(&key, w, cx);
+        let (_, close) = take(&mut jobs, "acp_disconnect").remove(0);
+        close(app, Err("Kernel session host stopped".into()), w, cx);
+        assert!(!app.sessions.contains_key(&key));
+        assert_eq!(app.catalog.get(&key).unwrap().draft, "next");
+    });
+}
+
+#[gpui_kit::test]
+fn stopped_host_settles_a_stale_tool_and_exposes_reconnect(cx: &mut TestAppContext) {
+    let (app, cx) = open(cx);
+    app.update_in(cx, |app, w, cx| {
+        let mut jobs = serve(app);
+        let key = open_session(app, "a", w, cx);
+        work_on(app, &key);
+        update(
+            app,
+            "a",
+            json!({"sessionUpdate":"tool_call","toolCallId":"t","status":"in_progress"}),
+            w,
+            cx,
+        );
+        assert!(app.sessions[&key].state.turns[0].tools[0].active());
+        app.cancel(&key, cx);
+        let (_, cancel) = take(&mut jobs, "acp_cancel").remove(0);
+        cancel(app, Err("Kernel session host stopped".into()), w, cx);
+        let s = &app.sessions[&key];
+        assert!(!s.connected() && !s.state.running);
+        assert!(!s.state.turns[0].tools[0].active());
+        assert!(app.connection_bar(cx).is_some());
+    });
+}
+
+#[gpui_kit::test]
+fn stopped_host_retries_a_new_launch_before_the_first_prompt(cx: &mut TestAppContext) {
+    let (app, cx) = open(cx);
+    app.update_in(cx, |app, w, cx| {
+        let mut jobs = serve(app);
+        app.new_session(
+            String::new(),
+            json!({"executable":"agy","cwd":"/work"}),
+            String::new(),
+            w,
+            cx,
+        );
+        let key = app.active().unwrap().to_owned();
+        app.first_message(&key, "start".into(), w, cx);
+        for _ in 0..2 {
+            let (_, connect) = take(&mut jobs, "acp_connect").remove(0);
+            connect(app, Err("Kernel session host stopped".into()), w, cx);
+        }
+        let (args, connect) = take(&mut jobs, "acp_connect").remove(0);
+        assert_eq!(args["attach"], "new");
+        connect(app, Ok(json!({"sessionId":"new"})), w, cx);
+        assert_eq!(take(&mut jobs, "session/prompt").len(), 1);
+    });
+}
+
 // Stop
 
 #[gpui_kit::test]

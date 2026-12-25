@@ -185,6 +185,8 @@ struct Session {
     alias: String,
     wire: Value,
     connecting: bool,
+    // Shared budget across reconnects and resubmissions of an undelivered prompt.
+    host_retries: u8,
     // The agent is making a new session, so it reports its own settings.
     fresh: bool,
     // When the current connection attempt began.

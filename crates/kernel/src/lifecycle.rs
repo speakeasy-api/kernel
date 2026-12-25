@@ -276,6 +276,13 @@ impl Kernel {
             .any(|s| s.waiting.contains(key))
     }
 
+    pub(super) fn ending_process(&self, key: &str) -> bool {
+        self.lifecycle
+            .stops
+            .get(key)
+            .is_some_and(|stop| !stop.archive)
+    }
+
     fn ask(&mut self, action: Action, w: &mut Window, cx: &mut Context<Self>) {
         self.show(Panel::Confirm(action), w, cx);
         // Start on the safe answer, so Enter never stops anything by default.
@@ -468,6 +475,11 @@ impl Kernel {
         } else if self.ends_for_all(key) {
             // Nothing is lost here, but another device may be using it.
             self.rpc(key, "acp_viewers", json!({}), |app, key, others, w, cx| {
+                if others.as_ref().is_err_and(|e| sessions::host_rejected(e)) {
+                    app.drop_session(&key, cx);
+                    cx.notify();
+                    return;
+                }
                 let others = others.ok().and_then(|n| n.as_u64());
                 let idle = |e| app.work(e).0 == Work::Idle;
                 if others == Some(0) && app.catalog.get(&key).is_some_and(idle) {
@@ -566,6 +578,11 @@ impl Kernel {
                         app.notices
                             .offer(Severity::Info, text, offer, Some(NOTICE_TIME));
                     }
+                    app.advance_stops(w, cx);
+                }
+                Err(e) if sessions::host_rejected(&e) => {
+                    // There is no attached process to close on this route.
+                    app.drop_session(&key, cx);
                     app.advance_stops(w, cx);
                 }
                 Err(e) => {
@@ -1698,6 +1715,23 @@ pub(super) mod tests {
     fn hosted(app: &mut Kernel, key: &str) {
         app.mesh["network"] = json!("net");
         app.sessions.get_mut(key).unwrap().wire["hostProtocol"] = json!(ENDS_FOR_ALL);
+    }
+
+    #[gpui_kit::test]
+    fn stopped_host_cannot_block_a_confirmed_end(cx: &mut TestAppContext) {
+        let (app, cx) = open(cx);
+        app.update_in(cx, |app, w, cx| {
+            let mut jobs = serve(app);
+            let key = add(app, "a", true, w, cx);
+            hosted(app, &key);
+            work_on(app, &key);
+            app.confirmed(Action::Close(key.clone()), w, cx);
+            let (_, cancel) = take(&mut jobs, "acp_cancel").remove(0);
+            cancel(app, Err("Kernel session host stopped".into()), w, cx);
+            assert!(!app.is_stopping(&key));
+            assert!(!app.sessions.contains_key(&key));
+            assert!(app.catalog.get(&key).is_some());
+        });
     }
 
     #[gpui_kit::test]

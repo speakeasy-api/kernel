@@ -853,6 +853,18 @@ impl Kernel {
                         })),
                 )
             })
+            .when(session.connected() && !session.closing, |el| {
+                let key = entry.key.clone();
+                el.child(
+                    button("end-agent", "End agent")
+                        .label(format!(
+                            "End agent process for {}",
+                            self.session_title(entry)
+                        ))
+                        .text_color(rgb(MUTED))
+                        .on_click(cx.listener(move |a, _, w, cx| a.close_session(&key, w, cx))),
+                )
+            })
             .child(
                 control("more")
                     .size(px(26.))

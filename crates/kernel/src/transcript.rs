@@ -880,6 +880,28 @@ impl Transcript {
         self.echoes.push_back(index);
     }
 
+    /// Roll back only the lone optimistic turn, never an echoed or active reply.
+    pub(super) fn retract_undelivered(&mut self) -> bool {
+        if !self.running
+            || self.progressed()
+            || self.submissions.len() != 1
+            || !self
+                .sent
+                .as_ref()
+                .is_some_and(|sent| !sent.echoed && sent.turn + 1 == self.turns.len())
+        {
+            return false;
+        }
+        self.sent = None;
+        self.submissions.clear();
+        self.echoes.retain(|&i| i + 1 < self.turns.len());
+        self.turns.pop();
+        self.started = None;
+        self.running = false;
+        self.revision += 1;
+        true
+    }
+
     /// A prompt response acknowledges delivery; root state_update ends the turn.
     pub fn finish(&mut self, result: Result<Value, String>) {
         let Some(index) = self.submissions.pop_front() else {

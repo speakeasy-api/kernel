@@ -1,5 +1,15 @@
 use super::*;
 
+const HOST_RETRIES: u8 = 2;
+
+// These failures precede dispatch. A disconnect can mean only the reply was lost.
+pub(super) fn host_rejected(error: &str) -> bool {
+    matches!(
+        error,
+        "Kernel session host stopped" | "Session is not attached on this device"
+    )
+}
+
 fn attach_args(entry: &Entry, alias: &str, attach: Value, only: bool) -> Value {
     let h = &entry.harness;
     json!({"executable":h["executable"],"args":h["args"],"cwd":h["cwd"],
@@ -515,6 +525,27 @@ impl Kernel {
                     }
                     return;
                 }
+                if let Err(error) = &r
+                    && let Some(s) = app.sessions.get_mut(&key)
+                    && s.host_retries < HOST_RETRIES
+                    && (attach == "new" || s.host_retries > 0 && !s.queued.is_empty())
+                    && !s.halted && !s.closing
+                {
+                    // Some agents persist a session only after its first prompt.
+                    let missing = expected.as_deref().is_some_and(|id| dispatch::session_gone(error, id))
+                        && s.state.turns.is_empty()
+                        && app.catalog.get(&key).is_some_and(|e| e.branch.is_none());
+                    if missing || host_rejected(error) {
+                        s.host_retries += 1;
+                        app.aliases.remove(&alias);
+                        s.alias.clear();
+                        s.connecting = false;
+                        let retry = if missing { json!("new") } else { attach };
+                        if app.connect_via(&key, retry, false, host.clone()) {
+                            return;
+                        }
+                    }
+                }
                 let result = r.and_then(|wire| {
                     if !valid_identity(expected.as_deref(), &wire) {
                         app.call(&host, "acp_disconnect", json!({"connectionId":alias}), |_,_,_,_| {});
@@ -548,6 +579,9 @@ impl Kernel {
             return;
         };
         session.connecting = false;
+        if session.queued.is_empty() {
+            session.host_retries = 0;
+        }
         let remote_recovery = only && self.catalog.get(key).is_some_and(|e| !e.host.is_empty());
         let early = std::mem::take(&mut session.attaching);
         let mut wire = match result {
@@ -555,6 +589,7 @@ impl Kernel {
             result => {
                 self.aliases.remove(&session.alias);
                 session.alias.clear();
+                let retrying = std::mem::take(&mut session.host_retries) > 0;
                 if remote_recovery {
                     // The process may have finished between discovery and
                     // subscription. Leave selection and saved history alone.
@@ -579,6 +614,9 @@ impl Kernel {
                     }
                 } else {
                     session.state.error = Some(error);
+                    if retrying {
+                        self.hold_queue(key);
+                    }
                 }
                 return;
             }
@@ -673,6 +711,10 @@ impl Kernel {
         } else {
             return;
         };
+        self.session_events(&host, data, w, cx);
+    }
+
+    fn session_events(&mut self, host: &str, data: Value, w: &mut Window, cx: &mut Context<Self>) {
         let mut changed = HashSet::new();
         for event in data.as_array().into_iter().flatten() {
             let Some(alias) = event["connectionId"].as_str() else {
@@ -710,6 +752,7 @@ impl Kernel {
                 s.alias.clear();
                 s.connecting = false;
                 s.stopping = None;
+                s.host_retries = 0;
             }
             let closing = s.closing;
             let ended = busy && !s.state.running;
@@ -1007,6 +1050,36 @@ impl Kernel {
                 result
             };
             let s = app.sessions.get_mut(&key).unwrap();
+            let rejected = result.as_ref().is_err_and(|e| host_rejected(e));
+            if rejected
+                && !managed
+                && !steer
+                && !s.halted
+                && !s.closing
+                && s.stopping.is_none()
+                && s.host_retries < HOST_RETRIES
+                && app
+                    .catalog
+                    .get(&key)
+                    .is_some_and(|e| e.session_id.is_some())
+                && s.state.retract_undelivered()
+            {
+                app.aliases.remove(&s.alias);
+                s.alias.clear();
+                s.host_retries += 1;
+                s.queued.put_now(0, (text, blocks));
+                app.save_unsent(cx);
+                // Resume through normal identity checks, history replay and
+                // settings restoration before the queue can send again.
+                if !app.connect(&key, json!("resume"), false) {
+                    let s = app.sessions.get_mut(&key).unwrap();
+                    s.host_retries = 0;
+                    s.state.error = result.err();
+                }
+                cx.notify();
+                return;
+            }
+            s.host_retries = 0;
             let busy = s.state.running;
             // Once the agent has done some of the work, the conversation holds
             // the prompt. Offering it as a draft too would invite a repeat.
@@ -1031,6 +1104,14 @@ impl Kernel {
                     };
                     app.unsent.hold(&key, [message]);
                 }
+            }
+            if rejected && returned && !steer && s.state.retract_undelivered() {
+                app.aliases.remove(&s.alias);
+                s.alias.clear();
+                s.state.error = result.err();
+                app.hold_queue(&key);
+                cx.notify();
+                return;
             }
             s.state.finish(result);
             s.state.returned = returned && !steer;
@@ -1078,8 +1159,22 @@ impl Kernel {
             return;
         }
         let args = json!({"sessionId":session.wire["sessionId"]});
-        self.rpc(key, "acp_cancel", args, |app, key, r, _, cx| {
+        self.rpc(key, "acp_cancel", args, |app, key, r, w, cx| {
             if let Err(e) = r {
+                if host_rejected(&e) {
+                    if app.ending_process(&key) {
+                        app.drop_session(&key, cx);
+                    } else {
+                        let s = &app.sessions[&key];
+                        let host = s.route.clone();
+                        let exit =
+                            json!([{"kind":"exit","connectionId":s.alias,"data":{"message":e}}]);
+                        app.session_events(&host, exit, w, cx);
+                    }
+                    app.advance_stops(w, cx);
+                    cx.notify();
+                    return;
+                }
                 app.sessions.get_mut(&key).unwrap().stopping = None;
                 app.fail(Some(&key), "Could not stop this turn.", &e);
                 cx.notify();

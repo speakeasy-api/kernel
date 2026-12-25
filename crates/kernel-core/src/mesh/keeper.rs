@@ -531,7 +531,9 @@ impl Proxy {
         } else {
             format!(" in {folders}")
         };
-        Err(format!("Off for new sessions, but sessions{which} from an older version of Kernel did not confirm and may still approve by themselves."))
+        Err(format!(
+            "Off for new sessions, but sessions{which} from an older version of Kernel did not confirm and may still approve by themselves."
+        ))
     }
 
     pub fn prune(&self, routes: Option<Routes>) {
@@ -596,10 +598,26 @@ impl Channel {
                 let guard_sweeps = legacy && protocol.is_some_and(|n| n < 8);
                 let mut sweep = None;
                 let mut remote = false;
+                // Only this pipe receives updates for these viewer aliases. If
+                // it closes without an agent exit, their last state is stale.
+                let mut attached = std::collections::HashSet::new();
+                let mut retired = false;
                 loop {
                     if let Some((mut call, reply)) = next.take() {
-                        if let Call::Dispatch(client, command, _) = &call {
+                        let mut attaching = None;
+                        if let Call::Dispatch(client, command, args) = &call {
                             remote |= client != LOCAL && command == "acp_connect";
+                            if let Some(alias) = args["connectionId"].as_str() {
+                                match command.as_str() {
+                                    "acp_connect" => {
+                                        attaching = Some((client.clone(), alias.to_owned()))
+                                    }
+                                    "acp_disconnect" => {
+                                        attached.remove(&(client.clone(), alias.to_owned()));
+                                    }
+                                    _ => (),
+                                }
+                            }
                         }
                         // Old keepers prune *all* missing viewers at once. Defer
                         // that destructive call until the host reports no work
@@ -612,7 +630,7 @@ impl Channel {
                             call = Call::States;
                         }
                         id += 1;
-                        pending.insert(id, reply);
+                        pending.insert(id, (reply, attaching));
                         if write(&mut writer, (id, call)).await.is_err() {
                             break;
                         }
@@ -635,7 +653,8 @@ impl Channel {
                         line = lines.next_line() => match line.and_then(decode) {
                             Ok(Message::Reply(0, result)) => {
                                 if probe.take() == Some(id) && result.is_ok_and(|v| v == true || v.as_array().is_some_and(Vec::is_empty)) {
-                                    return;
+                                    retired = true;
+                                    break;
                                 }
                             }
                             Ok(Message::Reply(request, result)) => {
@@ -646,9 +665,21 @@ impl Channel {
                                         continue;
                                     }
                                 }
-                                if let Some(reply) = pending.remove(&request) { let _ = reply.send(Ok(result)); }
+                                if let Some((reply, attaching)) = pending.remove(&request) {
+                                    if let (Ok(_), Some(viewer)) = (&result, attaching) {
+                                        attached.insert(viewer);
+                                    }
+                                    let _ = reply.send(Ok(result));
+                                }
                             }
                             Ok(Message::Events(client, events)) => {
+                                for event in &events {
+                                    if event["kind"] == "exit" {
+                                        if let Some(alias) = event["connectionId"].as_str() {
+                                            attached.remove(&(client.clone(), alias.to_owned()));
+                                        }
+                                    }
+                                }
                                 if client == LOCAL { emit(events); }
                                 else if let Some(registry) = sessions.upgrade() {
                                     registry.send_remote(client, events).await;
@@ -660,6 +691,18 @@ impl Channel {
                 }
                 // Never retry a possibly delivered prompt.
                 pending.clear();
+                for (client, alias) in attached {
+                    let events = vec![serde_json::json!({"kind":"exit", "connectionId":alias,
+                        "data":{"message":"Kernel session host disconnected"}})];
+                    if client == LOCAL {
+                        emit(events);
+                    } else if let Some(registry) = sessions.upgrade() {
+                        registry.send_remote(client, events).await;
+                    }
+                }
+                if retired {
+                    return;
+                }
             }
         });
         Self(tx)
@@ -667,15 +710,11 @@ impl Channel {
 
     async fn ask(&self, call: Call) -> Reply {
         let (tx, rx) = oneshot::channel();
-        let _ = self.0.send((call, tx));
-        // The task ends only after its host reported that no session is left.
-        rx.await.unwrap_or_else(|_| {
-            Err(if self.0.is_closed() {
-                Lost::Gone
-            } else {
-                Lost::Unreachable("Kernel session host disconnected".into())
-            })
-        })
+        // Gone guarantees the request never reached the host. A dropped
+        // reply is ambiguous, even if the channel has since closed.
+        self.0.send((call, tx)).map_err(|_| Lost::Gone)?;
+        rx.await
+            .unwrap_or_else(|_| Err(Lost::Unreachable("Kernel session host disconnected".into())))
     }
 
     pub async fn call(&self, call: Call) -> Response {
@@ -823,6 +862,58 @@ mod tests {
             assert_eq!(previous(&format!("{prefix}v2.sock")), prefix == PREFIX);
         }
         assert!(!previous(&format!("{PREFIX}v3-bad.sock")));
+    }
+
+    #[tokio::test]
+    async fn stopped_host_distinguishes_rejected_calls_from_lost_replies() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let channel = Channel(tx);
+        let (reply, ()) = tokio::join!(channel.ask(Call::States), async move {
+            let request = rx.recv().await.unwrap();
+            drop(rx);
+            drop(request);
+        });
+        assert!(matches!(reply, Err(Lost::Unreachable(_))));
+        assert!(matches!(channel.ask(Call::States).await, Err(Lost::Gone)));
+    }
+
+    #[tokio::test]
+    async fn stopped_host_notifies_attached_viewers_on_socket_loss() {
+        let dir = tempfile::tempdir_in(socket_dir().unwrap()).unwrap();
+        let path = dir.path().join(format!("{PREFIX}v7.sock"));
+        let listener = UnixListener::bind(&path).unwrap();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let emit = Arc::new(move |events| tx.send(events).unwrap());
+        let channel = Channel::start(Weak::new(), emit, Ok(path), true);
+        let server = async {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (reader, mut writer) = stream.into_split();
+            writer.write_u8(1).await.unwrap();
+            let mut lines = BufReader::new(reader).lines();
+            let (id, _): (u64, Call) = decode(lines.next_line().await.unwrap()).unwrap();
+            write(
+                &mut writer,
+                Message::Reply(id, Ok(json!({"sessionId":"a"}))),
+            )
+            .await
+            .unwrap();
+            // Abrupt EOF, no final agent event.
+        };
+        let client = async {
+            let args = json!({"connectionId":"view","attach":"resume"});
+            channel
+                .call(Call::Dispatch(LOCAL.into(), "acp_connect".into(), args))
+                .await
+                .unwrap();
+            let events = rx.recv().await.unwrap();
+            assert_eq!(events[0]["kind"], "exit");
+            assert_eq!(events[0]["connectionId"], "view");
+        };
+        timeout(Duration::from_secs(5), async {
+            tokio::join!(server, client)
+        })
+        .await
+        .unwrap();
     }
 
     #[tokio::test]
