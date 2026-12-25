@@ -732,7 +732,7 @@ impl Kernel {
             && !s.state.running
             && s.state.pending.is_empty()
             && s.state.error.is_none()
-            && let Some((text, blocks)) = s.queued.pop_front()
+            && let Some((text, blocks)) = s.queued.take_batch()
         {
             self.send(key, text, blocks, cx);
         }

@@ -29,6 +29,16 @@ pub(super) struct Queue {
     revision: u64,
 }
 impl Queue {
+    pub(super) fn take_batch(&mut self) -> Option<Message> {
+        let (mut text, mut blocks) = self.pop_front()?;
+        for (next, content) in self.drain(..) {
+            text.push('\n');
+            text.push_str(&next);
+            blocks.extend(content);
+        }
+        Some((text, blocks))
+    }
+
     fn stamp(&self) -> u64 {
         if self.items.is_empty() {
             0
@@ -510,6 +520,23 @@ mod tests {
     fn message(text: &str) -> Message {
         (text.into(), vec![json!({"type":"text","text":text})])
     }
+    #[test]
+    fn one_batch_drains_all_follow_ups_in_order_with_attachments() {
+        let mut queue = Queue::default();
+        let mut second = message("second");
+        second.1.push(json!({"type":"image","data":"abc"}));
+        let messages = [message("first"), second, message("third")];
+        queue.extend(messages.clone());
+
+        let (text, blocks) = queue.take_batch().unwrap();
+        assert_eq!(text, "first\nsecond\nthird");
+        assert_eq!(
+            blocks,
+            messages.into_iter().flat_map(|m| m.1).collect::<Vec<_>>()
+        );
+        assert_eq!(queue.take_batch(), None);
+    }
+
     fn texts(messages: &[Message]) -> Vec<&str> {
         messages.iter().map(|m| m.0.as_str()).collect()
     }

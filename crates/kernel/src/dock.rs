@@ -726,14 +726,9 @@ impl Kernel {
         {
             return true;
         }
-        let queued = std::mem::take(&mut self.sessions.get_mut(key).unwrap().queued);
-        let text = queued
-            .iter()
-            .map(|(text, _)| text.as_str())
-            .collect::<Vec<_>>()
-            .join("\n");
-        let blocks = queued.into_iter().flat_map(|(_, blocks)| blocks).collect();
-        self.send(key, text, blocks, cx);
+        if let Some((text, blocks)) = self.sessions.get_mut(key).unwrap().queued.take_batch() {
+            self.send(key, text, blocks, cx);
+        }
         true
     }
     /// Nothing that waits for the agent may start by itself any more.
