@@ -1209,7 +1209,7 @@ impl Workspace {
         } else if absolute(&folder) {
             self.origin = Some(Origin {
                 host: self.host.clone(),
-                machine: self.machine_title(&self.host),
+                machine: self.machine_mention(&self.host),
                 folder: folder.clone(),
                 copy: false,
             });
@@ -1222,6 +1222,16 @@ impl Workspace {
             .iter()
             .find(|(h, _)| h == host)
             .map_or_else(|| label(host), |(_, name)| name.clone())
+    }
+
+    /// The same name inside a sentence.
+    fn machine_mention(&self, host: &str) -> String {
+        let name = self.machine_title(host);
+        if name == "This computer" {
+            "this computer".into()
+        } else {
+            name
+        }
     }
 
     fn profile(&self) -> Option<&preferences::Profile> {
@@ -2567,7 +2577,7 @@ impl Workspace {
             let text = format!(
                 "{} lists its choices once it has run on {}. Until then it uses its own default.",
                 self.agent_name(),
-                self.machine_title(&self.host)
+                self.machine_mention(&self.host)
             );
             return col().mt(px(10.)).gap(px(10.)).child(caption(name)).child(
                 div()
@@ -4188,7 +4198,7 @@ mod tests {
             p.set_task("Go", w, cx);
             p.move_to(1, cx);
             let origin = p.origin.as_mut().unwrap();
-            assert_eq!((origin.machine.as_str(), origin.copy), ("This computer", false));
+            assert_eq!((origin.machine.as_str(), origin.copy), ("this computer", false));
             origin.copy = true;
             assert_eq!(p.harness(cx).err().unwrap(), "A custom command can’t start in a copy. Choose a harness.");
             p.keep_folder();
