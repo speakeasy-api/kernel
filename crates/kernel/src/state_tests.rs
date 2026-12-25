@@ -326,7 +326,8 @@ fn a_background_failure_never_looks_finished(cx: &mut TestAppContext) {
         assert_eq!(activity(app, &key), Activity::Working);
         idle(app, "a", "end_turn", w, cx);
         assert_eq!(activity(app, &key), Activity::Unread);
-        assert!(asks(app, &key, w, cx));
+        assert!(!asks(app, &key, w, cx), "a reply holds up nothing");
+        assert_eq!(app.unread_rows(), [key]);
     });
 }
 
@@ -645,6 +646,289 @@ fn nothing_hides_a_session_that_waits(cx: &mut TestAppContext) {
             assert_eq!(app.active(), Some(key.as_str()), "{how}: shortcut");
         });
     }
+}
+
+#[gpui_kit::test]
+fn an_unread_reply_stays_in_view_and_apart_from_what_needs_the_user(cx: &mut TestAppContext) {
+    type Hide = fn(&mut Kernel);
+    let ways: [(&str, Hide); 4] = [
+        ("nothing", |_| ()),
+        ("hidden workspace", |app| {
+            let hidden = &mut app.catalog.settings.hidden_workspaces;
+            hidden.insert("/work/a".into());
+        }),
+        ("folded workspace", |app| {
+            let folded = &mut app.catalog.settings.folded_workspaces;
+            folded.insert("/work/a".into());
+        }),
+        ("another machine chosen", |app| {
+            app.show_machine(Some("desk"))
+        }),
+    ];
+    let (app, cx) = open(cx);
+    for (how, hide) in ways {
+        app.update_in(cx, |app, w, cx| {
+            app.catalog.active = None;
+            app.catalog.sessions.clear();
+            app.sessions.clear();
+            app.held = None;
+            app.catalog.settings = Default::default();
+            app.show_machine(None);
+            let read = add(app, "a", true, w, cx);
+            let blocked = add(app, "c", true, w, cx);
+            open_session(app, "b", w, cx);
+            work_on(app, &read);
+            idle(app, "a", "end_turn", w, cx);
+            permission(app, "c", w, cx);
+            hide(app);
+            app.sync(w, cx);
+            assert_eq!(app.unread_rows(), [read.clone()], "{how}: listed");
+            assert_eq!(app.waiting_rows(), [blocked.clone()], "{how}");
+            assert!(!asks(app, &read, w, cx));
+            assert_eq!(app.badge_count(), Some(1), "{how}: only the blocked one");
+            // What holds up an agent comes first, however old it is.
+            app.execute(palette::Command::Waiting, w, cx);
+            assert_eq!(app.active(), Some(blocked.as_str()), "{how}: first");
+            answered(app, "c", w, cx);
+            app.execute(palette::Command::Waiting, w, cx);
+            assert_eq!(app.active(), Some(read.as_str()), "{how}: then this");
+            assert_eq!(app.unread_rows(), [read.clone()], "{how}: in its place");
+            assert!(app.unread().is_empty(), "{how}: read");
+        });
+    }
+}
+
+#[gpui_kit::test]
+fn a_child_that_needs_the_user_is_not_below_an_unread_parent(cx: &mut TestAppContext) {
+    let (app, cx) = open(cx);
+    app.update_in(cx, |app, w, cx| {
+        let parent = add(app, "parent", true, w, cx);
+        let child = add(app, "child", true, w, cx);
+        app.catalog.get_mut(&child).unwrap().harness["parentKey"] =
+            json!("agent\n/work/parent\nparent");
+        work_on(app, &parent);
+        idle(app, "parent", "end_turn", w, cx);
+        permission(app, "child", w, cx);
+        assert_eq!(app.waiting_rows(), [child]);
+        assert_eq!(app.unread_rows(), [parent]);
+    });
+}
+
+// Work that goes on beside the main agent
+
+fn linked(app: &mut Kernel, key: &str) {
+    let wire = app.sessions[key].wire.clone();
+    app.dock_connected(key, &wire);
+}
+
+fn child(app: &mut Kernel, id: &str, state: &str, w: &mut Window, cx: &mut Context<Kernel>) {
+    let u = json!({"sessionUpdate":"subagent_update","sessionId":id,"title":id,"state":{"state":state}});
+    update(app, "a", u, w, cx);
+}
+
+#[gpui_kit::test]
+fn an_idle_agent_with_others_at_work_is_never_ready(cx: &mut TestAppContext) {
+    let (app, cx) = open(cx);
+    app.update_in(cx, |app, w, cx| {
+        let key = open_session(app, "a", w, cx);
+        linked(app, &key);
+        work_on(app, &key);
+        child(app, "one", "running", w, cx);
+        child(app, "two", "running", w, cx);
+        assert_eq!(activity(app, &key), Activity::Working, "all of them work");
+        app.cancel(&key, cx);
+        assert_eq!(activity(app, &key), Activity::Stopping);
+        idle(app, "a", "cancelled", w, cx);
+
+        // The header, rows, palette and dialogs count the same work.
+        assert_eq!(activity(app, &key), Activity::Background);
+        let label = |app: &Kernel| app.state_label(app.catalog.get(&key).unwrap()).0;
+        assert_eq!(label(app), "2 agents working");
+        let row = app.session_status(app.catalog.get(&key).unwrap()).0;
+        assert_eq!(row, "2 agents working");
+        assert_eq!(app.background(&key).count(), "2 agents");
+        assert!(!asks(app, &key, w, cx), "nothing is wanted of the user");
+
+        child(app, "one", "idle", w, cx);
+        assert_eq!(label(app), "1 agent working");
+        child(app, "two", "idle", w, cx);
+        assert_eq!(activity(app, &key), Activity::Ready);
+        assert_eq!(label(app), "Ready");
+    });
+}
+
+#[gpui_kit::test]
+fn a_reply_is_not_announced_as_the_end_while_others_work(cx: &mut TestAppContext) {
+    let (app, cx) = open(cx);
+    cx.update(|w, _| w.activate_window());
+    cx.run_until_parked();
+    app.update_in(cx, |app, w, cx| {
+        let key = add(app, "a", true, w, cx);
+        open_session(app, "b", w, cx);
+        linked(app, &key);
+        work_on(app, &key);
+        child(app, "one", "running", w, cx);
+        idle(app, "a", "end_turn", w, cx);
+        app.attention_tick(w, cx);
+        assert_eq!(app.alert_labels(), ["Replied · 1 agent working"]);
+        assert_eq!(app.unread_rows(), [key.clone()], "there is a reply to read");
+
+        // The agent may go on once the last helper is done, so wait a little.
+        child(app, "one", "idle", w, cx);
+        app.attention_tick(w, cx);
+        assert_eq!(app.alert_labels(), ["Replied · 1 agent working"]);
+        app.rested(&key);
+        app.attention_tick(w, cx);
+        assert_eq!(app.alert_labels(), ["Finished"]);
+
+        // A new turn speaks for itself.
+        work_on(app, &key);
+        child(app, "one", "running", w, cx);
+        idle(app, "a", "end_turn", w, cx);
+        child(app, "one", "idle", w, cx);
+        work_on(app, &key);
+        app.rested(&key);
+        app.attention_tick(w, cx);
+        assert_eq!(app.alert_labels(), ["Replied · 1 agent working"]);
+    });
+}
+
+// The session list
+
+#[gpui_kit::test]
+fn the_session_list_is_one_stop_for_the_keyboard(cx: &mut TestAppContext) {
+    let (app, cx) = open(cx);
+    cx.simulate_resize(size(px(1000.), px(600.)));
+    let keys = app.update_in(cx, |app, w, cx| {
+        app.panel = Panel::None;
+        app.sidebar = true;
+        let keys: Vec<_> = (0..30)
+            .map(|i| add(app, &format!("s{i:02}"), true, w, cx))
+            .collect();
+        app.catalog.active = Some(keys[2].clone());
+        app.sync(w, cx);
+        app.focus(w, cx);
+        cx.notify();
+        keys
+    });
+    cx.run_until_parked();
+    let at = |cx: &mut gpui_kit::VisualTestContext| {
+        cx.run_until_parked();
+        app.update_in(cx, |app, w, cx| app.focused_row(w, cx))
+    };
+    let bounds = |id: &str, cx: &mut gpui_kit::VisualTestContext| {
+        cx.run_until_parked();
+        app.read_with(cx, |app, _| app.row_bounds(id))
+    };
+    let on = |id: &str| Some((id.to_owned(), true));
+    let project = |i: usize| format!("workspace /work/s{i:02}");
+    let before = bounds(&keys[2], cx).expect("the open session is in view");
+
+    // F6 leads to the open session, and nothing changes its height.
+    cx.simulate_keystrokes("f6");
+    assert_eq!(at(cx), on(&keys[2]));
+    assert_eq!(bounds(&keys[2], cx), Some(before));
+
+    // Tab goes on to the actions of this row, and then out of the list.
+    cx.simulate_keystrokes("tab");
+    assert_eq!(at(cx), Some((keys[2].clone(), false)));
+    cx.simulate_keystrokes("shift-tab");
+    assert_eq!(at(cx), on(&keys[2]));
+    let mut inside = 0;
+    loop {
+        cx.simulate_keystrokes("tab");
+        if at(cx).is_none() {
+            break;
+        }
+        inside += 1;
+        assert!(inside < 9, "the other rows are no stops");
+    }
+    cx.simulate_keystrokes("shift-tab");
+    assert_eq!(at(cx), on(&keys[2]));
+
+    // Arrows move between the rows and take the view with them.
+    cx.simulate_keystrokes("down");
+    assert_eq!(at(cx), on(&project(3)));
+    cx.simulate_keystrokes("up up");
+    assert_eq!(at(cx), on(&project(2)));
+    cx.simulate_keystrokes("end");
+    assert_eq!(at(cx), on(&keys[29]));
+    assert!(bounds(&keys[29], cx).is_some(), "the last row is in view");
+    cx.simulate_keystrokes("home");
+    assert_eq!(at(cx), on(&project(0)));
+    assert!(bounds(&project(0), cx).is_some());
+
+    // Left and right fold a project. The row keeps the keyboard.
+    cx.simulate_keystrokes("left");
+    assert_eq!(at(cx), on(&project(0)));
+    app.read_with(cx, |app, _| {
+        assert!(!app.sidebar_order().contains(&keys[0]))
+    });
+    cx.simulate_keystrokes("right down");
+    assert_eq!(at(cx), on(&keys[0]));
+    cx.simulate_keystrokes("left");
+    assert_eq!(at(cx), on(&project(0)), "on to its project");
+
+    // A row that goes away leaves the keyboard with its neighbour.
+    cx.simulate_keystrokes("down");
+    app.update_in(cx, |app, w, cx| {
+        app.set_archived(&keys[0], true);
+        app.sync(w, cx);
+        cx.notify();
+    });
+    let near = at(cx).expect("still in the list");
+    assert!([project(0), project(1)].contains(&near.0), "{near:?}");
+
+    // Enter opens the row.
+    cx.simulate_keystrokes("end up up");
+    let (row, _) = at(cx).unwrap();
+    assert!(keys.contains(&row), "{row}");
+    cx.simulate_keystrokes("enter");
+    cx.simulate_event(KeyUpEvent {
+        keystroke: Keystroke::parse("enter").unwrap(),
+    });
+    cx.run_until_parked();
+    app.read_with(cx, |app, _| assert_eq!(app.active(), Some(row.as_str())));
+
+    // It works the same over the page of a narrow window.
+    cx.simulate_resize(size(px(680.), px(600.)));
+    cx.run_until_parked();
+    app.update_in(cx, |app, w, cx| app.toggle(w, cx));
+    cx.run_until_parked();
+    cx.simulate_keystrokes("f6");
+    assert_eq!(at(cx), on(&row));
+}
+
+#[gpui_kit::test]
+fn new_rows_do_not_move_the_list_under_the_reader(cx: &mut TestAppContext) {
+    let (app, cx) = open(cx);
+    cx.simulate_resize(size(px(1000.), px(600.)));
+    let keys = app.update_in(cx, |app, w, cx| {
+        app.panel = Panel::None;
+        app.sidebar = true;
+        let keys: Vec<_> = (0..30)
+            .map(|i| add(app, &format!("s{i:02}"), true, w, cx))
+            .collect();
+        app.catalog.active = Some(keys[20].clone());
+        app.sync(w, cx);
+        cx.notify();
+        keys
+    });
+    let bounds = |cx: &mut gpui_kit::VisualTestContext| {
+        cx.run_until_parked();
+        app.read_with(cx, |app, _| app.row_bounds(&keys[20]))
+    };
+    let before = bounds(cx).expect("the open session is in view");
+    app.update_in(cx, |app, w, cx| {
+        permission(app, "s01", w, cx);
+        work_on(app, &keys[3]);
+        idle(app, "s03", "end_turn", w, cx);
+        assert_eq!(app.waiting_rows().len() + app.unread_rows().len(), 2);
+        cx.notify();
+    });
+    let after = bounds(cx).expect("still in view");
+    let moved = f32::from(after.top() - before.top()).abs();
+    assert!(moved <= 1., "{moved}");
 }
 
 #[gpui_kit::test]

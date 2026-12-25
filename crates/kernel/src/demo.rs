@@ -87,6 +87,10 @@ const SCENES: &[(&str, &str)] = &[
         "Stopped turn with an unfinished tool and held messages",
     ),
     (
+        "stopped-agents",
+        "Stopped main agent with subagents still at work",
+    ),
+    (
         "attention",
         "Background sessions that failed, crashed and finished",
     ),
@@ -711,7 +715,9 @@ impl World {
             "empty" => None,
             "working" | "compact" | "stopping" | "stopped" => Some("steer"),
             "send-blocked" => Some("contrast"),
-            "agents" | "agents-stop" | "agent-page" | "agent-request" => Some("roster"),
+            "agents" | "agents-stop" | "stopped-agents" | "agent-page" | "agent-request" => {
+                Some("roster")
+            }
             "permission" | "permission-several" | "crowded" => Some("permission"),
             "offline" | "offline-held" => Some("offline"),
             "confirm-archive" | "confirm-close" => Some("steer"),
@@ -1884,7 +1890,7 @@ fn keys(options: &Options) -> Vec<Step> {
         "find" | "find-notice" => "cmd-f r e f u n d",
         "find-none" => "cmd-f z e b r a",
         "focus-form" => "tab tab tab tab tab tab tab tab tab tab",
-        "focus-sidebar" => "tab tab tab tab tab tab",
+        "focus-sidebar" => "f6",
         "numbers" => "hold",
         _ => "",
     };
@@ -2119,6 +2125,7 @@ fn stage(app: &mut Kernel, scene: &str, w: &mut Window, cx: &mut Context<Kernel>
                 app.aliases.retain(|_, key| key != "steer");
             }
         }
+        "stopped-agents" => app.cancel("roster", cx),
         "attention" => {
             let failed = json!({"sessionId":"tide", "update":{"sessionUpdate":"state_update", "state":"idle",
                 "stopReason":"error", "error":{"message":"The model provider is overloaded (529)."}}});

@@ -609,13 +609,17 @@ impl Kernel {
         let (status, color, mark) = match &agent {
             Some(dock::Shown {
                 asks: Some(ask), ..
-            }) => (*ask, AMBER, AMBER),
-            Some(agent) if agent.failed => (agent.status, RED, RED),
-            Some(agent) if agent.working => (agent.status, MUTED, TX),
-            Some(agent) => (agent.status, MUTED, DIM),
+            }) => (ask.to_string(), AMBER, AMBER),
+            Some(agent) if agent.failed => (agent.status.into(), RED, RED),
+            Some(agent) if agent.working => (agent.status.into(), MUTED, TX),
+            Some(agent) => (agent.status.into(), MUTED, DIM),
             None => {
                 let activity = self.activity(entry);
-                let (status, color) = self.state_label(entry);
+                let (mut status, color) = self.state_label(entry);
+                let rest = self.background(&entry.key);
+                if activity == Activity::Failed && rest.total() > 0 {
+                    status = format!("{status} · {}", rest.state());
+                }
                 match activity {
                     Activity::Ready => (status, color, GREEN),
                     Activity::Offline | Activity::Idle => (status, color, DIM),
@@ -632,7 +636,7 @@ impl Kernel {
             .text_size(scaled(12.5))
             .id("session-state")
             .role(Role::Status)
-            .aria_label(status)
+            .aria_label(status.clone())
             .flex()
             .items_center()
             .min_w_0()
@@ -644,7 +648,7 @@ impl Kernel {
             .child(div().min_w_0().truncate().child(if narrow {
                 format!("{status} · {}", workspace(entry))
             } else {
-                status.to_owned()
+                status
             }));
         let name = agent
             .as_ref()
@@ -853,8 +857,12 @@ impl Kernel {
 
     /// Take the keyboard to the next part of the window, or the one before it.
     pub(super) fn step_region(&mut self, forward: bool, w: &mut Window, cx: &mut Context<Self>) {
-        if self.dialog_open() || self.compact && self.sidebar {
+        if self.dialog_open() {
             return;
+        }
+        // Over the page, the sidebar is the only part there is.
+        if self.compact && self.sidebar {
+            return self.focus_rows(w, cx);
         }
         let regions = self.regions(w);
         let here = if self.regions.sidebar.contains_focused(w, cx) {
@@ -872,7 +880,7 @@ impl Kernel {
         let at = at.unwrap_or(regions.len() - 1) as isize;
         let by = if forward { 1 } else { -1 };
         match regions[(at + by).rem_euclid(regions.len() as isize) as usize] {
-            Region::Sidebar => w.focus(&self.regions.sidebar, cx),
+            Region::Sidebar => self.focus_rows(w, cx),
             Region::Conversation => w.focus(&self.regions.conversation, cx),
             Region::Request => self.questions.update(cx, |q, cx| q.take_focus(w, cx)),
             Region::Changes => self.focus_review(w, cx),
@@ -1405,9 +1413,9 @@ impl Kernel {
                                         a.session_row(
                                             &ids[i],
                                             i,
-                                            true,
-                                            false,
+                                            sidebar::Place::Found,
                                             sidebar::Reveal::Nothing,
+                                            None,
                                             cx,
                                         )
                                     })

@@ -9,17 +9,43 @@ fn hint(text: impl Into<SharedString>) -> impl Fn(&mut Window, &mut App) -> AnyV
 }
 
 const SHOW_FAMILIES: usize = 6;
-const WAITING_ROWS: usize = 3;
 /// Fades the mark of a session that is not running.
 pub(super) const IDLE: f32 = 0.8;
 
 struct SidebarRows {
     waiting: Vec<SidebarRow>,
+    unread: Vec<SidebarRow>,
     workspaces: Vec<SidebarRow>,
     count: usize,
 }
 
-/// A session opened from "Needs you". It keeps its place there, although it no
+impl SidebarRows {
+    /// The rows that sessions have, in the order of the sidebar.
+    fn all(self, unread: usize) -> Vec<SidebarRow> {
+        let mut rows = self.waiting;
+        if !self.unread.is_empty() {
+            rows.push(SidebarRow::Unread(unread));
+        }
+        rows.extend(self.unread);
+        rows.extend(self.workspaces);
+        rows
+    }
+}
+
+/// Where a session row is, which decides what it has to say.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Place {
+    /// Among the results of a search.
+    Found,
+    /// Under "Needs you".
+    Waiting,
+    /// Under "Unread".
+    Unread,
+    /// Under its project.
+    Project,
+}
+
+/// A session opened from "Needs you" or "Unread". It keeps its place there, although it no
 /// longer counts, until another session opens.
 pub(super) struct Held {
     pub(super) key: String,
@@ -28,6 +54,8 @@ pub(super) struct Held {
 }
 
 enum SidebarRow {
+    /// Above the unread sessions, with their count.
+    Unread(usize),
     HiddenWorkspaces(usize),
     ShowWorkspace {
         id: String,
@@ -43,7 +71,7 @@ enum SidebarRow {
         key: String,
         child: bool,
         children: usize,
-        waiting: bool,
+        place: Place,
     },
     More {
         id: String,
@@ -52,15 +80,30 @@ enum SidebarRow {
     },
 }
 
-/// `keep` names the children that a disclosure never hides. Families outside
-/// "Needs you" have no disclosure.
+impl SidebarRow {
+    fn id(&self) -> (String, Place) {
+        let id = match self {
+            SidebarRow::Unread(_) => UNREAD.into(),
+            SidebarRow::Session { key, place, .. } => return (key.clone(), *place),
+            SidebarRow::HiddenWorkspaces(_) => "hidden".into(),
+            SidebarRow::ShowWorkspace { id, .. } => format!("show {id}"),
+            SidebarRow::Workspace { id, .. } => format!("workspace {id}"),
+            SidebarRow::More { id, .. } => format!("more {id}"),
+        };
+        (id, Place::Project)
+    }
+}
+
+/// `keep` names the children that a disclosure never hides. Families under
+/// their project have no disclosure.
 fn append_family(
     rows: &mut Vec<SidebarRow>,
     family: &[&Entry],
-    waiting: bool,
+    place: Place,
     expanded: bool,
     keep: impl Fn(&Entry) -> bool,
 ) {
+    let waiting = place != Place::Project;
     let foldable = family[1..].iter().filter(|e| waiting && !keep(e)).count();
     for (i, e) in family.iter().enumerate() {
         if i == 0 || !waiting || expanded || keep(e) {
@@ -68,7 +111,7 @@ fn append_family(
                 key: e.key.clone(),
                 child: i != 0,
                 children: if i == 0 { foldable } else { 0 },
-                waiting,
+                place,
             });
         }
     }
@@ -87,6 +130,8 @@ pub(super) enum Activity {
     Stopping,
     Compacting,
     Working,
+    /// The main agent is done, but others that it started are not.
+    Background,
     Ready,
     Offline,
     Idle,
@@ -103,6 +148,7 @@ impl Activity {
             Activity::Stopping => "Stopping",
             Activity::Compacting => "Compacting",
             Activity::Working => "Working",
+            Activity::Background => "Others working",
             Activity::Ready => "Ready",
             Activity::Offline => "Offline",
             Activity::Idle => "Not running",
@@ -122,9 +168,29 @@ impl Activity {
     pub(super) fn busy(self) -> bool {
         matches!(
             self,
-            Activity::Connecting | Activity::Stopping | Activity::Compacting | Activity::Working
+            Activity::Connecting
+                | Activity::Stopping
+                | Activity::Compacting
+                | Activity::Working
+                | Activity::Background
         )
     }
+}
+
+/// How a request reads as the state of its session.
+pub(super) fn request_state(event: &Value) -> &'static str {
+    if event["kind"] == "permission" {
+        "Needs approval"
+    } else {
+        "Needs an answer"
+    }
+}
+
+/// How long ago something happened in a session.
+pub(super) fn last_active(e: &Entry) -> String {
+    chrono::DateTime::parse_from_rfc3339(e.sort_time())
+        .map(|date| palette::age(chrono::Utc::now().timestamp() - date.timestamp()))
+        .unwrap_or_default()
 }
 
 fn row_height() -> Pixels {
@@ -139,8 +205,9 @@ pub(super) enum Reveal {
     Nothing,
     /// The pointer is over it.
     Tools,
-    /// It has keyboard focus, or its actions are open: the whole title, and tools
-    /// on a line of their own.
+    /// The keyboard is on it. It shows the same tools, so nothing moves.
+    Focused,
+    /// Its actions are open on a touch screen, and its title is whole.
     All,
 }
 
@@ -174,70 +241,224 @@ struct TouchRows {
     list: ListState,
 }
 
+/// The rows of the sidebar as one stop for the keyboard. Arrows move between
+/// them, and Tab goes on to the actions of the row that has it.
+pub(super) struct Rows {
+    list: ListState,
+    hovered: std::cell::Cell<Option<usize>>,
+    inner: std::cell::RefCell<RowKeys>,
+}
+
+struct RowKeys {
+    /// What each row is, in order, and the section it is in.
+    ids: Vec<(String, Place)>,
+    handles: HashMap<String, FocusHandle>,
+    /// The row that the keyboard was on last.
+    cursor: Option<String>,
+    /// The row that Tab goes to: the cursor, unless it is out of view.
+    stop: Option<String>,
+    active: Option<String>,
+    /// A row to bring into view, which can take until its height is known.
+    reveal: Option<(String, u8)>,
+    rem: Pixels,
+    /// Whether the heading of the sessions that need the user is above the list.
+    headed: bool,
+}
+
+impl RowKeys {
+    fn find(&self, id: Option<&String>) -> Option<usize> {
+        self.ids.iter().position(|(other, _)| Some(other) == id)
+    }
+    fn is_row(&self, i: usize) -> bool {
+        self.ids.get(i).is_some_and(|(id, _)| id != UNREAD)
+    }
+    fn focused(&self, w: &Window, cx: &App) -> Option<usize> {
+        w.focused(cx)?;
+        self.ids.iter().position(|(id, _)| {
+            let handle = self.handles.get(id);
+            handle.is_some_and(|handle| handle.contains_focused(w, cx))
+        })
+    }
+    fn go(&mut self, i: usize) {
+        let id = self.ids.get(i).map(|(id, _)| id.clone());
+        self.reveal = id.clone().map(|id| (id, 3));
+        self.stop.clone_from(&id);
+        self.cursor = id;
+    }
+}
+
+/// The ID of the heading above the unread sessions.
+const UNREAD: &str = "unread";
+
+impl Rows {
+    pub(super) fn new() -> std::rc::Rc<Self> {
+        std::rc::Rc::new(Self {
+            list: ListState::new(0, ListAlignment::Top, px(228.)),
+            hovered: Default::default(),
+            inner: std::cell::RefCell::new(RowKeys {
+                ids: Vec::new(),
+                handles: HashMap::new(),
+                cursor: None,
+                stop: None,
+                active: None,
+                reveal: None,
+                rem: px(0.),
+                headed: false,
+            }),
+        })
+    }
+
+    fn scrolled(&self) -> bool {
+        let top = self.list.logical_scroll_top();
+        top.item_ix > 0 || top.offset_in_item > px(0.)
+    }
+
+    /// Take over new rows. The first one in view stays where it is, and the
+    /// keyboard stays with its row, or with the next one when that is gone.
+    fn sync(&self, rows: &[SidebarRow], active: Option<&String>, w: &mut Window, cx: &mut App) {
+        let inner = &mut *self.inner.borrow_mut();
+        let ids: Vec<_> = rows.iter().map(SidebarRow::id).collect();
+        let focused = inner.focused(w, cx);
+        if ids != inner.ids {
+            let mut handles = std::mem::take(&mut inner.handles);
+            inner.handles = ids
+                .iter()
+                .map(|(id, _)| {
+                    let handle = handles.remove(id);
+                    (id.clone(), handle.unwrap_or_else(|| cx.focus_handle()))
+                })
+                .collect();
+            let old = std::mem::replace(&mut inner.ids, ids);
+            let headed = matches!(inner.ids.first(), Some((_, Place::Waiting)));
+            if std::mem::replace(&mut inner.headed, headed) != headed && self.scrolled() {
+                // The heading takes a line from the list, or gives it back.
+                let by = row_height();
+                self.list.scroll_by(if headed { by } else { -by });
+            }
+            let top = self.list.logical_scroll_top();
+            let anchor = self.scrolled().then(|| {
+                old.iter()
+                    .enumerate()
+                    .skip(top.item_ix)
+                    .find_map(|(i, id)| {
+                        let item_ix = inner.ids.iter().position(|other| other == id)?;
+                        let same = i == top.item_ix;
+                        let offset_in_item = if same { top.offset_in_item } else { px(0.) };
+                        Some(ListOffset {
+                            item_ix,
+                            offset_in_item,
+                        })
+                    })
+            });
+            let known = |id: &String| inner.handles.get(id).cloned();
+            let handles: Vec<_> = inner.ids.iter().map(|(id, _)| known(id)).collect();
+            self.list
+                .splice_focusable(0..self.list.item_count(), handles);
+            let _ = self.list.clone().with_uniform_item_height(px(38.));
+            self.list.scroll_to(anchor.flatten().unwrap_or_default());
+            // The row with the keyboard is gone.
+            if let Some(at) = focused.filter(|i| !inner.handles.contains_key(&old[*i].0)) {
+                let near = (0..inner.ids.len()).filter(|i| inner.is_row(*i));
+                if let Some(i) = near.min_by_key(|i| i.abs_diff(at)) {
+                    inner.go(i);
+                    let handle = inner.handles[&inner.ids[i].0].clone();
+                    w.focus(&handle, cx);
+                }
+            }
+        }
+        if std::mem::replace(&mut inner.rem, w.rem_size()) != w.rem_size() {
+            self.list.remeasure();
+        }
+        // Follow the selected session, not its index: state changes reorder rows
+        // and must not move the list under the pointer.
+        if inner.active.as_ref() != active {
+            inner.active = active.cloned();
+            if let Some(i) = inner.find(active) {
+                inner.go(i);
+            }
+        }
+        if let Some(i) = inner.focused(w, cx) {
+            let id = Some(inner.ids[i].0.clone());
+            if inner.cursor != id {
+                inner.cursor.clone_from(&id);
+            }
+            inner.stop = id;
+        } else if inner.find(inner.cursor.as_ref()).is_none() {
+            let i = inner.find(active);
+            let i = i.or_else(|| (0..inner.ids.len()).find(|i| inner.is_row(*i)));
+            inner.cursor = i.map(|i| inner.ids[i].0.clone());
+            inner.stop.clone_from(&inner.cursor);
+        }
+    }
+
+    /// Runs after layout. Whether something has changed for the next frame.
+    fn settle(&self, w: &Window, cx: &App) -> bool {
+        let inner = &mut *self.inner.borrow_mut();
+        let view = self.list.viewport_bounds();
+        if view.size.height <= px(0.) {
+            return false;
+        }
+        if let Some((id, tries)) = inner.reveal.take()
+            && let Some(i) = inner.find(Some(&id))
+        {
+            // A row brings its heading along.
+            let first = if i == 1 && !inner.is_row(0) { 0 } else { i };
+            let inside = |i| {
+                let bounds: Option<Bounds<Pixels>> = self.list.bounds_for_item(i);
+                bounds.is_some_and(|b| {
+                    b.top() >= view.top() - px(1.) && b.bottom() <= view.bottom() + px(1.)
+                })
+            };
+            if (!inside(i) || !inside(first)) && tries > 0 {
+                self.list.scroll_to_reveal_item(i);
+                if first < self.list.logical_scroll_top().item_ix {
+                    self.list.scroll_to_reveal_item(first);
+                }
+                inner.reveal = Some((id, tries - 1));
+                return true;
+            }
+        }
+        // Tab must find a row, so it cannot wait on one that is out of view.
+        let shown = |i: usize| {
+            let bounds: Option<Bounds<Pixels>> = self.list.bounds_for_item(i);
+            bounds.is_some_and(|b| b.bottom() > view.top() && b.top() < view.bottom())
+        };
+        let cursor = inner.find(inner.cursor.as_ref());
+        let stop = if inner.focused(w, cx).is_some() || cursor.is_some_and(shown) {
+            cursor
+        } else {
+            let top = self.list.logical_scroll_top().item_ix;
+            (top..inner.ids.len()).find(|i| inner.is_row(*i))
+        };
+        let stop = stop.map(|i| inner.ids[i].0.clone());
+        let changed = inner.stop != stop;
+        inner.stop = stop;
+        changed
+    }
+}
+
+/// How the keyboard gets to a row.
+pub(super) struct RowFocus {
+    handle: FocusHandle,
+    /// It is the one that Tab stops at, and so are its actions.
+    stop: bool,
+}
+
 #[derive(gpui_kit::IntoElement)]
 struct CatalogList {
     kernel: Entity<Kernel>,
+    state: std::rc::Rc<Rows>,
     rows: Vec<SidebarRow>,
-    active: Option<(String, usize)>,
-    /// All rows are in view, so the list is as high as they are.
-    whole: bool,
+    active: Option<String>,
 }
 
 impl RenderOnce for CatalogList {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let count = self.rows.len();
-        let state = window.use_state(cx, |window, _| {
-            (
-                ListState::new(count, ListAlignment::Top, px(228.)),
-                std::cell::RefCell::new(None::<String>),
-                std::cell::Cell::new(window.rem_size()),
-            )
-        });
-        let (list_state, previous_active, rem_size) = state.read(cx);
-        let state = list_state.clone();
-        let previous = state.item_count();
-        if previous != count {
-            state.splice(
-                count.min(previous)..previous,
-                count.saturating_sub(previous),
-            );
-            state.remeasure();
-        }
-        if rem_size.replace(window.rem_size()) != window.rem_size() {
-            state.remeasure();
-        }
-        // Follow the selected session, not its index: state changes reorder rows
-        // and must not move the list under the pointer.
-        let selected = self.active.as_ref().map(|(key, _)| key.clone());
-        let last = previous_active.replace(selected.clone());
-        if last != selected
-            && let Some((_, index)) = self.active
-        {
-            if last.is_none() {
-                // Stay at the top while the selected conversation fits. Otherwise show
-                // it with its workspace, or with nearby siblings in a long one.
-                let height = f32::from(window.viewport_size().height);
-                let fits = ((height - 400.) / 38.).max(0.) as usize;
-                let first = index.saturating_sub(5);
-                let item_ix = if index <= fits {
-                    0
-                } else {
-                    (first..index)
-                        .find(|i| matches!(self.rows[*i], SidebarRow::Workspace { .. }))
-                        .unwrap_or(first)
-                };
-                state.scroll_to(ListOffset {
-                    item_ix,
-                    offset_in_item: px(0.),
-                });
-            } else {
-                state.scroll_to_reveal_item(index);
-            }
-        }
+        let state = self.state;
+        state.sync(&self.rows, self.active.as_ref(), window, cx);
         // Rows are virtual siblings. Share hover across each workspace section,
         // including its conversation rows, just like section:hover in Sidebar.
-        let hovered = window.use_state(cx, |_, _| std::cell::Cell::new(None::<usize>));
-        let over = hovered.read(cx).get();
+        let over = state.hovered.get();
         let current = over.and_then(|i| {
             self.rows
                 .get(..=i)?
@@ -246,63 +467,116 @@ impl RenderOnce for CatalogList {
         });
         let touch = cfg!(mobile).then(|| TouchRows {
             expanded: window.use_state(cx, |_, _| HashSet::new()),
-            list: state.clone(),
+            list: state.list.clone(),
         });
-        let whole = self.whole;
+        let kernel = self.kernel.clone();
+        let entity = self.kernel.entity_id();
+        let (rows, shared) = (self.rows, state.clone());
         let render = move |i: usize, w: &mut Window, cx: &mut App| {
-            let focus = match &self.rows[i] {
-                SidebarRow::Session { key, .. } => {
-                    let id = SharedString::from(format!("row-focus:{key}"));
-                    let handle = w.use_keyed_state(id, cx, |_, cx| cx.focus_handle());
-                    Some(handle.read(cx).clone())
+            let focus = {
+                let inner = shared.inner.borrow();
+                let (id, _) = &inner.ids[i];
+                RowFocus {
+                    handle: inner.handles[id].clone(),
+                    stop: inner.stop.as_ref() == Some(id),
                 }
-                _ => None,
             };
             // A click also focuses the row, but must not move what is under the pointer.
-            let focused = w.last_input_was_keyboard()
-                && focus.as_ref().is_some_and(|f| f.contains_focused(w, cx));
-            self.kernel.update(cx, |app, cx| {
-                let session = matches!(self.rows[i], SidebarRow::Session { .. });
+            let focused = w.last_input_was_keyboard() && focus.handle.contains_focused(w, cx);
+            kernel.update(cx, |app, cx| {
+                let session = matches!(rows[i], SidebarRow::Session { .. });
                 let reveal = if focused {
-                    Reveal::All
+                    Reveal::Focused
                 } else if over == Some(i) || !session && current == Some(i) {
                     Reveal::Tools
                 } else {
                     Reveal::Nothing
                 };
-                let item = app.catalog_row(&self.rows[i], i, reveal, touch.as_ref(), cx);
+                let item = app.catalog_row(&rows[i], i, reveal, &focus, touch.as_ref(), cx);
                 if touch.is_some() {
                     return item;
                 }
-                let hovered = hovered.clone();
+                let shared = shared.clone();
                 div()
                     .id(("section-row", i))
-                    .when_some(focus, |s, focus| s.track_focus(&focus))
                     .w_full()
                     .child(item)
                     .on_hover(cx.listener(move |_, over: &bool, _, cx| {
-                        let row = hovered.read(cx);
-                        if *over || row.get() == Some(i) {
-                            row.set(over.then_some(i));
+                        if *over || shared.hovered.get() == Some(i) {
+                            shared.hovered.set(over.then_some(i));
                             cx.notify();
                         }
                     }))
                     .into_any_element()
             })
         };
-        if whole {
-            let rows: Vec<_> = (0..count).map(|i| render(i, window, cx)).collect();
-            return col().w_full().pt(px(2.)).pb(px(12.)).children(rows);
-        }
-        let rows = list(state.clone(), render)
-            .pt(px(2.))
-            .pb(px(12.))
-            .size_full();
-        view::virtual_list(&state, px(38.), rows)
+        let rows = list(state.list.clone(), render).pb(px(12.)).size_full();
+        let kernel = self.kernel;
+        let settled = state.clone();
+        div()
+            .on_children_prepainted(move |_, w, cx| {
+                if settled.settle(w, cx) {
+                    cx.defer(move |cx| cx.notify(entity));
+                }
+            })
+            .id("sessions")
+            .role(Role::Group)
+            .aria_label("Sessions")
+            .flex()
+            .flex_col()
             .min_h_0()
             .flex_1()
             .w_full()
+            .on_key_down(move |event, w, cx| {
+                kernel.update(cx, |app, cx| app.row_key(&event.keystroke, w, cx));
+            })
+            .child(
+                view::virtual_list(&state.list.clone(), px(38.), rows)
+                    .min_h_0()
+                    .flex_1()
+                    .w_full(),
+            )
     }
+}
+
+/// The whole title beside a row that cuts it off.
+fn whole_title(title: &str, right: f32) -> impl IntoElement {
+    let title = SharedString::from(title.replace('\n', " "));
+    canvas(
+        move |bounds, w, cx| {
+            let style = w.text_style();
+            let size = style.font_size.to_pixels(w.rem_size());
+            let run = style.to_run(title.len());
+            let line = w
+                .text_system()
+                .shape_line(title.clone(), size, &[run], None);
+            if line.width <= bounds.size.width {
+                return;
+            }
+            let label = div()
+                .max_w(px(360.))
+                .px(px(10.))
+                .py(px(6.))
+                .bg(rgb(PANEL))
+                .border_1()
+                .border_color(rgb(EDGE))
+                .text_color(rgb(TX))
+                .whitespace_normal()
+                .child(title);
+            let mut label = anchored()
+                .position(point(px(right + 6.), bounds.top() - px(7.)))
+                .snap_to_window_with_margin(px(8.))
+                .child(label)
+                .into_any_element();
+            label.layout_as_root(AvailableSpace::min_size(), w, cx);
+            w.defer_draw(label, point(px(0.), px(0.)), 1, None);
+        },
+        |_, _, _, _| {},
+    )
+    .absolute()
+    .top_0()
+    .left_0()
+    .size_full()
 }
 
 // Match catalogFeatures for references saved before capability negotiation.
@@ -476,6 +750,8 @@ impl Kernel {
                 Activity::Attention
             } else if s.state.error.is_some() || e.unseen == Some(Outcome::Failed) {
                 Activity::Failed
+            } else if self.background(&e.key).total() > 0 {
+                Activity::Background
             } else if e.unseen == Some(Outcome::Finished) {
                 Activity::Unread
             } else {
@@ -539,32 +815,50 @@ impl Kernel {
         }
     }
 
-    /// Whether the session waits for the user: for a decision, or to be looked
-    /// at after its work ended. Its state stays visible after that, but it no
-    /// longer asks. Putting a session away settles what happened to it, but
+    /// Whether the session needs the user: for a decision, or because it failed.
+    /// Its state stays visible after it was looked at, but it no longer asks. Putting a session away settles what happened to it, but
     /// never a question that its agent still waits on.
     pub(super) fn asks(&self, e: &Entry) -> bool {
         match self.activity(e) {
             Activity::Attention => listed(e) || self.blocked(e) == Some(true),
             // Still waiting while this window attaches to it.
             Activity::Connecting => matches!(self.reported(e), Some("waiting" | "attention")),
-            Activity::Failed | Activity::Disconnected | Activity::Unread => {
-                e.unseen.is_some() && listed(e)
-            }
+            Activity::Failed | Activity::Disconnected => e.unseen.is_some() && listed(e),
             _ => false,
         }
     }
 
-    /// Every session that waits for the user, most urgent first, then most
+    /// Whether a reply came that the user has not seen, and nothing worse.
+    pub(super) fn unread_reply(&self, e: &Entry) -> bool {
+        e.unseen == Some(Outcome::Finished)
+            && listed(e)
+            && matches!(self.activity(e), Activity::Unread | Activity::Background)
+    }
+
+    pub(super) fn waits(&self, e: &Entry) -> bool {
+        self.asks(e) || self.unread_reply(e)
+    }
+
+    /// Every session that needs the user, most urgent first, then most
     /// recent. The sidebar, its count, the badge, the alerts, the palette and the
     /// next-session shortcut all use this list, so they cannot disagree. Nothing
     /// that hides sessions elsewhere removes one from here.
     pub(super) fn needs_you(&self) -> Vec<&Entry> {
+        self.gather(|e| self.asks(e))
+    }
+
+    /// Every session with a reply to read. These wait too, but hold up nothing,
+    /// so they are apart from those above and in no count.
+    pub(super) fn unread(&self) -> Vec<&Entry> {
+        self.gather(|e| self.unread_reply(e))
+    }
+
+    fn gather(&self, wanted: impl Fn(&Entry) -> bool) -> Vec<&Entry> {
         let mut rows = self.catalog.visible();
         remove_mirrors(&mut rows, self.own_host(), self.active());
         let mut rows: Vec<_> = rows
             .into_iter()
-            .filter(|e| self.asks(e))
+            .filter(|e| wanted(e))
             .map(|e| (self.urgency(e), e))
             .collect();
         rows.sort_by(|(a, x), (b, y)| a.cmp(b).then_with(|| y.sort_time().cmp(x.sort_time())));
@@ -574,6 +868,7 @@ impl Kernel {
     fn urgency(&self, e: &Entry) -> Activity {
         match self.activity(e) {
             Activity::Connecting if self.asks(e) => Activity::Attention,
+            _ if self.unread_reply(e) => Activity::Unread,
             activity => activity,
         }
     }
@@ -590,27 +885,31 @@ impl Kernel {
         }
     }
 
-    /// The open session joined "Needs you". Answering it must not move its row.
+    /// The open session needs the user. Answering it must not move its row.
     pub(super) fn hold_open(&mut self) {
         if let Some(e) = self.current()
-            && self.held.as_ref().is_none_or(|held| held.key != e.key)
+            && self
+                .held
+                .as_ref()
+                .is_none_or(|held| held.key != e.key || held.rank >= Activity::Unread)
             && self.asks(e)
         {
             self.held = Some(self.hold(e));
         }
     }
 
-    pub(super) fn state_label(&self, e: &Entry) -> (&'static str, u32) {
+    /// What to call the state of a session, the same way everywhere.
+    pub(super) fn state_label(&self, e: &Entry) -> (String, u32) {
         let activity = self.activity(e);
         let pending = self
             .sessions
             .get(&e.key)
             .and_then(|s| s.state.pending.first());
         let label = match pending.filter(|_| activity == Activity::Attention) {
-            Some(event) if event["kind"] == "permission" => "Approve",
-            Some(_) => "Answer",
+            Some(event) => request_state(event).into(),
+            None if activity == Activity::Background => self.background(&e.key).state(),
             // Another machine only reports that it is waiting.
-            None => activity.name(),
+            None => activity.name().into(),
         };
         (label, activity.color())
     }
@@ -656,12 +955,7 @@ impl Kernel {
 
     pub(super) fn machine_label(&self, host: &str) -> String {
         if host.is_empty() {
-            return if cfg!(target_os = "macos") {
-                "This Mac"
-            } else {
-                "This computer"
-            }
-            .into();
+            return "This computer".into();
         }
         self.hosts
             .get(host)
@@ -670,7 +964,7 @@ impl Kernel {
             .to_owned()
     }
 
-    fn session_tools(&self, entry: &Entry, cx: &mut Context<Self>) -> Div {
+    fn session_tools(&self, entry: &Entry, stop: bool, cx: &mut Context<Self>) -> Div {
         let mut buttons = row().gap(px(2.));
         if cfg!(mobile) {
             buttons = buttons
@@ -705,6 +999,7 @@ impl Kernel {
             let target = entry.key.clone();
             buttons = buttons.child(
                 ui::icon_button(name, name, tip)
+                    .stop(stop)
                     .size(px(if cfg!(mobile) { ui::TOUCH } else { 26. }))
                     .on_click(cx.listener(move |app, _, w, cx| {
                         cx.stop_propagation();
@@ -719,7 +1014,8 @@ impl Kernel {
         &self,
         key: &str,
         i: usize,
-        waiting: bool,
+        place: Place,
+        focus: &RowFocus,
         touch: &TouchRows,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -753,7 +1049,7 @@ impl Kernel {
         } else {
             Reveal::Nothing
         };
-        let open = self.session_row(key, i, false, waiting, reveal, cx);
+        let open = self.session_row(key, i, place, reveal, Some(focus), cx);
         let mut line = row().w_full().child(div().min_w_0().flex_1().child(open));
         if show_more {
             let key = key.to_owned();
@@ -765,6 +1061,7 @@ impl Kernel {
                     Role::Button,
                     format!("Actions for {}", self.session_title(entry)),
                 )
+                .stop(focus.stop)
                 .aria_expanded(expanded)
                 .flex_none()
                 .size(px(ui::TOUCH))
@@ -787,7 +1084,9 @@ impl Kernel {
             .w_full()
             .when(active, |el| el.bg(rgb(HOVER)))
             .child(line)
-            .when(expanded, |el| el.child(self.session_tools(entry, cx)))
+            .when(expanded, |el| {
+                el.child(self.session_tools(entry, focus.stop, cx))
+            })
             .when(active, |el| {
                 el.child(
                     div()
@@ -805,14 +1104,16 @@ impl Kernel {
         &self,
         key: &str,
         i: usize,
-        search: bool,
-        waiting: bool,
+        place: Place,
         reveal: Reveal,
+        focus: Option<&RowFocus>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let Some(e) = self.catalog.get(key) else {
             return div().into_any_element();
         };
+        let search = place == Place::Found;
+        let stop = focus.is_none_or(|focus| focus.stop);
         let active = if search {
             i == self.selected
         } else {
@@ -820,7 +1121,11 @@ impl Kernel {
         };
         let remote = self.remote(e);
         let offline = self.offline(e);
-        let (mut status, color) = self.session_status(e);
+        let (mut status, mut color) = self.session_status(e);
+        if place == Place::Unread && self.activity(e) == Activity::Unread {
+            // Its heading says so already.
+            (status, color) = (last_active(e), DIM);
+        }
         // A state such as "Working" would cost a single line most of its title.
         let stated = !status.is_empty() && color != DIM;
         let activity = self.activity(e);
@@ -839,7 +1144,7 @@ impl Kernel {
         let process = search && e.archived && self.has_process(e);
         // Outside its workspace a session is known by its project.
         let mut parts = Vec::new();
-        if search || waiting {
+        if place != Place::Project {
             parts.push(workspace(e));
             parts.extend(machine);
             if process {
@@ -861,7 +1166,7 @@ impl Kernel {
         let mut spoken = vec![
             name.clone(),
             workspace::harness_name(&e.harness).to_owned(),
-            activity.name().to_lowercase(),
+            self.spoken_state(e),
         ];
         if let Some(progress) = progress {
             spoken.push(progress.time.to_lowercase());
@@ -879,7 +1184,7 @@ impl Kernel {
         } else if matches!(activity, Activity::Ready | Activity::Idle) && !status.is_empty() {
             spoken.push(format!("last active {status}"));
         }
-        if search || waiting {
+        if place != Place::Project {
             spoken.push(workspace(e));
         }
         if process {
@@ -891,9 +1196,9 @@ impl Kernel {
         let full = reveal == Reveal::All;
         let tools = cfg!(desktop)
             && !search
-            && reveal != Reveal::Nothing
+            && matches!(reveal, Reveal::Tools | Reveal::Focused)
             && !self.session_actions(e).is_empty();
-        let two_lines = !label.is_empty() || full && tools;
+        let two_lines = !label.is_empty();
         // One line has no room for the title, the tools and an age.
         let status = if tools && !two_lines && activity >= Activity::Ready && color == DIM {
             String::new()
@@ -919,12 +1224,16 @@ impl Kernel {
                     .flex_1()
                     .min_w_0()
                     .when(!full, |el| el.truncate())
+                    .relative()
                     .child(name.clone())
+                    .when(reveal == Reveal::Focused && cfg!(desktop), |el| {
+                        el.child(whole_title(&name, self.width))
+                    })
                     .when(cfg!(desktop), |row| {
                         let mut description = format!(
                             "{name}\n{} · {}{}",
                             workspace::harness_name(&e.harness),
-                            activity.name().to_lowercase(),
+                            self.spoken_state(e),
                             if e.pinned { " · pinned" } else { "" }
                         );
                         if let Some(unsent) = self.unsent_mark(&e.key) {
@@ -954,7 +1263,7 @@ impl Kernel {
             .when(e.pinned && !search, |s| s.child(icon("pin", 11., MUTED)))
             .children(state)
             .when(tools && !two_lines, |el| {
-                el.child(self.session_tools(e, cx))
+                el.child(self.session_tools(e, stop, cx))
             });
         let second = two_lines.then(|| {
             row()
@@ -970,9 +1279,14 @@ impl Kernel {
                         .child(label),
                 )
                 .children(state_below)
-                .when(tools, |el| el.child(self.session_tools(e, cx)))
+                // Higher than the line, which must not push the title up.
+                .when(tools, |el| {
+                    el.child(self.session_tools(e, stop, cx).my(px(-6.)))
+                })
         });
         ui::control(("session", i), Role::Button, spoken.join(", "))
+            .stop(stop)
+            .when_some(focus, |el, focus| el.handle(&focus.handle))
             .aria_selected(active)
             .blocked(offline.then(|| {
                 format!(
@@ -1072,20 +1386,7 @@ impl Kernel {
 
     /// Session keys in the order the sidebar shows them.
     pub(super) fn sidebar_order(&self) -> Vec<String> {
-        let rows = self.sidebar_rows();
-        rows.waiting
-            .into_iter()
-            .chain(rows.workspaces)
-            .filter_map(|row| match row {
-                SidebarRow::Session { key, .. } => Some(key),
-                _ => None,
-            })
-            .collect()
-    }
-
-    #[cfg(test)]
-    pub(super) fn waiting_rows(&self) -> Vec<String> {
-        let rows = self.sidebar_rows().waiting.into_iter();
+        let rows = self.sidebar_rows().all(0).into_iter();
         rows.filter_map(|row| match row {
             SidebarRow::Session { key, .. } => Some(key),
             _ => None,
@@ -1093,9 +1394,36 @@ impl Kernel {
         .collect()
     }
 
+    #[cfg(test)]
+    pub(super) fn waiting_rows(&self) -> Vec<String> {
+        keys(self.sidebar_rows().waiting)
+    }
+    /// The row with the keyboard, and whether it is on the row itself.
+    #[cfg(test)]
+    pub(super) fn focused_row(&self, w: &Window, cx: &App) -> Option<(String, bool)> {
+        let inner = self.rows.inner.borrow();
+        let id = &inner.ids[inner.focused(w, cx)?].0;
+        Some((id.clone(), inner.handles[id].is_focused(w)))
+    }
+    /// Where a row is, if it is in view.
+    #[cfg(test)]
+    pub(super) fn row_bounds(&self, id: &str) -> Option<Bounds<Pixels>> {
+        let i = self.rows.inner.borrow().find(Some(&id.into()))?;
+        let (row, view) = (
+            self.rows.list.bounds_for_item(i)?,
+            self.rows.list.viewport_bounds(),
+        );
+        let slack = px(1.);
+        (row.top() >= view.top() - slack && row.bottom() <= view.bottom() + slack).then_some(row)
+    }
+    #[cfg(test)]
+    pub(super) fn unread_rows(&self) -> Vec<String> {
+        keys(self.sidebar_rows().unread)
+    }
+
     // The open session stays where it is, so selecting one never moves it.
     fn belongs_in_waiting(&self, e: &Entry) -> bool {
-        self.asks(e) || self.holding(e).is_some()
+        self.waits(e) || self.holding(e).is_some()
     }
 
     fn holding(&self, e: &Entry) -> Option<&Held> {
@@ -1103,19 +1431,137 @@ impl Kernel {
         (held.key == e.key && self.active() == Some(&e.key)).then_some(held)
     }
 
+    /// Where a waiting session sorts. A held one keeps the place that it had when
+    /// it was opened, unless it needs the user since.
+    fn place(&self, e: &Entry) -> (Activity, String) {
+        match self.holding(e) {
+            Some(held) if self.asks(e) => (held.rank.min(self.urgency(e)), held.time.clone()),
+            Some(held) => (held.rank, held.time.clone()),
+            None => (self.urgency(e), e.sort_time().to_owned()),
+        }
+    }
+
+    fn spoken_state(&self, e: &Entry) -> String {
+        let rest = self.background(&e.key);
+        let state = match self.activity(e) {
+            Activity::Background => format!("main agent idle, {}", rest.state()),
+            Activity::Attention => self.state_label(e).0.to_lowercase(),
+            Activity::Failed if rest.total() > 0 => format!("failed, {}", rest.state()),
+            activity => activity.name().to_lowercase(),
+        };
+        if self.unread_reply(e) && !state.starts_with("unread") {
+            return format!("unread, {state}");
+        }
+        state
+    }
+
+    /// Put the keyboard on the session list, at the row that it was on last.
+    pub(super) fn focus_rows(&self, w: &mut Window, cx: &mut Context<Self>) {
+        let mut inner = self.rows.inner.borrow_mut();
+        let Some(i) = inner.find(inner.cursor.as_ref()) else {
+            return w.focus(&self.regions.sidebar, cx);
+        };
+        inner.go(i);
+        w.focus(&inner.handles[&inner.ids[i].0], cx);
+        cx.notify();
+    }
+
+    fn fold_workspace(&mut self, id: &str, cx: &mut Context<Self>) {
+        let folded = &mut self.catalog.settings.folded_workspaces;
+        if !folded.remove(id) {
+            folded.insert(id.into());
+        }
+        self.dirty = true;
+        cx.notify();
+    }
+
+    fn fold_family(&mut self, key: &str, cx: &mut Context<Self>) {
+        if !self.expanded_waiting.remove(key) {
+            self.expanded_waiting.insert(key.into());
+        }
+        cx.notify();
+    }
+
+    fn row_key(&mut self, key: &Keystroke, w: &mut Window, cx: &mut Context<Self>) {
+        if key.modifiers.modified() {
+            return;
+        }
+        let rows = self.sidebar_rows().all(0);
+        let ids: Vec<_> = rows.iter().map(|row| row.id().0).collect();
+        let at = {
+            let inner = self.rows.inner.borrow();
+            ids.iter().position(|id| Some(id) == inner.cursor.as_ref())
+        };
+        let Some(at) = at else { return };
+        let row = |i: &usize| !matches!(rows[*i], SidebarRow::Unread(_));
+        let to = match key.key.as_str() {
+            "up" => (0..at).rev().find(row),
+            "down" => (at + 1..rows.len()).find(row),
+            "home" => (0..rows.len()).find(row),
+            "end" => (0..rows.len()).rev().find(row),
+            side @ ("left" | "right") => {
+                let open = match &rows[at] {
+                    SidebarRow::Workspace { id, live, .. } => {
+                        if live.is_none() == (side == "left") {
+                            self.fold_workspace(id, cx);
+                        }
+                        None
+                    }
+                    SidebarRow::Session { key, children, .. }
+                        if *children > 0
+                            && self.expanded_waiting.contains(key) == (side == "left") =>
+                    {
+                        self.fold_family(key, cx);
+                        None
+                    }
+                    // On to the parent, or the project.
+                    SidebarRow::Session { child, place, .. } if side == "left" => {
+                        (0..at).rev().find(|i| match &rows[*i] {
+                            SidebarRow::Session {
+                                child: false,
+                                place: other,
+                                ..
+                            } => *child && other == place,
+                            SidebarRow::Workspace { .. } => !*child,
+                            _ => false,
+                        })
+                    }
+                    _ => None,
+                };
+                open.filter(|_| side == "left")
+            }
+            _ => return,
+        };
+        cx.stop_propagation();
+        if let Some(i) = to {
+            let mut inner = self.rows.inner.borrow_mut();
+            inner.cursor = Some(ids[i].clone());
+            drop(inner);
+            self.focus_rows(w, cx);
+        }
+    }
+
     fn sidebar_rows(&self) -> SidebarRows {
         let settings = &self.catalog.settings;
-        let needs_you = self.needs_you();
         let mut placed = HashSet::new();
         let mut count = 0;
         let mut rows = Vec::new();
         let mut waiting = Vec::new();
+        let urgent = |e: &Entry| self.place(e).0 < Activity::Unread;
         let mut removed = Vec::new();
         for (id, mut families) in groups(self.all_rows()) {
             for family in &mut families {
                 // Move the whole family before filtering individual children. Otherwise
                 // the first remaining sibling becomes the apparent parent.
                 if self.belongs_in_waiting(family[0]) {
+                    // What needs the user is never below a family that is only unread.
+                    if !urgent(family[0]) {
+                        for e in family.iter().filter(|e| self.asks(e)) {
+                            placed.insert(e.key.as_str());
+                            waiting.push(vec![*e]);
+                        }
+                    }
+                    family.retain(|e| !placed.contains(e.key.as_str()));
                     family.retain(|e| listed(e) || self.belongs_in_waiting(e));
                     placed.extend(family.iter().map(|e| e.key.as_str()));
                     waiting.push(family.clone());
@@ -1193,7 +1639,7 @@ impl Kernel {
                 e.pinned || self.active() == Some(&e.key) || self.unsent.held(&e.key).is_some()
             });
             for family in shown {
-                append_family(&mut rows, &family, false, true, |_| true);
+                append_family(&mut rows, &family, Place::Project, true, |_| true);
             }
             if foldable || !hidden.is_empty() {
                 rows.push(SidebarRow::More {
@@ -1206,24 +1652,25 @@ impl Kernel {
         // Archived sessions, earlier versions and sessions without a name have no
         // row of their own below.
         let open = self.current().filter(|e| self.holding(e).is_some());
-        for e in needs_you.into_iter().chain(open) {
+        let rest = self.needs_you().into_iter().chain(self.unread());
+        for e in rest.chain(open) {
             if placed.insert(&e.key) {
                 waiting.push(vec![e]);
             }
         }
-        // A held session keeps the place that it had when it was opened.
-        let place = |e: &Entry| match self.holding(e) {
-            Some(held) => (held.rank, held.time.clone()),
-            None => (self.urgency(e), e.sort_time().to_owned()),
-        };
         waiting.sort_by_cached_key(|family| {
-            let (rank, time) = place(family[0]);
+            let (rank, time) = self.place(family[0]);
             (rank, std::cmp::Reverse(time))
         });
-        let mut waiting_rows = Vec::new();
+        let (mut waiting_rows, mut unread) = (Vec::new(), Vec::new());
         for family in waiting {
             let expanded = self.expanded_waiting.contains(&family[0].key);
-            append_family(&mut waiting_rows, &family, true, expanded, |e| {
+            let (rows, place) = if urgent(family[0]) {
+                (&mut waiting_rows, Place::Waiting)
+            } else {
+                (&mut unread, Place::Unread)
+            };
+            append_family(rows, &family, place, expanded, |e| {
                 self.belongs_in_waiting(e) || self.active() == Some(&e.key)
             });
         }
@@ -1235,6 +1682,7 @@ impl Kernel {
         }
         SidebarRows {
             waiting: waiting_rows,
+            unread,
             workspaces: rows,
             count,
         }
@@ -1245,19 +1693,32 @@ impl Kernel {
         item: &SidebarRow,
         i: usize,
         reveal: Reveal,
+        focus: &RowFocus,
         touch: Option<&TouchRows>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         match item {
+            SidebarRow::Unread(count) => row()
+                .id("unread")
+                .role(Role::Heading)
+                .aria_label(format!("Unread, {count}"))
+                .w_full()
+                .h(row_height())
+                .px(px(16.))
+                .justify_between()
+                .text_color(rgb(MUTED))
+                .child(heading("UNREAD"))
+                .when(*count > 0, |el| el.child(mono().child(count.to_string())))
+                .into_any_element(),
             SidebarRow::Session {
                 key,
                 child,
                 children,
-                waiting,
+                place,
             } => {
                 let session = match touch {
-                    Some(touch) => self.touch_session(key, i, *waiting, touch, cx),
-                    None => self.session_row(key, i, false, *waiting, reveal, cx),
+                    Some(touch) => self.touch_session(key, i, *place, focus, touch, cx),
+                    None => self.session_row(key, i, *place, reveal, Some(focus), cx),
                 };
                 let gutter = if cfg!(mobile) { 44. } else { 24. };
                 if *children > 0 {
@@ -1268,6 +1729,7 @@ impl Kernel {
                         Role::Button,
                         format!("Child sessions ({children})"),
                     )
+                    .stop(focus.stop)
                     .aria_expanded(expanded)
                     .w(px(gutter))
                     // Beside the middle of the row, which has two lines here.
@@ -1286,10 +1748,7 @@ impl Kernel {
                         MUTED,
                     ))
                     .on_click(cx.listener(move |app, _, _, cx| {
-                        if !app.expanded_waiting.remove(&key) {
-                            app.expanded_waiting.insert(key.clone());
-                        }
-                        cx.notify();
+                        app.fold_family(&key, cx);
                     }));
                     row()
                         .w_full()
@@ -1299,7 +1758,7 @@ impl Kernel {
                         .into_any_element()
                 } else if *child {
                     div()
-                        .ml(px(23. + if *waiting { gutter } else { 0. }))
+                        .ml(px(23. + if *place == Place::Project { 0. } else { gutter }))
                         .border_l_1()
                         .border_color(rgb(EDGE))
                         .child(session)
@@ -1313,6 +1772,8 @@ impl Kernel {
                 Role::Button,
                 format!("Hidden workspaces, {count}"),
             )
+            .stop(focus.stop)
+            .handle(&focus.handle)
             .aria_expanded(self.show_hidden_workspaces)
             .h(row_height())
             .px(px(14.))
@@ -1345,6 +1806,8 @@ impl Kernel {
                     Role::Button,
                     format!("Show {} in the sidebar", workspace(entry)),
                 )
+                .stop(focus.stop)
+                .handle(&focus.handle)
                 .h(row_height())
                 .px(px(18.))
                 .gap(px(8.))
@@ -1378,13 +1841,20 @@ impl Kernel {
                     label.push_str(&format!(" · {working} working"));
                 }
                 ui::control(("more", i), Role::Button, label.clone())
+                    .stop(focus.stop)
+                    .handle(&focus.handle)
                     .h(row_height())
                     .px(px(42.))
                     .cursor_pointer()
                     .text_color(rgb(MUTED))
                     .hover(|s| s.text_color(rgb(TX)))
                     .child(label)
-                    .on_click(cx.listener(move |app, _, _, cx| {
+                    .on_click(cx.listener(move |app, event: &ClickEvent, w, cx| {
+                        if expand && event.is_keyboard() {
+                            // The rows to come follow the last one.
+                            let up = Keystroke::parse("up").unwrap();
+                            app.row_key(&up, w, cx);
+                        }
                         let expanded = &mut app.catalog.settings.expanded_workspaces;
                         if expand {
                             expanded.insert(id.clone());
@@ -1413,6 +1883,7 @@ impl Kernel {
                 };
                 let action = |action: &'static str, label: String| {
                     ui::control(action, Role::Button, label.clone())
+                        .stop(focus.stop)
                         .group(action)
                         .size(px(if cfg!(mobile) { ui::TOUCH } else { 26. }))
                         .flex_none()
@@ -1433,6 +1904,8 @@ impl Kernel {
                         None => name.clone(),
                     },
                 )
+                .stop(focus.stop)
+                .handle(&focus.handle)
                 .aria_expanded(!closed)
                 .group("workspace-header")
                 .w_full()
@@ -1502,12 +1975,7 @@ impl Kernel {
                         })),
                 )
                 .on_click(cx.listener(move |a, _, _, cx| {
-                    let folded = &mut a.catalog.settings.folded_workspaces;
-                    if !folded.remove(&id) {
-                        folded.insert(id.clone());
-                    }
-                    a.dirty = true;
-                    cx.notify();
+                    a.fold_workspace(&id, cx);
                 }))
                 .into_any_element()
             }
@@ -1515,58 +1983,70 @@ impl Kernel {
     }
 
     pub(super) fn sidebar(&self, width: f32, cx: &mut Context<Self>) -> Div {
-        let SidebarRows {
-            waiting,
-            workspaces: rows,
-            count,
-        } = self.sidebar_rows();
+        let rows = self.sidebar_rows();
+        let (count, waiting) = (rows.count, !rows.waiting.is_empty());
         let total = self.needs_you().len();
-        let catalog = |rows: Vec<SidebarRow>, whole: bool, cx: &mut Context<Self>| CatalogList {
-            whole,
+        let unread = |row: &&SidebarRow| match row {
+            SidebarRow::Session { key, .. } => {
+                self.catalog.get(key).is_some_and(|e| self.unread_reply(e))
+            }
+            _ => false,
+        };
+        let unread = rows.unread.iter().filter(unread).count();
+        // Above the rows and not one of them, so the count is in view however far
+        // they scroll. Then it leads back to them.
+        let needs_you = waiting.then(|| {
+            let line = |el: Div| {
+                el.w_full()
+                    .h(row_height())
+                    .px(px(16.))
+                    .gap(px(8.))
+                    .text_color(rgb(if total > 0 { AMBER } else { DIM }))
+                    .child(heading("NEEDS YOU").flex_1())
+            };
+            let number = (total > 0).then(|| mono().child(total.to_string()));
+            if !self.rows.scrolled() {
+                return line(row())
+                    .id("needs-you")
+                    .flex_none()
+                    .role(Role::Heading)
+                    .aria_label(format!("Needs you, {total}"))
+                    .children(number)
+                    .into_any_element();
+            }
+            let list = self.rows.list.clone();
+            ui::control(
+                "back-to-needs-you",
+                Role::Button,
+                format!("Needs you, {total}. Scroll up to them"),
+            )
+            .flex_none()
+            .w_full()
+            .border_b_1()
+            .border_color(rgb(LINE))
+            .hover(|s| s.bg(rgb(HOVER)))
+            .child(
+                line(row())
+                    .children(number)
+                    .child(icon("arrow-up", 12., MUTED)),
+            )
+            .on_click(cx.listener(move |_, _, _, cx| {
+                list.scroll_to(ListOffset::default());
+                cx.notify();
+            }))
+            .into_any_element()
+        });
+        let rows = rows.all(unread);
+        let active = |row: &&SidebarRow| {
+            let key = self.active();
+            matches!(row, SidebarRow::Session { key: other, .. } if Some(other.as_str()) == key)
+        };
+        let list = CatalogList {
             kernel: cx.entity(),
-            active: rows.iter().enumerate().find_map(|(i, row)| match row {
-                SidebarRow::Session { key, .. } if self.active() == Some(key) => {
-                    Some((key.clone(), i))
-                }
-                _ => None,
-            }),
+            state: self.rows.clone(),
+            active: rows.iter().find(active).map(|row| row.id().0),
             rows,
         };
-        // Fixed above the workspaces, so it is in view however far they scroll.
-        let needs_you = (count > 0 || !waiting.is_empty()).then(|| {
-            col()
-                .id("needs-you")
-                .flex_none()
-                .w_full()
-                .border_b_1()
-                .border_color(rgb(LINE))
-                .child(
-                    row()
-                        .h(row_height())
-                        .px(px(16.))
-                        .justify_between()
-                        .text_color(rgb(if total > 0 { AMBER } else { DIM }))
-                        .child(heading("NEEDS YOU"))
-                        .child(mono().child(if total > 0 {
-                            total.to_string()
-                        } else {
-                            "None".into()
-                        })),
-                )
-                .when(!waiting.is_empty(), |el| {
-                    // A half row shows that a long list scrolls.
-                    let whole = waiting.len() <= WAITING_ROWS;
-                    el.child(
-                        col()
-                            .w_full()
-                            .when(!whole, |el| {
-                                el.h(scaled(TALL_ROW * (WAITING_ROWS as f32 + 0.5) + 14.))
-                            })
-                            .child(catalog(waiting, whole, cx)),
-                    )
-                })
-        });
-        let list = catalog(rows, false, cx);
         let machine = if self.machine_visible("")
             && (self.hosts.is_empty() || self.hosts.keys().any(|host| self.machine_visible(host)))
         {
@@ -1790,6 +2270,15 @@ impl Kernel {
 }
 
 #[cfg(test)]
+fn keys(rows: Vec<SidebarRow>) -> Vec<String> {
+    let key = |row| match row {
+        SidebarRow::Session { key, .. } => Some(key),
+        _ => None,
+    };
+    rows.into_iter().filter_map(key).collect()
+}
+
+#[cfg(test)]
 mod tests {
     use super::{Entry, groups, json, listed, remove_mirrors};
     use crate::view::title;
@@ -1807,7 +2296,9 @@ mod tests {
                     json!("agent\n/work/parent\nparent");
             }
             app.catalog.active = Some(parent.clone());
-            app.held = Some(app.hold(app.catalog.get(&parent).unwrap()));
+            let mut held = app.hold(app.catalog.get(&parent).unwrap());
+            held.rank = super::Activity::Attention;
+            app.held = Some(held);
             let rows = app.sidebar_rows();
             assert_eq!(rows.count, 3);
             assert!(

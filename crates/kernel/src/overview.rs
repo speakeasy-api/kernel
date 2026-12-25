@@ -106,7 +106,8 @@ impl Kernel {
             s.queued.len().hash(&mut hash);
             self.unsent.count(key).hash(&mut hash);
             if let Some(e) = self.catalog.get(key) {
-                (self.activity(e) as u8, self.asks(e)).hash(&mut hash);
+                (self.activity(e) as u8, self.asks(e), self.unread_reply(e)).hash(&mut hash);
+                self.background(key).hash(&mut hash);
                 (s.state.pending.len(), self.unattended(e)).hash(&mut hash);
                 (e.display_title(), e.sort_time(), e.archived).hash(&mut hash);
             }

@@ -293,7 +293,7 @@ impl Kernel {
                 if !host.is_empty() && self.mesh["hosting"] != *host && !reachable(&self.mesh, host)
                 {
                     self.workspace.update(cx, |p, cx| {
-                        p.result(token, Err("This machine is offline.".into()), w, cx)
+                        p.result(token, Err("That machine is offline.".into()), w, cx)
                     });
                     return;
                 }

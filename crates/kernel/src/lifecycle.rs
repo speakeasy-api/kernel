@@ -2,6 +2,7 @@
 //! Reversible steps happen at once and offer an undo. Anything that would stop
 //! an agent or lose a conversation asks first.
 use super::*;
+use dock::Background;
 use notices::Severity;
 use ui::Kind;
 use unsent::Message;
@@ -40,7 +41,7 @@ enum Work {
     Approval,
 }
 impl Work {
-    fn of(session: &Session, background: usize) -> Self {
+    fn of(session: &Session, background: Background) -> Self {
         if let Some(request) = session.state.pending.first() {
             if request["kind"] == "permission" {
                 Work::Approval
@@ -49,7 +50,7 @@ impl Work {
             }
         } else if session.state.running || session.state.compacting {
             Work::Working
-        } else if background > 0 {
+        } else if background.total() > 0 {
             Work::Background
         } else {
             Work::Idle
@@ -62,14 +63,15 @@ impl Work {
             _ => Work::Idle,
         }
     }
-    fn says(self) -> &'static str {
+    fn says(self, background: Background) -> String {
         match self {
             Work::Idle => "is idle",
-            Work::Background => "still has background tasks running",
+            Work::Background => return format!("still has {} working", background.count()),
             Work::Working => "is still working",
             Work::Question => "is waiting for your answer",
             Work::Approval => "is waiting for your approval",
         }
+        .into()
     }
 }
 
@@ -223,7 +225,7 @@ impl Kernel {
     // The second value is whether this window can stop the work itself.
     fn work(&self, entry: &Entry) -> (Work, bool) {
         if let Some(s) = self.sessions.get(&entry.key).filter(|s| s.connected()) {
-            return (Work::of(s, self.background_work(&entry.key)), true);
+            return (Work::of(s, self.background(&entry.key)), true);
         }
         (Work::reported(self.reported(entry)), false)
     }
@@ -390,7 +392,7 @@ impl Kernel {
         let text = format!(
             "Restored “{}” from the archive because it {}.",
             self.session_title(entry),
-            self.work(entry).0.says()
+            self.work(entry).0.says(self.background(key))
         );
         self.set_archived(key, false);
         let offer = Offer::Open(key.into());
@@ -557,7 +559,7 @@ impl Kernel {
             let mut failed = false;
             for key in stop.waiting.clone() {
                 let session = self.sessions.get(&key).filter(|s| s.connected());
-                let work = session.map(|s| Work::of(s, self.background_work(&key)));
+                let work = session.map(|s| Work::of(s, self.background(&key)));
                 let ending = stop.ending.contains(&key);
                 match step(work, stop.archive, ending, now >= stop.deadline) {
                     Step::Wait => (),
@@ -622,7 +624,7 @@ impl Kernel {
         let mut losses = local_losses(
             self.sessions
                 .iter()
-                .map(|(key, s)| (s, Work::of(s, self.background_work(key)))),
+                .map(|(key, s)| (s, Work::of(s, self.background(key)))),
             QUIT_ENDS_AGENTS,
         );
         losses.messages = self.unsent.unsaved(&self.sessions);
@@ -766,7 +768,11 @@ impl Kernel {
             Action::Archive(key) => {
                 let busy = self.busy_family(key);
                 for (key, work, _) in &busy {
-                    lines.push(format!("“{}” {}.", self.named(key), work.says()));
+                    lines.push(format!(
+                        "“{}” {}.",
+                        self.named(key),
+                        work.says(self.background(key))
+                    ));
                 }
                 if busy.is_empty() {
                     kind = Kind::Primary;
@@ -792,7 +798,7 @@ impl Kernel {
                 let work = entry.map_or(Work::Idle, |e| self.work(e).0);
                 let title = self.named(key);
                 if work > Work::Idle {
-                    lines.push(format!("“{title}” {}.", work.says()));
+                    lines.push(format!("“{title}” {}.", work.says(self.background(key))));
                     lines.push("Ending the process stops it.".into());
                 } else {
                     lines.push(format!("This ends the agent process of “{title}”."));
@@ -1138,15 +1144,24 @@ pub(super) mod tests {
     #[test]
     fn work_reports_what_most_needs_the_user() {
         let mut s = session("a", true);
-        assert_eq!(Work::of(&s, 0), Work::Idle);
-        assert_eq!(Work::of(&s, 2), Work::Background);
+        let none = Background::default();
+        let some = Background {
+            agents: 2,
+            tasks: 1,
+        };
+        assert_eq!(Work::of(&s, none), Work::Idle);
+        assert_eq!(Work::of(&s, some), Work::Background);
+        assert_eq!(
+            Work::Background.says(some),
+            "still has 2 agents and 1 background task working"
+        );
         s.state.compacting = true;
-        assert_eq!(Work::of(&s, 2), Work::Working);
+        assert_eq!(Work::of(&s, some), Work::Working);
         s.state.running = true;
         s.state.pending = vec![json!({"kind":"elicitation"})];
-        assert_eq!(Work::of(&s, 0), Work::Question);
+        assert_eq!(Work::of(&s, none), Work::Question);
         s.state.pending = vec![json!({"kind":"permission"})];
-        assert_eq!(Work::of(&s, 0), Work::Approval);
+        assert_eq!(Work::of(&s, none), Work::Approval);
 
         assert_eq!(Work::reported(Some("attention")), Work::Question);
         assert_eq!(Work::reported(Some("working")), Work::Working);

@@ -2019,7 +2019,7 @@ impl Timeline {
                 let branch = ui::icon_button(
                     "edit-from-here",
                     "fork",
-                    "Edit from here. Sending creates a branch. Files stay unchanged.",
+                    "Edit from here. Sending starts a fork. Files stay unchanged.",
                 )
                 .w(px(if narrow { 44. } else { 26. }))
                 .h_full()

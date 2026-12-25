@@ -87,7 +87,7 @@ pub(super) fn all() -> Vec<Shortcut> {
     );
     add(
         Command::Waiting,
-        "Next session that needs you",
+        "Next session that needs you, then the next unread one",
         SESSIONS,
         const { &[primary!("j")] },
     );
@@ -321,6 +321,20 @@ fn reference() -> Vec<(&'static str, String, String)> {
         "Choose an answer".into(),
         "1 – 9".into(),
     ));
+    // These work only while the session list has the keyboard.
+    for (label, keys) in [
+        ("Move between the rows", ["up", "down"]),
+        ("Fold or show a project or a family", ["left", "right"]),
+    ] {
+        let keys = keys.map(format).join(" ");
+        rows.push(("Session list", label.into(), keys));
+    }
+    for (label, keys) in [
+        ("Open the session", "enter"),
+        ("Go to the actions of the row", "tab"),
+    ] {
+        rows.push(("Session list", label.into(), format(keys)));
+    }
     // These work only while the changes have the keyboard.
     const REVIEW: &str = "Review changes";
     for (label, keys) in [
@@ -441,7 +455,7 @@ fn menus() -> Vec<Menu> {
             item("Enter or Exit Full Screen", Command::FullScreen),
         ]),
         Menu::new("Session").items([
-            item("Next That Needs You", Command::Waiting),
+            item("Next Waiting Session", Command::Waiting),
             item("Go to Request", Command::Answer),
             item("Next Session", Command::Step(true)),
             item("Previous Session", Command::Step(false)),

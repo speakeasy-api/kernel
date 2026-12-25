@@ -1,5 +1,8 @@
 use super::*;
-use gpui_kit::component::input::{Textarea, TextareaState};
+use gpui_kit::component::{
+    input::{Textarea, TextareaState},
+    live_region::LiveRegion,
+};
 use std::sync::{
     Arc,
     atomic::{AtomicUsize, Ordering},
@@ -24,7 +27,60 @@ struct Live {
     tools: HashMap<String, Instant>,
     selected_background: Option<String>,
     busy: HashSet<String>,
+    /// Background tools, counted at this revision of the conversation.
+    counted: std::cell::Cell<Option<(u64, usize)>>,
     problem: Option<String>,
+}
+
+/// What goes on beside the main agent, as far as the harness reports it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub(super) struct Background {
+    pub agents: usize,
+    pub tasks: usize,
+}
+
+impl Background {
+    pub(super) fn total(self) -> usize {
+        self.agents + self.tasks
+    }
+    /// "2 agents and 1 background task".
+    pub(super) fn count(self) -> String {
+        let count = |n: usize, name: &str| match n {
+            0 => None,
+            1 => Some(format!("1 {name}")),
+            n => Some(format!("{n} {name}s")),
+        };
+        [
+            count(self.agents, "agent"),
+            count(self.tasks, "background task"),
+        ]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join(" and ")
+    }
+    /// The state of a session whose main agent is idle.
+    pub(super) fn state(self) -> String {
+        match (self.agents, self.tasks) {
+            (0, 1) => "1 task running".into(),
+            (0, n) => format!("{n} tasks running"),
+            (1, 0) => "1 agent working".into(),
+            (n, 0) => format!("{n} agents working"),
+            (n, m) => format!(
+                "{} working",
+                Background {
+                    agents: n,
+                    tasks: m
+                }
+                .short()
+            ),
+        }
+    }
+    fn short(self) -> String {
+        let s = |n: usize| if n == 1 { "" } else { "s" };
+        let (a, t) = (self.agents, self.tasks);
+        format!("{a} agent{}, {t} task{}", s(a), s(t))
+    }
 }
 
 #[derive(Default)]
@@ -906,16 +962,24 @@ impl Kernel {
         }
     }
 
-    /// Subagents and background tools that outlive the visible turn.
-    pub(super) fn background_work(&self, key: &str) -> usize {
-        let agents = self.dock.live.get(key).map_or(0, |live| {
-            live.agents.values().filter(|agent| agent.working()).count()
+    /// Subagents and background tools that outlive the visible turn. Every state,
+    /// alert and question about unfinished work counts them here.
+    pub(super) fn background(&self, key: &str) -> Background {
+        let Some(live) = self.dock.live.get(key) else {
+            return Background::default();
+        };
+        let agents = live.agents.values().filter(|agent| agent.working()).count();
+        // Every row and every event asks, so count long conversations only once.
+        let tasks = self.sessions.get(key).filter(|_| !live.tools.is_empty());
+        let tasks = tasks.map_or(0, |s| match live.counted.get() {
+            Some((revision, count)) if revision == s.state.revision => count,
+            _ => {
+                let count = running(s).filter(|t| t.background()).count();
+                live.counted.set(Some((s.state.revision, count)));
+                count
+            }
         });
-        let tools = self
-            .sessions
-            .get(key)
-            .map_or(0, |s| running(s).filter(|t| t.background()).count());
-        agents + tools
+        Background { agents, tasks }
     }
     /// The background work that can be stopped by itself: tools, then agents.
     fn background_stops(&self, key: &str) -> (Vec<String>, Vec<String>) {
@@ -936,7 +1000,7 @@ impl Kernel {
     /// Whether all of its background work can stop while the process stays.
     pub(super) fn background_stoppable(&self, key: &str) -> bool {
         let (tools, agents) = self.background_stops(key);
-        tools.len() + agents.len() == self.background_work(key)
+        tools.len() + agents.len() == self.background(key).total()
     }
     pub(super) fn stop_background(&mut self, key: &str, cx: &mut Context<Self>) {
         let (tools, agents) = self.background_stops(key);
@@ -1543,6 +1607,45 @@ impl Kernel {
             .and_then(|key| self.dock.live.get(key))
             .is_some_and(|l| !l.agents.is_empty())
     }
+    /// Stop reaches the main agent only, so say what goes on after it.
+    fn still_working(&self, key: &str, s: &Session, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let work = self.background(key);
+        let stopped = s.state.turns.last().is_some_and(|t| t.status == "Stopped");
+        if !stopped || s.state.running || !s.connected() || work.total() == 0 {
+            return None;
+        }
+        let verb = if work.total() == 1 { "is" } else { "are" };
+        let text = format!(
+            "Only the main agent stopped. {} {verb} still working.",
+            work.count()
+        );
+        let (tools, agents) = self.background_stops(key);
+        let asked = |id: &String| self.dock.live[key].agents[id].stopping;
+        let stop =
+            self.background_stoppable(key) && (!tools.is_empty() || !agents.iter().all(asked));
+        let key = key.to_owned();
+        Some(
+            row()
+                .flex_none()
+                .min_h(px(28.))
+                .gap(px(12.))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_color(rgb(TX))
+                        .child(LiveRegion::new("still-working", text)),
+                )
+                .when(stop, |el| {
+                    el.child(
+                        action("Stop the rest").on_click(
+                            cx.listener(move |app, _, _, cx| app.stop_background(&key, cx)),
+                        ),
+                    )
+                })
+                .into_any_element(),
+        )
+    }
     pub(super) fn dock_view(
         &mut self,
         w: &mut Window,
@@ -1555,6 +1658,7 @@ impl Kernel {
         let s = self.session()?;
         let live = self.dock.live.get(key);
         let mut rows = Vec::<AnyElement>::new();
+        rows.extend(self.still_working(key, s, cx));
         if let Some(live) = live {
             if let Some(error) = &live.problem {
                 let key = key.to_string();
@@ -1941,11 +2045,7 @@ impl Kernel {
     fn agent_asks(&self, key: &str, id: &str) -> Option<&'static str> {
         let pending = &self.sessions.get(key)?.state.pending;
         let event = pending.iter().find(|p| p["data"]["sessionId"] == id)?;
-        Some(if event["kind"] == "permission" {
-            "Approve"
-        } else {
-            "Answer"
-        })
+        Some(sidebar::request_state(event))
     }
 
     /// The open subagent, for the header.
@@ -2487,7 +2587,7 @@ mod tests {
                 "options":[{"optionId":"no","kind":"reject_once","name":"Deny"}]});
             event(app, "root", "permission", ask, w, cx);
             assert!(app.question.is_some() && app.dock_child_active());
-            assert_eq!(app.shown_agent().unwrap().asks, Some("Approve"));
+            assert_eq!(app.shown_agent().unwrap().asks, Some("Needs approval"));
             let page = app.dock.page.as_ref().unwrap().editor.clone();
             assert!(app.composer().unwrap() == page);
 

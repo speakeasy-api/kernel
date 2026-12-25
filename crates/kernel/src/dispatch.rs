@@ -689,7 +689,7 @@ impl Kernel {
             };
             if s.state.running
                 || self.dispatch.messages.contains_key(&alias)
-                || self.background_work(&key) > 0
+                || self.background(&key).total() > 0
             {
                 self.dispatch.archives.insert(alias);
             } else if s.state.error.is_none()

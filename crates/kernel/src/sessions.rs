@@ -302,7 +302,7 @@ impl Kernel {
                 .get(key)
                 .is_some_and(|s| !s.connected() && !s.state.turns.is_empty());
         if self.held.as_ref().is_none_or(|held| held.key != key) {
-            self.held = self.asks(entry).then(|| self.hold(entry));
+            self.held = self.waits(entry).then(|| self.hold(entry));
         }
         self.restore_key = None;
         self.host = entry.host.clone();
@@ -376,7 +376,7 @@ impl Kernel {
         let Some(id) = source.session_id else { return };
         let key = self.catalog.create(source.host, source.harness);
         let entry = self.catalog.get_mut(&key).unwrap();
-        entry.title = format!("{title} · branch");
+        entry.title = format!("{title} · fork");
         // The source ID belongs only to this launch, never persist it as a new identity.
         entry.session_id = Some(id);
         self.connect(&key, json!("fork"), false);
@@ -417,7 +417,7 @@ impl Kernel {
         {
             // An open session already says this above its composer.
             if self.active() != Some(key) {
-                self.fail(None, "", "This machine is offline.");
+                self.fail(None, "", "That machine is offline.");
             }
             return false;
         }

@@ -146,7 +146,7 @@ pub(super) fn explain(raw: &str) -> Explained {
     } else if let Some(rest) = raw.strip_prefix("Cannot launch ") {
         let program = rest.split(": ").next().unwrap_or(rest);
         format!(
-            "Kernel could not start {program}. Install it on this machine, or correct its path in Manage harnesses."
+            "Kernel could not start {program}. Install it where the session runs, or correct its path in Manage harnesses."
         )
     } else if raw.starts_with(kernel_core::auth::REQUIRED)
         || kernel_core::auth::asks_to_sign_in(raw)
@@ -174,10 +174,11 @@ pub(super) fn explain(raw: &str) -> Explained {
         "host offline",
         "mesh connection",
         "tailscale connection timed out",
+        "that machine is offline",
         "this machine is offline",
     ]) {
         machines = true;
-        "This machine is offline. Check that it is awake and connected to Tailscale, then try again.".into()
+        "That machine is offline. Check that it is awake and connected to Tailscale, then try again.".into()
     } else if lower.ends_with(" is offline.") && !raw.contains('\n') {
         machines = true;
         format!("{raw} Check that it is awake and connected to Tailscale.")
@@ -1014,7 +1015,7 @@ mod tests {
                 "stopped unexpectedly",
             ),
             ("session/resume timed out", "did not answer in time"),
-            ("Host offline", "This machine is offline"),
+            ("Host offline", "That machine is offline"),
             ("Remote request timed out", "may still have finished"),
         ] {
             let e = explain(raw);

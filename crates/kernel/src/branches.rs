@@ -488,7 +488,7 @@ impl Kernel {
         self.dirty = true;
         self.fail(
             Some(&p.source),
-            "Could not create the branch. The original conversation and your text are kept.",
+            "Could not create the fork. The original conversation and your text are kept.",
             &reason,
         );
     }
@@ -631,11 +631,11 @@ impl Kernel {
             .is_some_and(|p| p.source == active.key)
         {
             if self.branches.pending.is_some() {
-                bar = bar.child("Creating branch…");
+                bar = bar.child("Creating the fork…");
             } else {
                 bar = bar
                     .justify_between()
-                    .child("Rewound · Send to create a branch")
+                    .child("Rewound · Sending starts a fork from here")
                     .child(
                         ui::button("cancel-rewind", "Cancel", ui::Kind::Quiet)
                             .shortcut("Esc")

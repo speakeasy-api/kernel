@@ -493,7 +493,7 @@ fn transfer_addresses(
 
 fn label(host: &str) -> String {
     if host.is_empty() {
-        "This machine".into()
+        "This computer".into()
     } else {
         host.to_owned()
     }

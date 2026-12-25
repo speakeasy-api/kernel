@@ -40,6 +40,8 @@ pub(super) struct Control {
     shortcut: Option<SharedString>,
     disabled: bool,
     reason: Option<SharedString>,
+    focus: Option<FocusHandle>,
+    stop: bool,
     /// Set for a radio button. In a [`radio_group`], only one is a tab stop and
     /// arrow keys move between them.
     radio: Option<Radio>,
@@ -177,6 +179,8 @@ pub(super) fn control(
         shortcut: None,
         disabled: false,
         reason: None,
+        focus: None,
+        stop: true,
     }
 }
 
@@ -366,6 +370,16 @@ impl Control {
         self.shortcut = Some(keys);
         self
     }
+    /// Take focus through this handle, so that a list can move it here.
+    pub(super) fn handle(mut self, focus: &FocusHandle) -> Self {
+        self.focus = Some(focus.clone());
+        self
+    }
+    /// Whether Tab stops here. A list has one row that does.
+    pub(super) fn stop(mut self, stop: bool) -> Self {
+        self.stop = stop;
+        self
+    }
     /// Ignore activation and look and read as unavailable.
     pub(super) fn disabled(mut self, disabled: bool) -> Self {
         self.disabled = disabled;
@@ -448,7 +462,13 @@ impl RenderOnce for Control {
                             cx.stop_propagation();
                         }
                     }),
-                None => s.tab_index(0).tab_stop(!disabled || self.reason.is_some()),
+                None => {
+                    let stop = self.stop && (!disabled || self.reason.is_some());
+                    match self.focus {
+                        Some(focus) => s.track_focus(&focus.tab_index(0).tab_stop(stop)),
+                        None => s.tab_index(0).tab_stop(stop),
+                    }
+                }
             })
             .focus_visible(focus_ring)
             .when_some(tooltip.filter(|_| cfg!(desktop)), |s, tip| {

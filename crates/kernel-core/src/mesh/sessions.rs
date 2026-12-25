@@ -23,6 +23,8 @@ struct Viewer {
 #[derive(Default)]
 struct Activity {
     working: bool,
+    /// Subagents that work, whether or not the main agent does.
+    children: BTreeSet<String>,
     pending: BTreeMap<String, Value>,
 }
 
@@ -40,6 +42,15 @@ impl Activity {
                     _ => (),
                 }
             }
+            Some("update") if data["update"]["sessionUpdate"] == "subagent_update" => {
+                self.child(
+                    &data["update"]["sessionId"],
+                    &data["update"]["state"]["state"],
+                );
+            }
+            Some("runtime") if data["event"] == "subagent_state_changed" => {
+                self.child(&data["id"], &data["status"]);
+            }
             Some("turn-state") if data["error"].is_string() => self.working = false,
             Some("turn-state") if data["active"] == true => self.working = true,
             Some("permission" | "elicitation") => {
@@ -55,6 +66,19 @@ impl Activity {
                 }
             }
             _ => {}
+        }
+    }
+
+    fn child(&mut self, id: &Value, state: &Value) {
+        let Some(id) = id.as_str() else { return };
+        match state.as_str() {
+            Some("running" | "requires_action" | "working" | "starting") => {
+                self.children.insert(id.into());
+            }
+            Some(_) => {
+                self.children.remove(id);
+            }
+            None => (),
         }
     }
 
@@ -84,7 +108,7 @@ impl Live {
     fn state(&self) -> Option<&'static str> {
         self.activity
             .state()
-            .or(self.background.then_some("working"))
+            .or((self.background || !self.activity.children.is_empty()).then_some("working"))
     }
 
     fn log(&self, id: &str, event: &str, client: Option<&str>) {
@@ -1019,5 +1043,26 @@ while read line; do echo '{"jsonrpc":"2.0","id":7,"result":{}}'; done"#
         assert_eq!(activity.state(), Some("working"));
         activity.update(&root, &update("root", "idle"));
         assert_eq!(activity.state(), None);
+    }
+
+    #[test]
+    fn a_session_whose_agents_still_work_is_not_ready() {
+        let session = |state: &str| {
+            json!({"kind":"update","data":{"sessionId":"root","update":{
+            "sessionUpdate":"subagent_update","sessionId":"child","state":{"state":state}}}})
+        };
+        let runtime = |state: &str| {
+            json!({"kind":"runtime","data":{
+            "event":"subagent_state_changed","id":"other","status":state}})
+        };
+        let mut activity = Activity::default();
+        let root = json!("root");
+        activity.update(&root, &session("running"));
+        activity.update(&root, &runtime("working"));
+        assert_eq!(activity.state(), None, "the main agent itself is idle");
+        activity.update(&root, &session("idle"));
+        assert_eq!(activity.children.len(), 1);
+        activity.update(&root, &runtime("completed"));
+        assert!(activity.children.is_empty());
     }
 }

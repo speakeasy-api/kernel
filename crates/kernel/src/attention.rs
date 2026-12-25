@@ -1,6 +1,8 @@
 use super::*;
 use serde::{Deserialize, Serialize};
 
+use dock::Background;
+
 mod native;
 pub(super) use native::init;
 
@@ -23,7 +25,7 @@ const PAIRING: &str = "pairing-request";
 struct Toast {
     id: usize,
     target: Target,
-    label: &'static str,
+    label: String,
     title: String,
     text: String,
     clock: notices::Clock,
@@ -36,10 +38,10 @@ const OUTCOMES: usize = 2;
 
 impl Toast {
     fn rank(&self) -> u8 {
-        match self.label {
+        match self.label.as_str() {
             _ if self.request.is_some() => 2,
-            "Finished" => 0,
-            _ => 1,
+            "Failed" | "Disconnected" => 1,
+            _ => 0,
         }
     }
 
@@ -52,7 +54,7 @@ impl Toast {
         if self.request.as_ref() != Some(&event["data"]["requestId"])
             && let Some((label, text)) = request_notice(event)
         {
-            self.label = label;
+            self.label = label.into();
             self.text = preview(&text);
             self.request = Some(event["data"]["requestId"].clone());
         }
@@ -93,7 +95,13 @@ pub(super) struct Attention {
     pending_open: Option<(Target, Instant)>,
     /// Whether each session waited for an answer when that was last known.
     waited: HashMap<String, bool>,
+    /// Sessions that were announced while part of their work went on, and since
+    /// when nothing of it is left.
+    unfinished: HashMap<String, Option<Instant>>,
 }
+
+/// An agent often goes on as soon as its last helper is done.
+const REST: Duration = Duration::from_secs(3);
 
 fn preview(text: &str) -> String {
     let text = text.trim();
@@ -106,27 +114,31 @@ fn preview(text: &str) -> String {
 
 fn request_notice(event: &Value) -> Option<(&'static str, String)> {
     let d = &event["data"];
-    match event["kind"].as_str()? {
-        "permission" if d["requestId"].is_string() => Some(("Approve", questions::target(d))),
-        "elicitation" if d["requestId"].is_string() => Some((
-            "Answer",
-            d["message"].as_str().unwrap_or_default().to_owned(),
-        )),
-        _ => None,
-    }
+    let text = match event["kind"].as_str()? {
+        _ if !d["requestId"].is_string() => return None,
+        "permission" => questions::target(d),
+        "elicitation" => d["message"].as_str().unwrap_or_default().to_owned(),
+        _ => return None,
+    };
+    Some((sidebar::request_state(event), text))
 }
 
-fn outcome_notice(outcome: Outcome, state: &Transcript) -> (&'static str, String) {
+fn outcome_notice(outcome: Outcome, state: &Transcript, rest: Background) -> (String, String) {
     let reason = state.error.as_deref().unwrap_or("The agent stopped.");
-    match outcome {
+    let (label, text) = match outcome {
         // Backend errors can be raw protocol text.
         Outcome::Failed => ("Failed", notices::explain(reason).text),
         Outcome::Disconnected => ("Disconnected", notices::explain(reason).text),
         Outcome::Finished => {
             let reply = state.turns.last().and_then(|t| t.parts.last());
-            ("Finished", reply.cloned().unwrap_or_default())
+            let reply = reply.cloned().unwrap_or_default();
+            if rest.total() > 0 {
+                return (format!("Replied · {}", rest.state()), reply);
+            }
+            ("Finished", reply)
         }
-    }
+    };
+    (label.into(), text)
 }
 
 impl Kernel {
@@ -161,7 +173,7 @@ impl Kernel {
         if let Some(notice) = request_notice(event) {
             let request = event["data"]["requestId"].clone();
             self.attention.waited.insert(key.into(), true);
-            self.alert(key, notice, Some(request), w, cx);
+            self.alert(key, (notice.0.into(), notice.1), Some(request), w, cx);
         }
     }
 
@@ -173,7 +185,13 @@ impl Kernel {
         cx: &mut Context<Self>,
     ) {
         if let Some(s) = self.sessions.get(key) {
-            let notice = outcome_notice(outcome, &s.state);
+            let rest = self.background(key);
+            let notice = outcome_notice(outcome, &s.state, rest);
+            if outcome == Outcome::Finished && rest.total() > 0 {
+                self.attention.unfinished.insert(key.into(), None);
+            } else {
+                self.attention.unfinished.remove(key);
+            }
             self.alert(key, notice, None, w, cx);
         }
     }
@@ -181,7 +199,7 @@ impl Kernel {
     fn alert(
         &mut self,
         key: &str,
-        (label, text): (&'static str, String),
+        (label, text): (String, String),
         request: Option<Value>,
         w: &mut Window,
         cx: &mut Context<Self>,
@@ -311,7 +329,46 @@ impl Kernel {
                 let place = self.machine_label(host);
                 ("Needs you", format!("Open it to answer. On {place}."))
             });
-            self.alert(&key, notice, Some(request), w, cx);
+            self.alert(&key, (notice.0.into(), notice.1), Some(request), w, cx);
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn alert_labels(&self) -> Vec<String> {
+        let toasts = self.attention.toasts.iter();
+        toasts.map(|t| t.label.clone()).collect()
+    }
+    /// As if nothing had happened in the session for a while.
+    #[cfg(test)]
+    pub(super) fn rested(&mut self, key: &str) {
+        if let Some(since) = self.attention.unfinished.get_mut(key) {
+            *since = Instant::now().checked_sub(REST);
+        }
+    }
+
+    /// Say that a session has finished once the rest of its work is done too.
+    /// A new turn announces its own end.
+    fn notice_rest(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        let mut unfinished = std::mem::take(&mut self.attention.unfinished);
+        let mut finished = Vec::new();
+        unfinished.retain(|key, since| {
+            let session = self.sessions.get(key).filter(|s| s.connected());
+            if session.is_none_or(|s| s.state.running) {
+                return false;
+            }
+            if self.background(key).total() > 0 {
+                *since = None;
+                return true;
+            }
+            if since.get_or_insert_with(Instant::now).elapsed() < REST {
+                return true;
+            }
+            finished.push(key.clone());
+            false
+        });
+        self.attention.unfinished = unfinished;
+        for key in finished {
+            self.announce(&key, Outcome::Finished, w, cx);
         }
     }
 
@@ -320,6 +377,7 @@ impl Kernel {
             return;
         }
         self.notice_requests(w, cx);
+        self.notice_rest(w, cx);
         if let Some(target) = native::take() {
             cx.activate(true);
             w.activate_window();
@@ -405,12 +463,13 @@ impl Kernel {
             let label = if t.waiting > 1 && t.request.is_some() {
                 format!("{} · {} waiting", t.label, t.waiting)
             } else {
-                t.label.to_owned()
+                t.label.clone()
             };
-            let color = match t.label {
-                "Finished" => GREEN,
-                "Failed" | "Disconnected" => RED,
-                _ => AMBER,
+            let color = match (t.rank(), t.label.as_str()) {
+                (2, _) => AMBER,
+                (1, _) => RED,
+                (_, "Finished") => GREEN,
+                _ => MUTED,
             };
             let card = div()
                 .id(("toast", id))
@@ -491,7 +550,8 @@ impl Kernel {
 #[cfg(test)]
 mod tests {
     use super::{
-        Entry, Outcome, Target, Toast, Transcript, admit, outcome_notice, preview, request_notice,
+        Background, Entry, Outcome, Target, Toast, Transcript, admit, outcome_notice, preview,
+        request_notice,
     };
     use serde_json::{Value, json};
     use std::collections::VecDeque;
@@ -504,7 +564,7 @@ mod tests {
                 network: String::new(),
                 key: key.into(),
             },
-            label,
+            label: label.into(),
             title: key.into(),
             text: String::new(),
             clock: Default::default(),
@@ -516,7 +576,7 @@ mod tests {
     fn requests_never_make_room_for_outcomes() {
         let mut toasts = VecDeque::new();
         for key in ["a", "b", "c", "d", "e"] {
-            admit(&mut toasts, toast(key, "Approve", Some(key)));
+            admit(&mut toasts, toast(key, "Needs approval", Some(key)));
         }
         admit(&mut toasts, toast("f", "Failed", None));
         for key in ["g", "h", "i", "j", "k"] {
@@ -525,20 +585,20 @@ mod tests {
         let keys: Vec<_> = toasts.iter().map(|t| t.target.key.as_str()).collect();
         assert_eq!(keys, ["a", "b", "c", "d", "e", "f", "k"]);
         // Another request from one session updates its toast.
-        admit(&mut toasts, toast("a", "Answer", Some("a2")));
+        admit(&mut toasts, toast("a", "Needs an answer", Some("a2")));
         assert_eq!(toasts.len(), 7);
-        assert_eq!(toasts[0].label, "Answer");
+        assert_eq!(toasts[0].label, "Needs an answer");
     }
     #[test]
     fn request_toast_follows_the_queue_until_it_is_empty() {
         let event = |kind: &str, id: &str| json!({"kind":kind,"data":{"requestId":id,"title":"Edit","message":"Which?"}});
-        let mut t = toast("a", "Approve", Some("1"));
+        let mut t = toast("a", "Needs approval", Some("1"));
         assert!(t.follow(&[event("permission", "1"), event("elicitation", "2")]));
-        assert_eq!((t.label, t.waiting), ("Approve", 2));
+        assert_eq!((t.label.as_str(), t.waiting), ("Needs approval", 2));
         assert!(t.follow(&[event("elicitation", "2")]));
         assert_eq!(
-            (t.label, t.text.as_str(), t.waiting),
-            ("Answer", "Which?", 1)
+            (t.label.as_str(), t.text.as_str(), t.waiting),
+            ("Needs an answer", "Which?", 1)
         );
         let none: [Value; 0] = [];
         assert!(!t.follow(&none));
@@ -546,29 +606,38 @@ mod tests {
     #[test]
     fn an_outcome_says_what_ended_it() {
         let mut state = Transcript::default();
-        assert_eq!(
-            outcome_notice(Outcome::Finished, &state),
-            ("Finished", String::new())
-        );
+        let none = Background::default();
+        let notice = |outcome, state: &Transcript, rest| {
+            let (label, text) = outcome_notice(outcome, state, rest);
+            format!("{label}: {text}")
+        };
+        assert_eq!(notice(Outcome::Finished, &state, none), "Finished: ");
         let mut turn = crate::transcript::Turn::default();
         turn.parts = vec!["Working".into(), "Ready".into()];
         state.turns.push(turn);
+        assert_eq!(notice(Outcome::Finished, &state, none), "Finished: Ready");
+        let rest = Background {
+            agents: 2,
+            tasks: 0,
+        };
         assert_eq!(
-            outcome_notice(Outcome::Finished, &state),
-            ("Finished", "Ready".into())
+            notice(Outcome::Finished, &state, rest),
+            "Replied · 2 agents working: Ready"
         );
         state.error = Some("failed".into());
-        for (outcome, label) in [
-            (Outcome::Failed, "Failed"),
-            (Outcome::Disconnected, "Disconnected"),
-        ] {
-            assert_eq!(outcome_notice(outcome, &state), (label, "failed".into()));
-        }
+        assert_eq!(notice(Outcome::Failed, &state, rest), "Failed: failed");
+        assert_eq!(
+            notice(Outcome::Disconnected, &state, none),
+            "Disconnected: failed"
+        );
     }
     #[test]
     fn permission_subject_and_unicode_preview() {
         let event = json!({"kind":"permission","data":{"title":"Shell","requestId":"1","subject":{"type":"command","command":"pwd"}}});
-        assert_eq!(request_notice(&event), Some(("Approve", "pwd".into())));
+        assert_eq!(
+            request_notice(&event),
+            Some(("Needs approval", "pwd".into()))
+        );
         assert_eq!(preview(&"🍐".repeat(141)), format!("{}…", "🍐".repeat(139)));
     }
     #[test]

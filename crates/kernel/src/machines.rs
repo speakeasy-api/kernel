@@ -523,7 +523,7 @@ impl Machines {
                     if select {
                         self.select(host, cx);
                     } else {
-                        self.message = Some(format!("Saved. This machine is now shown as {name}."));
+                        self.message = Some(format!("Saved. It is now shown as {name}."));
                     }
                 }
             }
@@ -1326,7 +1326,7 @@ impl Machines {
                     if ssh {
                         body = body
                             .child(note("The other computer starts hosting automatically at login."))
-                            .child(run("Pair this machine", Operation::Connect, cx));
+                            .child(run("Pair that computer", Operation::Connect, cx));
                     } else {
                         body = body.child(run("Send pairing request", Operation::Request, cx));
                     }

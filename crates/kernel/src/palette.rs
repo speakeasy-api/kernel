@@ -29,7 +29,7 @@ pub(super) enum Command {
     /// Take the keyboard to the next part of the window, or the one before it.
     Region(bool),
     Diffs,
-    /// The next session under "Needs you".
+    /// The next session that needs the user, and after those the next unread one.
     Waiting,
     /// The open session's request, or the next one of several.
     Answer,
@@ -301,13 +301,8 @@ impl Kernel {
             {
                 (unsent, AMBER)
             }
-            Activity::Ready | Activity::Idle => (
-                chrono::DateTime::parse_from_rfc3339(e.sort_time())
-                    .map(|date| age(chrono::Utc::now().timestamp() - date.timestamp()))
-                    .unwrap_or_default(),
-                DIM,
-            ),
-            _ => (label.into(), color),
+            Activity::Ready | Activity::Idle => (sidebar::last_active(e), DIM),
+            _ => (label, color),
         }
     }
 
@@ -550,7 +545,9 @@ impl Kernel {
             let waiting: Vec<_> = self
                 .needs_you()
                 .into_iter()
-                .filter(|e| self.active() != Some(&e.key))
+                .map(|e| (e, "Needs you"))
+                .chain(self.unread().into_iter().map(|e| (e, "Unread")))
+                .filter(|(e, _)| self.active() != Some(&e.key))
                 .take(RECENT_LIMIT)
                 .collect();
             // The open session is left out. With nothing waiting, Enter goes back to
@@ -558,7 +555,7 @@ impl Kernel {
             let recent: Vec<_> = entries
                 .iter()
                 .filter(|e| listed(e) && self.active() != Some(&e.key))
-                .filter(|e| !waiting.iter().any(|w| w.key == e.key))
+                .filter(|e| !waiting.iter().any(|(w, _)| w.key == e.key))
                 .take(RECENT_LIMIT)
                 .collect();
             app.extend(
@@ -569,7 +566,7 @@ impl Kernel {
             );
             let rows = waiting
                 .into_iter()
-                .map(|e| self.session_match(e, "Needs you"))
+                .map(|(e, group)| self.session_match(e, group))
                 .chain(recent.into_iter().map(|e| self.session_match(e, "Recent")))
                 .chain(session.into_iter().map(|c| command("This session", c)))
                 .chain(app.into_iter().map(|c| command("Actions", c)))
@@ -974,7 +971,8 @@ impl Kernel {
                 self.sync(w, cx);
             }
             Command::Waiting => {
-                let rows = self.needs_you();
+                let mut rows = self.needs_you();
+                rows.extend(self.unread());
                 let next = rows
                     .iter()
                     .position(|e| self.active() == Some(&e.key))

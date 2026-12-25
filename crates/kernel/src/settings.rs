@@ -594,7 +594,7 @@ impl ApprovalSettings {
                 state.busy = false;
                 state.rules = rules;
                 if state.rules.is_none() {
-                    state.error = Some("Cannot load approvals from this machine.".into());
+                    state.error = Some("Cannot load approvals from that machine.".into());
                 }
                 cx.notify();
             });
@@ -638,7 +638,7 @@ impl ApprovalSettings {
 impl RenderOnce for ApprovalSettings {
     fn render(self, w: &mut Window, cx: &mut App) -> impl IntoElement {
         if cfg!(mobile) && self.host.is_empty() {
-            return hint("Cannot load approvals from this machine.").mt(px(8.));
+            return hint("Cannot load approvals from that machine.").mt(px(8.));
         }
         let key = SharedString::from(format!("approval-settings:{}:{}", self.epoch, self.host));
         let state = w.use_keyed_state(key, cx, |_, cx| {
