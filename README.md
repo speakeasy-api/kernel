@@ -140,11 +140,12 @@ cargo run -p kernel -- --demo permission --theme light --size 900x700
 cargo run -p kernel -- --demo launch --keys "tab tab enter"
 ```
 
-On macOS, save scenes as PNG files in `target/demo` (the screen must be unlocked):
+On macOS, save scenes as PNG files in `target/demo`. No window appears, and it works while the screen is locked:
 
 ```sh
 scripts/demo-shots.sh all
 scripts/demo-shots.sh --theme dark --out /tmp/shots palette settings
+scripts/demo-shots.sh --size 680x700 --text larger --tag narrow conversation
 ```
 
 The protocol tests use scripted ACP peers, without model/API calls. For manual verification: start Kit, send a prompt, inspect streamed tool activity, approve/deny a permission when requested, cancel a turn, close the session, and resume a recent session. Repeat with another ACP harness to check interoperability.

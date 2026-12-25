@@ -10,7 +10,7 @@ Usage: scripts/demo-shots.sh [options] <scene>...|all
   --theme light|dark|both   Theme to capture (default: both)
   --size WxH                Window size (default: 1280x820)
   --text small|large|larger Text size
-  --keys "KEYS"             Keystrokes to press first, e.g. "tab tab enter"
+  --keys "KEYS"             Keystrokes to press first, e.g. "tab enter click:40,90"
   --tag NAME                Added to the file names
   --out DIR                 Output directory (default: target/demo)
   --ios                     Use a separate, temporary iPhone simulator
@@ -101,6 +101,7 @@ if [[ $(uname) == Darwin ]]; then
 (deny file-read* file-write* (subpath "$HOME/Library/Keychains"))
 (deny file-read* file-write* (subpath "$HOME/Library/Application Support/com.danielkov.kernel"))
 (deny mach-lookup (global-name "com.apple.SecurityServer") (global-name "com.apple.securityd.xpc"))
+(deny mach-lookup (global-name "com.apple.pasteboard.1"))
 PROFILE
     launcher=(sandbox-exec -f "$work/demo.sb")
 fi

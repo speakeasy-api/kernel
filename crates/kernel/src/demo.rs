@@ -40,6 +40,16 @@ const SCENES: &[(&str, &str)] = &[
         "Tools, diffs, thoughts, plan, failed tool, code and table",
     ),
     ("tools", "Start of that conversation, with a diff inspected"),
+    ("collapsed", "The same turns with activity collapsed"),
+    ("copied", "Header button just after copying"),
+    ("find", "Search in the conversation with matches"),
+    ("find-none", "Search in the conversation without matches"),
+    ("find-notice", "Search in the conversation under a notice"),
+    (
+        "latest",
+        "Scrolled up, with a way back to the latest message",
+    ),
+    ("latest-new", "Scrolled up while new activity arrives"),
     (
         "working",
         "Agent running with a typed draft and queued messages",
@@ -68,7 +78,7 @@ const SCENES: &[(&str, &str)] = &[
         "Force approval on for the machine until a set time",
     ),
     ("permission-edit", "Permission request that changes files"),
-    ("permission-armed", "“Always allow” waiting for Enter"),
+    ("permission-armed", "“Always allow” asking for confirmation"),
     ("permission-force", "Force approve asking for confirmation"),
     ("permission-several", "Several requests waiting"),
     ("paused", "Messages kept unsent, waiting for you"),
@@ -92,7 +102,7 @@ const SCENES: &[(&str, &str)] = &[
     ("rename", "Rename a session"),
     ("hide-workspace", "Hide a workspace from the sidebar"),
     ("actions", "Session actions"),
-    ("configuration", "Session configuration"),
+    ("session-settings", "Session settings"),
     ("file", "File preview"),
 ];
 
@@ -106,7 +116,59 @@ struct Options {
     text: &'static str,
     /// Render to this file without showing a window, then quit.
     shot: Option<PathBuf>,
-    keys: Vec<Keystroke>,
+    keys: Vec<Step>,
+}
+
+#[derive(Clone)]
+enum Step {
+    Key(Keystroke),
+    Click(Point<Pixels>),
+}
+impl Step {
+    fn parse(text: &str) -> Result<Self, String> {
+        let Some(at) = text.strip_prefix("click:") else {
+            // Parsed once per process, and the parser wants a static string.
+            return Keystroke::parse(text.to_owned().leak())
+                .map(Self::Key)
+                .map_err(|e| e.to_string());
+        };
+        at.split_once(',')
+            .and_then(|(x, y)| Some(point(px(x.parse().ok()?), px(y.parse().ok()?))))
+            .map(Self::Click)
+            .ok_or_else(|| format!("Invalid click “{text}”. Use click:X,Y."))
+    }
+    fn play(self, w: &mut Window, cx: &mut App) {
+        let position = match self {
+            Self::Key(key) => {
+                w.dispatch_keystroke(key, cx);
+                return;
+            }
+            Self::Click(position) => position,
+        };
+        let (button, modifiers) = (MouseButton::Left, Modifiers::default());
+        for event in [
+            PlatformInput::MouseMove(MouseMoveEvent {
+                position,
+                pressed_button: None,
+                modifiers,
+            }),
+            PlatformInput::MouseDown(MouseDownEvent {
+                button,
+                position,
+                modifiers,
+                click_count: 1,
+                first_mouse: false,
+            }),
+            PlatformInput::MouseUp(MouseUpEvent {
+                button,
+                position,
+                modifiers,
+                click_count: 1,
+            }),
+        ] {
+            w.dispatch_event(event, cx);
+        }
+    }
 }
 
 /// Lets scripts tell a build with this mode, from this checkout, before running
@@ -168,8 +230,7 @@ fn parse(args: &[String]) -> Result<Option<Options>, String> {
     let keys = value("--keys")
         .unwrap_or_default()
         .split_whitespace()
-        // Parsed once per process, and the parser wants a static string.
-        .map(|key| Keystroke::parse(key.to_owned().leak()).map_err(|e| e.to_string()))
+        .map(Step::parse)
         .collect::<Result<Vec<_>, String>>()?;
     Ok(Some(Options {
         scene,
@@ -224,7 +285,7 @@ pub(super) fn invitation_age() -> Duration {
 #[cfg(not(target_os = "ios"))]
 pub(super) fn window_size() -> Option<Size<Pixels>> {
     let options = options()?;
-    let preset = (options.scene == "compact").then_some((520., 760.));
+    let preset = (options.scene == "compact").then_some((680., 700.));
     let (w, h) = options.size.or(preset)?;
     Some(size(px(w), px(h)))
 }
@@ -235,7 +296,7 @@ pub(super) fn init() -> bool {
     let mut args = std::env::args().skip_while(|a| a != "--demo").skip(1);
     if args.next().as_deref() == Some("list") {
         for (name, about) in SCENES {
-            println!("{name:<18}{about}");
+            println!("{name:<20}{about}");
         }
         return true;
     }
@@ -1431,6 +1492,11 @@ pub(super) fn start(app: Entity<Kernel>, w: &mut Window, cx: &mut App) {
         });
         // Real key events, so focus rings and shortcuts behave as they do for a user.
         let keys = keys(options);
+        #[cfg(feature = "shot")]
+        let (clicked, typed) = (
+            keys.iter().any(|k| matches!(k, Step::Click(_))),
+            matches!(keys.last(), Some(Step::Key(_))),
+        );
         if !keys.is_empty() {
             // Requests ignore keys pressed as soon as they appear.
             cx.background_executor()
@@ -1441,12 +1507,37 @@ pub(super) fn start(app: Entity<Kernel>, w: &mut Window, cx: &mut App) {
             cx.background_executor()
                 .timer(Duration::from_millis(60))
                 .await;
-            let _ = cx.update(|w, cx| w.dispatch_keystroke(key, cx));
+            let _ = cx.update(|w, cx| key.play(w, cx));
+        }
+        if options.scene == "latest-new" {
+            let _ = cx.update(|w, cx| {
+                app.update(cx, |app, cx| {
+                    let news = json!({"sessionId":"refunds", "update":{"sessionUpdate":"agent_message", "messageId":"news",
+                        "content":[{"type":"text", "text":"I also checked the island pass. It has no legs, so nothing changes there."}]}});
+                    live(app, "refunds", "update", news, w, cx);
+                    app.sync(w, cx);
+                })
+            });
         }
         println!("READY");
         #[cfg(feature = "shot")]
         if let Some(path) = &options.shot {
-            cx.background_executor().timer(SETTLE).await;
+            // "Copied" labels go away again after about two seconds.
+            let settle = if clicked { SETTLE / 2 } else { SETTLE };
+            cx.background_executor().timer(settle).await;
+            // The real pointer must not leave a hover state in the image.
+            let _ = cx.update(|w, cx| {
+                let away = PlatformInput::MouseMove(MouseMoveEvent {
+                    position: point(px(-100.), px(-100.)),
+                    pressed_button: None,
+                    modifiers: Modifiers::default(),
+                });
+                w.dispatch_event(away, cx);
+                // A pointer event hides focus rings until the next key.
+                if typed && let Ok(unused) = Keystroke::parse("f20") {
+                    w.dispatch_keystroke(unused, cx);
+                }
+            });
             let saved = cx.update(|w, cx| {
                 w.refresh();
                 w.draw(cx).clear(cx);
@@ -1487,18 +1578,26 @@ pub(super) fn start(app: Entity<Kernel>, w: &mut Window, cx: &mut App) {
 #[cfg(feature = "shot")]
 const SETTLE: Duration = Duration::from_millis(1500);
 
-fn keys(options: &Options) -> Vec<Keystroke> {
+fn keys(options: &Options) -> Vec<Step> {
     let preset = match options.scene {
         "search" => "t i c k e t",
         "blocked" => workspace::START,
         "permission-armed" => "a",
-        "focus-form" => "tab tab tab tab tab tab tab tab tab",
-        "focus-sidebar" => "tab tab tab tab tab",
+        // "Copy resume command" at the default size.
+        "copied" => "click:712,26",
+        "find" | "find-notice" => "cmd-f r e f u n d",
+        "find-none" => "cmd-f z e b r a",
+        "focus-form" => "tab tab tab tab tab tab tab tab tab tab",
+        "focus-sidebar" => "tab tab tab tab tab tab",
         _ => "",
     };
     preset
         .split_whitespace()
-        .filter_map(|key| Keystroke::parse(key).ok())
+        .map(|key| match key {
+            "cmd-f" if !cfg!(target_vendor = "apple") => "ctrl-f",
+            _ => key,
+        })
+        .filter_map(|key| Step::parse(key).ok())
         .chain(options.keys.iter().cloned())
         .collect()
 }
@@ -1569,6 +1668,7 @@ fn request(app: &mut Kernel, key: &str, data: Value, w: &mut Window, cx: &mut Co
 }
 
 fn stage(app: &mut Kernel, scene: &str, w: &mut Window, cx: &mut Context<Kernel>) {
+    app.sidebar |= scene.starts_with("sidebar");
     if scene != "sidebar-quiet"
         && let Some(session) = app.sessions.get_mut("contrast")
     {
@@ -1626,6 +1726,14 @@ fn stage(app: &mut Kernel, scene: &str, w: &mut Window, cx: &mut Context<Kernel>
                 });
             }
         }
+        "collapsed" | "latest" | "latest-new" => {
+            app.catalog.settings.collapse_activity = scene == "collapsed";
+            app.sync(w, cx);
+            if let Some(views) = app.sessions.get("refunds").and_then(|s| s.views.as_ref()) {
+                views.timeline.update(cx, |timeline, cx| timeline.top(cx));
+            }
+        }
+        "find-notice" => app.warn(None, "This link can’t be opened. Its address is not valid."),
         "sidebar" => {
             app.catalog
                 .settings
@@ -1822,7 +1930,7 @@ fn stage(app: &mut Kernel, scene: &str, w: &mut Window, cx: &mut Context<Kernel>
             cx,
         ),
         "actions" => app.show(Panel::Actions, w, cx),
-        "configuration" => app.show(Panel::Configuration, w, cx),
+        "session-settings" => app.show(Panel::Configuration, w, cx),
         "file" => app.open_file("refunds", "src/fares/policy.rs", None, w, cx),
         _ => {}
     }
@@ -1845,6 +1953,8 @@ mod tests {
             "--demo launch --theme pink",
             "--demo launch --size big",
             "--demo launch --keys nope-x",
+            "--demo launch --keys click:9",
+            "--demo launch --shot x.jpg",
         ] {
             assert!(parse(&args(bad)).is_err(), "{bad}");
         }
