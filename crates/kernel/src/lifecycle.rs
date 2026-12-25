@@ -1802,6 +1802,75 @@ pub(super) mod tests {
     }
 
     #[gpui_kit::test]
+    fn the_end_of_a_long_command_is_one_step_away(cx: &mut TestAppContext) {
+        let (app, cx) = open(cx);
+        app.update_in(cx, |app, w, cx| {
+            let a = add(app, "a", true, w, cx);
+            app.select(&a, w, cx);
+            for id in ["1", "2"] {
+                let mut request = ask(id);
+                request["subject"]["command"] = format!("{}rm x", "ls\n".repeat(300)).into();
+                event(app, "a", "permission", request, w, cx);
+            }
+            app.execute(palette::Command::Answer, w, cx);
+        });
+        let settle = |cx: &mut VisualTestContext| {
+            for _ in 0..4 {
+                cx.run_until_parked();
+                cx.update(|w, cx| {
+                    w.simulate_next_frame(cx);
+                    w.refresh();
+                });
+            }
+            cx.run_until_parked();
+            settle_down();
+        };
+        // What the card says, how many lines it counts, and whether it was sent.
+        let state = |cx: &mut VisualTestContext| {
+            app.read_with(cx, |app, cx| {
+                let q = app.questions.read(cx);
+                let text = q.notice().map(|n| n.0).unwrap_or_default();
+                let words = text.split_whitespace();
+                let lines = words.filter_map(|w| w.parse::<usize>().ok()).next();
+                (text, lines.unwrap_or(0), q.filled().2)
+            })
+        };
+        settle(cx);
+        let (text, below, _) = state(cx);
+        assert!(text.contains("Approving shows the end first"), "{text}");
+        assert!((200..301).contains(&below), "{text}");
+        // An approval goes to the end, and says what was passed over.
+        cx.simulate_keystrokes("y");
+        settle(cx);
+        let (text, between, sent) = state(cx);
+        assert!(
+            !sent && text.starts_with("Not approved yet. This is the end"),
+            "{text}"
+        );
+        assert!(between > 100 && between < below, "{text}");
+        cx.simulate_keystrokes("y");
+        assert!(state(cx).2);
+        // Whoever looked at the end already approves in one step.
+        app.update_in(cx, |app, w, cx| {
+            event(app, "a", "action-resolved", json!({"requestId":"1"}), w, cx);
+            app.execute(palette::Command::Answer, w, cx);
+        });
+        settle(cx);
+        assert!(state(cx).0.contains("Approving shows the end first"));
+        app.update_in(cx, |app, _, cx| {
+            app.questions.update(cx, |q, cx| q.show_end(cx))
+        });
+        settle(cx);
+        let (text, _, sent) = state(cx);
+        assert!(
+            !sent && text.starts_with("This is the end of the command"),
+            "{text}"
+        );
+        cx.simulate_keystrokes("y");
+        assert!(state(cx).2);
+    }
+
+    #[gpui_kit::test]
     fn no_key_in_the_composer_approves_what_a_first_approval_showed(cx: &mut TestAppContext) {
         let (app, cx) = open(cx);
         let chord = if cfg!(target_vendor = "apple") {

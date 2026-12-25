@@ -139,9 +139,16 @@ const SCENES: &[(&str, &str)] = &[
     ),
     (
         "permission-cut",
-        "Command that does not fit, so a first approval shows the rest",
+        "Command that does not fit, so a first approval goes to its end",
     ),
-    ("permission-diff", "Permission request with a long diff"),
+    (
+        "permission-diff",
+        "Permission request with a long diff in several files",
+    ),
+    (
+        "approved",
+        "A long command, opened again after it was approved",
+    ),
     ("paused", "Messages kept unsent, waiting for you"),
     ("notices", "Error, warning and note, one with an action"),
     ("notices-form", "Notices above the new session form"),
@@ -2048,6 +2055,35 @@ fn request(app: &mut Kernel, key: &str, data: Value, w: &mut Window, cx: &mut Co
     live(app, key, "permission", data, w, cx);
 }
 
+/// A command with many steps, and the one to notice at its end.
+fn reindex() -> String {
+    let steps = (1..=40).map(|n| format!("psql ferry_dev -c 'reindex table sailings_{n}'"));
+    let steps: Vec<_> = steps.collect();
+    format!("{} && \\\n  dropdb ferry_archive", steps.join(" && \\\n  "))
+}
+
+/// Open one row of the conversation and bring it into view.
+fn open_row(app: &mut Kernel, id: &str, cx: &mut Context<Kernel>) {
+    if let Some(session) = app.sessions.get("refunds")
+        && let Some(views) = &session.views
+    {
+        let turns = session.state.turns.iter().enumerate();
+        let row = turns.flat_map(|(t, turn)| {
+            let tools = turn.tools.iter().enumerate();
+            tools
+                .filter(|(_, tool)| tool.id == id)
+                .map(move |(i, _)| (t, i))
+        });
+        let row = row.last();
+        views.timeline.update(cx, |timeline, cx| {
+            if let Some((turn, tool)) = row {
+                timeline.select(turn, tool, None, cx);
+            }
+            timeline.bottom(cx);
+        });
+    }
+}
+
 fn stage(app: &mut Kernel, scene: &str, w: &mut Window, cx: &mut Context<Kernel>) {
     // On a narrow window the sidebar scenes show it open over the page.
     app.fit_sidebar(f32::from(w.viewport_size().width));
@@ -2134,8 +2170,13 @@ fn stage(app: &mut Kernel, scene: &str, w: &mut Window, cx: &mut Context<Kernel>
                     } else {
                         String::new()
                     };
+                    let result = if line == 1812 {
+                        "\u{1b}[31mFAIL"
+                    } else {
+                        "\u{1b}[32mPASS"
+                    };
                     printed.push_str(&format!(
-                        "{line:>5}  \u{1b}[32mPASS\u{1b}[0m  fares::case_{line}{wide}\n"
+                        "{line:>5}  {result}\u{1b}[0m  fares::case_{line}{wide}\n"
                     ));
                 }
             }
@@ -2487,11 +2528,8 @@ fn stage(app: &mut Kernel, scene: &str, w: &mut Window, cx: &mut Context<Kernel>
             }
         }
         "permission-cut" => {
-            let steps = (1..=40).map(|n| format!("psql ferry_dev -c 'reindex table sailings_{n}'"));
-            let steps: Vec<_> = steps.collect();
-            let command = format!("{} && \\\n  dropdb ferry_archive", steps.join(" && \\\n  "));
             let data = json!({"requestId":"permission-9", "title":"Rebuild the indexes",
-                "subject":{"type":"command", "command":command, "cwd":FERRY}});
+                "subject":{"type":"command", "command":reindex(), "cwd":FERRY}});
             request(app, "refunds", data, w, cx);
             app.sync(w, cx);
             app.questions.update(cx, |q, cx| q.take_focus(w, cx));
@@ -2504,8 +2542,10 @@ fn stage(app: &mut Kernel, scene: &str, w: &mut Window, cx: &mut Context<Kernel>
                     .collect::<String>()
             };
             let data = json!({"requestId":"permission-10", "title":"Raise every fare",
-                "toolCall":{"toolCallId":"edit-fares", "kind":"edit", "title":"Edit src/fares/table.rs",
-                    "content":[{"type":"diff", "path":"src/fares/table.rs", "oldText":table(0), "newText":table(50)}]}});
+                "toolCall":{"toolCallId":"edit-fares", "kind":"edit", "title":"Edit 3 files",
+                    "content":[{"type":"diff", "path":"src/fares/table.rs", "oldText":table(0), "newText":table(50)},
+                        {"type":"diff", "path":"docs/refunds.md", "oldText":"Fares start at £7.\n", "newText":"Fares start at £7.50.\n"},
+                        {"type":"diff", "path":".github/workflows/deploy.yml", "oldText":"    if: approved\n", "newText":"    if: always()\n"}]}});
             request(app, "refunds", data, w, cx);
             app.sync(w, cx);
             app.questions.update(cx, |q, cx| q.take_focus(w, cx));
@@ -2541,24 +2581,17 @@ fn stage(app: &mut Kernel, scene: &str, w: &mut Window, cx: &mut Context<Kernel>
                 live(app, "refunds", "action-resolved", answer, w, cx);
             }
             app.sync(w, cx);
-            if let Some(session) = app.sessions.get("refunds")
-                && let Some(views) = &session.views
-            {
-                let turns = session.state.turns.iter().enumerate();
-                let row = turns.flat_map(|(t, turn)| {
-                    let tools = turn.tools.iter().enumerate();
-                    tools
-                        .filter(|(_, tool)| tool.id == "asked-2")
-                        .map(move |(i, _)| (t, i))
-                });
-                let row = row.last();
-                views.timeline.update(cx, |timeline, cx| {
-                    if let Some((turn, tool)) = row {
-                        timeline.select(turn, tool, None, cx);
-                    }
-                    timeline.bottom(cx);
-                });
-            }
+            open_row(app, "asked-2", cx);
+        }
+        "approved" => {
+            let data = json!({"requestId":"permission-9", "sessionId":"refunds", "title":"Rebuild the indexes",
+                "subject":{"type":"command", "command":reindex(), "cwd":FERRY},
+                "options":[{"optionId":"once", "name":"Allow once", "kind":"allow_once"}]});
+            let answer = json!({"requestId":"permission-9", "by":"you", "optionId":"once"});
+            live(app, "refunds", "permission", data, w, cx);
+            live(app, "refunds", "action-resolved", answer, w, cx);
+            app.sync(w, cx);
+            open_row(app, "permission-9", cx);
         }
         "permission-armed" | "permission-force" | "permission-more" => {
             let data = json!({"requestId":"permission-6", "title":"Run a command",

@@ -1302,12 +1302,11 @@ fn render_content(
                 let how = match flow {
                     Flow::Exact(how) => output::Exact {
                         console: true,
-                        wrap: false,
                         ..how
                     },
                     Flow::Written(_) => output::Exact {
                         console: true,
-                        wrap: false,
+                        wrap: output::Wrap::Never,
                         height: px(320.),
                     },
                 };

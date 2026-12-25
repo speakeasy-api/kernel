@@ -18,12 +18,26 @@ const COLUMN: f32 = 7.3;
 const LINE_HEIGHT: f32 = 19.;
 const TAB: usize = 4;
 
+/// What happens to a line that is wider than its panel.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum Wrap {
+    /// It keeps its place, and the panel scrolls sideways.
+    Never,
+    /// It wraps when nothing in the text depends on columns.
+    Prose,
+    Always,
+}
+
+/// Whether some line is wider than most panels.
+pub(crate) fn wide(text: &str) -> bool {
+    text.lines().any(|line| line.len() > 72)
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct Exact {
     /// A command wrote it, so a carriage return starts the line again.
     pub console: bool,
-    /// Lines may wrap when nothing in them depends on columns.
-    pub wrap: bool,
+    pub wrap: Wrap,
     pub height: Pixels,
 }
 
@@ -472,8 +486,12 @@ pub(crate) fn view(
         .font_features(FontFeatures::disable_ligatures())
         .text_size(scaled(12.))
         .line_height(scaled(LINE_HEIGHT));
+    let wrap = match how.wrap {
+        Wrap::Never => false,
+        Wrap::Prose => state.wraps && !state.long,
+        Wrap::Always => true,
+    };
     if !state.long {
-        let wrap = how.wrap && state.wraps;
         return frame
             .max_h(how.height)
             .map(|el| {
@@ -497,44 +515,170 @@ pub(crate) fn view(
     });
     frame
         .h(how.height)
-        .overflow_x_scroll()
-        .restrict_scroll_to_axis()
-        .whitespace_nowrap()
+        .when(!wrap, |el| {
+            el.overflow_x_scroll()
+                .restrict_scroll_to_axis()
+                .whitespace_nowrap()
+        })
         .child(
             view::virtual_list(&list_state, line * PIECE_LINES as f32, rows.size_full())
                 .h_full()
                 .min_w_full()
-                .w(scaled(state.widest.min(2 * LINE_LIMIT) as f32 * COLUMN)),
+                .when(!wrap, |el| {
+                    el.w(scaled(state.widest.min(2 * LINE_LIMIT) as f32 * COLUMN))
+                }),
         )
         .into_any_element()
 }
 
-/// The last lines of a failure, as plain text for a glance.
-pub(crate) fn tail(source: &str, lines: usize) -> String {
-    const LOOK: usize = 4096;
-    const WIDTH: usize = 300;
-    let cut = source.ceil_char_boundary(source.len().saturating_sub(LOOK));
-    let mut end = &source[cut..];
-    if cut > 0
-        && let Some((_, rest)) = end.split_once('\n')
-        && !rest.trim().is_empty()
-    {
-        end = rest;
+/// Bytes of a failure that are searched for its cause, counted from the end. As
+/// much as is kept of what a command prints.
+const SEARCHED: usize = 256 * 1024;
+
+/// Some lines of a failure, as plain text for a glance.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct Excerpt {
+    pub text: SharedString,
+    /// Which lines these are, unless they are all of them.
+    pub note: SharedString,
+    /// Lines in the whole output.
+    pub lines: usize,
+}
+
+/// How plainly a line says that something went wrong.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Clue {
+    None,
+    /// Names what failed.
+    Failure,
+    /// Names an error, which usually comes with the reason.
+    Error,
+}
+
+/// A hint, not a verdict: this only looks for a few words. It reads every line
+/// of an output, so it makes no copies.
+fn clue(line: &str) -> Clue {
+    let text = line.trim();
+    if text.ends_with(" ok") || text.starts_with(['✓', '✔']) || text.starts_with("PASS") {
+        return Clue::None;
     }
-    let shown = Shown::new(end, true).text;
-    let mut kept: Vec<_> = shown
-        .lines()
-        .rev()
-        .map(str::trim_end)
-        .filter(|line| !line.is_empty())
-        .take(lines)
-        .map(|line| match line.char_indices().nth(WIDTH) {
-            Some((cut, _)) => format!("{}…", &line[..cut]),
-            None => line.to_owned(),
-        })
-        .collect();
-    kept.reverse();
-    kept.join("\n")
+    let mut found = if text.starts_with(['✗', '✘', '✖', '×', '❌']) || text.starts_with("not ok")
+    {
+        Clue::Failure
+    } else {
+        Clue::None
+    };
+    let bytes = line.as_bytes();
+    let mut at = 0;
+    let mut before = "";
+    while at < bytes.len() {
+        if !bytes[at].is_ascii_alphanumeric() {
+            at += 1;
+            continue;
+        }
+        let start = at;
+        while at < bytes.len() && bytes[at].is_ascii_alphanumeric() {
+            at += 1;
+        }
+        let word = &line[start..at];
+        // Part of a name, such as `error.rs`, `src/error/` or `last_error`.
+        let joined = |b: Option<&u8>| matches!(b, Some(b'_' | b'-' | b'/' | b'\\'));
+        let named = joined(start.checked_sub(1).and_then(|i| bytes.get(i)))
+            || joined(bytes.get(at))
+            || (bytes.get(at) == Some(&b'.')
+                && bytes.get(at + 1).is_some_and(u8::is_ascii_alphanumeric));
+        let none = matches!(before, "0" | "no" | "No" | "without");
+        before = word;
+        if named || none || word.len() < 3 {
+            continue;
+        }
+        let is = |known: &str| word.eq_ignore_ascii_case(known);
+        if is("error")
+            || is("errors")
+            || is("fatal")
+            || is("panicked")
+            || is("exception")
+            || word == "ERR"
+            || word.ends_with("Error")
+            || word.ends_with("Exception")
+        {
+            return Clue::Error;
+        }
+        if is("failed") || is("failure") || is("failures") || word == "FAIL" {
+            found = Clue::Failure;
+        }
+    }
+    found
+}
+
+/// The lines from the first one that names an error, or else a failure. When no
+/// line does, the last ones. `partial` output has lost its beginning.
+pub(crate) fn excerpt(source: &str, count: usize, partial: bool) -> Excerpt {
+    const WIDTH: usize = 240;
+    let source = source.trim_end();
+    if source.is_empty() {
+        return Excerpt::default();
+    }
+    let cut = source.ceil_char_boundary(source.len().saturating_sub(SEARCHED));
+    let cut = match source[cut..].find('\n') {
+        Some(line) if cut > 0 => cut + line + 1,
+        _ => cut,
+    };
+    let above = source.as_bytes()[..cut].iter();
+    let above = above.filter(|b| **b == b'\n').count();
+    let shown = Shown::new(&source[cut..], true).text;
+    let lines: Vec<_> = shown.split('\n').map(str::trim_end).collect();
+    let mut from = None;
+    let mut best = Clue::None;
+    for (i, line) in lines.iter().enumerate() {
+        let clue = clue(line);
+        if clue > best {
+            (from, best) = (Some(i), clue);
+        }
+        if best == Clue::Error {
+            break;
+        }
+    }
+    let filled = |i: &usize| !lines[*i].trim().is_empty();
+    let mut kept: Vec<usize> = match from {
+        Some(from) => (from..lines.len()).filter(filled).take(count).collect(),
+        None => vec![],
+    };
+    // Close to the end, what comes before fills the space.
+    let first = kept.first().copied().unwrap_or(lines.len());
+    let more = (0..first).rev().filter(filled).take(count - kept.len());
+    kept.extend(more);
+    kept.sort_unstable();
+    let (Some(&first), Some(&last)) = (kept.first(), kept.last()) else {
+        return Excerpt::default();
+    };
+    let text = kept
+        .iter()
+        .map(|&i| match lines[i].char_indices().nth(WIDTH) {
+            Some((cut, _)) => format!("{}…", &lines[i][..cut]),
+            None => lines[i].to_owned(),
+        });
+    let text = text.collect::<Vec<_>>().join("\n");
+    let total = above + lines.len();
+    let of = if partial {
+        format!("{total} kept lines")
+    } else {
+        format!("{total} lines")
+    };
+    let all = !partial && above == 0 && (0..lines.len()).filter(filled).count() == kept.len();
+    let note = if all {
+        String::new()
+    } else if from.is_some() {
+        let (first, last) = (above + first + 1, above + last + 1);
+        format!("Likely cause, lines {first}–{last} of {of}")
+    } else {
+        format!("Last {} of {of}", kept.len())
+    };
+    Excerpt {
+        text: text.into(),
+        note: note.into(),
+        lines: total,
+    }
 }
 
 /// The text inside a code fence that wraps all of a tool's output. Harnesses
@@ -563,7 +707,7 @@ pub(crate) fn unwrap_fence(text: &str) -> Option<&str> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Hue, LINE_LIMIT, PIECE_LINES, Shown, State, tail, unwrap_fence, wraps};
+    use super::{Clue, Hue, LINE_LIMIT, PIECE_LINES, Shown, State, excerpt, unwrap_fence, wraps};
 
     fn shown(source: &str) -> String {
         Shown::new(source, true).text
@@ -673,16 +817,83 @@ mod tests {
         assert!(!wraps("| a | b |\n| 1 | 2 |"));
     }
 
+    fn why(source: &str) -> (String, String) {
+        let found = excerpt(source, 5, false);
+        (found.text.to_string(), found.note.to_string())
+    }
+
     #[test]
-    fn a_failure_ends_with_its_last_lines() {
+    fn a_failure_shows_the_first_error_and_says_what_it_leaves_out() {
+        let build = "Compiling thiserror v1.0\nCompiling src/error.rs\n\u{1b}[1;31merror\u{1b}[0m[E0308]: mismatched types\n  --> a.rs:88:21\n\n   |\n88 | x\n   | ^ expected `u32`\n\nwarning: unused\nerror: could not compile";
+        let (text, note) = why(build);
         assert_eq!(
-            tail("one\ntwo\n\n\u{1b}[31mthree\u{1b}[0m  \n\n", 2),
-            "two\nthree"
+            text,
+            "error[E0308]: mismatched types\n  --> a.rs:88:21\n   |\n88 | x\n   | ^ expected `u32`"
         );
-        assert_eq!(tail("  \n\n", 3), "");
-        let long = format!("{}\nlast", "é".repeat(5000));
-        assert_eq!(tail(&long, 5), "last");
-        assert_eq!(tail(&"é".repeat(5000), 5).chars().count(), 301);
+        assert_eq!(note, "Likely cause, lines 3–8 of 11 lines");
+        // The reason is worth more than the name of the test that failed.
+        let test = "running 6 tests\ntest error_is_shown ... ok\ntest late ... FAILED\ntest a ... ok\ntest b ... ok\n\nthread 'late' panicked at a.rs:4:\nleft: 1\nright: 2\n\ntest result: FAILED. 5 passed; 1 failed";
+        assert!(
+            why(test)
+                .0
+                .starts_with("test b ... ok\nthread 'late' panicked")
+        );
+        // An error in the last lines comes with what led to it.
+        let trace = "a\nTraceback (most recent call last):\n  File \"a.py\", line 1\n    f()\n  File \"b.py\", line 9\nValueError: no";
+        let (text, note) = why(trace);
+        assert!(text.starts_with("Traceback") && text.ends_with("ValueError: no"));
+        assert_eq!(note, "Likely cause, lines 2–6 of 6 lines");
+    }
+
+    #[test]
+    fn a_failing_line_is_never_left_out_for_passing_ones() {
+        let mut lines: Vec<_> = (0..3000).map(|i| format!("PASS case {i}")).collect();
+        let (text, note) = why(&lines.join("\n"));
+        assert_eq!(text.lines().next_back(), Some("PASS case 2999"));
+        assert_eq!(note, "Last 5 of 3000 lines");
+        lines[1200] = "FAIL case 1200".into();
+        let (text, note) = why(&lines.join("\n"));
+        assert!(text.starts_with("FAIL case 1200\n"));
+        assert_eq!(note, "Likely cause, lines 1201–1205 of 3000 lines");
+        // The search ends somewhere, but the numbers count every line.
+        lines[1200] = format!("FAIL case 1200{}", "x".repeat(super::SEARCHED));
+        lines[0] = "error: too far up".into();
+        assert!(why(&lines.join("\n")).1.starts_with("Last 5 of 3000"));
+        let kept = excerpt("a\nerror: b", 5, true);
+        assert_eq!(kept.note, "Likely cause, lines 1–2 of 2 kept lines");
+    }
+
+    #[test]
+    fn only_words_that_say_so_are_a_clue() {
+        for (line, expected) in [
+            ("src/a.c:3:5: error: expected ';'", Clue::Error),
+            ("src/a.ts(3,5): error TS2322: Type", Clue::Error),
+            ("npm ERR! code ELIFECYCLE", Clue::Error),
+            ("E   AssertionError: assert 1 == 2", Clue::Error),
+            ("java.lang.IllegalStateException: x", Clue::Error),
+            ("fatal: not a git repository", Clue::Error),
+            ("--- FAIL: TestX (0.00s)", Clue::Failure),
+            ("not ok 3 - parses", Clue::Failure),
+            ("  ✗ keeps the hold", Clue::Failure),
+            ("  2 failed", Clue::Failure),
+            ("Finished with 0 errors, 0 failed", Clue::None),
+            ("test shows_the_error ... ok", Clue::None),
+            ("PASS src/error.test.ts", Clue::None),
+            ("Compiling error-chain v0.12", Clue::None),
+            ("mirrors", Clue::None),
+        ] {
+            assert_eq!(super::clue(line), expected, "{line}");
+        }
+    }
+
+    #[test]
+    fn an_excerpt_of_everything_has_nothing_to_add() {
+        assert_eq!(
+            why("one\n\n\u{1b}[31mtwo\u{1b}[0m  \n\n"),
+            ("one\ntwo".into(), "".into())
+        );
+        assert_eq!(why("  \n\n"), ("".into(), "".into()));
+        assert_eq!(why(&"é".repeat(5000)).0.chars().count(), 241);
     }
 
     #[test]

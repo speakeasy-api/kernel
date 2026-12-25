@@ -564,12 +564,11 @@ pub(super) fn record(
 ) -> (String, String) {
     let data = &event["data"];
     let permission = event["kind"] == "permission";
-    let subject = if permission {
-        details(data, earlier, "", "").target
-    } else {
-        data["message"].as_str().unwrap_or("a question").to_owned()
-    };
+    let asked = permission.then(|| details(data, earlier, "", ""));
+    let message = || data["message"].as_str().unwrap_or("a question").to_owned();
+    let subject = asked.as_ref().map_or_else(message, |d| d.target.clone());
     let subject = self::subject(&subject);
+    let body = asked.map(|d| d.whole(&subject));
     let child = agent.map(|agent| format!(" (for {})", first_line(&visible(agent))));
     let child = child.unwrap_or_default();
     let subject = format!("{subject}{child}");
@@ -635,8 +634,8 @@ pub(super) fn record(
         },
     };
     let line = format!("{what}: {subject}");
-    if permission {
-        return (line, String::new());
+    if let Some(body) = body {
+        return (line, body);
     }
     let message = visible(data["message"].as_str().unwrap_or_default().trim());
     let told = told(data, &decision["content"]);
@@ -699,6 +698,12 @@ pub(super) fn record(
         answers(&message, &told, Some(true))
     };
     (line, body)
+}
+
+/// The changes that a permission request was about.
+pub(super) fn asked_diff(data: &Value, edits: &str) -> String {
+    let (_, own) = transcript::project(&tool(data)["content"]);
+    visible(if own.is_empty() { edits } else { &own })
 }
 
 /// What Kernel's own rule covers.
@@ -781,6 +786,19 @@ fn excerpt(text: &str, all: bool) -> (&str, Option<String>) {
     (&text[..end], Some(note))
 }
 
+/// Characters on one line of the card, roughly, for text not laid out yet.
+const WRAP: usize = 90;
+
+/// How many lines the card leaves out before "Show all".
+fn left_out(text: &str) -> usize {
+    let text = visible(text);
+    let shown = excerpt(&text, false).0.len();
+    let rest = text[shown..].trim_matches('\n');
+    rest.lines()
+        .map(|line| line.chars().count().div_ceil(WRAP).max(1))
+        .sum()
+}
+
 /// What a permission request says will happen.
 #[derive(Default, PartialEq, Debug)]
 struct Details {
@@ -794,8 +812,10 @@ struct Details {
     fields: String,
     /// Files, added lines, removed lines and rows of the diff.
     extent: (usize, usize, usize, usize),
-    /// What is being approved is too long to be put on the card at once.
-    cut: bool,
+    /// Every file of a diff that is too long to be seen at a glance.
+    files: Vec<(String, (usize, usize))>,
+    /// Lines of what is being approved that the card doesn't show at once.
+    cut: usize,
 }
 
 impl Details {
@@ -804,16 +824,34 @@ impl Details {
         self.action == "use a tool" && self.diff.is_empty()
     }
     fn measure(mut self) -> Self {
-        let cut = |text: &str| excerpt(&visible(text), false).1.is_some();
         if self.diff.is_empty() {
-            self.cut = cut(&self.target) || self.input_is_request() && cut(&self.input);
+            self.cut = left_out(&self.target);
+            if self.input_is_request() {
+                self.cut += left_out(&self.input);
+            }
         } else {
             let parsed = diff::Diff::parse(&self.diff);
             let (files, added, removed) = parsed.totals();
             self.extent = (files, added, removed, parsed.len());
-            self.cut = cut(&self.diff);
+            if files > 1 && parsed.len() > GLANCE {
+                self.files = parsed.names();
+            }
+            self.cut = left_out(&self.diff);
         }
         self
+    }
+    /// All that was asked for, to read again later. Empty when `line` says it.
+    fn whole(&self, line: &str) -> String {
+        let target = visible(self.target.trim_end());
+        let input = Some(&self.input).filter(|i| self.input_is_request() && !i.is_empty());
+        if target == line && input.is_none() && self.diff.is_empty() {
+            return String::new();
+        }
+        let mut parts = vec![target];
+        parts.extend(input.map(|input| format!("Tool input:\n{}", visible(input))));
+        let facts = self.facts.iter().filter(|f| f.0 != "Description");
+        parts.extend(facts.map(|(label, value)| format!("{label}: {}", visible(value))));
+        parts.join("\n\n")
     }
 }
 
@@ -957,6 +995,55 @@ const PATH: usize = 120;
 /// The longest diff that scrolls with the card and not inside itself.
 const ROWS: usize = 1000;
 
+/// Height of a line of a command or a diff, in design pixels.
+const LINE: f32 = 19.;
+
+/// A diff with more rows than this starts with a list of its files.
+const GLANCE: usize = 16;
+
+/// Which parts of a scrolling text have been in view, from top to bottom.
+#[derive(Default)]
+struct Seen(Vec<(Pixels, Pixels)>);
+
+impl Seen {
+    fn add(&mut self, mut top: Pixels, mut bottom: Pixels) {
+        self.0.retain(|&(a, b)| {
+            let apart = b < top || a > bottom;
+            if !apart {
+                (top, bottom) = (top.min(a), bottom.max(b));
+            }
+            apart
+        });
+        let at = self.0.partition_point(|&(a, _)| a < top);
+        self.0.insert(at, (top, bottom));
+    }
+    /// How much above `end` was not in view, and whether `end` itself was not.
+    fn missing(&self, end: Pixels) -> (Pixels, bool) {
+        // Layout rounds. Less than this is no text.
+        let slack = px(2.);
+        let (mut at, mut sum) = (px(0.), px(0.));
+        for &(top, bottom) in self.0.iter().filter(|(top, _)| *top < end) {
+            if top > at + slack {
+                sum += top - at;
+            }
+            at = at.max(bottom);
+        }
+        let open = at + slack < end;
+        if open {
+            sum += end - at;
+        }
+        (sum, open)
+    }
+}
+
+/// What of a request has not been in view.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Rest {
+    lines: usize,
+    /// Its end is part of that.
+    end: bool,
+}
+
 fn is_folder(label: &str) -> bool {
     matches!(label, "Folder" | "Session folder")
 }
@@ -1055,11 +1142,15 @@ pub(super) struct Questions {
     // and coming back must not allow a second one.
     sent: HashSet<(String, String)>,
     below: bool,
-    // How far down the request was in view, whether part of what is being approved
-    // was not, and whether a first approval has shown the rest already.
-    seen: Pixels,
-    unseen: bool,
+    // What of the request was in view, at which width, and what of it was not.
+    seen: Seen,
+    width: Pixels,
+    line: Pixels,
+    rest: Option<Rest>,
+    // The user was taken to its end, by asking for it or by a first approval
+    // that was held back for it.
     revealed: bool,
+    held: bool,
     show_all: bool,
     show_input: bool,
     expanded: bool,
@@ -1108,9 +1199,12 @@ impl Questions {
             armed: None,
             sent: HashSet::new(),
             below: false,
-            seen: px(0.),
-            unseen: false,
+            seen: Seen::default(),
+            width: px(0.),
+            line: px(LINE),
+            rest: None,
             revealed: false,
+            held: false,
             show_all: false,
             show_input: false,
             expanded: false,
@@ -1221,35 +1315,64 @@ impl Questions {
     fn unread(&mut self) {
         self.scroll = ScrollHandle::new();
         self.show_all = false;
-        self.seen = px(0.);
-        self.unseen = false;
-        self.revealed = false;
+        self.seen = Seen::default();
+        // Unknown until layout, so an approval does not go out before.
+        self.rest = Some(Rest {
+            lines: 1,
+            end: true,
+        });
+        (self.revealed, self.held) = (false, false);
     }
-    /// Note what is in view. The first child of the body is what gets approved.
-    /// Before layout nothing counts as seen.
-    fn look(&mut self) -> bool {
+    /// Note what is in view, and return what was not so far. The first child of
+    /// the body is what gets approved. Before layout nothing counts as seen.
+    fn look(&mut self) -> Option<Rest> {
+        let line = self.line;
         let view = self.scroll.bounds();
         let Some(asked) = self.scroll.bounds_for_item(0) else {
-            return false;
+            return self.rest;
         };
-        self.seen = self.seen.max(view.size.height - self.scroll.offset().y);
-        let left_out =
-            !self.show_all && self.details.cut || self.show_all && self.details.extent.3 > ROWS;
-        !left_out && asked.bottom() - view.top() <= self.seen + px(2.)
+        if view.size.width != self.width {
+            // The lines wrap elsewhere now.
+            (self.seen, self.width) = (Seen::default(), view.size.width);
+        }
+        let top = -self.scroll.offset().y;
+        self.seen.add(top, top + view.size.height);
+        let (missing, end) = self.seen.missing(asked.bottom() - view.top());
+        let rows = |height: Pixels| (height / line).ceil() as usize;
+        let mut rest = Rest {
+            lines: rows(missing),
+            end,
+        };
+        if !self.show_all && self.details.cut > 0 {
+            rest.lines += self.details.cut;
+            rest.end = true;
+        } else if self.details.extent.3 > ROWS {
+            // It scrolls inside itself, where nobody can tell what was in view.
+            rest.lines = self.details.extent.3.saturating_sub(rows(view.size.height));
+            rest.end = true;
+        }
+        (rest.lines > 0).then_some(rest)
     }
-    /// The first approval of a request that is not all in view shows more of it
+    /// Take the user to the end of the request. What a long command does last is
+    /// what is easiest to miss.
+    pub(super) fn show_end(&mut self, cx: &mut Context<Self>) {
+        self.revealed = true;
+        // To the marker below the text, once that is laid out in full.
+        self.scroll.scroll_to_item(1);
+        self.show_all = true;
+        self.settle(cx);
+    }
+    /// The first approval of a request that was not all in view goes to its end
     /// instead. That happens once, however long the request is: the point is that
-    /// nobody approves without knowing there is more, not that everybody scrolls.
+    /// nobody approves without having had the end in view and knowing how much
+    /// else was not, and not that everybody scrolls.
     fn reveal(&mut self, cx: &mut Context<Self>) -> bool {
-        if self.revealed || self.look() {
+        self.rest = self.look();
+        if self.revealed || self.rest.is_none() {
             return false;
         }
-        self.revealed = true;
-        self.show_all = true;
-        // A line of overlap, so that the eye finds its place. Layout limits it.
-        let y = (self.seen - px(24.)).max(px(0.));
-        self.scroll.set_offset(point(px(0.), -y));
-        self.settle(cx);
+        self.held = true;
+        self.show_end(cx);
         true
     }
     fn refresh_when_open(&self, cx: &mut Context<Self>) {
@@ -1604,6 +1727,8 @@ impl Questions {
             "down" if self.permission => px(40.),
             "pageup" => -page,
             "pagedown" => page,
+            "home" if self.permission => -self.scroll.max_offset().y,
+            "end" if self.permission => self.scroll.max_offset().y,
             _ => return false,
         };
         let mut offset = self.scroll.offset();
@@ -1799,15 +1924,12 @@ fn hint(label: impl Into<SharedString>) -> Div {
         .text_color(rgb(MUTED))
         .child(label.into())
 }
-fn keycap(index: usize) -> Div {
-    // A phone has no number keys to press.
-    mono()
-        .text_color(rgb(MUTED))
-        .child(if index < 9 && cfg!(desktop) {
-            (index + 1).to_string()
-        } else {
-            String::new()
-        })
+fn keycap(index: usize, works: bool) -> Div {
+    mono().text_color(rgb(MUTED)).child(if index < 9 && works {
+        (index + 1).to_string()
+    } else {
+        String::new()
+    })
 }
 
 impl Questions {
@@ -1817,7 +1939,7 @@ impl Questions {
         let (shown, note) = excerpt(&text, self.show_all);
         let lines = mono()
             .text_size(scaled(13.))
-            .line_height(scaled(19.))
+            .line_height(scaled(LINE))
             .p(px(10.))
             .bg(rgb(BG))
             .border_1()
@@ -1851,8 +1973,23 @@ impl Questions {
                 .children((0..diff.len()).map(|i| diff.row(i)))
                 .into_any_element()
         };
+        // Every file is named before the first of them fills the card.
+        let files = self.details.files.iter().enumerate();
+        let files = files.map(|(i, (path, changed))| {
+            row()
+                .id(("request-file", i))
+                .gap(px(12.))
+                .font_family(MONO)
+                .text_size(scaled(12.))
+                .child(div().min_w_0().child(path.clone()))
+                .child(timeline::stats(*changed).flex_none())
+        });
+        let files: Vec<_> = files.collect();
         col()
             .gap(px(4.))
+            .when(!files.is_empty(), |s| {
+                s.child(col().pb(px(6.)).children(files))
+            })
             .child(div().border_1().border_color(rgb(EDGE)).child(rows))
             .children(note.map(|note| self.left_out(note, cx)))
     }
@@ -1989,41 +2126,75 @@ impl Questions {
         }
         (request, rest)
     }
-    /// What part of the request is out of view, and what an approval does about it.
-    fn out_of_view(&self) -> Option<Stateful<Div>> {
+    /// How much of the request was out of view and what an approval does about it.
+    pub(super) fn notice(&self) -> Option<(String, u32)> {
         let what = if !self.details.diff.is_empty() {
-            "The diff"
+            "diff"
         } else if self.details.action == "run a command" {
-            "The command"
+            "command"
         } else {
-            "The request"
+            "request"
         };
-        let (text, color) = match (self.revealed, self.unseen, self.below) {
-            _ if self.sent() || self.armed.is_some() && !self.unseen => return None,
-            (false, true, _) => (
-                format!("↓ {what} goes on below. The first approval only shows more of it."),
-                AMBER,
+        // Before layout nobody knows what is in view.
+        let laid_out = self.scroll.bounds_for_item(0).is_some();
+        if !laid_out || self.sent() || self.armed.is_some() && self.rest.is_none() {
+            return None;
+        }
+        let long = self.details.extent.3 > ROWS;
+        let rest = self.rest.map(|rest| {
+            let s = if rest.lines == 1 { "" } else { "s" };
+            (rest, format!("About {} line{s}", rest.lines))
+        });
+        let text = match (self.revealed, rest) {
+            (false, Some((_, lines))) if long => {
+                format!("↓ {lines} of the {what} are out of view. The first approval only says so.")
+            }
+            (false, Some((_, lines))) => {
+                format!("↓ {lines} of the {what} are out of view. Approving shows the end first.")
+            }
+            (true, Some((rest, lines))) => {
+                let held = if self.held { "Not approved yet. " } else { "" };
+                let seen = if rest.end {
+                    format!("{lines} of the {what} have not been in view.")
+                } else {
+                    format!(
+                        "This is the end of the {what}. {lines} before it have not been in view."
+                    )
+                };
+                let again = if self.held {
+                    " Approve again to go ahead."
+                } else {
+                    ""
+                };
+                format!("{held}{seen}{again}")
+            }
+            (true, None) if self.held => format!(
+                "Not approved yet. You have now seen the whole {what}. Approve again to go ahead."
             ),
-            (true, true, _) => (
-                format!(
-                    "Not approved yet. {what} is longer than this. Approve again to go ahead without the rest."
-                ),
-                AMBER,
-            ),
-            (true, false, _) => (
-                "Not approved yet. You can now see the rest. Approve again to go ahead.".into(),
-                AMBER,
-            ),
-            (false, false, true) => ("↓ More details below.".into(), MUTED),
+            _ if self.below => return Some(("↓ More details below.".into(), MUTED)),
             _ => return None,
         };
-        Some(
-            hint(text.clone())
-                .id("out-of-view")
-                .role(Role::Status)
-                .aria_label(text)
-                .text_color(rgb(color)),
-        )
+        Some((text, AMBER))
+    }
+    /// That notice, with the way to the end of the request.
+    fn out_of_view(&self, cx: &mut Context<Self>) -> Option<Div> {
+        let (text, color) = self.notice()?;
+        let status = hint(text.clone())
+            .id("out-of-view")
+            .role(Role::Status)
+            .aria_label(text)
+            .min_w_0()
+            .text_color(rgb(color));
+        let long = self.details.extent.3 > ROWS;
+        let end = !self.revealed && self.rest.is_some() && !long;
+        let end = end.then(|| {
+            button("show-end", "Show the end", false).on_click(cx.listener(|this, _, w, cx| {
+                this.focus.focus(w, cx);
+                this.show_end(cx);
+            }))
+        });
+        let row = row().flex_wrap().gap_x(px(10.)).gap_y(px(6.));
+        Some(row.child(status).children(end))
     }
     /// The decisions. This stays in view while the request above it scrolls.
     fn decisions(&self, w: &Window, cx: &mut Context<Self>) -> Div {
@@ -2311,6 +2482,8 @@ impl Questions {
                     .p(px(12.))
                     .gap(px(10.))
                     .child(asked)
+                    // Marks the end of it, and takes up no space.
+                    .child(div().flex_none().h_0().mt(px(-10.)))
                     .child(about),
             )
             .child(
@@ -2320,7 +2493,7 @@ impl Questions {
                     .p(px(12.))
                     .border_t_1()
                     .border_color(rgb(EDGE))
-                    .children(self.out_of_view())
+                    .children(self.out_of_view(cx))
                     .child(match (force, self.force) {
                         _ if !self.expanded => self.decisions(w, cx),
                         (Some(index), Some(scope)) => self.force_review(index, scope, cx),
@@ -2352,11 +2525,21 @@ impl Questions {
                     .shortcut(shortcuts::keys(&palette::Command::Answer)),
             )
     }
+    /// Whether the number keys choose, Escape dismisses and Enter goes on right
+    /// now. Each key is shown only where it does what it says.
+    fn keys(&self, w: &Window, cx: &App) -> (bool, bool, bool) {
+        let keys = cfg!(desktop) && self.focused(w, cx);
+        let typing = self.typing(w, cx);
+        let filled = self.fields.get(self.step).is_some_and(|f| !f.empty());
+        // On an option or a button, Enter is that control's.
+        let enter = typing || self.focus.is_focused(w);
+        (keys && !typing, keys && !(typing && filled), keys && enter)
+    }
     fn form(&self, w: &Window, cx: &mut Context<Self>) -> Stateful<Div> {
         let count = self.fields.len();
         let limit = w.viewport_size().height * share(w);
         let narrow = w.viewport_size().width <= px(520.);
-        let keys = cfg!(desktop) && !narrow;
+        let (numbers, escape, enter) = self.keys(w, cx);
         let header = col()
             .flex_none()
             .px(px(18.))
@@ -2491,7 +2674,7 @@ impl Questions {
                                     )
                                 }),
                         )
-                        .child(keycap(i))
+                        .child(keycap(i, numbers))
                         .on_click(cx.listener(move |this, _, w, cx| this.select(i, w, cx)))
                         .into_any_element(),
                 );
@@ -2542,7 +2725,7 @@ impl Questions {
                             ),
                         )
                         .when(field.other.is_some(), |s| {
-                            s.child(keycap(field.choices.len()))
+                            s.child(keycap(field.choices.len(), numbers))
                         })
                         .into_any_element(),
                 );
@@ -2584,7 +2767,10 @@ impl Questions {
         let error = error.map(|err| hint(err).text_color(rgb(RED)));
         let secret = self.fields.get(self.step);
         let secret = secret.is_some_and(|f| self.secrets.contains(&f.name));
-        let warning = error.is_none().then(|| {
+        // Said once, at the first question that takes text.
+        let writes = |f: &Field| f.other.is_some() || f.choices.is_empty();
+        let first = self.fields.iter().position(writes) == Some(self.step);
+        let warning = (error.is_none() && (secret || first)).then(|| {
             hint(if secret {
                 "Marked as secret. Kernel sends the answer to the agent and does not show or keep it."
             } else {
@@ -2593,12 +2779,24 @@ impl Questions {
         });
         // ACP keeps these apart. Kit reports both to its model and goes on. Claude
         // Code goes on without answers after a decline but stops after a cancel.
-        let refusals = hint(format!(
-            "Decline tells {agent} you won’t answer, so it can go on without one. Dismiss gives no reply, and {agent} may stop."
-        ));
+        // Said once, and by the buttons at every step. A phone has no pointer to ask
+        // them with, but there the note scrolls with the question.
+        let refusals = (self.step == 0 || cfg!(mobile)).then(|| {
+            hint(format!(
+                "Decline: {agent} can go on without an answer. Dismiss: no reply, and {agent} may stop."
+            ))
+        });
+        let tip = |text: String| {
+            move |w: &mut Window, cx: &mut App| {
+                gpui_kit::component::tooltip::Tooltip::new(text.clone()).build(w, cx)
+            }
+        };
+        let silent = format!("Gives no reply. {agent} may stop.");
+        let refuses = format!("Tells {agent} you won’t answer, so it can go on without one.");
         let dismiss = button("dismiss-question", "Dismiss", false)
-            .aria_description(format!("Gives no reply. {agent} may stop."))
-            .when(keys, |s| {
+            .aria_description(silent.clone())
+            .tooltip(tip(silent))
+            .when(escape, |s| {
                 s.child(
                     mono()
                         .text_color(rgb(MUTED))
@@ -2607,9 +2805,8 @@ impl Questions {
             })
             .on_click(cx.listener(|this, _, _, cx| this.answer(json!({"action":"cancel"}), cx)));
         let decline = button("decline", "Decline", false)
-            .aria_description(format!(
-                "Tells {agent} you won’t answer, so it can go on without one."
-            ))
+            .aria_description(refuses.clone())
+            .tooltip(tip(refuses))
             .on_click(cx.listener(|this, _, _, cx| this.answer(json!({"action":"decline"}), cx)));
         let back = button("back", "Back", false).on_click(
             cx.listener(|this, _, w, cx| this.move_to(this.step.saturating_sub(1), w, cx)),
@@ -2629,7 +2826,7 @@ impl Questions {
         .border_color(rgb(AMBER))
         .font_weight(FontWeight::MEDIUM)
         .text_color(rgb(ON_AMBER))
-        .when(keys, |s| s.child(mono().child(shortcuts::format("enter"))))
+        .when(enter, |s| s.child(mono().child(shortcuts::format("enter"))))
         .on_click(cx.listener(|this, _, w, cx| this.advance(w, cx)));
         let short = short(w);
         let (inside, below) = if short {
@@ -2637,8 +2834,9 @@ impl Questions {
         } else {
             (None, Some((warning, refusals)))
         };
-        let explain =
-            |s: Div, (warning, refusals): (Option<Div>, Div)| s.children(warning).child(refusals);
+        let explain = |s: Div, (warning, refusals): (Option<Div>, Option<Div>)| {
+            s.children(warning).children(refusals)
+        };
         let footer = col()
             .flex_none()
             .border_t_1()
@@ -2699,11 +2897,12 @@ impl Questions {
 impl Render for Questions {
     fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         // Whether text is cut off is known only after layout.
-        cx.on_next_frame(w, |this, _, cx| {
+        cx.on_next_frame(w, |this, w, cx| {
             let below = this.scroll.max_offset().y + this.scroll.offset().y > px(2.);
-            let unseen = this.permission && !this.look();
-            if (this.below, this.unseen) != (below, unseen) {
-                (this.below, this.unseen) = (below, unseen);
+            this.line = scaled(LINE).to_pixels(w.rem_size());
+            let rest = this.look().filter(|_| this.permission);
+            if (this.below, this.rest) != (below, rest) {
+                (this.below, this.rest) = (below, rest);
                 cx.notify();
             }
         });
@@ -2877,6 +3076,40 @@ mod tests {
         assert_eq!(target(&json!({})), "Requested action");
         let odd = json!({"toolCall":{"rawInput":{"command":{"rm":"x"},"cwd":7}}});
         assert_eq!(details(&odd, &Value::Null, "", "").fields, "command, cwd");
+    }
+    #[test]
+    fn only_what_was_never_in_view_is_missing() {
+        let mut seen = super::Seen::default();
+        let at = |n: f32| super::px(n);
+        assert_eq!(seen.missing(at(100.)), (at(100.), true));
+        seen.add(at(0.), at(100.));
+        assert_eq!(seen.missing(at(100.)), (at(0.), false));
+        assert_eq!(seen.missing(at(1000.)), (at(900.), true));
+        // The end was in view, but not what is between.
+        seen.add(at(900.), at(1000.));
+        assert_eq!(seen.missing(at(1000.)), (at(800.), false));
+        // Scrolling back fills it, in any order.
+        seen.add(at(500.), at(600.));
+        seen.add(at(80.), at(520.));
+        assert_eq!(seen.missing(at(1000.)), (at(300.), false));
+        seen.add(at(590.), at(910.));
+        assert_eq!(seen.missing(at(1000.)), (at(0.), false));
+        assert_eq!(seen.0.len(), 1);
+    }
+    #[test]
+    fn a_long_diff_names_all_its_files_and_counts_what_is_left_out() {
+        let lines = |n: usize| "x\n".repeat(n);
+        let diff = |name: &str, n: usize| json!({"type":"diff","path":name,"oldText":"","newText":lines(n)});
+        let ask = |content: Vec<Value>| {
+            let data = json!({"toolCall":{"kind":"edit","title":"Edit","content":content}});
+            details(&data, &Value::Null, "", "").measure()
+        };
+        let long = ask(vec![diff("a.rs", 60), diff("b.rs", 2)]);
+        let names: Vec<_> = long.files.iter().map(|f| (f.0.as_str(), f.1.0)).collect();
+        assert_eq!(names, [("a.rs", 60), ("b.rs", 2)]);
+        // One glance is enough for these.
+        assert!(ask(vec![diff("a.rs", 2), diff("b.rs", 2)]).files.is_empty());
+        assert!(ask(vec![diff("a.rs", 60)]).files.is_empty());
     }
     #[test]
     fn a_shortened_path_keeps_the_folder_it_names() {

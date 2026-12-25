@@ -1126,8 +1126,10 @@ impl Kernel {
             // Its heading says so already.
             (status, color) = (last_active(e), DIM);
         }
+        // It stays under its heading so that it doesn't move, but no longer counts.
+        let settled = place == Place::Waiting && !self.asks(e);
         // A state such as "Working" would cost a single line most of its title.
-        let stated = !status.is_empty() && color != DIM;
+        let stated = settled || !status.is_empty() && color != DIM;
         let activity = self.activity(e);
         let progress = self
             .progress
@@ -1159,6 +1161,9 @@ impl Kernel {
             }
         }
         let label = parts.join(" · ");
+        if settled {
+            status = "Settled".into();
+        }
         let unattended = self.unattended(e);
         let key = key.to_owned();
         let name = self.session_title(e);
@@ -1187,6 +1192,9 @@ impl Kernel {
         if place != Place::Project {
             spoken.push(workspace(e));
         }
+        if settled {
+            spoken.push("settled, no longer needs you".into());
+        }
         if process {
             spoken.push("process running".into());
         }
@@ -1210,8 +1218,16 @@ impl Kernel {
             mono()
                 .when(cfg!(mobile), |el| el.text_size(scaled(12.)))
                 .flex_none()
-                .text_color(rgb(color))
-                .child(status)
+                .text_color(rgb(if settled { MUTED } else { color }))
+                .when(settled, |el| {
+                    el.child(
+                        row()
+                            .gap(px(4.))
+                            .child(icon("check", 11., GREEN))
+                            .child(status.clone()),
+                    )
+                })
+                .when(!settled, |el| el.child(status))
         });
         let (state, state_below) = if stated { (None, state) } else { (state, None) };
         let line = row()

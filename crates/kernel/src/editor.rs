@@ -1767,6 +1767,9 @@ impl Editor {
                 });
                 (start, task)
             });
+        } else if let (Some(clock), Some(start)) = (&mut self.turn_clock, started) {
+            // It moves on by the time that the agent waited for an answer.
+            clock.0 = start;
         }
         self.running = running;
         if self.gate.lock.is_some() && gate.lock.is_none() {
@@ -2859,6 +2862,8 @@ impl Editor {
         let clock = self
             .turn_clock
             .as_ref()
+            // The agent waits for the user, and nobody works.
+            .filter(|_| self.gate.asked.is_none())
             .map(|(start, _)| timeline::elapsed_label(start.elapsed()));
         Some(
             row()

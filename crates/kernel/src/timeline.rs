@@ -13,6 +13,8 @@ const COLUMN: f32 = 780.;
 
 /// Lines of a failed call that show before it is opened.
 const EXCERPT: usize = 5;
+/// Lines of output that its panel shows without scrolling.
+const FITS: usize = 20;
 
 pub(super) enum TimelineEvent {
     /// The inspector opened or closed. True returns typing to the composer.
@@ -51,7 +53,7 @@ struct Activity {
     exit: Option<SharedString>,
     // Worked out when first drawn: opening a conversation must not read the
     // output of every failed call in it.
-    excerpt: std::cell::OnceCell<SharedString>,
+    excerpt: std::cell::OnceCell<output::Excerpt>,
     parent: Option<String>,
     retry: Option<(String, u64)>,
     retry_deadline: Option<Instant>,
@@ -63,6 +65,8 @@ struct Activity {
     arrival: Option<Instant>,
     ended: Option<Instant>,
     tab: Option<&'static str>,
+    /// Whether long lines of the output wrap, once the user chose.
+    wrap: Option<bool>,
 }
 
 fn activity_summary(items: &[Activity]) -> (String, String) {
@@ -481,7 +485,16 @@ impl Activity {
         let height = px(if timeline.inline { 396. } else { 720. });
         let how = output::Exact {
             console: self.kind == "run",
-            wrap: matches!(self.kind.as_str(), "tool" | "fetch" | "think" | "mode"),
+            wrap: match self.wrap {
+                Some(true) => output::Wrap::Always,
+                Some(false) => output::Wrap::Never,
+                // Whoever opens a failure wants to read it, not its columns.
+                None if self.failed() => output::Wrap::Always,
+                None if matches!(self.kind.as_str(), "tool" | "fetch" | "think" | "mode") => {
+                    output::Wrap::Prose
+                }
+                None => output::Wrap::Never,
+            },
             height,
         };
         let console = self
@@ -499,11 +512,33 @@ impl Activity {
             Some(console) if tab == "Output" => console.output.clone(),
             _ => body.clone(),
         };
-        detail = detail.child(bar.child(div().flex_1()).child(CopyButton::icon(
-            "copy",
-            format!("Copy {}", tab.to_lowercase()),
-            copy,
-        )));
+        let exact = tab == "Output" && self.exact && self.pretty.is_none() && !self.raw_json;
+        let wrap = (exact && output::wide(&copy)).then(|| {
+            let on = how.wrap == output::Wrap::Always;
+            action("Wrap lines")
+                .toggled(on)
+                .when(on, |s| s.text_color(rgb(TX)))
+                .child(icon(if on { "check" } else { "minus" }, 11., MUTED))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if let Some(entry) = this.turns.get_mut(turn).and_then(|t| t.tools.get_mut(i)) {
+                        entry.wrap = Some(!on);
+                        if this.inline {
+                            this.resize(turn, cx);
+                        } else {
+                            cx.notify();
+                        }
+                    }
+                }))
+        });
+        detail = detail.child(
+            bar.child(div().flex_1())
+                .children(wrap)
+                .child(CopyButton::icon(
+                    "copy",
+                    format!("Copy {}", tab.to_lowercase()),
+                    copy,
+                )),
+        );
         let key = format!("detail-{turn}-{i}-{tab}");
         let structure = match tab {
             "Source" => Some(("runlet", &body)),
@@ -597,6 +632,7 @@ struct Message {
     message_id: Option<String>,
     tools: Vec<Activity>,
     terminals: Vec<Activity>,
+    plans: Vec<Value>,
     arrival: Option<Instant>,
 }
 
@@ -634,6 +670,7 @@ impl Message {
         }
         self.status.clone_from(&turn.status);
         self.marker.clone_from(&turn.marker);
+        self.plans.clone_from(&turn.plans);
         self.message_id.clone_from(&turn.message_id);
         let now = Instant::now();
         // Child messages have their own dock transcript. Keep reply anchors in
@@ -682,15 +719,15 @@ impl Message {
         }
     }
 
-    /// The last lines of a failed call, which usually say why.
-    fn excerpt(&self, i: usize) -> &SharedString {
+    /// The lines of a failed call that most likely say why.
+    fn excerpt(&self, i: usize) -> &output::Excerpt {
         let tool = &self.tools[i];
-        tool.excerpt.get_or_init(|| self.why(tool).into())
+        tool.excerpt.get_or_init(|| self.why(tool))
     }
 
-    fn why(&self, tool: &Activity) -> String {
+    fn why(&self, tool: &Activity) -> output::Excerpt {
         if tool.category != "tool_call" || !tool.failed() {
-            return String::new();
+            return Default::default();
         }
         let terminal = tool.media.iter().rev().find_map(|media| match &media.kind {
             transcript::MediaKind::Terminal(id) => self
@@ -699,20 +736,20 @@ impl Message {
                 .find(|t| t.id == *id && t.session_id == tool.session_id),
             _ => None,
         });
-        let mut text = match terminal {
-            Some(terminal) => output::tail(&terminal.body, EXCERPT),
-            None if tool.media.is_empty() => output::tail(&tool.body, EXCERPT),
-            None => String::new(),
+        let mut why = match terminal {
+            Some(terminal) => output::excerpt(&terminal.body, EXCERPT, terminal.cut),
+            None if tool.media.is_empty() => output::excerpt(&tool.body, EXCERPT, tool.cut),
+            None => Default::default(),
         };
-        if text.is_empty() && !tool.raw_json {
-            text = output::tail(&tool.raw, EXCERPT);
+        if why.text.is_empty() && !tool.raw_json {
+            why = output::excerpt(&tool.raw, EXCERPT, false);
         }
-        if text.is_empty()
+        if why.text.is_empty()
             && let Some(note) = terminal.and_then(|t| t.exit.as_ref())
         {
-            text = note.to_string();
+            why.text = note.clone();
         }
-        text
+        why
     }
 
     /// The failure that a folded group shows: its last one, unless the same
@@ -720,7 +757,7 @@ impl Message {
     fn exposed(&self, start: usize, end: usize) -> Option<usize> {
         let tools = &self.tools;
         let calls = || (start..end).filter(move |&i| tools[i].parent.is_none());
-        let last = calls().rfind(|&i| !self.excerpt(i).is_empty())?;
+        let last = calls().rfind(|&i| !self.excerpt(i).text.is_empty())?;
         let fixed = calls().any(|i| {
             i > last && tools[i].title == tools[last].title && tools[i].state() == Some("Done")
         });
@@ -857,7 +894,6 @@ pub(super) struct Timeline {
     pub stopping: bool,
     /// Why an existing conversation has nothing to show.
     pub missing: Option<Missing>,
-    plan: Vec<Value>,
     agents: HashMap<String, Value>,
     selected_agent: Option<String>,
     selected: Option<(usize, usize)>,
@@ -914,7 +950,6 @@ impl Timeline {
             disconnected: false,
             stopping: false,
             missing: None,
-            plan: vec![],
             agents: HashMap::new(),
             selected_agent: None,
             selected: None,
@@ -1149,7 +1184,7 @@ impl Timeline {
                 )
                 .child(SelectableText::new("description", tool.body.clone()).in_paint_order());
         }
-        if tool.category == "decision" && tool.body.is_empty() {
+        if tool.category == "decision" && tool.body.is_empty() && tool.diff.is_empty() {
             let line = tool.preview_title();
             return panel.child(
                 // Like other records, and unlike what the agent says.
@@ -1299,8 +1334,10 @@ impl Timeline {
         };
         panel = panel.child(line);
         let excerpt = self.turns[index].excerpt(i).clone();
-        // A failure says why before anyone asks. The full output replaces this.
-        if !excerpt.is_empty() && !(open && self.inline) {
+        // A failure says why before anyone asks. A full output that fits into its
+        // panel replaces this. In a longer one the cause would need a search.
+        let whole = open && self.inline && excerpt.lines <= FITS;
+        if !excerpt.text.is_empty() && !whole {
             panel = panel.child(
                 div()
                     .id("why")
@@ -1311,15 +1348,15 @@ impl Timeline {
                     .pl(px(if compact(window) { 12. } else { 72. }))
                     .pr(px(12.))
                     .pb(px(6.))
-                    .overflow_x_scroll()
-                    .restrict_scroll_to_axis()
-                    .whitespace_nowrap()
                     .font_family(MONO)
                     .font_features(FontFeatures::disable_ligatures())
                     .text_size(scaled(12.))
                     .line_height(scaled(19.))
                     .text_color(rgb(MUTED))
-                    .child(SelectableText::new("excerpt", excerpt).in_paint_order()),
+                    .when(!excerpt.note.is_empty(), |s| {
+                        s.child(div().text_color(rgb(DIM)).child(excerpt.note))
+                    })
+                    .child(SelectableText::new("excerpt", excerpt.text).in_paint_order()),
             );
         }
         if open && tool.category == "thought" {
@@ -1336,6 +1373,34 @@ impl Timeline {
                         window,
                         cx,
                     )),
+            );
+        } else if open && tool.category == "decision" && tool.exact {
+            // What was asked for, as the card showed it.
+            let how = output::Exact {
+                console: false,
+                wrap: output::Wrap::Always,
+                height: px(396.),
+            };
+            let key = |part: &str| format!("asked-{part}-{index}-{i}");
+            panel = panel.child(
+                col()
+                    .bg(rgb(PANEL))
+                    .p(px(10.))
+                    .gap(px(8.))
+                    .text_color(rgb(TX))
+                    .when(!tool.body.is_empty(), |s| {
+                        let copy = CopyButton::icon("copy", "Copy", tool.body.clone());
+                        s.child(row().justify_end().child(copy)).child(output::view(
+                            key("text"),
+                            tool.body.clone(),
+                            how,
+                            window,
+                            cx,
+                        ))
+                    })
+                    .when(!tool.diff.is_empty(), |s| {
+                        s.child(diff::view(key("diff"), &tool.diff, how.height, window, cx))
+                    }),
             );
         } else if open && tool.category == "decision" {
             // What the user wrote, exactly. Never read as Markdown.
@@ -1500,7 +1565,12 @@ impl Timeline {
                         .child(preview_slot().child(title.clone()))
                         // One call is counted by its own name.
                         .when(count > 1, |row| {
-                            row.child(small().child(if narrow { count.to_string() } else { calls }))
+                            let label = if narrow {
+                                format!("{count} calls")
+                            } else {
+                                calls
+                            };
+                            row.child(small().child(label))
                         })
                 },
             )
@@ -1730,16 +1800,12 @@ impl Timeline {
             || self.running != transcript.running
             || self.compacting != transcript.compacting
             || self.error != transcript.error
-            || self.plan != transcript.plan
             || self.agents != transcript.agents;
         self.awaiting = awaiting;
         self.running = transcript.running;
         self.compacting = transcript.compacting;
         self.error.clone_from(&transcript.error);
         self.recovery = Recovery::new(transcript);
-        if self.plan != transcript.plan {
-            self.plan.clone_from(&transcript.plan);
-        }
         if self.agents != transcript.agents {
             self.agents.clone_from(&transcript.agents);
         }
@@ -1864,9 +1930,12 @@ impl Timeline {
         cx.notify();
     }
 
-    fn plans(&self, window: &mut Window, cx: &mut Context<Self>) -> Div {
+    /// The plans of a turn. In an earlier one they stay as the turn left them.
+    fn plans(&self, turn: usize, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let mut footer = col().gap(px(8.)).w_full();
-        for (i, plan) in self.plan.iter().enumerate() {
+        let last = turn + 1 == self.turns.len();
+        let live = last && self.running;
+        for (i, plan) in self.turns[turn].plans.iter().enumerate() {
             let mut panel = col()
                 .id(("plan", i))
                 .gap(px(6.))
@@ -1878,15 +1947,20 @@ impl Timeline {
                     .iter()
                     .filter(|e| e["status"] == "completed")
                     .count();
+                let label = if last || done == entries.len() {
+                    "Plan"
+                } else {
+                    "Plan when this turn ended"
+                };
                 panel = panel.child(
                     mono()
                         .text_color(rgb(MUTED))
-                        .child(format!("Plan   {done} / {}", entries.len())),
+                        .child(format!("{label}   {done} / {}", entries.len())),
                 );
                 for (j, entry) in entries.iter().enumerate() {
                     let (marker, color) = match entry["status"].as_str() {
                         Some("completed") => ("✓".to_owned(), GREEN),
-                        Some("in_progress") => ("●".to_owned(), TX),
+                        Some("in_progress") => ("●".to_owned(), if live { TX } else { MUTED }),
                         _ => (format!("{:02}", j + 1), MUTED),
                     };
                     panel = panel.child(
@@ -1914,7 +1988,12 @@ impl Timeline {
                     );
                 }
             } else if let Some(text) = plan["content"].as_str() {
-                panel = panel.child(content::render(("plan-content", i), text, window, cx));
+                panel = panel.child(content::render(
+                    SharedString::from(format!("plan-{turn}-{i}")),
+                    text,
+                    window,
+                    cx,
+                ));
             } else if let Some(uri) = plan["uri"].as_str() {
                 panel = panel.child(
                     div()
@@ -2079,12 +2158,9 @@ impl Timeline {
         frame.child(panel)
     }
 
-    fn footer(&self, plan: bool, window: &mut Window, cx: &mut Context<Self>) -> Div {
+    // Agent status already lives in the dock above the composer.
+    fn footer(&self, cx: &mut Context<Self>) -> Div {
         let mut footer = col().w_full().gap(px(8.));
-        // Agent status already lives in the dock above the composer.
-        if plan && !self.plan.is_empty() {
-            footer = footer.child(self.plans(window, cx));
-        }
         if let Some(error) = self.error.as_ref().filter(|_| !self.disconnected) {
             footer = footer.child(notices::Problem::new("turn-error", error));
         }
@@ -2269,7 +2345,8 @@ impl Timeline {
         // Once the turn is over, the answer ends the conversation and the plan
         // belongs to the work before it.
         let result = answer.filter(|_| !(last && self.running));
-        let plan_above = last && result.is_some() && !self.plan.is_empty();
+        let planned = !message.plans.is_empty();
+        let plan_above = planned && result.is_some();
         for (i, (position, reply, media)) in message.replies.iter().enumerate() {
             let after_activity = *position > next;
             if *position > next {
@@ -2278,7 +2355,7 @@ impl Timeline {
             }
             let concludes = result == Some(i) && (next > 0 || plan_above || i > 0);
             if plan_above && result == Some(i) {
-                body = body.child(self.plans(window, cx));
+                body = body.child(self.plans(index, window, cx));
             }
             if !reply.is_empty() {
                 body = body.child(
@@ -2320,15 +2397,14 @@ impl Timeline {
         if next < message.tools.len() {
             body = body.child(self.activity(index, next, message.tools.len(), window, cx));
         }
+        if planned && !plan_above {
+            body = body.child(self.plans(index, window, cx));
+        }
         if let Some(marker) = &message.marker {
             body = body.child(turn_marker(marker.clone(), message.status == "Failed").mt(px(4.)));
         }
-        if last
-            && ((self.error.is_some() && !self.disconnected)
-                || (!self.plan.is_empty() && !plan_above)
-                || self.busy())
-        {
-            body = body.child(self.footer(!plan_above, window, cx));
+        if last && ((self.error.is_some() && !self.disconnected) || self.busy()) {
+            body = body.child(self.footer(cx));
         }
         col()
             .id(("turn", index))
@@ -2679,15 +2755,14 @@ impl Timeline {
                                 .text_size(scaled(13.))
                                 .child(missing.reason.clone()),
                         )
-                        .child(self.footer(true, window, cx).mt(px(16.))),
+                        .child(self.footer(cx).mt(px(16.))),
                 );
             }
-            if self.busy() || (self.error.is_some() && !self.disconnected) || !self.plan.is_empty()
-            {
+            if self.busy() || (self.error.is_some() && !self.disconnected) {
                 return frame
                     .overflow_y_scroll()
                     .pt(px(24.))
-                    .child(content.child(self.footer(true, window, cx)));
+                    .child(content.child(self.footer(cx)));
             }
             let content = content
                 .pt(window.viewport_size().height * if narrow { 0.08 } else { 0.16 })
@@ -2854,8 +2929,8 @@ mod tests {
             call("read", "read", "completed", "quiet", json!(null)),
         ];
         let failed = message(updates.clone());
-        assert_eq!(failed.excerpt(0).as_ref(), "error: no such file");
-        assert_eq!(failed.excerpt(1).as_ref(), "");
+        assert_eq!(failed.excerpt(0).text.as_ref(), "error: no such file");
+        assert_eq!(failed.excerpt(1).text.as_ref(), "");
         assert_eq!(failed.tools[0].console(), Some("t"));
         assert_eq!(failed.terminals[0].exit.as_deref(), Some("Exit code 2"));
         assert_eq!(failed.exposed(0, 2), Some(0));
@@ -2873,7 +2948,7 @@ mod tests {
             json!({"sessionUpdate":"terminal_update", "terminalId":"t", "command":"false",
                 "exitStatus":{"exitCode":1}}),
         ]);
-        assert_eq!(silent.excerpt(0).as_ref(), "Exit code 1");
+        assert_eq!(silent.excerpt(0).text.as_ref(), "Exit code 1");
         // It was read already when the call or its terminal reports more.
         let steps = [
             (call("sh", "execute", "running", "one", json!(null)), ""),
@@ -2893,7 +2968,7 @@ mod tests {
         for (update, why) in steps {
             transcript.event(&json!({"kind":"update","data":{"sessionId":"root","update":update}}));
             message.sync(&transcript.turns[0], Some("root"));
-            assert_eq!(message.excerpt(0).as_ref(), why);
+            assert_eq!(message.excerpt(0).text.as_ref(), why);
         }
     }
 

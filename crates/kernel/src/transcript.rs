@@ -3,7 +3,7 @@
 use serde_json::Value;
 use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 #[derive(Default)]
 pub struct Transcript {
@@ -13,7 +13,6 @@ pub struct Transcript {
     pub config: Vec<Value>,
     pub commands: Vec<Value>,
     pub usage: Value,
-    pub plan: Vec<Value>,
     pub error: Option<String>,
     pub title: Option<String>,
     pub revision: u64,
@@ -30,6 +29,10 @@ pub struct Transcript {
     undated: bool,
     /// The turn was already running, and nobody said since when.
     begun_before: bool,
+    /// Since when the main agent waits for an answer, and how long it waited in
+    /// this turn. `started` moves on by as much, so it only measures work.
+    asked: Option<Instant>,
+    waited: Duration,
     /// When the agent last reported anything, or at the latest when this window
     /// attached to it.
     pub(super) heard: Option<Instant>,
@@ -88,6 +91,8 @@ pub struct Turn {
     pub(super) part_positions: Vec<usize>,
     pub(super) part_media: Vec<Vec<Media>>,
     pub(super) prompt_media: Vec<Media>,
+    /// The agent's plans, as they were when it last worked on them in this turn.
+    pub(super) plans: Vec<Value>,
     received: bool,
     streaming_prompt: bool,
 }
@@ -121,6 +126,13 @@ pub struct Tool {
     pub(super) background: OnceCell<bool>,
 }
 
+impl Turn {
+    /// The work that this turn asked for has ended.
+    fn over(&self) -> bool {
+        self.marker.is_some() || matches!(self.status.as_str(), "Failed" | "Stopped")
+    }
+}
+
 impl Tool {
     // The last status that the agent reported.
     fn unfinished(&self) -> bool {
@@ -140,7 +152,7 @@ impl Tool {
     /// is known to be written by a model or as documentation counts.
     pub(super) fn prose(&self) -> bool {
         if self.category != "tool_call" {
-            return self.category != "terminal";
+            return self.category != "terminal" && self.metadata["exact"] != true;
         }
         let meta = &self.metadata["_meta"];
         if let Some(tool) = meta["claudeCode"]["toolName"].as_str() {
@@ -569,7 +581,7 @@ impl Transcript {
         for event in events {
             self.replay_at = event["meshAgeMs"]
                 .as_u64()
-                .and_then(|ms| attached.checked_sub(std::time::Duration::from_millis(ms)))
+                .and_then(|ms| attached.checked_sub(Duration::from_millis(ms)))
                 .or(Some(attached));
             self.undated = !event["meshAgeMs"].is_u64();
             self.event(event);
@@ -605,6 +617,7 @@ impl Transcript {
                 self.pending
                     .retain(|p| p["data"]["requestId"] != d["requestId"]);
                 self.pending.push(event.clone());
+                self.attend();
             }
             "action-resolved" => match d["requestId"].as_str() {
                 Some(id) => {
@@ -715,11 +728,13 @@ impl Transcript {
             return;
         };
         let event = self.pending.remove(index);
+        self.attend();
         let data = &event["data"];
         let root = self.root.clone().unwrap_or_default();
         let session = data["sessionId"].as_str().unwrap_or(&root);
         let call = data["subject"].get("toolCall").unwrap_or(&data["toolCall"]);
         let call = self.tool(session, call["toolCallId"].as_str().unwrap_or_default());
+        let (meta, edits) = call.map_or((&Value::Null, ""), |t| (&t.metadata, t.diff.as_str()));
         let agent = (session != root).then(|| {
             let name = self.agents.get(session).and_then(|a| a["name"].as_str());
             name.filter(|n| !n.trim().is_empty()).unwrap_or(session)
@@ -727,12 +742,40 @@ impl Transcript {
         let (title, body) = super::questions::record(
             &event,
             decision,
-            call.map_or(&Value::Null, |t| &t.metadata),
+            meta,
             agent,
             self.replay_at.is_some(),
             self.remote,
         );
-        self.note(request.to_owned(), title, body, Value::Null);
+        let (mut asked, mut diff) = (Value::Null, String::new());
+        if event["kind"] == "permission" {
+            diff = super::questions::asked_diff(data, edits);
+            asked = serde_json::json!({"exact":true});
+        }
+        self.note(request.to_owned(), title, body, asked).diff = diff;
+    }
+
+    /// Keep the time in which the main agent waits for an answer apart from its
+    /// work. It can go on while only a subagent waits.
+    fn attend(&mut self) {
+        let blocked = self.pending.iter().any(|p| {
+            let session = p["data"]["sessionId"].as_str();
+            session.is_none() || session == self.root.as_deref()
+        });
+        let at = self.replay_at.unwrap_or_else(Instant::now);
+        if blocked {
+            self.asked.get_or_insert(at);
+        } else if let Some(since) = self.asked.take() {
+            self.pause(since, at);
+        }
+    }
+
+    fn pause(&mut self, since: Instant, until: Instant) {
+        if let Some(start) = &mut self.started {
+            let waited = until.saturating_duration_since(since.max(*start));
+            *start += waited;
+            self.waited += waited;
+        }
     }
 
     fn unanswered(&mut self, why: &str) {
@@ -772,10 +815,11 @@ impl Transcript {
         }
     }
 
-    fn note(&mut self, id: String, title: String, body: String, metadata: Value) {
+    fn note(&mut self, id: String, title: String, body: String, metadata: Value) -> &mut Tool {
         let turn = self.current();
         let session_id = self.root.clone().unwrap_or_default();
-        self.touch(turn).tools.push(Tool {
+        let tools = &mut self.touch(turn).tools;
+        tools.push(Tool {
             category: "decision",
             status: "completed".into(),
             id,
@@ -785,6 +829,7 @@ impl Transcript {
             metadata,
             ..Tool::default()
         });
+        tools.last_mut().expect("just added")
     }
 
     /// Include attachments before an echo (some harnesses acknowledge only).
@@ -815,9 +860,11 @@ impl Transcript {
         if !steer || self.started.is_none() {
             self.started = Some(Instant::now());
             self.begun_before = false;
+            self.waited = Duration::ZERO;
         }
         self.heard = Some(Instant::now());
         self.doing = "";
+        let plans = self.carried();
         self.running = true;
         let index = self.turns.len();
         self.turns.push(Turn {
@@ -826,6 +873,7 @@ impl Transcript {
             status: "Running".into(),
             revision: self.revision,
             steer,
+            plans,
             ..Turn::default()
         });
         self.submissions.push_back(index);
@@ -862,6 +910,43 @@ impl Transcript {
         }
     }
 
+    /// The plans that a new turn takes along. A message into running work goes on
+    /// with the same plan. After that work the plan stays where it was made,
+    /// until the agent returns to it.
+    fn carried(&mut self) -> Vec<Value> {
+        let working = self.running && self.turns.last().is_some_and(|t| !t.over());
+        if !working || self.turns.last().is_some_and(|t| t.plans.is_empty()) {
+            return vec![];
+        }
+        let last = self.turns.len() - 1;
+        std::mem::take(&mut self.touch(last).plans)
+    }
+
+    fn plan(&mut self, id: &Value, plan: Option<&Value>) {
+        let same = |p: &Value| p["planId"] == *id;
+        // Some agents clear a checklist by sending an empty one.
+        let empty = |p: &&Value| p["entries"].as_array().is_some_and(Vec::is_empty);
+        let Some(plan) = plan.filter(|p| !empty(p)) else {
+            if self.turns.last().is_some_and(|t| t.plans.iter().any(same)) {
+                let last = self.turns.len() - 1;
+                self.touch(last).plans.retain(|p| !same(p));
+            }
+            return;
+        };
+        // Agents repeat an unfinished plan when a session is loaded. That says
+        // nothing about the latest turn.
+        let mut told = self.turns.iter().rev().flat_map(|t| &t.plans);
+        if !self.running && told.find(|p| same(p)) == Some(plan) {
+            return;
+        }
+        let turn = self.current();
+        let plans = &mut self.touch(turn).plans;
+        match plans.iter_mut().find(|p| same(p)) {
+            Some(existing) => *existing = plan.clone(),
+            None => plans.push(plan.clone()),
+        }
+    }
+
     fn touch(&mut self, index: usize) -> &mut Turn {
         let turn = &mut self.turns[index];
         turn.revision = self.revision;
@@ -890,15 +975,14 @@ impl Transcript {
 
     fn start(&mut self, status: &str) {
         // The agent went on by itself after the last prompt was finished.
-        let over =
-            |t: &Turn| t.marker.is_some() || matches!(t.status.as_str(), "Failed" | "Stopped");
-        if !self.running && self.turns.last().is_some_and(over) {
+        if !self.running && self.turns.last().is_some_and(Turn::over) {
             self.sent = None;
         }
         if status == "Running" {
             if self.started.is_none() {
                 self.begun_before = self.undated;
                 self.doing = "";
+                self.waited = Duration::ZERO;
             }
             self.started
                 .get_or_insert_with(|| self.replay_at.unwrap_or_else(Instant::now));
@@ -1072,6 +1156,10 @@ impl Transcript {
         if !self.running && self.error.is_some() && u["stopReason"].is_null() {
             return;
         }
+        let end = self.replay_at.unwrap_or_else(Instant::now);
+        if let Some(since) = self.asked {
+            self.pause(since, end);
+        }
         if let Some(start) = self.started.take()
             && let Some(last) = self.turns.len().checked_sub(1)
         {
@@ -1081,7 +1169,12 @@ impl Transcript {
                 .flat_map(|t| &t.tools)
                 .filter(|tool| tool.active() && tool.background())
                 .count();
-            let end = self.replay_at.unwrap_or_else(Instant::now);
+            let spent = duration(start, end);
+            let mut waited = String::new();
+            if self.waited.as_secs_f64().round() >= 1. {
+                let time = super::timeline::elapsed_label(self.waited);
+                waited = format!(" · waited {time} for an answer");
+            }
             let reason = u["stopReason"].as_str();
             let ended = match reason {
                 Some("cancelled") => Some("Stopped"),
@@ -1090,13 +1183,11 @@ impl Transcript {
             };
             let mut marker = match (ended, self.untimed_replay) {
                 (Some(ended), true) => ended.into(),
-                (Some(ended), false) => format!("{ended} after {}", duration(start, end)),
+                (Some(ended), false) => format!("{ended} after {spent}{waited}"),
                 (None, true) if background == 0 => "Turn ended".into(),
-                (None, false) if background == 0 => {
-                    format!("Worked for {}", duration(start, end))
-                }
+                (None, false) if background == 0 => format!("Worked for {spent}{waited}"),
                 (None, true) => String::new(),
-                (None, false) => format!("{} so far", duration(start, end)),
+                (None, false) => format!("{spent} so far{waited}"),
             };
             if background > 0 {
                 let still = format!("◔ {background} in background");
@@ -1174,16 +1265,8 @@ impl Transcript {
                 self.title = u["title"].as_str().map(str::to_owned)
             }
             "usage_update" => patch(&mut self.usage, u),
-            "plan_update" => {
-                let plan = &u["plan"];
-                if let Some(existing) = self.plan.iter_mut().find(|p| p["planId"] == plan["planId"])
-                {
-                    *existing = plan.clone();
-                } else {
-                    self.plan.push(plan.clone());
-                }
-            }
-            "plan_removed" => self.plan.retain(|p| p["planId"] != u["planId"]),
+            "plan_update" => self.plan(&u["plan"]["planId"], Some(&u["plan"])),
+            "plan_removed" => self.plan(&u["planId"], None),
             _ => (),
         }
     }
@@ -1217,6 +1300,7 @@ impl Transcript {
                 })
             })
             .unwrap_or_else(|| {
+                let plans = self.carried();
                 // Some harnesses send running before the next user message.
                 if let Some(i) = self.turns.len().checked_sub(1)
                     && matches!(self.turns[i].status.as_str(), "Running" | "Waiting")
@@ -1225,6 +1309,7 @@ impl Transcript {
                 }
                 self.turns.push(Turn {
                     status: if self.running { "Running" } else { "Done" }.into(),
+                    plans,
                     ..Turn::default()
                 });
                 self.turns.len() - 1
@@ -1436,7 +1521,7 @@ impl Transcript {
                     && row.status == "scheduled"
                     && let Some(delay) = retry["next_delay_ms"].as_u64()
                 {
-                    row.retry_deadline = at.checked_add(std::time::Duration::from_millis(delay));
+                    row.retry_deadline = at.checked_add(Duration::from_millis(delay));
                 }
             }
             _ => {
@@ -1883,6 +1968,149 @@ mod tests {
                 "Not answered before the agent process ended: npm test"
             ]
         );
+    }
+
+    fn plan(id: &str, done: usize) -> Value {
+        let entries: Vec<_> = (0..3)
+            .map(|i| json!({"content":format!("{id} {i}"), "status":if i < done { "completed" } else { "pending" }}))
+            .collect();
+        update(
+            "root",
+            json!({"sessionUpdate":"plan_update", "plan":{"planId":"plan", "entries":entries}}),
+        )
+    }
+    fn state(state: &str) -> Value {
+        update(
+            "root",
+            json!({"sessionUpdate":"state_update", "state":state}),
+        )
+    }
+    fn done(t: &Transcript) -> Vec<Option<usize>> {
+        let turns = t.turns.iter().map(|t| {
+            let entries = t.plans.first()?["entries"].as_array()?;
+            Some(
+                entries
+                    .iter()
+                    .filter(|e| e["status"] == "completed")
+                    .count(),
+            )
+        });
+        turns.collect()
+    }
+
+    #[test]
+    fn a_plan_stays_with_the_work_it_was_made_for() {
+        let mut t = session();
+        t.submit("refunds".into(), false);
+        t.event(&plan("a", 1));
+        // A message into running work goes on with its plan.
+        t.submit("and tests".into(), true);
+        assert_eq!(done(&t), [None, Some(1)]);
+        t.event(&state("idle"));
+        // Another request does not.
+        t.submit("what is a fare?".into(), false);
+        assert_eq!(done(&t), [None, Some(1), None]);
+        t.event(&state("idle"));
+        // An agent repeats an unfinished plan when a session is loaded.
+        t.event(&plan("a", 1));
+        assert_eq!(done(&t), [None, Some(1), None]);
+        // It returns to the plan, which now belongs to this turn.
+        t.submit("finish it".into(), false);
+        t.event(&plan("a", 2));
+        assert_eq!(done(&t), [None, Some(1), None, Some(2)]);
+        // Taking it back says nothing about earlier turns.
+        t.event(&update(
+            "root",
+            json!({"sessionUpdate":"plan_removed", "planId":"plan"}),
+        ));
+        assert_eq!(done(&t), [None, Some(1), None, None]);
+        t.event(&plan("a", 3));
+        t.event(&update(
+            "root",
+            json!({"sessionUpdate":"plan_update", "plan":{"planId":"plan", "entries":[]}}),
+        ));
+        assert_eq!(done(&t), [None, Some(1), None, None]);
+    }
+
+    #[test]
+    fn waiting_for_an_answer_is_not_work() {
+        let aged = |mut event: Value, age: u64| {
+            event["meshAgeMs"] = json!(age * 1000);
+            event
+        };
+        let marker = |events: Vec<Value>| {
+            let mut t = Transcript::default();
+            t.connected(&json!({"sessionId":"root", "connectionId":"c", "meshReplay":events}));
+            t.turns[0].marker.clone().unwrap()
+        };
+        let mut child = asked("c");
+        child["data"]["sessionId"] = json!("child");
+        let yes = json!({"by":"you","optionId":"once"});
+        assert_eq!(
+            marker(vec![
+                aged(state("running"), 300),
+                aged(asked("1"), 290),
+                // Both wait at the same time for a while.
+                aged(asked("2"), 280),
+                aged(resolved("1", yes.clone()), 270),
+                aged(resolved("2", yes.clone()), 100),
+                aged(child, 90),
+                aged(resolved("c", yes), 60),
+                aged(state("idle"), 50),
+            ]),
+            "Worked for 1m00s · waited 3m10s for an answer"
+        );
+        // It ended while it still waited.
+        assert_eq!(
+            marker(vec![
+                aged(state("running"), 100),
+                aged(
+                    update(
+                        "root",
+                        json!({"sessionUpdate":"agent_message_chunk","content":{"text":"May I?"}})
+                    ),
+                    99
+                ),
+                aged(asked("1"), 88),
+                aged(state("idle"), 10),
+            ]),
+            "Worked for 12s · waited 1m18s for an answer"
+        );
+        // The clock of running work stands where it was.
+        let mut t = session();
+        t.submit("go".into(), false);
+        t.event(&asked("1"));
+        let before = t.started.unwrap();
+        std::thread::sleep(Duration::from_millis(30));
+        t.event(&resolved("1", json!({"by":"you","optionId":"once"})));
+        assert!(t.started.unwrap() >= before + Duration::from_millis(30));
+        t.event(&state("idle"));
+        assert!(!t.turns[0].marker.as_ref().unwrap().contains("waited"));
+    }
+
+    #[test]
+    fn what_was_approved_can_be_read_again_in_full() {
+        let mut t = session();
+        t.submit("go".into(), false);
+        let steps: Vec<_> = (0..60).map(|i| format!("step {i}")).collect();
+        let command = format!("{}\ndropdb ferry", steps.join("\n"));
+        let mut long = asked("1");
+        long["data"]["subject"]["command"] = json!(command);
+        long["data"]["subject"]["cwd"] = json!("/work");
+        let mut edit = asked("2");
+        edit["data"] = json!({"requestId":"2","sessionId":"root","options":edit["data"]["options"],
+            "toolCall":{"kind":"edit","title":"Edit a","content":[{"type":"diff","path":"a","oldText":"x","newText":"y"}]}});
+        for (id, event) in [("1", long), ("2", edit), ("3", asked("3"))] {
+            t.event(&event);
+            t.event(&resolved(id, json!({"by":"you","optionId":"once"})));
+        }
+        let rows = &t.turns[0].tools;
+        assert!(rows[0].body.starts_with("step 0\nstep 1\n"));
+        assert!(rows[0].body.contains("\ndropdb ferry\n\nFolder: /work"));
+        assert!(!rows[0].prose(), "a command is shown exactly");
+        assert_eq!(rows[1].diff, "a\n-x\n+y\n");
+        // The line says all there is.
+        assert_eq!((rows[2].body.as_str(), rows[2].diff.as_str()), ("", ""));
     }
 
     #[test]

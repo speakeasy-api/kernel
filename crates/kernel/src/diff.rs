@@ -476,6 +476,15 @@ impl Diff {
         colors
     }
 
+    /// Every file with its added and removed lines.
+    pub(super) fn names(&self) -> Vec<(String, (usize, usize))> {
+        let files = self.rows.iter().filter_map(|row| match row {
+            Row::File { path, stats, .. } => Some((path.clone(), *stats)),
+            _ => None,
+        });
+        files.collect()
+    }
+
     /// Files, added lines and removed lines.
     pub(super) fn totals(&self) -> (usize, usize, usize) {
         self.rows.iter().fold((0, 0, 0), |sum, row| match row {
