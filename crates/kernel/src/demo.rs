@@ -1948,7 +1948,7 @@ fn keys(options: &Options) -> Vec<Step> {
         "copied" => "click:712,26",
         "find" | "find-notice" => "cmd-f r e f u n d",
         "find-none" => "cmd-f z e b r a",
-        "focus-form" => "tab tab tab tab tab tab tab tab tab tab",
+        "focus-form" => "tab tab tab tab tab tab tab tab tab tab tab tab tab",
         "focus-sidebar" => "f6",
         "numbers" => "hold",
         _ => "",

@@ -162,7 +162,9 @@ impl Editor {
             } else {
                 format!("Open a new {name} session in this workspace")
             };
-            let color = if active { TX } else { MUTED };
+            // A search picks out the harnesses it matches; the rest stay readable.
+            let matched = !query.is_empty() && name.to_lowercase().contains(query);
+            let color = if active || matched { TX } else { MUTED };
             let label = if active {
                 format!("{name}, current harness")
             } else {
@@ -186,9 +188,7 @@ impl Editor {
                     .font_family(SANS)
                     .text_color(rgb(color))
                     .when(active, |s| s.bg(rgb(HOVER)))
-                    .when(!active && !name.to_lowercase().contains(query), |s| {
-                        s.opacity(0.5)
-                    })
+                    .when(matched, |s| s.font_weight(FontWeight::MEDIUM).underline())
                     .disabled(!active && !can_switch)
                     .when(!active && can_switch, |s| {
                         s.hover(|s| s.bg(rgb(HOVER)).text_color(rgb(TX)))

@@ -2086,8 +2086,7 @@ impl Editor {
         }
         let image = accepts(&self.wire, "image");
         let audio = accepts(&self.wire, "audio");
-        let remote =
-            MOBILE || self.wire["remote"] == true || !string(&self.wire["host"]).is_empty();
+        let remote = self.remote();
         let generation = self.generation;
         let available = MAX_FILES.saturating_sub(self.attachments.len() + self.pending);
         if paths.len() > available {
@@ -2635,7 +2634,8 @@ impl Editor {
             Menu::Force => {
                 let (scope, end) = self.force?;
                 let label = match scope {
-                    "global" => "All sessions on this machine".to_owned(),
+                    "global" if self.remote() => "All sessions on that machine".to_owned(),
+                    "global" => "All sessions on this computer".to_owned(),
                     "harness" => format!(
                         "All {} sessions",
                         workspace::harness_name(&self.wire["harness"])
@@ -3248,6 +3248,11 @@ impl Editor {
     }
 
     /// The settings are in one sheet. Larger text needs more room to show them.
+    /// Whether the session runs on another machine.
+    fn remote(&self) -> bool {
+        MOBILE || self.wire["remote"] == true || !string(&self.wire["host"]).is_empty()
+    }
+
     fn compact(&self, w: &Window) -> bool {
         self.toolbar_width <= scaled(740.).to_pixels(w.rem_size())
     }
@@ -3479,6 +3484,10 @@ impl Editor {
                         bar.child(trigger)
                     }
                 },
+            )
+            .when(
+                compact && !self.agent && self.wire["sessionId"].is_null(),
+                |s| s.child(div().flex_1()),
             )
             .when(compact && has_settings, |bar| {
                 bar.child(

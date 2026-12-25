@@ -47,7 +47,7 @@ APPLE_DEVELOPMENT_TEAM=YOUR_TEAM_ID bash crates/kernel/ios/run.sh --device YOUR_
 
 ## Start a session
 
-Describe the task, check the project folder and harness, and choose **Start session** (Enter in the task field, or ⌘↵; Ctrl+Enter elsewhere). Kernel suggests the folder, harness and profile you used last. The task becomes the first message. To begin without one, choose **Start session** or press ⌘↵; Enter alone waits for a task. A task you have not started yet is kept when Kernel restarts. If a harness is missing, selecting it shows the commands to install it and sign in. Kernel copies these commands but never runs them. Choose **Check again** afterwards, or return to the window. Use **Manage harnesses** to change which choices appear. Examples:
+Describe the task, check the project folder and harness, and choose **Start session** (Enter in the task field, or ⌘↵; Ctrl+Enter elsewhere). Kernel suggests the folder, harness and profile you used last. **Machine**, **Model** and **Mode** under the task show what the session will use. Kernel lists an agent’s models and modes once that agent has run on the machine; until you choose one, the agent uses its own default. The task becomes the first message. To begin without one, choose **Start without a task** or press ⌘↵; Enter alone waits for a task. A task you have not started yet is kept when Kernel restarts. If a harness is missing, selecting it shows the commands to install it and sign in. Kernel copies these commands but never runs them. Choose **Check again** afterwards, or return to the window. Use **Manage harnesses** to change which choices appear. Examples:
 
 | Harness | Required commands |
 | --- | --- |
@@ -109,6 +109,7 @@ Upgrading stops Kernel’s old private sync service on each updated host. Existi
 ## Working in a session
 
 - Send a prompt to see streamed Markdown, tool calls and their results. Respond to questions and permission requests in the session. Press ⇧⌘J (Ctrl+Shift+J on Windows and Linux) to move from the composer to the request, and again to see the next one. Cancel an active turn to stop it. That stops the main agent only: Kernel says which subagents and background tasks are still working, and ends those too where the harness allows it.
+- While an agent that accepts steering works, Enter sends your message at its next step. Press ⌘↵ (Ctrl+Enter), or choose **Send after this turn**, to keep it until the turn ends. Other agents get every message after the turn.
 - To refuse a request and say what to do instead, type in the composer and press ⌘↵ (Ctrl+Enter), or choose **Reject and send**. Agents do not accept a reason with a refusal, so Kernel refuses first and then sends your text as the next message.
 - Every answered request leaves a line in the conversation that says what was decided and by whom. These lines last as long as the agent process. Reopening a saved session after that shows only the history that the harness keeps.
 - A partly answered question keeps your answers while you look at something else, and across a restart of Kernel, until it is answered or withdrawn.

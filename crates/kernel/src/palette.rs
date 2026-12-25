@@ -454,7 +454,7 @@ impl Kernel {
                 }) {
                     add(&mut agent, Model, "Choose model");
                 }
-                let settings = Panel(super::Panel::Preferences);
+                let settings = Panel(super::Panel::Configuration);
                 add(&mut agent, settings, "Session settings");
                 add(&mut agent, Browse, "Browse this workspace’s sessions");
                 if self.online().len() > 1 {

@@ -1975,7 +1975,7 @@ fn profile_info(profile: &preferences::Profile, unavailable: bool) -> (String, S
         .or_else(|| details.next())
         .unwrap_or_else(|| harness.to_owned());
     let meta = if unavailable {
-        format!("{harness} unavailable")
+        format!("{harness} isn’t installed")
     } else {
         std::iter::once(harness.to_owned())
             .chain(details.take(2))
@@ -2143,6 +2143,10 @@ impl Workspace {
                         this.selection = Choice::Profile(i);
                         this.edited(cx);
                     }))
+                    // Its words say why it can't be chosen, so they stay readable.
+                    .when(unavailable, |s| {
+                        s.unfaded().border_dashed().text_color(rgb(MUTED))
+                    })
                     .blocked(unavailable.then(|| {
                         format!(
                             "{} isn’t installed. Set it up, then check again.",
@@ -4160,7 +4164,7 @@ mod tests {
         let path = folder.path().to_str().unwrap().to_owned();
         let option = |kind: &str, value: &str| json!({"configId":kind,"name":kind,"category":kind,"type":"select","value":value,"label":value});
         form.update_in(cx, |p, w, cx| {
-            p.machines = vec![("".into(), "This Mac".into()), ("peer".into(), "Studio".into())];
+            p.machines = vec![("".into(), "This computer".into()), ("peer".into(), "Studio".into())];
             let harness = json!({"harnessId":"kit-test","executable":"/bin/agent-for-this-test","args":[],"cwd":path});
             p.open("".into(), vec!["".into(), "peer".into()], harness.clone(), w, cx);
             p.learn(cx);
@@ -4184,7 +4188,7 @@ mod tests {
             p.set_task("Go", w, cx);
             p.move_to(1, cx);
             let origin = p.origin.as_mut().unwrap();
-            assert_eq!((origin.machine.as_str(), origin.copy), ("This Mac", false));
+            assert_eq!((origin.machine.as_str(), origin.copy), ("This computer", false));
             origin.copy = true;
             assert_eq!(p.harness(cx).err().unwrap(), "A custom command can’t start in a copy. Choose a harness.");
             p.keep_folder();

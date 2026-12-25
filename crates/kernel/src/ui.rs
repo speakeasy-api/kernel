@@ -39,6 +39,7 @@ pub(super) struct Control {
     label: SharedString,
     shortcut: Option<SharedString>,
     disabled: bool,
+    unfaded: bool,
     reason: Option<SharedString>,
     focus: Option<FocusHandle>,
     stop: bool,
@@ -178,6 +179,7 @@ pub(super) fn control(
         label,
         shortcut: None,
         disabled: false,
+        unfaded: false,
         reason: None,
         focus: None,
         stop: true,
@@ -385,6 +387,12 @@ impl Control {
         self.disabled = disabled;
         self
     }
+    /// Keep full contrast while disabled, for text that people must read. The
+    /// caller shows the state another way.
+    pub(super) fn unfaded(mut self) -> Self {
+        self.unfaded = true;
+        self
+    }
     /// Disable while there is a reason. The control stays a tab stop so its
     /// reason, which is the description and tooltip, can be found by keyboard.
     pub(super) fn blocked(mut self, reason: Option<impl Into<SharedString>>) -> Self {
@@ -483,7 +491,9 @@ impl RenderOnce for Control {
                 }
             });
         if disabled {
-            base = base.opacity(0.5).cursor_default();
+            base = base
+                .when(!self.unfaded, |s| s.opacity(0.5))
+                .cursor_default();
         } else {
             let hover = self.hover;
             base = base.cursor_pointer().hover(|_| hover);

@@ -215,7 +215,7 @@ impl Kernel {
                 }
                 self.close_drawer();
                 self.workspace.update(cx, |p, _| p.origin = None);
-                self.prepare_workspace(w, cx);
+                self.prepare_workspace(true, w, cx);
             }
             _ => {
                 let target = if self.dialog_open() {
@@ -265,10 +265,10 @@ impl Kernel {
         });
         self.start_at = start.map(|harness| (host.to_owned(), harness));
         self.host = host.to_owned();
-        self.prepare_workspace(w, cx);
+        self.prepare_workspace(false, w, cx);
         cx.notify();
     }
-    fn prepare_workspace(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+    fn prepare_workspace(&mut self, focus: bool, w: &mut Window, cx: &mut Context<Self>) {
         let hosts = self.online();
         let Some(host) = hosts
             .iter()
@@ -321,7 +321,7 @@ impl Kernel {
             .filter(|e| e.host == host && !e.workspace_draft)
             .map(|e| workspace::harness_id(&e.harness))
             .collect();
-        let focus = matches!(self.panel, Panel::None | Panel::Workspace);
+        let focus = focus && matches!(self.panel, Panel::None | Panel::Workspace);
         self.workspace.update(cx, |p, cx| {
             p.used = used;
             p.last_profile = last_profile;
@@ -1076,7 +1076,7 @@ impl Kernel {
                 .read(cx)
                 .needs_open(&self.host, &self.mesh, self.network_epoch)
         {
-            self.prepare_workspace(w, cx);
+            self.prepare_workspace(true, w, cx);
         }
         body.child(self.workspace.clone())
     }
