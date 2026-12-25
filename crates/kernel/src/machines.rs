@@ -564,26 +564,16 @@ fn button(
     color: u32,
     cx: &Context<Machines>,
     action: impl Fn(&mut Machines, &mut Window, &mut Context<Machines>) + 'static,
-) -> Stateful<Div> {
-    row()
-        .id(label)
-        .justify_center()
-        .px(px(12.))
-        .min_h(px(if cfg!(mobile) { 44. } else { 34. }))
-        .flex_none()
-        .border_1()
-        .border_color(rgb(EDGE))
+) -> ui::Control {
+    ui::button(label, label, ui::Kind::Secondary)
         .text_color(rgb(color))
-        .cursor_pointer()
-        .hover(|s| s.border_color(rgb(MUTED)))
-        .child(label)
         .on_click(cx.listener(move |this, _, w, cx| {
             action(this, w, cx);
             cx.notify();
         }))
 }
 
-fn run(label: &'static str, op: Operation, cx: &Context<Machines>) -> Stateful<Div> {
+fn run(label: &'static str, op: Operation, cx: &Context<Machines>) -> ui::Control {
     button(
         label,
         if matches!(op, Operation::Leave) {
@@ -770,9 +760,9 @@ impl Machines {
                 .child(
                     control("refresh")
                         .size(px(20.))
-                        .when(!self.discovering, |el| {
-                            el.on_click(cx.listener(|this, _, _, cx| this.discover(cx)))
-                        }),
+                        .label("Check Tailscale again")
+                        .disabled(self.discovering)
+                        .on_click(cx.listener(|this, _, _, cx| this.discover(cx))),
                 ),
         );
         if self.discovering {

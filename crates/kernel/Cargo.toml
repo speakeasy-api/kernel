@@ -28,5 +28,8 @@ gpui_platform_ios = { version = "=0.3.0", features = ["runtime_shaders"] }
 [target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
 tempfile.workspace = true
 
+[dev-dependencies]
+gpui-kit = { version = "=1.1.0", features = ["test-support"] }
+
 [build-dependencies]
 cc = "1"

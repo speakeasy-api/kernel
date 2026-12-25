@@ -753,6 +753,7 @@ impl Timeline {
                         .hover(|s| s.bg(rgb(PANEL)).text_color(rgb(TX)))
                         .on_click(cx.listener(move |this, _, _, cx| this.select(index, i, cx)))
                 })
+                .into_any_element()
         } else if tool.category == "compaction" {
             row()
                 .id("toggle")
@@ -769,6 +770,7 @@ impl Timeline {
                 .when(!tool.failed(), |s| s.child("⇅"))
                 .child(title)
                 .on_click(cx.listener(move |this, _, _, cx| this.select(index, i, cx)))
+                .into_any_element()
         } else if tool.category == "thought" {
             row()
                 .id("toggle")
@@ -781,11 +783,13 @@ impl Timeline {
                 .child(mono().child(if open { "−" } else { "+" }))
                 .child(title)
                 .on_click(cx.listener(move |this, _, _, cx| this.select(index, i, cx)))
+                .into_any_element()
         } else {
-            disclosure("toggle", open)
+            disclosure("toggle", tool.title.clone(), open)
                 .child(mono().text_color(rgb(color)).child(glyph))
                 .child(title)
                 .on_click(cx.listener(move |this, _, _, cx| this.select(index, i, cx)))
+                .into_any_element()
         };
         panel = panel.child(line);
         if open && tool.category == "thought" {
@@ -1015,7 +1019,7 @@ impl Timeline {
                 if i > first {
                     let open = tools[first].open;
                     let mut history = col().id(("retry", first)).child(
-                        disclosure("history", open)
+                        disclosure("history", format!("{} earlier attempts", i - first), open)
                             .child(mono().child(format!("{} earlier attempts", i - first)))
                             .on_click(
                                 cx.listener(move |this, _, _, cx| this.select(index, first, cx)),
@@ -1284,7 +1288,7 @@ impl Timeline {
             let target = id.clone();
             let expanded = self.selected_agent.as_ref() == Some(id);
             let mut panel = col().id(("agent", i)).gap(px(6.)).child(
-                disclosure("agent-details", expanded)
+                disclosure("agent-details", format!("{name}, {state}"), expanded)
                     .child(div().flex_1().truncate().child(name.to_owned()))
                     .child(mono().text_color(rgb(MUTED)).child(state.to_owned()))
                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -1763,10 +1767,9 @@ fn turn_marker(text: String, failed: bool) -> Div {
         .child(div().flex_1().h(px(1.)).bg(rgb(LINE)))
 }
 
-fn inspector_tab(label: &'static str, active: bool) -> Stateful<Div> {
-    row()
-        .id(label)
-        .cursor_pointer()
+fn inspector_tab(label: &'static str, active: bool) -> ui::Control {
+    ui::control(label, Role::Tab, label)
+        .aria_selected(active)
         .text_size(px(13.))
         .pb(px(14.))
         .text_color(rgb(DIM))
@@ -1848,20 +1851,21 @@ fn spinner() -> impl IntoElement {
         .with_timed_transformation(TimedTransformation::rotation(Duration::from_millis(700), Transformation::default()).with_max_fps(30.))
 }
 
-fn action(label: &'static str) -> Stateful<Div> {
-    mono()
-        .id(label)
+fn action(label: &'static str) -> ui::Control {
+    ui::control(label, Role::Button, label)
+        .when(cfg!(mobile), |s| s.min_h(px(ui::TOUCH)))
+        .font_family(MONO)
+        .text_size(px(11.))
         .px(px(6.))
         .py(px(4.))
-        .cursor_pointer()
         .text_color(rgb(MUTED))
         .hover(|s| s.bg(rgb(HOVER)).text_color(rgb(TX)))
         .child(label)
 }
 
-fn disclosure(id: &'static str, open: bool) -> Stateful<Div> {
-    row()
-        .id(id)
+fn disclosure(id: &'static str, label: impl Into<SharedString>, open: bool) -> ui::Control {
+    ui::control(id, Role::Button, label)
+        .aria_expanded(open)
         .w_full()
         .gap(px(8.))
         .min_h(px(if cfg!(any(target_os = "ios", target_os = "android")) {
@@ -1869,7 +1873,6 @@ fn disclosure(id: &'static str, open: bool) -> Stateful<Div> {
         } else {
             30.
         }))
-        .cursor_pointer()
         .text_color(rgb(MUTED))
         .hover(|s| s.bg(rgb(HOVER)).text_color(rgb(TX)))
         .child(icon(
@@ -1883,7 +1886,7 @@ fn disclosure(id: &'static str, open: bool) -> Stateful<Div> {
         ))
 }
 
-fn copy_button(text: &SharedString) -> Stateful<Div> {
+fn copy_button(text: &SharedString) -> ui::Control {
     let copy = text.clone();
     control("copy").on_click(move |_, _, cx| {
         cx.write_to_clipboard(ClipboardItem::new_string(copy.to_string()))

@@ -943,23 +943,12 @@ fn button(
     active: bool,
     cx: &Context<Workspace>,
     action: impl Fn(&mut Workspace, &mut Window, &mut Context<Workspace>) + 'static,
-) -> Stateful<Div> {
-    let id = id.into();
-    let id_is_primary = id == ElementId::from("start");
-    let quiet = id == ElementId::from("cancel") || id == ElementId::from("refresh");
-    row()
-        .id(id)
-        .min_h(px(if cfg!(mobile) { 44. } else { 32. }))
-        .px(px(10.))
-        .border_1()
-        .border_color(rgb(if active { AMBER } else { EDGE }))
+) -> ui::Control {
+    ui::button(id, text, ui::Kind::Secondary)
         .bg(rgb(BG))
-        .text_color(rgb(if active { AMBER } else { TX }))
-        .cursor_pointer()
-        .when(id_is_primary, |s| s.hover(|b| b.bg(rgb(AMBER))))
-        .when(quiet, |s| s.hover(|s| s.text_color(rgb(TX))))
-        .when(!id_is_primary && !quiet, |s| s.hover(|b| b.bg(rgb(EDGE))))
-        .child(text.into())
+        .when(active, |s| {
+            s.border_color(rgb(AMBER)).text_color(rgb(AMBER))
+        })
         .on_click(cx.listener(move |this, _, w, cx| {
             action(this, w, cx);
             cx.notify();
@@ -984,19 +973,6 @@ fn field(input: &Entity<InputState>) -> Div {
                 .font_family(MONO)
                 .text_size(px(13.)),
         )
-}
-fn radio(selected: bool) -> Div {
-    row()
-        .flex_none()
-        .size(px(14.))
-        .rounded_full()
-        .border_1()
-        .border_color(rgb(if selected { AMBER } else { MUTED }))
-        .justify_center()
-        .when(selected, |s| {
-            s.bg(rgb(AMBER))
-                .child(div().size(px(4.)).rounded_full().bg(rgb(BG)))
-        })
 }
 
 fn profile_info(profile: &preferences::Profile, unavailable: bool) -> (String, String) {
@@ -1041,9 +1017,10 @@ fn choice(
     available: bool,
     cx: &Context<Workspace>,
     select: impl Fn(&mut Workspace) + 'static,
-) -> Stateful<Div> {
-    row()
-        .id(id)
+) -> ui::Control {
+    ui::control(id, Role::RadioButton, name.clone())
+        .toggled(selected)
+        .when(cfg!(mobile), |s| s.min_h(px(ui::TOUCH)))
         .flex_none()
         .px(px(12.))
         .py(px(9.))
@@ -1051,17 +1028,14 @@ fn choice(
         .border_1()
         .border_color(rgb(if selected { AMBER } else { EDGE }))
         .when(selected, |s| s.bg(rgb(AMBER).opacity(0.05)))
-        .child(radio(selected))
+        .child(ui::radio_mark(selected))
         .child(name)
-        .when(!available, |s| s.opacity(0.45))
-        .when(available, |s| {
-            s.cursor_pointer()
-                .hover(|b| b.bg(rgb(HOVER)))
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    select(this);
-                    cx.notify();
-                }))
-        })
+        .hover(|b| b.bg(rgb(HOVER)))
+        .disabled(!available)
+        .on_click(cx.listener(move |this, _, _, cx| {
+            select(this);
+            cx.notify();
+        }))
 }
 fn caption(text: &'static str) -> Div {
     sidebar::heading(&text.to_uppercase())
@@ -1123,7 +1097,12 @@ impl Workspace {
                     scroll.set_offset(offset);
                 },
             )
-            .when(!enabled, |b| b.opacity(0.4).cursor_default())
+            .label(if forward {
+                "Scroll forward"
+            } else {
+                "Scroll back"
+            })
+            .disabled(!enabled)
         };
         Some(row().gap(px(4.)).child(arrow(false)).child(arrow(true)))
     }
@@ -1189,7 +1168,7 @@ impl Workspace {
                             gpui_kit::component::tooltip::Tooltip::new(title.clone()).build(w, cx)
                         })
                     })
-                    .child(radio(selected).mt(px(4.)))
+                    .child(ui::radio_mark(selected).mt(px(4.)))
                     .child(
                         col()
                             .flex_1()
@@ -1728,7 +1707,7 @@ impl Workspace {
                             }
                         })
                         .min_h(px(44.))
-                        .when(!home_enabled, |s| s.opacity(0.45).cursor_default()),
+                        .disabled(!home_enabled),
                     )
                     .child(
                         button("select", "Use folder", true, cx, |this, w, cx| {
@@ -1739,7 +1718,7 @@ impl Workspace {
                             }
                         })
                         .min_h(px(44.))
-                        .when(current.is_none(), |s| s.opacity(0.45).cursor_default()),
+                        .disabled(current.is_none()),
                     ),
             )
     }
@@ -1778,7 +1757,7 @@ impl Workspace {
     }
 
     fn session_key(&mut self, event: &KeyDownEvent, w: &mut Window, cx: &mut Context<Self>) {
-        if self.session_filter.read(cx).is_composing() {
+        if ui::activates(&event.keystroke, w) || self.session_filter.read(cx).is_composing() {
             return;
         }
         let key = event.keystroke.key.as_str();
@@ -1976,7 +1955,7 @@ impl Render for Workspace {
                         .text_size(px(11.))
                         .text_color(rgb(DIM))
                         .gap(px(10.))
-                        .child(div().opacity(0.65).child("esc"))
+                        .child("esc")
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation()),
                     )
                 });
@@ -1988,13 +1967,14 @@ impl Render for Workspace {
             })
             .justify_center()
             .gap(px(10.))
-            .child(mono().opacity(0.65).child("↵"))
+            .child(mono().child("↵"))
             .px(px(16.))
             .h(px(if mobile { 44. } else { 36. }))
             .font_weight(FontWeight::MEDIUM)
             .bg(rgb(AMBER))
-            .text_color(gpui_kit::rgb(if is_light() { 0xffffff } else { 0x1a1102 }))
-            .when(!ready, |b| b.opacity(0.45).cursor_default())
+            .text_color(rgb(ON_AMBER))
+            .hover(|b| b.bg(rgb(AMBER)))
+            .disabled(!ready)
             .when(mobile, |b| b.w_full());
             let summary = match self.selection {
                 Choice::Profile(i) => {

@@ -41,6 +41,7 @@ mod sessions;
 mod sidebar;
 mod timeline;
 mod transcript;
+mod ui;
 mod view;
 mod workspace;
 use editor::{Editor, EditorEvent};
@@ -58,9 +59,11 @@ const HOVER: u32 = 0x181818;
 const LINE: u32 = 0x1f1f1f;
 const EDGE: u32 = 0x2b2b2b;
 const TX: u32 = 0xebebea;
-const MUTED: u32 = 0x9a9a97;
-const DIM: u32 = 0x5f5f5c;
+const MUTED: u32 = 0xa8a8a5;
+const DIM: u32 = 0x858582;
 const AMBER: u32 = 0xf5b450;
+/// Text and icons on an AMBER fill.
+const ON_AMBER: u32 = 0x1a1102;
 const GREEN: u32 = 0x8ed49e;
 const RED: u32 = 0xef8b8b;
 const SANS: &str = "Schibsted Grotesk";
@@ -99,14 +102,22 @@ fn harness_icon(id: &str, size: f32, color: u32) -> Svg {
         .text_color(rgb(color))
         .data(mark.as_bytes())
 }
-fn control(name: &'static str) -> Stateful<Div> {
-    row()
-        .id(name)
-        .size(px(if cfg!(mobile) { 44. } else { 30. }))
-        .justify_center()
-        .cursor_pointer()
-        .hover(|s| s.bg(rgb(EDGE)))
-        .child(icon(name, 16., MUTED))
+/// An icon button with its usual meaning. Use `.label(..)` for anything more
+/// specific, or `ui::icon_button` directly.
+fn control(name: &'static str) -> ui::Control {
+    let label = match name {
+        "x" => "Close",
+        "panel-left" => "Hide sidebar",
+        "panel-left-open" => "Show sidebar",
+        "panel-right" => "Inspector",
+        "search" => "Search",
+        "copy" => "Copy",
+        "pencil" => "Rename",
+        "refresh" => "Refresh",
+        "arrow-down" => "Jump to latest",
+        name => name,
+    };
+    ui::icon_button(name, name, label)
 }
 // Keep the idle animation in the scene instead of redrawing the timeline.
 fn pulse(name: &str, size: f32) -> impl IntoElement + use<> {

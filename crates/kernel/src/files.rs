@@ -466,10 +466,9 @@ impl Kernel {
         let file = &self.files;
         let name = file.path.rsplit('/').next().unwrap_or_default().to_owned();
         let button = |id: &'static str, label: &'static str| {
-            div()
-                .id(id)
-                .cursor_pointer()
+            ui::control(id, Role::Button, label)
                 .flex_none()
+                .when(cfg!(mobile), |s| s.min_h(px(ui::TOUCH)))
                 .px(px(if narrow { 8. } else { 12. }))
                 .py(px(if narrow { 8. } else { 6. }))
                 .text_size(px(13.))

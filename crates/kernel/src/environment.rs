@@ -353,17 +353,8 @@ impl Kernel {
     }
 }
 
-fn button(id: &'static str, label: &'static str) -> Stateful<Div> {
-    row()
-        .id(id)
-        .flex_none()
-        .h(px(if cfg!(mobile) { 44. } else { 34. }))
-        .px(px(10.))
-        .justify_center()
-        .bg(rgb(HOVER))
-        .cursor_pointer()
-        .hover(|s| s.bg(rgb(EDGE)))
-        .child(label)
+fn button(id: &'static str, label: &'static str) -> ui::Control {
+    ui::button(id, label, ui::Kind::Secondary)
 }
 
 fn preview(id: &'static str, text: &str) -> Div {

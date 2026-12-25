@@ -850,10 +850,9 @@ impl Kernel {
                     name: name.clone(),
                 };
                 let action = |action: &'static str, label: String| {
-                    row()
-                        .id(action)
+                    ui::control(action, Role::Button, label.clone())
                         .group(action)
-                        .size(px(if cfg!(mobile) { 42. } else { 26. }))
+                        .size(px(if cfg!(mobile) { ui::TOUCH } else { 26. }))
                         .flex_none()
                         .justify_center()
                         .when(cfg!(desktop), |s| {
@@ -1014,9 +1013,7 @@ impl Kernel {
                             )
                             .child(
                                 control(if cfg!(mobile) { "x" } else { "panel-left" })
-                                    .when(cfg!(desktop), |s| {
-                                        s.size(px(26.)).tooltip(hint("Hide sidebar (⌘\\)"))
-                                    })
+                                    .when(cfg!(desktop), |s| s.size(px(26.)).shortcut("⌘\\"))
                                     .on_click(cx.listener(|a, _, w, cx| a.toggle(w, cx))),
                             ),
                     )

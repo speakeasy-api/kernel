@@ -643,22 +643,12 @@ impl Kernel {
         });
     }
 }
-fn button(
-    id: impl Into<ElementId>,
-    title: impl Into<SharedString>,
-    selected: bool,
-) -> Stateful<Div> {
-    row()
-        .id(id)
-        .min_h(px(if cfg!(mobile) { 42. } else { 30. }))
-        .px(px(9.))
-        .rounded_md()
-        .border_1()
-        .border_color(rgb(if selected { AMBER } else { EDGE }))
-        .text_color(rgb(if selected { AMBER } else { TX }))
-        .hover(|s| s.bg(rgb(EDGE)))
-        .cursor_pointer()
-        .child(title.into())
+fn button(id: impl Into<ElementId>, title: impl Into<SharedString>, selected: bool) -> ui::Control {
+    ui::button(id, title, ui::Kind::Secondary)
+        .justify_start()
+        .when(selected, |s| {
+            s.border_color(rgb(AMBER)).text_color(rgb(AMBER))
+        })
 }
 fn defaults(o: &Value) -> VecDeque<Value> {
     let Some(value) = o["currentValue"].as_str() else {

@@ -458,7 +458,7 @@ impl Kernel {
                             },
                             true,
                         )
-                        .when(disabled, |el| el.opacity(0.5))
+                        .disabled(disabled)
                         .when(!disabled, |el| {
                             el.on_click(cx.listener(move |a, _, w, cx| {
                                 let Some(s) = a.session().filter(|s| s.connected()) else {

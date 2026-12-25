@@ -516,24 +516,13 @@ impl Questions {
         cx.stop_propagation();
     }
 }
-fn button(
-    id: impl Into<ElementId>,
-    label: impl Into<SharedString>,
-    primary: bool,
-) -> Stateful<Div> {
-    row()
-        .id(id)
-        .gap(px(6.))
-        .justify_center()
-        .px(px(10.))
-        .py(px(6.))
-        .border_1()
-        .border_color(rgb(if primary { TX } else { EDGE }))
-        .bg(rgb(if primary { TX } else { PANEL }))
-        .text_color(rgb(if primary { BG } else { TX }))
-        .cursor_pointer()
-        .hover(move |s| s.bg(rgb(if primary { AMBER } else { EDGE })))
-        .child(label.into())
+fn button(id: impl Into<ElementId>, label: impl Into<SharedString>, primary: bool) -> ui::Control {
+    let kind = if primary {
+        ui::Kind::Primary
+    } else {
+        ui::Kind::Secondary
+    };
+    ui::button(id, label, kind)
 }
 fn actions() -> Div {
     row().flex_wrap().gap(px(6.))
@@ -576,7 +565,8 @@ impl Questions {
             controls = controls.child(
                 button(("permission", i), label.to_owned(), Some(i) == primary)
                     .when_some(shortcut(options, i), |b, key| {
-                        b.child(mono().text_color(rgb(DIM)).child(key.to_uppercase()))
+                        let dim = if Some(i) == primary { BG } else { DIM };
+                        b.child(mono().text_color(rgb(dim)).child(key.to_uppercase()))
                     })
                     .on_click(
                         cx.listener(move |this, _, _, cx| this.permission(Some(i), None, cx)),
@@ -829,8 +819,8 @@ impl Questions {
         .bg(rgb(AMBER))
         .border_color(rgb(AMBER))
         .font_weight(FontWeight::MEDIUM)
-        .text_color(gpui_kit::rgb(if is_light() { 0xffffff } else { 0x1a1102 }))
-        .when(!narrow, |s| s.child(mono().opacity(0.65).child("↵")))
+        .text_color(rgb(ON_AMBER))
+        .when(!narrow, |s| s.child(mono().child("↵")))
         .on_click(cx.listener(|this, _, w, cx| this.advance(w, cx)));
         let footer = col()
             .flex_none()

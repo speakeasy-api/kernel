@@ -372,7 +372,7 @@ impl Editor {
                                 }),
                         )
                         .child(mono().text_color(rgb(DIM)).child("Save as default"))
-                        .child(mono().text_color(rgb(DIM)).opacity(0.65).child("tab"))
+                        .child(mono().text_color(rgb(DIM)).child("tab"))
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.model_picker.save = !this.model_picker.save;
                             cx.notify();

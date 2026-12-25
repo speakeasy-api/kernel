@@ -59,11 +59,12 @@ pub(super) fn rgb(color: u32) -> Rgba {
             LINE => 0xe0ded7,
             EDGE => 0xcbc8bf,
             TX => 0x151514,
-            MUTED => 0x57554f,
-            DIM => 0x77746e,
-            AMBER => 0xc8660a,
-            GREEN => 0x2d7a45,
-            RED => 0xb8413b,
+            MUTED => 0x4a4843,
+            DIM => 0x65625c,
+            AMBER => 0x9a4c00,
+            ON_AMBER => 0xffffff,
+            GREEN => 0x25693a,
+            RED => 0xa8322d,
             _ => color,
         }
     } else {
@@ -184,24 +185,14 @@ impl Kernel {
 
         if cfg!(desktop) && self.host.is_empty() {
             let enabled = self.management.enabled;
-            let checkbox = row()
-                .size(px(14.))
-                .justify_center()
-                .border_1()
-                .border_color(rgb(DIM))
-                .when(enabled, |s| s.bg(rgb(TX)).child(icon("check", 12., BG)));
-            let management = row()
-                .id("management")
-                .gap(px(8.))
-                .cursor_pointer()
-                .child(checkbox)
-                .child("Session management")
-                .on_click(cx.listener(move |app, _, _, cx| {
+            let management = ui::checkbox("management", "Session management", enabled).on_click(
+                cx.listener(move |app, _, _, cx| {
                     app.management.enabled = !enabled;
                     app.catalog.management_enabled = !enabled;
                     app.dirty = true;
                     cx.notify();
-                }));
+                }),
+            );
             let help = hint(concat!(
                 "Allow agents to start, prompt, close or archive local sessions. ",
                 "Related sessions can share progress and messages. Parents can answer child questions. ",
@@ -282,31 +273,24 @@ fn segmented<T: Copy + PartialEq + 'static, const N: usize>(
     cx: &Context<Kernel>,
     change: fn(&mut Kernel, T, &mut Window, &mut Context<Kernel>),
 ) -> Div {
-    let mut buttons = row().id(label).w_full().border_1().border_color(rgb(EDGE));
+    let mut buttons = ui::radio_group(label, label)
+        .flex()
+        .w_full()
+        .border_1()
+        .border_color(rgb(EDGE));
     for (index, (name, value)) in options.into_iter().enumerate() {
         buttons = buttons.child(
-            row()
-                .id(name)
-                .flex_1()
-                .justify_center()
-                .text_size(px(12.))
-                .min_h(px(if cfg!(mobile) { 44. } else { 29. }))
+            ui::segment(name, name, value == current)
+                .aria_position_in_set(index + 1)
+                .aria_size_of_set(N)
                 .when(index > 0, |b| b.border_l_1().border_color(rgb(EDGE)))
-                .when_else(
-                    value == current,
-                    |b| b.bg(rgb(TX)).text_color(rgb(BG)),
-                    |b| {
-                        b.text_color(rgb(MUTED))
-                            .cursor_pointer()
-                            .hover(|s| s.text_color(rgb(TX)))
-                            .on_click(cx.listener(move |app, _, w, cx| {
-                                change(app, value, w, cx);
-                                app.dirty = true;
-                                app.sync(w, cx);
-                            }))
-                    },
-                )
-                .child(name),
+                .when(value != current, |b| {
+                    b.on_click(cx.listener(move |app, _, w, cx| {
+                        change(app, value, w, cx);
+                        app.dirty = true;
+                        app.sync(w, cx);
+                    }))
+                }),
         );
     }
     col().gap(px(8.)).child(caption(label)).child(buttons)
@@ -400,11 +384,10 @@ impl RenderOnce for ApprovalSettings {
         let current = state.read(cx);
         let mut body = col().gap(px(8.)).mt(px(8.));
         if let Some(rules) = &current.rules {
-            let button = |index: usize, args: Value| {
+            let button = |index: usize, label: String, args: Value| {
                 let state = state.clone();
                 let panel = self.clone();
-                row()
-                    .id(("approval-rule", index))
+                ui::control(("approval-rule", index), Role::Button, label)
                     .w_full()
                     .min_h(px(44.))
                     .px(px(12.))
@@ -413,29 +396,28 @@ impl RenderOnce for ApprovalSettings {
                     .border_color(rgb(EDGE))
                     .text_color(rgb(MUTED))
                     .justify_between()
-                    .when_else(
-                        current.busy,
-                        |b| b.opacity(0.4),
-                        |b| {
-                            b.cursor_pointer()
-                                .hover(|s| s.text_color(rgb(TX)).border_color(rgb(DIM)))
-                                .on_click(move |_, _, cx| panel.change(&state, args.clone(), cx))
-                        },
-                    )
+                    .hover(|s| s.text_color(rgb(TX)).border_color(rgb(DIM)))
+                    .blocked(current.busy.then_some("Updating approvals."))
+                    .on_click(move |_, _, cx| panel.change(&state, args.clone(), cx))
             };
             body = body.child(
-                button(0, json!({"scope":"global","enabled":!rules.global}))
-                    .when(rules.global, |b| {
-                        let mut wash = rgb(AMBER);
-                        wash.a = 0.1;
-                        b.text_color(rgb(AMBER)).border_color(rgb(AMBER)).bg(wash)
-                    })
-                    .child("All sessions")
-                    .child(
-                        div()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(if rules.global { "On" } else { "Off" }),
-                    ),
+                button(
+                    0,
+                    "Force approve all sessions".into(),
+                    json!({"scope":"global","enabled":!rules.global}),
+                )
+                .toggled(rules.global)
+                .when(rules.global, |b| {
+                    let mut wash = rgb(AMBER);
+                    wash.a = 0.1;
+                    b.text_color(rgb(AMBER)).border_color(rgb(AMBER)).bg(wash)
+                })
+                .child("All sessions")
+                .child(
+                    div()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(if rules.global { "On" } else { "Off" }),
+                ),
             );
             if !rules.harnesses.is_empty() {
                 body = body.child(hint(if rules.global {
@@ -448,6 +430,7 @@ impl RenderOnce for ApprovalSettings {
                 body = body.child(
                     button(
                         index + 1,
+                        format!("Remove approval rule for {}", rule_name(key)),
                         json!({"scope":"harness","harnessKey":key,"enabled":false}),
                     )
                     .child(div().flex_1().min_w_0().child(rule_name(key)))
@@ -462,7 +445,55 @@ impl RenderOnce for ApprovalSettings {
 }
 #[cfg(test)]
 mod tests {
-    use super::{Appearance, Settings, json, rule_name};
+    use super::{
+        AMBER, Appearance, BG, DIM, GREEN, HOVER, LIGHT, MUTED, ON_AMBER, PANEL, RED, Settings, TX,
+        json, rgb, rule_name,
+    };
+    use gpui_kit::Rgba;
+    fn luminance(color: Rgba) -> f32 {
+        let linear = |c: f32| {
+            if c <= 0.04045 {
+                c / 12.92
+            } else {
+                ((c + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * linear(color.r) + 0.7152 * linear(color.g) + 0.0722 * linear(color.b)
+    }
+    fn contrast(a: Rgba, b: Rgba) -> f32 {
+        let (a, b) = (luminance(a), luminance(b));
+        (a.max(b) + 0.05) / (a.min(b) + 0.05)
+    }
+    #[test]
+    fn text_tokens_meet_aa_contrast_in_both_themes() {
+        for light in [false, true] {
+            LIGHT.set(light);
+            for ground in [BG, PANEL, HOVER].map(rgb) {
+                let ratios = [TX, MUTED, DIM].map(|c| contrast(rgb(c), ground));
+                // Three visibly different steps, all of them readable.
+                assert!(ratios[0] > ratios[1] * 1.4 && ratios[1] > ratios[2] * 1.4);
+                for color in [TX, MUTED, DIM, AMBER, GREEN, RED] {
+                    let ratio = contrast(rgb(color), ground);
+                    assert!(ratio >= 4.5, "{color:06x} light={light}: {ratio:.2}");
+                }
+            }
+            // Accent text also sits on a faint wash of its own colour.
+            let (amber, panel) = (rgb(AMBER), rgb(PANEL));
+            let mix = |a: f32, b: f32| a * 0.1 + b * 0.9;
+            let wash = Rgba {
+                r: mix(amber.r, panel.r),
+                g: mix(amber.g, panel.g),
+                b: mix(amber.b, panel.b),
+                a: 1.,
+            };
+            assert!(contrast(amber, wash) >= 4.5);
+            assert!(contrast(rgb(ON_AMBER), rgb(AMBER)) >= 4.5);
+            // Filled buttons: BG text at rest on TX, and on AMBER under the pointer.
+            assert!(contrast(rgb(BG), rgb(TX)) >= 4.5);
+            assert!(contrast(rgb(BG), rgb(AMBER)) >= 4.5);
+        }
+        LIGHT.set(false);
+    }
     #[test]
     fn rule_labels_match_known_harnesses_and_keep_invalid_rules_removable() {
         assert_eq!(rule_name(r#"["/bin/kit",["acp"]]"#), "Kit");

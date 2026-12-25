@@ -568,7 +568,7 @@ impl RenderOnce for FileChip {
             }
             "image" => {
                 if is_light() {
-                    0x2d7a45
+                    0x25693a
                 } else {
                     0x9fd6ab
                 }

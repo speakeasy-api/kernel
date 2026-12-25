@@ -36,30 +36,16 @@ pub(super) fn workspace(e: &Entry) -> String {
         .unwrap_or("Workspace")
         .to_owned()
 }
-pub(super) fn dialog_close(cx: &Context<Kernel>) -> Stateful<Div> {
-    row()
-        .id("dismiss-dialog")
-        .flex_none()
-        .justify_center()
-        .size(px(if cfg!(mobile) { 44. } else { 30. }))
-        .cursor_pointer()
-        .hover(|el| el.bg(rgb(EDGE)))
-        .child(icon("x", 16., MUTED))
-        .on_click(cx.listener(|app, _, w, cx| {
-            cx.stop_propagation();
-            app.show(Panel::None, w, cx);
-        }))
+pub(super) fn dialog_close(cx: &Context<Kernel>) -> ui::Control {
+    ui::icon_button("dismiss-dialog", "x", "Close").on_click(cx.listener(|app, _, w, cx| {
+        cx.stop_propagation();
+        app.show(Panel::None, w, cx);
+    }))
 }
-pub(super) fn button(id: &'static str, label: impl Into<SharedString>) -> Stateful<Div> {
-    row()
-        .id(id)
-        .cursor_pointer()
-        .flex_none()
-        .h(px(if cfg!(mobile) { 44. } else { 38. }))
-        .px(px(12.))
-        .gap(px(9.))
-        .hover(|s| s.bg(rgb(EDGE)))
-        .child(label.into())
+pub(super) fn button(id: &'static str, label: impl Into<SharedString>) -> ui::Control {
+    ui::button(id, label, ui::Kind::Quiet)
+        .h(px(if cfg!(mobile) { ui::TOUCH } else { 38. }))
+        .justify_start()
 }
 fn progress(since: Instant, duration: f32, w: &mut Window) -> f32 {
     let t = (since.elapsed().as_secs_f32() / duration).min(1.);
@@ -286,6 +272,9 @@ impl Kernel {
         self.select(key, w, cx);
     }
     fn key(&mut self, e: &KeyDownEvent, w: &mut Window, cx: &mut Context<Self>) {
+        if ui::activates(&e.keystroke, w) {
+            return;
+        }
         if self.panel == Panel::Search {
             self.palette_key(&e.keystroke, w, cx);
             return;
@@ -560,6 +549,7 @@ impl Kernel {
             .child(
                 control("panel-right")
                     .size(px(26.))
+                    .toggled(!self.catalog.settings.inline)
                     .when(!self.catalog.settings.inline, |b| b.bg(rgb(HOVER)))
                     .on_click(cx.listener(|a, _, w, cx| a.execute(Command::Diffs, w, cx))),
             )
@@ -1073,12 +1063,12 @@ impl Kernel {
                                 .on_click(cx.listener(|a, _, w, cx| a.show(Panel::Archive, w, cx))),
                         )
                         .child(
-                            button("delete", "Delete session")
-                                .text_color(rgb(RED))
-                                .on_click(cx.listener(move |a, _, w, cx| {
+                            ui::button("delete", "Delete session", ui::Kind::Danger).on_click(
+                                cx.listener(move |a, _, w, cx| {
                                     a.show(Panel::None, w, cx);
                                     a.delete(&key);
-                                })),
+                                }),
+                            ),
                         ),
                 )
             }

@@ -316,6 +316,7 @@ impl Kernel {
                     )
                     .child(
                         control("x")
+                            .label("Dismiss notification")
                             .absolute()
                             .top(px(4.))
                             .right(px(4.))

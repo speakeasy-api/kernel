@@ -1576,14 +1576,8 @@ impl Kernel {
         panel.into_any_element()
     }
 }
-fn action(label: &'static str) -> Stateful<Div> {
-    row()
-        .id(label)
-        .cursor_pointer()
-        .h(px(if cfg!(mobile) { 42. } else { 30. }))
-        .px(px(6.))
-        .hover(|s| s.bg(rgb(EDGE)))
-        .child(label)
+fn action(label: &'static str) -> ui::Control {
+    ui::button(label, label, ui::Kind::Quiet).px(px(6.))
 }
 fn summary(text: &str) -> Div {
     div().flex_1().min_w_0().truncate().child(text.to_owned())
