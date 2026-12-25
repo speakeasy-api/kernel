@@ -62,10 +62,11 @@ fn activity_summary(items: &[Activity]) -> (String, String) {
         in_run = item.category == "tool_call";
         latest = item;
     }
+    let title = latest.preview_title();
     let caption = if latest.category == "tool_call" {
-        format!("{} {}", latest.kind, latest.title)
+        format!("{} {title}", latest.kind)
     } else {
-        latest.title.clone()
+        title
     };
     let counts = [
         (groups, "tool group"),
@@ -208,6 +209,13 @@ impl Activity {
             self.raw_output.clone_from(&tool.metadata["rawOutput"]);
         }
         self.approved = tool.auto_approved;
+    }
+
+    fn preview_title(&self) -> String {
+        match self.title.split_once(['\r', '\n']) {
+            Some((first, _)) => format!("{}…", first.trim_end()),
+            None => self.title.clone(),
+        }
     }
 
     fn is_context(&self) -> bool {
@@ -870,8 +878,8 @@ impl Timeline {
                 .child(SelectableText::new("description", tool.body.clone()).in_paint_order());
         }
         let title = div().flex_1().min_w_0().truncate().child(match &marks {
-            Some(marks) => marks.title(tool.title.clone()),
-            None => StyledText::new(tool.title.clone()),
+            Some(marks) => marks.title(tool.preview_title()),
+            None => StyledText::new(tool.preview_title()),
         });
         let click = cx.listener(move |this, event: &ClickEvent, _, cx| {
             this.select(index, i, Some(event.position().y), cx)
@@ -1688,7 +1696,7 @@ impl Timeline {
                                 .flex_1()
                                 .min_w_0()
                                 .truncate()
-                                .child(tool.title.clone()),
+                                .child(tool.preview_title()),
                         )
                         .when(tool.stats != (0, 0), |s| s.child(stats(tool.stats))),
                 )
@@ -2402,6 +2410,19 @@ mod tests {
         assert!(!view.live_context());
         assert_eq!(elapsed_label(Duration::from_millis(59_500)), "1m00s");
         assert_eq!(elapsed_label(Duration::from_secs(3721)), "1h02m");
+    }
+
+    #[::core::prelude::v1::test]
+    fn folded_activity_stops_at_the_first_line_break() {
+        for newline in ["\n", "\r\n", "\r"] {
+            let tool = Activity {
+                category: "tool_call",
+                kind: "run".into(),
+                title: format!("python3 - <<'E'  {newline}print(1)\nE"),
+                ..Default::default()
+            };
+            assert_eq!(activity_summary(&[tool]).0, "run python3 - <<'E'…");
+        }
     }
 
     #[::core::prelude::v1::test]
