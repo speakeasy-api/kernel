@@ -649,15 +649,6 @@ impl Workspace {
                 .submit_on_enter(cfg!(desktop))
                 .placeholder("What should the agent do?")
         });
-        cx.subscribe_in(&task, w, |this, _, event: &InputEvent, w, cx| {
-            if matches!(event, InputEvent::PressEnter { shift: false, .. })
-                && cfg!(desktop)
-                && this.page == Page::Form
-            {
-                this.submit(w, cx);
-            }
-        })
-        .detach();
         cx.subscribe(&cwd, |this, _, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Change) {
                 this.edited(cx);
@@ -2564,7 +2555,7 @@ impl Workspace {
         }
     }
 
-    /// Plain Enter starts from the form and its single-line fields. A focused
+    /// Plain Enter starts from the form, the task and the single-line fields. A focused
     /// control keeps Enter for itself, where the secondary shortcut still starts.
     fn form_key(&mut self, event: &KeyDownEvent, w: &mut Window, cx: &mut Context<Self>) {
         let key = &event.keystroke;
@@ -2576,11 +2567,15 @@ impl Workspace {
             return;
         }
         let fields = [&self.cwd, &self.executable, &self.args];
-        if fields.iter().any(|input| input.read(cx).is_composing()) {
+        let task = self.task.read(cx);
+        if task.is_composing() || fields.iter().any(|input| input.read(cx).is_composing()) {
             return;
         }
+        // A phone keyboard has no other key for a new line.
+        let task = cfg!(desktop) && self.task.focus_handle(cx).is_focused(w);
         let plain = !key.modifiers.modified()
-            && (self.focus.is_focused(w)
+            && (task
+                || self.focus.is_focused(w)
                 || fields
                     .iter()
                     .any(|input| input.focus_handle(cx).is_focused(w)));
