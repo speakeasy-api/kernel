@@ -61,7 +61,9 @@ const PREFIX: &str = if cfg!(debug_assertions) { "dev-" } else { "" };
 // Compatible desktop builds must share the same per-user socket and lock.
 // Through v7 a missing viewer could terminate an active turn. Drain those
 // keepers through the relay; only v8+ can safely own new remote sessions.
-const HOST_PROTOCOL: u32 = 8;
+// Through v8 a host keeps its own copy of the approval rules and writes all of
+// it back; v9 reads them again for each request.
+const HOST_PROTOCOL: u32 = 9;
 
 fn endpoint() -> io::Result<PathBuf> {
     Ok(socket_dir()?.join(format!("{PREFIX}v{HOST_PROTOCOL}.sock")))
