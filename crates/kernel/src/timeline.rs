@@ -770,7 +770,13 @@ impl Timeline {
             .map(|((turn, i), y)| (turn, i, y));
     }
 
-    fn select(&mut self, index: usize, i: usize, at: Option<Pixels>, cx: &mut Context<Self>) {
+    pub(super) fn select(
+        &mut self,
+        index: usize,
+        i: usize,
+        at: Option<Pixels>,
+        cx: &mut Context<Self>,
+    ) {
         let Some(tool) = self
             .turns
             .get_mut(index)

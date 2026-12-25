@@ -9,18 +9,20 @@ Usage: scripts/demo-shots.sh [options] <scene>...|all
   --theme light|dark|both   Theme to capture (default: both)
   --size WxH                Window size (default: 1280x820)
   --out DIR                 Output directory (default: target/demo)
+  --keys "KEYS"             Keystrokes to press first, e.g. "tab tab enter"
   --ios                     Use a separate, temporary iPhone simulator
 Set KERNEL_DEMO_BINARY to skip the build. List scenes with: kernel --demo list
 USAGE
     exit 2
 }
 
-themes="light dark" size="" out=target/demo ios=0 scenes=()
+themes="light dark" size="" keys="" out=target/demo ios=0 scenes=()
 while [[ $# -gt 0 ]]; do
     case $1 in
         --theme) [[ $# -ge 2 ]] || usage
             case $2 in both) themes="light dark" ;; light|dark) themes=$2 ;; *) usage ;; esac; shift 2 ;;
         --size) [[ $# -ge 2 ]] || usage; size=$2; shift 2 ;;
+        --keys) [[ $# -ge 2 ]] || usage; keys=$2; shift 2 ;;
         --out) [[ $# -ge 2 ]] || usage; out=$2; shift 2 ;;
         --ios) ios=1; shift ;;
         -*) usage ;;
@@ -39,16 +41,45 @@ cleanup() {
 }
 trap cleanup EXIT
 
-desktop=${KERNEL_DEMO_BINARY:-}
-if [[ -z $desktop ]]; then
-    cargo build -p kernel --locked
-    desktop=${CARGO_TARGET_DIR:-target}/debug/kernel
+# A build without demo mode ignores --demo and opens the real app on real data.
+# Never run a binary before finding the marker that demo.rs embeds in it.
+if [[ -n ${KERNEL_DEMO_BINARY:-} ]]; then
+    cp "$KERNEL_DEMO_BINARY" "$work/kernel"
+    grep -aq "kernel-demo:" "$work/kernel" || { echo "That binary has no demo mode." >&2; exit 1; }
+else
+    # With a shared target directory, another checkout can replace the binary
+    # between the build and the copy, and cargo can reuse its result. Touch the
+    # crate to rebuild it. The marker names the checkout the binary came from.
+    for attempt in 1 2 3 4 5; do
+        touch crates/*/src/*.rs
+        cargo build -p kernel --locked
+        cp "${CARGO_TARGET_DIR:-target}/debug/kernel" "$work/kernel"
+        if grep -aqF "kernel-demo:$PWD/crates/kernel" "$work/kernel"; then break; fi
+        [[ $attempt -lt 5 ]] || { echo "Another checkout keeps replacing the build." >&2; exit 1; }
+    done
 fi
-# Another build may replace the binary while scenes are being captured.
-cp "$desktop" "$work/kernel"
+
+# The demo needs none of this. Denying it means a mistake cannot reach real data.
+launcher=(env)
+if [[ $(uname) == Darwin ]]; then
+    real=$(cd "$work" && pwd -P)
+    cat > "$work/demo.sb" <<PROFILE
+(version 1)
+(allow default)
+(deny network*)
+(deny process-exec*)
+(allow process-exec* (literal "$real/kernel"))
+(deny file-write* (subpath "$HOME"))
+(deny file-read* file-write* (subpath "$HOME/Library/Keychains"))
+(deny file-read* file-write* (subpath "$HOME/Library/Application Support/com.danielkov.kernel"))
+(deny mach-lookup (global-name "com.apple.SecurityServer") (global-name "com.apple.securityd.xpc"))
+PROFILE
+    launcher=(sandbox-exec -f "$real/demo.sb")
+fi
+
 if [[ ${scenes[0]} == all ]]; then
     scenes=()
-    while read -r scene _; do scenes+=("$scene"); done < <("$work/kernel" --demo list)
+    while read -r scene _; do scenes+=("$scene"); done < <("${launcher[@]}" "$work/kernel" --demo list)
 fi
 
 if [[ $ios == 1 ]]; then
@@ -68,7 +99,8 @@ if [[ $ios == 1 ]]; then
     xcrun simctl install "$device" "$app"
     for scene in "${scenes[@]}"; do
         for theme in $themes; do
-            xcrun simctl launch --terminate-running-process "$device" "$bundle" --demo "$scene" --theme "$theme" >/dev/null
+            xcrun simctl launch --terminate-running-process "$device" "$bundle" --demo "$scene" --theme "$theme" \
+                ${keys:+--keys "$keys"} >/dev/null
             sleep 8
             xcrun simctl io "$device" screenshot "$out/ios-$scene-$theme.png" >/dev/null 2>&1
             echo "$out/ios-$scene-$theme.png"
@@ -95,8 +127,8 @@ for scene in "${scenes[@]}"; do
     for theme in $themes; do
         shot="$out/$scene-$theme.png"
         # Scratch storage lives in TMPDIR, so cleanup covers a killed scene too.
-        TMPDIR="$work" "$work/kernel" --demo "$scene" --theme "$theme" --background \
-            ${size:+--size "$size"} > "$work/log" 2>&1 &
+        TMPDIR="$work" "${launcher[@]}" "$work/kernel" --demo "$scene" --theme "$theme" --background \
+            ${size:+--size "$size"} ${keys:+--keys "$keys"} > "$work/log" 2>&1 &
         pid=$!
         for _ in $(seq 100); do
             if grep -q READY "$work/log" || ! kill -0 "$pid" 2>/dev/null; then break; fi

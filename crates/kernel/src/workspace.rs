@@ -384,6 +384,9 @@ fn folder_error(path: &str, error: &str) -> String {
 /// `read` also proves the folder can be listed. Background checks only stat it,
 /// so typing a path never raises a system permission prompt.
 fn check_folder(path: &str, read: bool) -> Result<(), String> {
+    if let Some(result) = demo::folder(path) {
+        return result.map_err(|error| folder_error(path, &error.to_string()));
+    }
     let result = std::fs::metadata(path).and_then(|meta| {
         if !meta.is_dir() {
             return Err(std::io::Error::from_raw_os_error(if cfg!(windows) {
@@ -870,6 +873,19 @@ impl Workspace {
             w,
             cx,
         );
+    }
+
+    /// Fill in the form for a demo scene. No id means a custom command.
+    pub(super) fn pose(&mut self, id: &str, cwd: &str, w: &mut Window, cx: &mut Context<Self>) {
+        self.selection = PRESETS
+            .iter()
+            .position(|p| p.id == id)
+            .map_or(Choice::Custom, Choice::Preset);
+        if self.selection == Choice::Custom {
+            set(&self.executable, "/opt/tools/harbor-agent", w, cx);
+            set(&self.args, "acp --profile \"code review\" --verbose", w, cx);
+        }
+        self.select_path(cwd.into(), w, cx);
     }
 
     /// Enter starts a session from here, so focus lands where typing helps most.
@@ -2051,7 +2067,11 @@ impl Workspace {
                 el.child(
                     button("setup-docs", "Official instructions ↗", false, cx, {
                         let url = url.clone();
-                        move |_, _, cx| cx.open_url(&url)
+                        move |_, _, cx| {
+                            if !demo::active() {
+                                cx.open_url(&url)
+                            }
+                        }
                     })
                     .border_0()
                     .text_size(scaled(12.))

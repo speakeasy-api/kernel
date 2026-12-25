@@ -11,6 +11,19 @@ use tokio::sync::mpsc;
 /// Name and what a reviewer should see.
 const SCENES: &[(&str, &str)] = &[
     ("first-run", "First launch with no harness installed"),
+    ("setup", "Setup steps for a harness that is not installed"),
+    ("setup-adapter", "Harness that still needs its ACP adapter"),
+    (
+        "sign-in",
+        "Installed harness with its first-use sign-in hint",
+    ),
+    ("blocked", "Start refused because the folder is missing"),
+    ("custom", "Custom command"),
+    (
+        "unpaired",
+        "Machines before pairing; the first screen on a phone",
+    ),
+    ("focus-form", "Keyboard focus on a harness in the form"),
     (
         "launch",
         "New session form with harnesses, recents and profiles",
@@ -19,11 +32,14 @@ const SCENES: &[(&str, &str)] = &[
         "sidebar",
         "Working, attention, unread, offline, remote and child sessions",
     ),
+    ("sidebar-quiet", "Sidebar with nothing waiting for you"),
+    ("focus-sidebar", "Keyboard focus on a sidebar row"),
     ("empty", "New session before the first prompt"),
     (
         "conversation",
         "Tools, diffs, thoughts, plan, failed tool, code and table",
     ),
+    ("tools", "Start of that conversation, with a diff inspected"),
     (
         "working",
         "Agent running with a typed draft and queued messages",
@@ -38,12 +54,15 @@ const SCENES: &[(&str, &str)] = &[
     ("remote", "Session on another machine"),
     ("force", "Force approval active"),
     ("toasts", "Notification toasts from other sessions"),
-    ("palette", "Search palette"),
+    ("palette", "Search palette before typing"),
+    ("search", "Search palette with ranked results"),
+    ("shortcuts", "Keyboard shortcut list"),
     ("settings", "Settings"),
     ("machines", "Paired and discovered machines"),
     ("pairing", "Pairing invitation with QR code"),
     ("pairing-request", "Incoming pairing request"),
     ("archive", "Archived sessions"),
+    ("archived", "Archived session open under its Restore banner"),
     ("delete", "Delete an archived session"),
     ("rename", "Rename a session"),
     ("hide-workspace", "Hide a workspace from the sidebar"),
@@ -57,7 +76,15 @@ struct Options {
     theme: &'static str,
     size: Option<(f32, f32)>,
     background: bool,
+    keys: Vec<Keystroke>,
 }
+
+/// Lets scripts tell a build with this mode, from this checkout, before running
+/// it. A build without it would ignore --demo and open the real app.
+#[cfg(debug_assertions)]
+const MARKER: &str = concat!("kernel-demo:", env!("CARGO_MANIFEST_DIR"));
+#[cfg(not(debug_assertions))]
+const MARKER: &str = "kernel-demo:";
 
 fn parse(args: &[String]) -> Result<Option<Options>, String> {
     let value = |name: &str| {
@@ -87,11 +114,18 @@ fn parse(args: &[String]) -> Result<Option<Options>, String> {
                 .ok_or_else(|| format!("Invalid size “{text}”. Use WIDTHxHEIGHT."))
         })
         .transpose()?;
+    let keys = value("--keys")
+        .unwrap_or_default()
+        .split_whitespace()
+        // Parsed once per process, and the parser wants a static string.
+        .map(|key| Keystroke::parse(key.to_owned().leak()).map_err(|e| e.to_string()))
+        .collect::<Result<Vec<_>, String>>()?;
     Ok(Some(Options {
         scene,
         theme,
         size,
         background: args.iter().any(|a| a == "--background"),
+        keys,
     }))
 }
 
@@ -111,6 +145,16 @@ pub(super) fn storage() -> Result<PathBuf, String> {
         .cloned()
         .ok_or_else(|| "Demo storage is not ready".into())
 }
+/// Invented folders do not exist here, so the form asks this instead of the disk.
+pub(super) fn folder(path: &str) -> Option<std::io::Result<()>> {
+    active().then(|| {
+        if [FERRY, WEB, TIDE].contains(&path.trim_end_matches('/')) {
+            Ok(())
+        } else {
+            Err(std::io::Error::from_raw_os_error(2))
+        }
+    })
+}
 /// Launch without taking keyboard focus from the frontmost app.
 pub(super) fn background() -> bool {
     options().is_some_and(|o| o.background)
@@ -123,6 +167,7 @@ pub(super) fn window_size() -> Option<Size<Pixels>> {
 
 /// Call before anything else in main. Returns true when the process is done.
 pub(super) fn init() -> bool {
+    std::hint::black_box(MARKER);
     let mut args = std::env::args().skip_while(|a| a != "--demo").skip(1);
     if args.next().as_deref() == Some("list") {
         for (name, about) in SCENES {
@@ -215,13 +260,20 @@ impl World {
             }),
             approvals: json!({"global":false, "harnesses":[], "sessions":[]}),
         };
-        if scene == "first-run" {
+        if let "first-run" | "setup" | "setup-adapter" | "sign-in" | "unpaired" = scene {
             world.mesh = json!({"mobile":cfg!(mobile), "joined":false, "network":null, "local":null,
                 "hosting":null, "inviting":false, "reconnecting":false, "warning":null, "known":[], "hosts":{}});
-            world.paths = json!({});
+            match scene {
+                "sign-in" => {}
+                "setup-adapter" => world.paths = json!({"claude":"/opt/homebrew/bin/claude"}),
+                _ => world.paths = json!({}),
+            }
+            if scene == "unpaired" {
+                world.mesh["local"] = json!(LOCAL);
+            }
             return world;
         }
-        let quiet = scene == "launch";
+        let quiet = matches!(scene, "launch" | "blocked" | "custom" | "focus-form");
         for (id, title, agent, cwd, host, minutes) in [
             (
                 "refunds",
@@ -428,8 +480,14 @@ impl World {
                 "child-load",
             ];
         }
+        if scene == "sidebar-quiet" {
+            world
+                .running
+                .retain(|id| !matches!(*id, "permission" | "question"));
+        }
         world.active = match scene {
-            "launch" => None,
+            _ if quiet => None,
+            "archived" => Some("old-stripe"),
             "empty" => None,
             "working" => Some("steer"),
             "agents" => Some("roster"),
@@ -860,6 +918,22 @@ fn script(id: &str) -> Vec<Value> {
             s.say(130, "214 tests passed and 2 were flaky. Both wait for an animation instead of the state change, so they fail when the runner is slow.");
             s.idle(128);
         }
+        "old-stripe" => {
+            s.user(
+                700_000,
+                "Upgrade the Stripe SDK to the current major version.",
+            );
+            s.tool(
+                699_900,
+                "edit",
+                "Edit Cargo.toml",
+                "completed",
+                json!({"content":[{"type":"diff", "path":"Cargo.toml",
+                "oldText":"stripe = \"11\"\n", "newText":"stripe = \"12\"\n"}]}),
+            );
+            s.say(699_800, "The SDK is upgraded. Webhook signatures now reject events older than five minutes, so I raised the clock warning in the runbook.");
+            s.idle(699_800);
+        }
         "child-auth" | "child-load" => {
             s.user(
                 500,
@@ -985,6 +1059,9 @@ impl Demo {
                 let name = args["name"].as_str().unwrap_or(known(host));
                 let states = match host {
                     BUILDER => json!({"visual":"working"}),
+                    STUDIO if options().is_some_and(|o| o.scene == "sidebar-quiet") => json!({"steer":"working"}),
+                    STUDIO if cfg!(mobile) => json!({"release":"waiting", "permission":"waiting", "question":"waiting",
+                        "steer":"working", "roster":"working", "forced":"ready", "contrast":"ready"}),
                     STUDIO => json!({"release":"waiting"}),
                     _ => json!({}),
                 };
@@ -1094,7 +1171,7 @@ impl Demo {
         match saved {
             Some("logs") => return None,
             Some("broken") => {
-                return Some(Err("Claude Code is not signed in. Run claude in a terminal to sign in, then try again.".into()));
+                return Some(Err("Agent authentication is required".into()));
             }
             _ => {}
         }
@@ -1261,9 +1338,31 @@ pub(super) fn start(app: Entity<Kernel>, w: &mut Window, cx: &mut App) {
                 app.sync(w, cx);
             })
         });
+        // Real key events, so focus rings and shortcuts behave as they do for a user.
+        for key in keys(options) {
+            cx.background_executor()
+                .timer(Duration::from_millis(60))
+                .await;
+            let _ = cx.update(|w, cx| w.dispatch_keystroke(key, cx));
+        }
         println!("READY");
     })
     .detach();
+}
+
+fn keys(options: &Options) -> Vec<Keystroke> {
+    let preset = match options.scene {
+        "search" => "t i c k e t",
+        "blocked" => workspace::START,
+        "focus-form" => "tab tab tab tab tab tab tab tab tab",
+        "focus-sidebar" => "tab tab tab tab tab",
+        _ => "",
+    };
+    preset
+        .split_whitespace()
+        .filter_map(|key| Keystroke::parse(key).ok())
+        .chain(options.keys.iter().cloned())
+        .collect()
 }
 
 fn live(
@@ -1287,7 +1386,7 @@ fn live(
 }
 
 fn stage(app: &mut Kernel, scene: &str, w: &mut Window, cx: &mut Context<Kernel>) {
-    if scene != "first-run"
+    if scene != "sidebar-quiet"
         && let Some(session) = app.sessions.get_mut("contrast")
     {
         session.unread = true;
@@ -1308,7 +1407,42 @@ fn stage(app: &mut Kernel, scene: &str, w: &mut Window, cx: &mut Context<Kernel>
             entry.draft = text.into();
         }
     };
+    let form = |app: &mut Kernel, id: &str, cwd: &str, w: &mut Window, cx: &mut Context<Kernel>| {
+        app.workspace
+            .update(cx, |form, cx| form.pose(id, cwd, w, cx))
+    };
     match scene {
+        "setup" | "setup-adapter" | "sign-in" => form(app, "claude", FERRY, w, cx),
+        "blocked" => form(app, "kit", "/Users/maya/code/ferry-ap", w, cx),
+        "custom" => form(app, "", FERRY, w, cx),
+        "focus-form" => form(app, "kit", FERRY, w, cx),
+        "unpaired" if cfg!(desktop) => app.show(Panel::Machines, w, cx),
+        "focus-sidebar" => w.blur(cx),
+        "tools" => {
+            app.sync(w, cx);
+            if let Some(session) = app.sessions.get("refunds")
+                && let Some(views) = &session.views
+            {
+                let edit = session
+                    .state
+                    .turns
+                    .iter()
+                    .enumerate()
+                    .find_map(|(i, turn)| {
+                        let tool = turn
+                            .tools
+                            .iter()
+                            .position(|t| t.title.starts_with("Edit"))?;
+                        Some((i, tool))
+                    });
+                views.timeline.update(cx, |timeline, cx| {
+                    timeline.top(cx);
+                    if let Some((turn, tool)) = edit {
+                        timeline.select(turn, tool, None, cx);
+                    }
+                });
+            }
+        }
         "sidebar" => {
             app.catalog
                 .settings
@@ -1383,7 +1517,8 @@ fn stage(app: &mut Kernel, scene: &str, w: &mut Window, cx: &mut Context<Kernel>
                 cx,
             );
         }
-        "palette" => app.show(Panel::Search, w, cx),
+        "shortcuts" => app.show(Panel::Shortcuts, w, cx),
+        "palette" | "search" => app.show(Panel::Search, w, cx),
         "settings" => app.show(Panel::Settings, w, cx),
         "machines" => app.show(Panel::Machines, w, cx),
         "pairing" => {
@@ -1428,6 +1563,7 @@ mod tests {
             "--demo nope",
             "--demo launch --theme pink",
             "--demo launch --size big",
+            "--demo launch --keys nope-x",
         ] {
             assert!(parse(&args(bad)).is_err(), "{bad}");
         }
@@ -1436,6 +1572,7 @@ mod tests {
             .unwrap();
         assert_eq!(options.scene, "launch");
         assert_eq!(options.size, Some((700., 620.)));
+        assert!(options.keys.is_empty());
         // Without --demo the real storage directory is still used.
         assert!(!active());
         assert!(storage().is_err());
