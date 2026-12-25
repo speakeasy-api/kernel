@@ -1294,6 +1294,7 @@ impl Kernel {
                     self.machine_label(&e.host)
                 )
             }))
+            .unfaded()
             .relative()
             .map(|el| match (full, two_lines) {
                 (true, _) => el.min_h(row_height()).py(px(8.)),

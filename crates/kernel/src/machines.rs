@@ -757,6 +757,8 @@ impl Machines {
                             "{name} is offline. Check that it is awake and connected to Tailscale."
                         )
                     }))
+                    .unfaded()
+                    .when(!online, |el| el.text_color(rgb(MUTED)))
                     .hover(|s| s.bg(rgb(HOVER)))
                     .on_click(cx.listener(move |this, _, _, cx| this.select(id.clone(), cx)))
                     .child(icon("monitor", 16., MUTED))
@@ -925,6 +927,7 @@ impl Machines {
                 peer.name
             )
         }))
+        .unfaded()
         .flex_none()
         .min_h(px(56.))
         .px(px(8.))

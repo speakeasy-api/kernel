@@ -14,6 +14,14 @@ const LINE_LIMIT: usize = 2000;
 const LINE_HEIGHT: f32 = 19.;
 /// Advance of one character of the 12 px monospace font.
 const COLUMN: f32 = 7.3;
+/// How much of its color a changed line shows, and a line that is picked.
+pub(super) const TINT: f32 = 0.1;
+pub(super) const PICKED: f32 = 0.2;
+
+/// Line numbers stand back, but not on a ground that would swallow them.
+pub(super) fn number_color(picked: bool) -> u32 {
+    if picked { MUTED } else { DIM }
+}
 
 #[derive(Debug, PartialEq)]
 enum Row {
@@ -567,10 +575,10 @@ impl Diff {
                 line.role(Role::Paragraph)
                     .aria_label(format!("{word} line{place}: {text}"))
                     .pr(px(8.))
-                    .when_some(color, |s, color| s.bg(rgb(color).opacity(0.1)))
+                    .when_some(color, |s, color| s.bg(rgb(color).opacity(TINT)))
                     // An edge as well as a fill, so it does not rely on colour.
                     .when(picked, |s| {
-                        s.bg(rgb(color.unwrap_or(TX)).opacity(0.2))
+                        s.bg(rgb(color.unwrap_or(TX)).opacity(PICKED))
                             .shadow(vec![BoxShadow::new(px(3.), px(0.), rgb(TX).into()).inset()])
                     })
                     .when(gutter > 0., |s| {
@@ -580,7 +588,7 @@ impl Diff {
                                 .w(scaled(gutter))
                                 .pr(scaled(6.))
                                 .text_right()
-                                .text_color(rgb(DIM))
+                                .text_color(rgb(number_color(picked)))
                                 .child(number.map(|n| n.to_string()).unwrap_or_default()),
                         )
                     })
@@ -589,7 +597,7 @@ impl Diff {
                             .flex_none()
                             .w(scaled(16.))
                             .pl(px(4.))
-                            .text_color(rgb(color.unwrap_or(DIM)))
+                            .text_color(rgb(if picked { TX } else { color.unwrap_or(DIM) }))
                             .child(shown),
                     )
                     .child(

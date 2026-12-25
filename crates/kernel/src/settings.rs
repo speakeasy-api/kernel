@@ -146,7 +146,11 @@ pub(super) fn is_light() -> bool {
     LIGHT.get()
 }
 pub(super) fn rgb(color: u32) -> Rgba {
-    gpui_kit::rgb(if is_light() {
+    themed(color, is_light())
+}
+/// The same for a stated theme. Only the window thread knows the current one.
+pub(super) fn themed(color: u32, light: bool) -> Rgba {
+    gpui_kit::rgb(if light {
         match color {
             BG => 0xf5f4f0,
             PANEL => 0xeeede8,
@@ -164,6 +168,22 @@ pub(super) fn rgb(color: u32) -> Rgba {
     } else {
         color
     })
+}
+/// The contrast that text needs to be read, by WCAG 2 level AA.
+pub(super) const READABLE: f32 = 4.5;
+pub(super) fn luminance(color: Rgba) -> f32 {
+    let linear = |c: f32| {
+        if c <= 0.04045 {
+            c / 12.92
+        } else {
+            ((c + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    0.2126 * linear(color.r) + 0.7152 * linear(color.g) + 0.0722 * linear(color.b)
+}
+/// The contrast of two luminances.
+pub(super) fn contrast(a: f32, b: f32) -> f32 {
+    (a.max(b) + 0.05) / (a.min(b) + 0.05)
 }
 /// The accent as a solid fill, under [`ON_AMBER`]. As text or a thin line on a
 /// light page it needs the darker `rgb(AMBER)`, which looks brown when filled.
@@ -841,23 +861,44 @@ impl RenderOnce for ApprovalSettings {
 mod tests {
     use super::approval_notice;
     use super::{
-        AMBER, Appearance, BG, DIM, GREEN, HOVER, LIGHT, MUTED, Motion, ON_AMBER, PANEL, RED,
-        Rules, Settings, TX, TextSize, amber_fill, json, rgb, rule_name, sidebar,
+        AMBER, Appearance, BG, DIM, GREEN, HOVER, LIGHT, MUTED, Motion, ON_AMBER, PANEL, READABLE,
+        RED, Rules, Settings, TX, TextSize, amber_fill, json, rgb, rule_name, sidebar,
     };
     use gpui_kit::Rgba;
-    fn luminance(color: Rgba) -> f32 {
-        let linear = |c: f32| {
-            if c <= 0.04045 {
-                c / 12.92
-            } else {
-                ((c + 0.055) / 1.055).powf(2.4)
-            }
-        };
-        0.2126 * linear(color.r) + 0.7152 * linear(color.g) + 0.0722 * linear(color.b)
-    }
     fn contrast(a: Rgba, b: Rgba) -> f32 {
-        let (a, b) = (luminance(a), luminance(b));
-        (a.max(b) + 0.05) / (a.min(b) + 0.05)
+        super::contrast(super::luminance(a), super::luminance(b))
+    }
+    #[test]
+    fn text_on_a_tint_meets_aa_contrast_in_both_themes() {
+        use crate::{content::output::Hue, diff};
+        for light in [false, true] {
+            LIGHT.set(light);
+            let check = |what: &str, text: Rgba, ground: Rgba| {
+                let ratio = contrast(text, ground);
+                assert!(ratio >= READABLE, "{what} light={light}: {ratio:.2}");
+            };
+            for (sign, color) in [("+", GREEN), ("-", RED), (" ", TX)] {
+                let tint = |amount| rgb(BG).blend(rgb(color).opacity(amount));
+                if color != TX {
+                    check(sign, rgb(color), tint(diff::TINT));
+                    check("number", rgb(diff::number_color(false)), tint(diff::TINT));
+                    check("changed", rgb(TX), tint(diff::TINT));
+                }
+                check(
+                    "picked number",
+                    rgb(diff::number_color(true)),
+                    tint(diff::PICKED),
+                );
+                check("picked line", rgb(TX), tint(diff::PICKED));
+                check("picked context", rgb(MUTED), tint(diff::PICKED));
+            }
+            for ground in [BG, PANEL, HOVER].map(rgb) {
+                for hue in Hue::ALL {
+                    check(&format!("{hue:?}"), hue.color(), ground);
+                }
+            }
+        }
+        LIGHT.set(false);
     }
     #[test]
     fn text_tokens_meet_aa_contrast_in_both_themes() {

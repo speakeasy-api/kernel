@@ -1,6 +1,11 @@
 //! Shared background lexer for fenced code and virtualized source previews.
 use super::{HighlightStyle, Highlights};
-use std::sync::LazyLock;
+use crate::{
+    BG, GREEN, HOVER, PANEL, RED, TX, diff,
+    settings::{self, themed},
+};
+use gpui_kit::{Hsla, Rgba};
+use std::{collections::HashMap, sync::LazyLock};
 use two_face::{
     re_exports::syntect::{easy::HighlightLines, parsing::SyntaxSet},
     theme::{EmbeddedLazyThemeSet, EmbeddedThemeName},
@@ -47,6 +52,50 @@ fn alias(language: &str) -> &str {
 pub(crate) struct Highlighter {
     state: HighlightLines<'static>,
     offset: usize,
+    light: bool,
+    // The ground that leaves text the least contrast, as a luminance.
+    ground: f32,
+    // A theme has a few dozen colors, and each is adjusted once.
+    inks: HashMap<u32, Hsla>,
+}
+
+/// The least favorable ground that code is drawn on: the page, a panel, or a
+/// changed or picked line. Lexing has no window thread to ask for the theme.
+fn ground(light: bool) -> f32 {
+    let page = themed(BG, light);
+    let tints = [
+        (GREEN, diff::PICKED),
+        (RED, diff::PICKED),
+        (TX, diff::PICKED),
+    ]
+    .map(|(color, amount)| page.blend(themed(color, light).opacity(amount)));
+    let grounds = [BG, PANEL, HOVER].map(|c| themed(c, light));
+    let all = grounds.into_iter().chain(tints).map(settings::luminance);
+    if light {
+        all.fold(1., f32::min)
+    } else {
+        all.fold(0., f32::max)
+    }
+}
+
+/// The closest color to the theme's own that can be read on every ground.
+/// Themes set comments too faint to read.
+fn ink(color: u32, light: bool, ground: f32) -> Rgba {
+    let from = gpui_kit::rgb(color);
+    let end = if light { 0. } else { 1. };
+    let mix = |amount: f32| {
+        let part = |c: f32| c + (end - c) * amount;
+        Rgba {
+            r: part(from.r),
+            g: part(from.g),
+            b: part(from.b),
+            a: 1.,
+        }
+    };
+    (0..20)
+        .map(|step| mix(step as f32 / 20.))
+        .find(|c| settings::contrast(settings::luminance(*c), ground) >= settings::READABLE)
+        .unwrap_or_else(|| mix(1.))
 }
 
 impl Highlighter {
@@ -61,6 +110,9 @@ impl Highlighter {
         Some(Self {
             state: HighlightLines::new(syntax, theme),
             offset: 0,
+            light,
+            ground: ground(light),
+            inks: HashMap::new(),
         })
     }
 
@@ -88,7 +140,13 @@ impl Highlighter {
             for (style, token) in tokens {
                 let end = start + token.len();
                 let c = style.foreground;
-                let color = Some(gpui_kit::rgb(u32::from_be_bytes([0, c.r, c.g, c.b])).into());
+                let c = u32::from_be_bytes([0, c.r, c.g, c.b]);
+                let (light, ground) = (self.light, self.ground);
+                let ink = self
+                    .inks
+                    .entry(c)
+                    .or_insert_with(|| ink(c, light, ground).into());
+                let color = Some(*ink);
                 if let Some((range, prev)) = spans.last_mut()
                     && range.end == start
                     && prev.color == color
@@ -131,6 +189,35 @@ mod tests {
                     .unwrap()
                     .batch(code, 1);
                 assert_eq!(file, fence);
+            }
+        }
+    }
+
+    #[test]
+    fn every_token_can_be_read_on_every_ground() {
+        let code = "// note\n/* more */\n#[derive(Debug)]\npub struct A<'a> { b: &'a str }\nfn f() -> u8 { let s = \"x\\n\"; 42 + CONST }\n";
+        for light in [false, true] {
+            let ground = super::ground(light);
+            let mut lexer = Highlighter::new("rs", light).unwrap();
+            let (spans, _) = lexer.batch(code, 9);
+            assert!(spans.len() > 10);
+            for (range, style) in &spans {
+                let ink = settings::luminance(Rgba::from(style.color.unwrap()));
+                let ratio = settings::contrast(ink, ground);
+                // Converting between color models can lose a little.
+                assert!(
+                    ratio >= 4.48,
+                    "{} light={light}: {ratio:.2}",
+                    &code[range.clone()]
+                );
+            }
+            // A theme can hold colors that this sample never shows.
+            for color in [0x5c6370, 0x969896, 0x000000, 0xffffff, 0x61afef] {
+                let ratio = settings::contrast(
+                    settings::luminance(super::ink(color, light, ground)),
+                    ground,
+                );
+                assert!(ratio >= settings::READABLE, "{color:06x} light={light}");
             }
         }
     }
