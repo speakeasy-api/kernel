@@ -301,18 +301,17 @@ impl Kernel {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let existing = self
-            .catalog
-            .visible()
-            .into_iter()
-            .find(|e| {
-                id.is_some()
-                    && e.session_id == id
+        let existing = if id.is_some() {
+            self.catalog.visible().into_iter().find(|e| {
+                e.session_id == id
                     && e.host == host
                     && e.harness["cwd"] == harness["cwd"]
                     && e.harness["executable"] == harness["executable"]
             })
-            .map(|e| e.key.clone());
+        } else {
+            self.catalog.workspace_draft(&host, &harness)
+        }
+        .map(|e| e.key.clone());
         let key = existing.unwrap_or_else(|| {
             let mut harness = harness;
             if id.is_none()

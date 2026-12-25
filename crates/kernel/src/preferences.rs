@@ -928,6 +928,7 @@ impl Kernel {
         if let Some(text) = draft
             && let Some(key) = self.catalog.active.clone()
             && let Some(next) = self.catalog.get_mut(&key)
+            && next.draft.is_empty()
         {
             next.draft = text.clone();
             if let Some(session) = self.sessions.get_mut(&key) {

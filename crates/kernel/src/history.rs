@@ -209,6 +209,26 @@ impl Catalog {
         self.sessions.retain(|entry| entry.key != key);
     }
 
+    pub(super) fn workspace_draft(&self, host: &str, harness: &Value) -> Option<&Entry> {
+        fn directories(harness: &Value) -> &[Value] {
+            harness["additionalDirectories"]
+                .as_array()
+                .map(Vec::as_slice)
+                .unwrap_or_default()
+        }
+
+        self.sessions.iter().find(|entry| {
+            entry.matches(host, &self.network)
+                && entry.workspace_draft
+                && !entry.archived
+                && !entry.draft.is_empty()
+                && entry.harness["cwd"] == harness["cwd"]
+                && entry.harness["executable"] == harness["executable"]
+                && entry.harness["args"] == harness["args"]
+                && directories(&entry.harness) == directories(harness)
+        })
+    }
+
     pub fn create(&mut self, host: String, harness: Value) -> String {
         let key = Uuid::new_v4().to_string();
         self.sessions.insert(
@@ -601,6 +621,45 @@ mod tests {
 
     fn row() -> Value {
         json!({"sessionId":"42", "cwd":"/demo", "executable":"kit", "args":["acp"], "additionalDirectories":null})
+    }
+
+    #[test]
+    fn reopening_a_workspace_finds_only_its_unsent_message() {
+        let mut catalog = Catalog::default();
+        catalog.set_network("home");
+        let harness = json!({"cwd":"/demo", "executable":"kit", "args":["acp"]});
+        let key = catalog.create("peer".into(), harness.clone());
+        let entry = catalog.get_mut(&key).unwrap();
+        entry.workspace_draft = true;
+        entry.session_id = Some("already-connected".into());
+        entry.draft = "unfinished\nmessage".into();
+        catalog.create("peer".into(), harness.clone());
+
+        let mut launch = harness.clone();
+        launch["additionalDirectories"] = json!([]);
+        let restored = catalog.workspace_draft("peer", &launch).unwrap();
+        assert_eq!(restored.key, key);
+        assert_eq!(restored.draft, "unfinished\nmessage");
+        assert!(catalog.workspace_draft("other", &launch).is_none());
+        for (field, value) in [
+            ("cwd", json!("/other")),
+            ("executable", json!("other")),
+            ("args", json!(["other"])),
+            ("additionalDirectories", json!(["/extra"])),
+        ] {
+            let mut different = launch.clone();
+            different[field] = value;
+            assert!(catalog.workspace_draft("peer", &different).is_none());
+        }
+        catalog.set_network("away");
+        assert!(catalog.workspace_draft("peer", &launch).is_none());
+        catalog.set_network("home");
+        catalog.get_mut(&key).unwrap().archived = true;
+        assert!(catalog.workspace_draft("peer", &launch).is_none());
+        let entry = catalog.get_mut(&key).unwrap();
+        entry.archived = false;
+        entry.workspace_draft = false;
+        assert!(catalog.workspace_draft("peer", &launch).is_none());
     }
 
     #[test]
