@@ -1,10 +1,11 @@
 //! Read-only, bounded previews. Review never applies a patch or updates a checkout.
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 use std::{
     collections::{HashMap, HashSet},
     fs,
-    io::Read,
+    io::{Read, Write},
     path::{Component, Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::{
@@ -23,6 +24,8 @@ const STAMP_LIMIT: u64 = 1024 * 1024;
 const STAMPS_LIMIT: u64 = 64 * 1024 * 1024;
 /// Files that a session remembers as changed before it started.
 const START_LIMIT: usize = 200;
+/// Sessions whose start is remembered.
+const STARTS_LIMIT: usize = 1000;
 /// A session that started before the first commit, or before the repository.
 const UNBORN: &str = "unborn";
 const CANCELLED: &str = "Review cancelled.";
@@ -76,6 +79,9 @@ pub(super) fn command(
         return Ok(Value::Null);
     }
     let (root, base) = root(args)?;
+    if name == "workspace_start" && args["start"].is_object() {
+        return Start::save(args).map(|_| Value::Null);
+    }
     let job = Arc::<Job>::default();
     if let Some(id) = id {
         JOBS.lock().unwrap().insert(id.into(), job.clone());
@@ -85,12 +91,91 @@ pub(super) fn command(
     } else if let Some(file) = args["file"].as_str() {
         one(&root, args, file, &job)
     } else {
-        review(&root, base.as_deref(), args["start"].as_str(), &job)
+        let begun = Start::load(args);
+        let start = begun.as_ref().map(|start| start.commit.as_str());
+        review(&root, base.as_deref(), start, &job).map(|mut review| {
+            // Paths mean something else in another worktree.
+            let home = args["home"].as_str().map(Path::new);
+            let home = home.and_then(|home| home.canonicalize().ok());
+            if let Some(start) = begun.filter(|_| home.is_none_or(|home| home == root)) {
+                review["dirty"] = json!(start.dirty);
+                review["dirtyMore"] = json!(start.more);
+            }
+            review
+        })
     };
     if let Some(id) = id {
         JOBS.lock().unwrap().remove(id);
     }
     result
+}
+
+/// Where a session started. It is kept on the machine that runs the session, so
+/// that every device which reviews it sees the same.
+#[derive(Default, Serialize, Deserialize)]
+#[serde(default)]
+struct Start {
+    commit: String,
+    /// Files that already differed from that commit, and their content.
+    dirty: Map<String, Value>,
+    more: bool,
+}
+
+impl Start {
+    fn path(session: &str, home: &str) -> Result<PathBuf, String> {
+        let digest = Sha256::digest(json!([session, home]).to_string());
+        let folder = crate::data_dir()?.join("reviews");
+        Ok(folder.join(format!("{digest:x}.json")))
+    }
+
+    fn save(args: &Value) -> Result<(), String> {
+        let (Some(session), Some(home)) = (args["session"].as_str(), args["home"].as_str()) else {
+            return Err("Missing session.".into());
+        };
+        let start: Self =
+            serde_json::from_value(args["start"].clone()).map_err(|e| e.to_string())?;
+        if start.commit != UNBORN && !oid(&start.commit) || start.dirty.len() > START_LIMIT {
+            return Err("Invalid starting revision.".into());
+        }
+        let path = Self::path(session, home)?;
+        // Only the first time counts. Later work belongs to the session.
+        if path.exists() {
+            return Ok(());
+        }
+        let folder = path.parent().unwrap();
+        super::private_dir(folder)?;
+        let bytes = serde_json::to_vec(&start).map_err(|e| e.to_string())?;
+        let mut file = tempfile::NamedTempFile::new_in(folder).map_err(|e| e.to_string())?;
+        file.write_all(&bytes).map_err(|e| e.to_string())?;
+        file.persist(&path).map_err(|e| e.to_string())?;
+        Self::prune(folder);
+        Ok(())
+    }
+
+    /// Forget the oldest sessions.
+    fn prune(folder: &Path) {
+        let Ok(entries) = fs::read_dir(folder) else {
+            return;
+        };
+        let mut files: Vec<_> = entries
+            .flatten()
+            .filter_map(|entry| Some((entry.metadata().ok()?.modified().ok()?, entry.path())))
+            .collect();
+        files.sort();
+        let extra = files.len().saturating_sub(STARTS_LIMIT);
+        for (_, path) in &files[..extra] {
+            let _ = fs::remove_file(path);
+        }
+    }
+
+    /// Of this session, or of the conversation that it branched off.
+    fn load(args: &Value) -> Option<Self> {
+        let home = args["home"].as_str()?;
+        ["session", "root"].into_iter().find_map(|key| {
+            let bytes = fs::read(Self::path(args[key].as_str()?, home).ok()?).ok()?;
+            serde_json::from_slice(&bytes).ok()
+        })
+    }
 }
 
 /// Git, unable to run anything the repository configures or to write to it.
@@ -627,7 +712,7 @@ fn review(
         "truncated": status_truncated || patch_truncated,
         "untrackedTruncated": status_truncated,
         "changes":changes, "changesTruncated":status_truncated || list_truncated,
-        "against":against, "since":since, "commits":commits,
+        "against":against, "since":since, "session":start.is_some(), "commits":commits,
         "root":top, "prefix":prefix,
     }))
 }
@@ -1050,5 +1135,36 @@ mod tests {
         let none = |_: &Value| -> Result<(PathBuf, Option<String>), String> { unreachable!() };
         let args = json!({"id":"gone"});
         assert!(command("workspace_review_cancel", &args, none).is_ok());
+    }
+
+    #[test]
+    fn the_start_of_a_session_is_kept_once_and_found_by_its_branches() {
+        let (_fixture, dir) = repository();
+        fs::write(dir.join("a"), "a\n").unwrap();
+        run(&dir, &["add", "."]);
+        run(&dir, &["commit", "-qm", "initial"]);
+        fs::write(dir.join("a"), "mine\n").unwrap();
+        let call = |name: &str, args: &Value| {
+            command(name, args, |args| {
+                Ok((PathBuf::from(args["path"].as_str().unwrap()), None))
+            })
+        };
+        let begun = call("workspace_start", &json!({"path":dir})).unwrap();
+        // The folder is new for each test, so the session can't be known yet.
+        let mut args = json!({"path":dir, "home":dir, "session":"one"});
+        assert_eq!(call("workspace_review", &args).unwrap()["since"], "head");
+        args["start"] = begun.clone();
+        call("workspace_start", &args).unwrap();
+        run(&dir, &["commit", "-qam", "work"]);
+        args["start"] = call("workspace_start", &json!({"path":dir})).unwrap();
+        call("workspace_start", &args).unwrap();
+        let branch = json!({"path":dir, "home":dir, "session":"two", "root":"one"});
+        let result = call("workspace_review", &branch).unwrap();
+        assert_eq!(result["against"], begun["commit"]);
+        assert_eq!(result["session"], true);
+        assert_eq!(result["dirty"], begun["dirty"]);
+        assert_eq!(file(&result, "a")["stamp"], begun["dirty"]["a"]);
+        args["start"] = json!({"commit":"--output=x"});
+        assert!(call("workspace_start", &args).is_err());
     }
 }
