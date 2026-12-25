@@ -11,7 +11,7 @@ pub(super) fn prompt_title(text: &str) -> String {
     if text.trim().is_empty() {
         "Attachment".into()
     } else {
-        first_line(text)
+        first_line(&editor::brief(text))
     }
 }
 
@@ -1003,7 +1003,7 @@ impl Kernel {
             if returned && let Some(e) = app.catalog.get_mut(&key) {
                 if e.draft.is_empty()
                     && let Some(view) = &s.views
-                    && view.editor.update(cx, |ed, cx| {
+                    && let Some(text) = view.editor.update(cx, |ed, cx| {
                         ed.restore_prompt(text.clone(), blocks.clone(), w, cx)
                     })
                 {
@@ -1176,9 +1176,9 @@ impl Kernel {
         s.queued.take_at(index);
         let editor = s.views.as_ref().map(|v| v.editor.clone());
         let (text, blocks) = message.clone();
-        if editor.is_some_and(|ed| {
-            ed.update(cx, |ed, cx| ed.restore_prompt(text.clone(), blocks, w, cx))
-        }) {
+        if let Some(text) =
+            editor.and_then(|ed| ed.update(cx, |ed, cx| ed.restore_prompt(text, blocks, w, cx)))
+        {
             if let Some(entry) = self.catalog.get_mut(key) {
                 entry.draft = text;
                 self.dirty = true;

@@ -3,8 +3,8 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use gpui_kit::component::{
     Sizable,
     input::{
-        IndentInline, Input, InputEvent, InputState, MoveDown, MoveUp, OutdentInline, Textarea,
-        TextareaState, Undo,
+        IndentInline, Input, InputEvent, InputState, MoveDown, MoveUp, OutdentInline, Redo,
+        Textarea, TextareaState, Undo,
     },
     tooltip::Tooltip,
 };
@@ -12,6 +12,9 @@ use serde_json::{Value, json};
 use std::{collections::BTreeMap, io::Read, path::PathBuf, sync::Arc};
 
 mod model_picker;
+mod quotes;
+use quotes::Quotes;
+pub(super) use quotes::{Quote, brief};
 
 pub(super) enum EditorEvent {
     Send {
@@ -152,26 +155,30 @@ struct Attachment {
 pub(super) struct DraftFiles {
     attachments: Vec<Attachment>,
     mentions: Vec<String>,
+    quotes: Vec<Quote>,
 }
 impl DraftFiles {
     pub(super) fn count(&self) -> usize {
-        self.attachments.len()
+        self.attachments.len() + self.quotes.len()
     }
     pub(super) fn stamp(&self) -> u64 {
-        draft_stamp(&self.attachments, &self.mentions)
+        draft_stamp(&self.attachments, &self.mentions, &self.quotes)
     }
 }
 
 // Attachments never change once added, so their keys and sizes identify them.
-fn draft_stamp(files: &[Attachment], mentions: &[String]) -> u64 {
+fn draft_stamp(files: &[Attachment], mentions: &[String], quotes: &[Quote]) -> u64 {
     use std::hash::{DefaultHasher, Hash, Hasher};
-    if files.is_empty() && mentions.is_empty() {
+    if files.is_empty() && mentions.is_empty() && quotes.is_empty() {
         return 0;
     }
     let mut hash = DefaultHasher::new();
     mentions.hash(&mut hash);
     for file in files {
         (&file.key, &file.name, file.size).hash(&mut hash);
+    }
+    for quote in quotes {
+        quote.text.hash(&mut hash);
     }
     hash.finish().max(1)
 }
@@ -649,6 +656,7 @@ enum Notice {
         text: String,
         mentions: Vec<String>,
         attachments: Vec<Attachment>,
+        quotes: Vec<Quote>,
     },
 }
 
@@ -1013,6 +1021,7 @@ pub(super) struct Editor {
     search_delay: Option<Task<()>>,
     attachments: Vec<Attachment>,
     mentions: Vec<String>,
+    quotes: Quotes,
     generation: u64,
     pending: usize,
     web_history: History,
@@ -1126,6 +1135,7 @@ impl Editor {
             search_delay: None,
             attachments: vec![],
             mentions: vec![],
+            quotes: Quotes::default(),
             generation: 0,
             pending: 0,
             web_history: History::new(),
@@ -1172,7 +1182,7 @@ impl Editor {
     }
 
     pub(super) fn finish_preparation(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        let text = self.input.read(cx).value();
+        let text = self.composed(cx);
         self.remember(&text);
         self.execution.progress = None;
         self.set_draft(String::new(), w, cx);
@@ -1200,6 +1210,7 @@ impl Editor {
         self.refused = false;
         self.attachments.clear();
         self.mentions.clear();
+        self.quotes = Quotes::default();
         self.files.clear();
         self.search_delay = None;
         self.generation += 1;
@@ -1217,50 +1228,40 @@ impl Editor {
         cx.notify();
     }
 
-    /// Put a quote below the draft, where the user goes on typing about it.
-    /// Nothing is sent, and undo takes the quote out again.
-    pub(super) fn quote(&mut self, text: &str, w: &mut Window, cx: &mut Context<Self>) {
-        self.input.update(cx, |s, cx| {
-            let draft = s.value();
-            let gap = match draft.trim_end_matches('\n').len() {
-                0 => "",
-                end => ["\n\n", "\n", ""][(draft.len() - end).min(2)],
-            };
-            let end = draft.len();
-            s.set_selected_range(end..end, cx);
-            s.replace(format!("{gap}{text}"), w, cx);
-            // The move scrolls to where the draft ended. The next layout knows
-            // the new height, and stops at the last line.
-            s.set_scroll_y_f64(f64::from(f32::MIN), cx);
-        });
-        self.focus(w, cx);
+    /// What the draft holds besides its text.
+    fn extras(&self) -> usize {
+        self.attachments.len() + self.quotes.list.len()
     }
 
+    /// Edit a message again. Returns the text of the new draft, unless there
+    /// already is one.
     pub(super) fn restore_prompt(
         &mut self,
         text: String,
         blocks: Vec<Value>,
         w: &mut Window,
         cx: &mut Context<Self>,
-    ) -> bool {
+    ) -> Option<String> {
         let input = self.input.read(cx);
         if !can_restore(
             input.text().len(),
             input.is_composing(),
-            self.attachments.len(),
+            self.extras(),
             self.pending,
         ) {
-            return false;
+            return None;
         }
         let (mentions, files) = unpack_prompt(&text, string(&self.wire["harness"]["cwd"]), blocks);
         if text.is_empty() && files.is_empty() {
-            return false;
+            return None;
         }
-        self.set_draft(text, w, cx);
+        let (quotes, text) = quotes::split(text);
+        self.set_draft(text.clone(), w, cx);
         self.mentions = mentions;
         self.attachments = files;
+        self.quotes = Quotes::new(quotes);
         self.load_thumbnails(cx);
-        true
+        Some(text)
     }
 
     // Move an unsent draft into another blank chat, with its attachments.
@@ -1272,10 +1273,7 @@ impl Editor {
     ) -> Option<String> {
         let input = self.input.read(cx);
         let text = input.value().to_string();
-        if input.is_composing()
-            || self.pending != 0
-            || (text.is_empty() && self.attachments.is_empty())
-        {
+        if input.is_composing() || self.pending != 0 || (text.is_empty() && self.extras() == 0) {
             return None;
         }
         let taken = next.update(cx, |next, cx| {
@@ -1283,7 +1281,7 @@ impl Editor {
             if !can_restore(
                 input.text().len(),
                 input.is_composing(),
-                next.attachments.len(),
+                next.extras(),
                 next.pending,
             ) {
                 return false;
@@ -1291,6 +1289,7 @@ impl Editor {
             next.set_draft(text.clone(), w, cx);
             next.mentions.clone_from(&self.mentions);
             next.attachments.clone_from(&self.attachments);
+            next.quotes = Quotes::new(self.quotes.list.clone());
             next.load_thumbnails(cx);
             true
         });
@@ -1304,17 +1303,19 @@ impl Editor {
     // Ctrl+C empties the composer. Keep what it held until the next edit.
     fn clear(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         let text = self.input.read(cx).value().to_string();
-        if text.is_empty() && self.attachments.is_empty() {
+        if text.is_empty() && self.extras() == 0 {
             return;
         }
-        self.remember(&text);
+        self.remember(&self.composed(cx));
         let mentions = std::mem::take(&mut self.mentions);
         let attachments = std::mem::take(&mut self.attachments);
+        let quotes = std::mem::take(&mut self.quotes).list;
         self.set_draft(String::new(), w, cx);
         self.notice = Some(Notice::Cleared {
             text,
             mentions,
             attachments,
+            quotes,
         });
         cx.emit(EditorEvent::Draft(String::new()));
     }
@@ -1324,7 +1325,7 @@ impl Editor {
         if !can_restore(
             input.text().len(),
             input.is_composing(),
-            self.attachments.len(),
+            self.extras(),
             self.pending,
         ) || !matches!(self.notice, Some(Notice::Cleared { .. }))
         {
@@ -1334,6 +1335,7 @@ impl Editor {
             text,
             mentions,
             attachments,
+            quotes,
         }) = self.notice.take()
         else {
             return false;
@@ -1341,6 +1343,7 @@ impl Editor {
         self.set_draft(text.clone(), w, cx);
         self.mentions = mentions;
         self.attachments = attachments;
+        self.quotes = Quotes::new(quotes);
         self.load_thumbnails(cx);
         cx.emit(EditorEvent::Draft(text));
         self.focus(w, cx);
@@ -1409,7 +1412,7 @@ impl Editor {
     }
 
     pub(super) fn has_input(&self, cx: &App) -> bool {
-        !self.input.read(cx).text().chars().all(char::is_whitespace) || !self.attachments.is_empty()
+        !self.input.read(cx).text().chars().all(char::is_whitespace) || self.extras() > 0
     }
 
     /// Send keeps the message here instead, because no agent can take it now.
@@ -1481,6 +1484,7 @@ impl Editor {
             cx.notify();
             return None;
         }
+        let text = self.composed(cx);
         let blocks = blocks(
             &text,
             string(&self.wire["harness"]["cwd"]),
@@ -1499,8 +1503,7 @@ impl Editor {
 
     /// The draft went out with a refusal.
     pub(super) fn sent(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        let text = self.input.read(cx).value().to_string();
-        self.remember(&text);
+        self.remember(&self.composed(cx));
         self.menu = None;
         self.set_draft(String::new(), w, cx);
         cx.emit(EditorEvent::Draft(String::new()));
@@ -1575,20 +1578,22 @@ impl Editor {
     }
 
     pub(super) fn draft_stamp(&self) -> u64 {
-        draft_stamp(&self.attachments, &self.mentions)
+        draft_stamp(&self.attachments, &self.mentions, &self.quotes.list)
     }
 
     pub(super) fn draft_files(&self) -> DraftFiles {
         DraftFiles {
             attachments: self.attachments.clone(),
             mentions: self.mentions.clone(),
+            quotes: self.quotes.list.clone(),
         }
     }
 
     pub(super) fn restore_files(&mut self, files: DraftFiles, cx: &mut Context<Self>) {
-        if self.attachments.is_empty() && self.mentions.is_empty() {
+        if self.extras() == 0 && self.mentions.is_empty() {
             self.attachments = files.attachments;
             self.mentions = files.mentions;
+            self.quotes = Quotes::new(files.quotes);
             self.load_thumbnails(cx);
             cx.notify();
         }
@@ -2282,7 +2287,7 @@ impl Editor {
             .next()
             .and_then(|s| s.strip_prefix('/'))
             .unwrap_or_default();
-        let local = self.attachments.is_empty()
+        let local = self.extras() == 0
             && self.local_commands().iter().any(|(name, _)| *name == token)
             && (token != "agents" || text.trim() == "/agents");
         if self.running
@@ -2353,6 +2358,7 @@ impl Editor {
         // Keep the editor intact until the destination is ready. A cancelled or
         // failed preparation needs no reconstruction of mentions or attachments.
         let preparing = !self.holding() && self.execution.should_prepare(local, self.running);
+        let text = self.composed(cx);
         if !preparing {
             self.remember(&text);
         }
@@ -2456,7 +2462,8 @@ impl Editor {
             return true;
         }
         let empty = input.text().len() == 0;
-        if input.selected_range() != (0..0) || (!empty && self.recall == 0) {
+        let untouched = empty && self.quotes.list.is_empty();
+        if input.selected_range() != (0..0) || (!untouched && self.recall == 0) {
             return false;
         }
         if up && self.recall == 0 {
@@ -2476,6 +2483,8 @@ impl Editor {
             .and_then(|i| self.history.get(i))
             .cloned()
             .unwrap_or_default();
+        let (quotes, text) = quotes::split(text);
+        self.quotes = Quotes::new(quotes);
         self.input
             .update(cx, |s, cx| s.set_value(text.clone(), w, cx));
         cx.emit(EditorEvent::Draft(text));
@@ -3760,15 +3769,31 @@ impl Render for Editor {
             .capture_action(cx.listener(|this, _: &IndentInline, w, cx| this.tab(true, w, cx)))
             .capture_action(cx.listener(|this, _: &OutdentInline, w, cx| this.tab(false, w, cx)))
             .capture_action(cx.listener(|this, _: &Undo, w, cx| {
-                if this.undo_clear(w, cx) {
+                if this.undo_clear(w, cx) || this.replay_quote(true, true, cx) {
                     cx.stop_propagation();
                 } else {
+                    cx.propagate();
+                }
+            }))
+            .capture_action(cx.listener(|this, _: &Redo, _, cx| {
+                if this.replay_quote(false, true, cx) {
+                    cx.stop_propagation();
+                } else {
+                    cx.propagate();
+                }
+            }))
+            // The text has nothing left to undo.
+            .on_action(cx.listener(|this, _: &Undo, _, cx| {
+                if !this.replay_quote(true, false, cx) {
                     cx.propagate();
                 }
             }))
             .on_drop(
                 cx.listener(|this, paths: &ExternalPaths, _, cx| this.paths(paths.paths(), cx)),
             )
+            .when(!self.quotes.list.is_empty(), |s| {
+                s.child(self.quote_strip(w, cx))
+            })
             .when(!self.attachments.is_empty(), |s| {
                 s.child(self.attachment_strip(w, cx))
             })
@@ -4206,30 +4231,110 @@ mod tests {
         );
     }
 
+    fn quoted(path: &str) -> super::Quote {
+        super::Quote {
+            path: path.into(),
+            lines: "line 1".into(),
+            text: format!("{path}, line 1:\n```diff\n+x\n```\n"),
+        }
+    }
+
+    const UNDO: &str = if cfg!(target_vendor = "apple") {
+        "cmd-z"
+    } else {
+        "ctrl-z"
+    };
+
     #[gpui_kit::test]
-    fn a_quote_goes_below_the_draft_and_is_never_sent(cx: &mut TestAppContext) {
+    fn a_quote_sits_above_the_text_and_goes_out_with_it(cx: &mut TestAppContext) {
         let (editor, cx) = composer(cx);
-        editor.update_in(cx, |ed, w, cx| ed.quote("a.rs, line 1:\n", w, cx));
-        assert_eq!(text(&editor, cx), "a.rs, line 1:\n");
-        cx.simulate_input("Why?");
-        editor.update_in(cx, |ed, w, cx| ed.quote("b.rs, line 2:\n", w, cx));
-        let both = "a.rs, line 1:\nWhy?\n\nb.rs, line 2:\n";
-        assert_eq!(text(&editor, cx), both);
-        editor.read_with(cx, |ed, _| assert!(ed.history.is_empty()));
+        let heard = listen(&editor, cx);
+        let (a, b) = (quoted("src/a.rs"), quoted("src/b.rs"));
+        cx.simulate_input("Why");
+        for quote in [&a, &b, &a] {
+            editor.update_in(cx, |ed, w, cx| ed.quote(quote.clone(), w, cx));
+        }
+        cx.simulate_input("?");
+        assert_eq!(text(&editor, cx), "Why?");
+        editor.read_with(cx, |ed, _| {
+            assert_eq!(ed.quotes.list.len(), 2, "the same lines are added once");
+            assert!(ed.history.is_empty());
+        });
+        assert!(heard.take().is_empty(), "nothing is sent");
+        cx.simulate_keystrokes("enter");
+        assert_eq!(heard.take(), [format!("send {}\n{}\nWhy?", a.text, b.text)]);
+        editor.read_with(cx, |ed, cx| assert!(!ed.has_input(cx)));
+
+        // Lines alone are a message too.
+        editor.update_in(cx, |ed, w, cx| ed.quote(a.clone(), w, cx));
+        cx.simulate_keystrokes("enter");
+        assert_eq!(heard.take(), [format!("send {}", a.text)]);
     }
 
     #[gpui_kit::test]
-    fn a_long_quote_leaves_the_cursor_in_view(cx: &mut TestAppContext) {
+    fn undo_takes_back_quotes_and_text_in_the_order_they_came(cx: &mut TestAppContext) {
         let (editor, cx) = composer(cx);
-        let quote = "a line of the quote\n".repeat(60);
-        editor.update_in(cx, |ed, w, cx| ed.quote(&quote, w, cx));
-        cx.run_until_parked();
-        let scrolled = editor.read_with(cx, |ed, cx| ed.input.read(cx).scroll_offset().y);
-        assert!(scrolled < px(0.), "still at the first line");
-        // Typing at the cursor has nowhere further to go.
-        cx.simulate_input("W");
-        let typed = editor.read_with(cx, |ed, cx| ed.input.read(cx).scroll_offset().y);
-        assert_eq!(scrolled, typed);
+        let state = |cx: &mut VisualTestContext| {
+            let quotes = editor.read_with(cx, |ed, _| ed.quotes.list.len());
+            (text(&editor, cx), quotes)
+        };
+        editor.update_in(cx, |ed, w, cx| ed.quote(quoted("a.rs"), w, cx));
+        cx.simulate_input("x");
+        assert_eq!(state(cx), ("x".into(), 1));
+        cx.simulate_keystrokes(UNDO);
+        assert_eq!(state(cx), (String::new(), 1));
+        cx.simulate_keystrokes(UNDO);
+        assert_eq!(state(cx), (String::new(), 0));
+        cx.simulate_keystrokes(if cfg!(target_vendor = "apple") {
+            "cmd-shift-z"
+        } else {
+            "ctrl-shift-z"
+        });
+        assert_eq!(state(cx), (String::new(), 1));
+
+        // Remove it, and think again.
+        editor.update(cx, |ed, cx| ed.unquote(0, cx));
+        assert_eq!(state(cx).1, 0);
+        cx.simulate_keystrokes(UNDO);
+        assert_eq!(state(cx).1, 1);
+
+        // Clearing the draft clears both, and undo brings both back.
+        cx.simulate_input("y");
+        cx.simulate_keystrokes("ctrl-c");
+        assert_eq!(state(cx), (String::new(), 0));
+        cx.simulate_keystrokes(UNDO);
+        assert_eq!(state(cx), ("y".into(), 1));
+    }
+
+    #[gpui_kit::test]
+    fn quotes_survive_storage_and_come_back_with_a_returned_message(cx: &mut TestAppContext) {
+        let (editor, cx) = composer(cx);
+        editor.update_in(cx, |ed, w, cx| ed.quote(quoted("a.rs"), w, cx));
+        let files = editor.read_with(cx, |ed, _| ed.draft_files());
+        assert!(files.count() == 1 && files.stamp() != 0);
+        let stored = serde_json::to_string(&files).unwrap();
+        let message = editor.read_with(cx, |ed, cx| ed.composed(cx));
+
+        cx.update(|w, cx| {
+            editor.update(cx, |ed, cx| {
+                ed.set_draft("Why?".into(), w, cx);
+                assert!(ed.quotes.list.is_empty());
+                ed.restore_files(serde_json::from_str(&stored).unwrap(), cx);
+                assert_eq!(ed.quotes.list, [quoted("a.rs")]);
+                assert_eq!(ed.draft_stamp(), files.stamp());
+
+                ed.set_draft(String::new(), w, cx);
+                let back = ed.restore_prompt(format!("{message}\nWhy?"), vec![], w, cx);
+                assert_eq!(back.as_deref(), Some("Why?"));
+                assert_eq!(ed.quotes.list, [quoted("a.rs")]);
+                // A draft of only a quote is still a draft.
+                ed.input.update(cx, |s, cx| s.set_value("", w, cx));
+                assert_eq!(ed.restore_prompt("other".into(), vec![], w, cx), None);
+            })
+        });
+        // Files saved before there were quotes.
+        let old: super::DraftFiles = serde_json::from_str("{\"mentions\":[\"a\"]}").unwrap();
+        assert_eq!(old.count(), 0);
     }
 
     #[gpui_kit::test]
@@ -4347,6 +4452,11 @@ mod tests {
         cx.simulate_keystrokes("a enter b");
         cx.simulate_keystrokes(chord);
         assert_eq!(heard.take(), ["send a", "later b"]);
+        let quote = quoted("a.rs");
+        editor.update_in(cx, |ed, w, cx| ed.quote(quote.clone(), w, cx));
+        cx.simulate_keystrokes("b");
+        cx.simulate_keystrokes(chord);
+        assert_eq!(heard.take(), [format!("later {}\nb", quote.text)]);
         // There is nothing to choose when every message waits anyway.
         editor.update(cx, |ed, _| {
             ed.wire["capabilities"]["session"]["prompt"] = json!({})

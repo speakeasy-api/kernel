@@ -55,6 +55,14 @@ const SCENES: &[(&str, &str)] = &[
         "Tools, diffs, thoughts, plan, failed tool, code and table",
     ),
     ("tools", "Start of that conversation, with a diff inspected"),
+    (
+        "output",
+        "Output of a failed command, with colors, columns and tabs",
+    ),
+    (
+        "output-long",
+        "Output with thousands of lines, some very wide",
+    ),
     ("collapsed", "The same turns with activity collapsed"),
     ("copied", "Header button just after copying"),
     ("find", "Search in the conversation with matches"),
@@ -165,6 +173,7 @@ const SCENES: &[(&str, &str)] = &[
         "Lines picked in the changes, to write to the agent about",
     ),
     ("changes-quote", "Lines from the changes in a message"),
+    ("changes-quote-open", "Those lines shown above the message"),
     (
         "changes-waiting",
         "Changes while the agent waits for an answer",
@@ -1953,6 +1962,7 @@ fn keys(options: &Options) -> Vec<Step> {
         "permission-armed" => "a",
         "changes-comment" => "n shift-down",
         "changes-quote" => "n enter",
+        "changes-quote-open" => "n enter shift-tab shift-tab enter",
         // "Copy resume command" at the default size.
         "copied" => "click:712,26",
         "find" | "find-notice" => "cmd-f r e f u n d",
@@ -2102,6 +2112,63 @@ fn stage(app: &mut Kernel, scene: &str, w: &mut Window, cx: &mut Context<Kernel>
                         timeline.select(turn, tool, None, cx);
                     }
                 });
+            }
+        }
+        "output" | "output-long" => {
+            use base64::Engine;
+            let printed = "Compiling 214 crates [1/3]\rCompiling 214 crates [2/3]\rCompiling 214 crates [3/3]\r\n\
+                \u{1b}[1;31merror[E0308]\u{1b}[0m\u{1b}[1m: mismatched types\u{1b}[0m\r\n\
+                \u{1b}[34m  --> \u{1b}[0msrc/fares/leg.rs:88:21\r\n\
+                \u{1b}[34m   |\u{1b}[0m\r\n\
+                \u{1b}[34m88 |\u{1b}[0m         .fold(0, |sum, leg| sum + leg.fare)\r\n\
+                \u{1b}[34m   |\u{1b}[0m                                 \u{1b}[31m^^^^^^^^ expected `u32`, found `Money`\u{1b}[0m\r\n\r\n\
+                crate\tstatus\tseconds\r\nfares\tfailed\t12\r\nroutes\tskipped\t0\r\n\r\n\
+                \u{1b}[33mwarning\u{1b}[0m: a line that is wider than the panel keeps its place instead of wrapping under the one before it, so that columns stay readable\r\n\
+                \u{1b}[1;31merror\u{1b}[0m: could not compile `fares` (lib) due to 1 previous error\r\n";
+            let mut printed = printed.to_owned();
+            if scene == "output-long" {
+                printed.clear();
+                for line in 1..=3000 {
+                    let wide = if line % 40 == 7 {
+                        " ok".repeat(120)
+                    } else {
+                        String::new()
+                    };
+                    printed.push_str(&format!(
+                        "{line:>5}  \u{1b}[32mPASS\u{1b}[0m  fares::case_{line}{wide}\n"
+                    ));
+                }
+            }
+            let data = base64::engine::general_purpose::STANDARD.encode(printed);
+            let mut s = Script {
+                session: "refunds".into(),
+                events: vec![],
+            };
+            s.user(60, "Does the whole workspace still build?");
+            s.tool(50, "search", "Search for leg.fare", "completed", json!({"content":text(
+                "src/fares/leg.rs:88:        .fold(0, |sum, leg| sum + leg.fare)\nsrc/fares/policy.rs:47:    unused.map(|leg| leg.fare).sum()")}));
+            s.update(40, json!({"sessionUpdate":"terminal_update", "terminalId":"build", "command":"cargo build --workspace",
+                "output":{"data":data}, "exitStatus":{"exitCode":101}}));
+            s.tool(
+                40,
+                "execute",
+                "cargo build --workspace",
+                "failed",
+                json!({"toolCallId":"build", "content":[{"type":"terminal", "terminalId":"build"}]}),
+            );
+            s.say(30, "The build fails in `leg.rs`: the sum starts from a plain number instead of `Money`.");
+            s.idle(30);
+            for event in s.events {
+                live(app, "refunds", "update", event["data"].clone(), w, cx);
+            }
+            app.sync(w, cx);
+            if let Some(session) = app.sessions.get("refunds")
+                && let Some(views) = &session.views
+                && let Some(turn) = session.state.turns.len().checked_sub(1)
+            {
+                views
+                    .timeline
+                    .update(cx, |timeline, cx| timeline.select(turn, 1, None, cx));
             }
         }
         "collapsed" | "latest" | "latest-new" => {
@@ -2358,7 +2425,7 @@ fn stage(app: &mut Kernel, scene: &str, w: &mut Window, cx: &mut Context<Kernel>
             cx,
         ),
         "changes" | "changes-none" | "changes-folder" | "changes-large" | "changes-comment"
-        | "changes-quote" => app.open_environment(w, cx),
+        | "changes-quote" | "changes-quote-open" => app.open_environment(w, cx),
         "changes-waiting" => {
             let data = json!({"requestId":"permission-6", "title":"Run a command",
                 "subject":{"type":"command", "command":"cargo test --workspace", "cwd":FERRY}});

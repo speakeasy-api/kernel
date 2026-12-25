@@ -538,10 +538,10 @@ impl Kernel {
         self.environment.reveal(false);
     }
 
-    /// Put the picked lines into the draft. The user writes the rest and sends it.
+    /// Put the picked lines above the draft. The user writes the rest and sends it.
     fn quote_change(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         let review = self.environment.review.as_mut();
-        let Some((review, text)) = review.and_then(|r| r.quote().map(|text| (r, text))) else {
+        let Some((review, quote)) = review.and_then(|r| r.quote().map(|quote| (r, quote))) else {
             return;
         };
         let views = self
@@ -560,7 +560,7 @@ impl Kernel {
         if self.review_page(w) {
             self.close_environment(w, cx);
         }
-        editor.update(cx, |editor, cx| editor.quote(&text, w, cx));
+        editor.update(cx, |editor, cx| editor.quote(quote, w, cx));
         cx.notify();
     }
 

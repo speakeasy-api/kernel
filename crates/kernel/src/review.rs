@@ -831,7 +831,7 @@ impl Review {
     }
 
     /// The picked lines for a message: where they are, then what they say.
-    pub(super) fn quote(&self) -> Option<String> {
+    pub(super) fn quote(&self) -> Option<editor::Quote> {
         let pick = self.pick?;
         let file = self.files.get(pick.file)?;
         let diff = file.lines()?;
@@ -860,12 +860,14 @@ impl Review {
             .max()
             .unwrap_or_default();
         let fence = "`".repeat(3.max(ticks + 1));
-        let place = self
-            .lines_label()
-            .map(|label| format!(", {label}"))
-            .unwrap_or_default();
+        let lines = self.lines_label().unwrap_or_default();
+        let comma = if lines.is_empty() { "" } else { ", " };
         let path = diff::visible(&self.reference(file));
-        Some(format!("{path}{place}:\n{fence}diff\n{body}\n{fence}\n"))
+        Some(editor::Quote {
+            text: format!("{path}{comma}{lines}:\n{fence}diff\n{body}\n{fence}\n"),
+            path,
+            lines,
+        })
     }
 }
 
@@ -1166,19 +1168,27 @@ mod tests {
     fn a_quote_says_where_the_lines_are_and_repeats_them() {
         let mut review = open(&[]);
         review.pick_section(1, 0);
+        let quote = review.quote().unwrap();
+        assert_eq!((&*quote.path, &*quote.lines), ("src/a.rs", "lines 1–4"));
         assert_eq!(
-            review.quote().unwrap(),
+            quote.text,
             "src/a.rs, lines 1–4:\n```diff\n one\n-two\n+TWO\n three\n-four\n+FOUR\n```\n"
         );
         review.pick_row(3, 1, false);
         assert_eq!(
-            review.quote().unwrap(),
+            review.quote().unwrap().text,
             "src/new.rs, line 2:\n```diff\n+\ty\n```\n",
             "a tab stays a tab"
         );
         // The agent does not work in this folder, so it needs the full path.
         review.home = "/other".into();
-        assert!(review.quote().unwrap().starts_with("/w/src/new.rs, line 2"));
+        assert!(
+            review
+                .quote()
+                .unwrap()
+                .text
+                .starts_with("/w/src/new.rs, line 2")
+        );
 
         let mut value = reply();
         let text = "````\n".to_owned() + &"line\n".repeat(200);
@@ -1189,7 +1199,7 @@ mod tests {
             anchor: 200,
             head: 0,
         });
-        let quote = review.quote().unwrap();
+        let quote = review.quote().unwrap().text;
         assert!(quote.starts_with("src/new.rs, lines 1–201:\n`````diff\n+````\n"));
         assert!(quote.contains("\n@@ 141 more lines @@\n"));
         assert_eq!(quote.lines().count(), 61 + 3);

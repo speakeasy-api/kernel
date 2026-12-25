@@ -1343,8 +1343,21 @@ fn picked_lines_go_into_the_draft_and_nothing_is_sent(cx: &mut TestAppContext) {
         cx.simulate_input("Why?");
         cx.run_until_parked();
         let text = draft(&app, &key, cx);
-        assert_eq!(text, "one.rs, line 1:\n```diff\n-old\n+new\n```\nWhy?");
+        assert_eq!(text, "Why?");
         assert!(take(&mut jobs, "session/prompt").is_empty());
+        app.update_in(cx, |app, w, cx| {
+            let message = |app: &Kernel, cx: &mut Context<Kernel>| {
+                let editor = app.sessions[&key].views.as_ref().unwrap().editor.clone();
+                editor.update(cx, |ed, cx| ed.message(cx)).unwrap().0
+            };
+            let sent = "one.rs, line 1:\n```diff\n-old\n+new\n```\n\nWhy?";
+            assert_eq!(message(app, cx), sent);
+            // Another composer takes over when the session is opened again.
+            app.stash_draft_files(&key, cx);
+            app.sessions.get_mut(&key).unwrap().views = None;
+            app.mount(&key, w, cx);
+            assert_eq!(message(app, cx), sent);
+        });
         // The conversation comes back where the review took its place.
         app.update_in(cx, |app, w, cx| {
             assert_eq!(app.reviewing(), width > 1100.);
@@ -1377,6 +1390,17 @@ fn a_changed_line_opens_in_the_editor_of_this_computer(cx: &mut TestAppContext) 
     );
     let goto = vec!["-g".to_owned(), "/work/a/one.rs:1".into()];
     assert_eq!(opened(&app, cx), [(cursor.into(), goto)]);
+    // Lines that wait in the message stay there while others are opened.
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    app.update_in(cx, |app, w, cx| app.focus_review(w, cx));
+    cx.simulate_keystrokes("n e");
+    assert_eq!(opened(&app, cx).len(), 1);
+    app.update_in(cx, |app, _, cx| {
+        let editor = app.sessions[&key].views.as_ref().unwrap().editor.clone();
+        let sent = editor.update(cx, |ed, cx| ed.message(cx)).unwrap().0;
+        assert_eq!(sent.matches("one.rs, line").count(), 1);
+    });
     app.update_in(cx, |app, w, cx| {
         assert!(app.reviewing(), "the review stays as it was");
         app.catalog.settings.editor = "Zed".into();
@@ -1675,6 +1699,60 @@ fn a_message_for_later_waits_for_the_end_of_a_turn_that_could_take_it(cx: &mut T
         assert_eq!(prompts.len(), 1, "sent once");
         assert!(prompts[0].0.to_string().contains("then test"));
         assert!(app.sessions[&key].queued.is_empty());
+    });
+}
+
+#[gpui_kit::test]
+fn waiting_messages_keep_the_lines_they_quote(cx: &mut TestAppContext) {
+    let (app, cx) = open(cx);
+    app.update_in(cx, |app, w, cx| {
+        let mut jobs = serve(app);
+        let key = open_session(app, "a", w, cx);
+        kit(app, &key);
+        work_on(app, &key);
+        let whole = |name: &str| {
+            format!("{name}.rs, lines 2–3:\n```diff\n-\told\n+\tnew\n```\n\nCheck {name}")
+        };
+        for name in ["one", "two", "three", "four"] {
+            let (text, blocks) = message(&whole(name));
+            app.send_later(&key, text, blocks, cx);
+        }
+        // Move one up, and send another now.
+        app.sessions.get_mut(&key).unwrap().queued.move_up(1);
+        let texts = |app: &Kernel| -> Vec<_> {
+            app.sessions[&key]
+                .queued
+                .iter()
+                .map(|m| m.0.clone())
+                .collect()
+        };
+        assert_eq!(texts(app), ["two", "one", "three", "four"].map(whole));
+        app.send_waiting(&key, 1, &whole("one"), cx);
+        let steers = take(&mut jobs, "kernel/steer");
+        assert_eq!(steers.len(), 1);
+        let has = |job: &Value, name: &str| {
+            let quoted = json!(whole(name)).to_string();
+            job.to_string().contains(quoted.trim_matches('"'))
+        };
+        assert!(has(&steers[0].0, "one"));
+
+        // Stopping holds the rest. Editing one brings its reference back.
+        app.cancel(&key, cx);
+        idle(app, "a", "cancelled", w, cx);
+        let kept = held(app, &key);
+        assert!(
+            ["two", "three", "four"]
+                .iter()
+                .all(|n| kept.contains(&whole(n)))
+        );
+        let index = kept.iter().position(|text| *text == whole("two")).unwrap();
+        let waiting = app.unsent.take(&key, index, &whole("two")).unwrap();
+        app.edit_held(&key, index, waiting, w, cx);
+        assert_eq!(app.catalog.get(&key).unwrap().draft, "Check two");
+        let editor = app.sessions[&key].views.as_ref().unwrap().editor.clone();
+        assert_eq!(editor.read(cx).draft_files().count(), 1);
+        let again = editor.update(cx, |ed, cx| ed.message(cx)).unwrap();
+        assert_eq!(again.0, whole("two"));
     });
 }
 

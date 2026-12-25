@@ -1021,7 +1021,7 @@ impl Kernel {
             .offer(Severity::Info, text, offer, Some(NOTICE_TIME));
     }
 
-    fn edit_held(
+    pub(super) fn edit_held(
         &mut self,
         key: &str,
         index: usize,
@@ -1031,19 +1031,19 @@ impl Kernel {
     ) {
         let (text, blocks) = message.clone();
         let views = self.sessions.get(key).and_then(|s| s.views.as_ref());
-        let restored = views.is_some_and(|views| {
+        let restored = views.and_then(|views| {
             views
                 .editor
                 .update(cx, |ed, cx| ed.restore_prompt(text.clone(), blocks, w, cx))
         });
-        if !restored {
+        let Some(text) = restored else {
             self.unsent.insert(key, index, message);
             self.warn(
                 Some(key),
                 "Send or clear the current draft before editing this one.",
             );
             return;
-        }
+        };
         if let Some(entry) = self.catalog.get_mut(key) {
             entry.draft = text;
             self.dirty = true;
@@ -1070,7 +1070,7 @@ pub(super) fn waiting_message(
     let text = if text.is_empty() {
         "(attachments)".to_owned()
     } else {
-        text.to_owned()
+        editor::brief(text).into_owned()
     };
     let note = note.map(|note| div().min_w_0().child(note));
     if cfg!(desktop) && w.viewport_size().width > scaled(760.).to_pixels(w.rem_size()) {
