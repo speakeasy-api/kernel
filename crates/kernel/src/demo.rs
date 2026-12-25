@@ -2159,7 +2159,7 @@ fn stage(app: &mut Kernel, scene: &str, w: &mut Window, cx: &mut Context<Kernel>
                 \u{1b}[34m88 |\u{1b}[0m         .fold(0, |sum, leg| sum + leg.fare)\r\n\
                 \u{1b}[34m   |\u{1b}[0m                                 \u{1b}[31m^^^^^^^^ expected `u32`, found `Money`\u{1b}[0m\r\n\r\n\
                 crate\tstatus\tseconds\r\nfares\tfailed\t12\r\nroutes\tskipped\t0\r\n\r\n\
-                \u{1b}[33mwarning\u{1b}[0m: a line that is wider than the panel keeps its place instead of wrapping under the one before it, so that columns stay readable\r\n\
+                \u{1b}[33mwarning\u{1b}[0m: a line that is wider than the panel wraps under itself after a failure, and keeps its place again without “Wrap lines”\r\n\
                 \u{1b}[1;31merror\u{1b}[0m: could not compile `fares` (lib) due to 1 previous error\r\n";
             let mut printed = printed.to_owned();
             if scene == "output-long" {

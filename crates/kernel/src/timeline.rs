@@ -516,6 +516,7 @@ impl Activity {
         let wrap = (exact && output::wide(&copy)).then(|| {
             let on = how.wrap == output::Wrap::Always;
             action("Wrap lines")
+                .gap(px(6.))
                 .toggled(on)
                 .when(on, |s| s.text_color(rgb(TX)))
                 .child(icon(if on { "check" } else { "minus" }, 11., MUTED))
@@ -1390,13 +1391,25 @@ impl Timeline {
                     .text_color(rgb(TX))
                     .when(!tool.body.is_empty(), |s| {
                         let copy = CopyButton::icon("copy", "Copy", tool.body.clone());
-                        s.child(row().justify_end().child(copy)).child(output::view(
-                            key("text"),
-                            tool.body.clone(),
-                            how,
-                            window,
-                            cx,
-                        ))
+                        let text = tool.body.clone();
+                        let text = output::view(key("text"), text, how, window, cx);
+                        let line = row().items_start().gap(px(8.));
+                        // The lines that fit, and a clean edge after them, look complete.
+                        let count = tool.body.lines().count();
+                        let rows = tool
+                            .body
+                            .lines()
+                            .map(|l| l.chars().count().div_ceil(90).max(1));
+                        let more = rows.sum::<usize>() > FITS;
+                        s.child(line.child(div().flex_1().min_w_0().child(text)).child(copy))
+                            .when(more, |s| {
+                                let note = if count == 1 {
+                                    "One long line. Scroll to read all of it.".to_owned()
+                                } else {
+                                    format!("{count} lines. Scroll to read them all.")
+                                };
+                                s.child(mono().text_color(rgb(MUTED)).child(note))
+                            })
                     })
                     .when(!tool.diff.is_empty(), |s| {
                         s.child(diff::view(key("diff"), &tool.diff, how.height, window, cx))

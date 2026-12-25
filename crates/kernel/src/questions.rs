@@ -1145,6 +1145,7 @@ pub(super) struct Questions {
     // What of the request was in view, at which width, and what of it was not.
     seen: Seen,
     width: Pixels,
+    height: Pixels,
     line: Pixels,
     rest: Option<Rest>,
     // The user was taken to its end, by asking for it or by a first approval
@@ -1201,6 +1202,7 @@ impl Questions {
             below: false,
             seen: Seen::default(),
             width: px(0.),
+            height: px(0.),
             line: px(LINE),
             rest: None,
             revealed: false,
@@ -1361,6 +1363,28 @@ impl Questions {
         self.scroll.scroll_to_item(1);
         self.show_all = true;
         self.settle(cx);
+    }
+    /// What the card says about the end can take space from it. It has to stay in
+    /// view then.
+    fn keep_end(&mut self, cx: &mut Context<Self>) {
+        let view = self.scroll.bounds();
+        let before = std::mem::replace(&mut self.height, view.size.height);
+        let Some(asked) = self.scroll.bounds_for_item(0).filter(|_| self.revealed) else {
+            return;
+        };
+        let gap = asked.bottom() + self.scroll.offset().y - view.top();
+        // It was at the bottom of the card, or above that.
+        if gap <= before + px(2.) && gap > view.size.height + px(2.) {
+            self.scroll.scroll_to_item(1);
+            cx.notify();
+        }
+    }
+    /// The end of the request is on screen.
+    #[cfg(test)]
+    pub(super) fn end_in_view(&self) -> bool {
+        let view = self.scroll.bounds();
+        let asked = self.scroll.bounds_for_item(0).unwrap();
+        asked.bottom() + self.scroll.offset().y <= view.bottom() + px(2.)
     }
     /// The first approval of a request that was not all in view goes to its end
     /// instead. That happens once, however long the request is: the point is that
@@ -2900,6 +2924,7 @@ impl Render for Questions {
         cx.on_next_frame(w, |this, w, cx| {
             let below = this.scroll.max_offset().y + this.scroll.offset().y > px(2.);
             this.line = scaled(LINE).to_pixels(w.rem_size());
+            this.keep_end(cx);
             let rest = this.look().filter(|_| this.permission);
             if (this.below, this.rest) != (below, rest) {
                 (this.below, this.rest) = (below, rest);

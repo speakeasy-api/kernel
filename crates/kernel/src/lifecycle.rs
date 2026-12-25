@@ -1848,6 +1848,10 @@ pub(super) mod tests {
             "{text}"
         );
         assert!(between > 100 && between < below, "{text}");
+        // Also where the notice takes more lines than before.
+        cx.simulate_resize(gpui_kit::size(px(420.), px(600.)));
+        settle(cx);
+        app.read_with(cx, |app, cx| assert!(app.questions.read(cx).end_in_view()));
         cx.simulate_keystrokes("y");
         assert!(state(cx).2);
         // Whoever looked at the end already approves in one step.
