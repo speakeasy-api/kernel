@@ -147,8 +147,7 @@ pub(super) fn rgb(color: u32) -> Rgba {
             TX => 0x151514,
             MUTED => 0x4a4843,
             DIM => 0x65625c,
-            AMBER => 0x9a4c00,
-            ON_AMBER => 0xffffff,
+            AMBER => 0x875400,
             GREEN => 0x25693a,
             RED => 0xa8322d,
             _ => color,
@@ -156,6 +155,11 @@ pub(super) fn rgb(color: u32) -> Rgba {
     } else {
         color
     })
+}
+/// The accent as a solid fill, under [`ON_AMBER`]. As text or a thin line on a
+/// light page it needs the darker `rgb(AMBER)`, which looks brown when filled.
+pub(super) fn amber_fill() -> Rgba {
+    gpui_kit::rgb(AMBER)
 }
 impl Kernel {
     /// GPUI Kit sets the window's rem size from the theme before each frame,
@@ -561,7 +565,7 @@ impl ApprovalSettings {
                 state.busy = false;
                 state.rules = result.ok().and_then(|v| serde_json::from_value(v).ok());
                 if state.rules.is_none() {
-                    state.error = Some("Cannot load approvals from this host.".into());
+                    state.error = Some("Cannot load approvals from this machine.".into());
                 }
                 cx.notify();
             });
@@ -605,7 +609,7 @@ impl ApprovalSettings {
 impl RenderOnce for ApprovalSettings {
     fn render(self, w: &mut Window, cx: &mut App) -> impl IntoElement {
         if cfg!(mobile) && self.host.is_empty() {
-            return hint("Cannot load approvals from this host.").mt(px(8.));
+            return hint("Cannot load approvals from this machine.").mt(px(8.));
         }
         let key = SharedString::from(format!("approval-settings:{}:{}", self.epoch, self.host));
         let state = w.use_keyed_state(key, cx, |_, cx| {
@@ -733,11 +737,11 @@ impl RenderOnce for ApprovalSettings {
                 body = body.child(
                     button(
                         index + 1,
-                        format!("Stop approving all {} sessions", rule_name(key)),
+                        format!("Turn off force approve for all {} sessions", rule_name(key)),
                         json!({"scope":"harness","harnessKey":key,"enabled":false}),
                     )
                     .child(div().flex_1().min_w_0().child(rule_name(key)))
-                    .child("Remove"),
+                    .child("Turn off"),
                 );
             }
         }
@@ -751,7 +755,7 @@ mod tests {
     use super::approval_notice;
     use super::{
         AMBER, Appearance, BG, DIM, GREEN, HOVER, LIGHT, MUTED, Motion, ON_AMBER, PANEL, RED,
-        Rules, Settings, TX, TextSize, json, rgb, rule_name,
+        Rules, Settings, TX, TextSize, amber_fill, json, rgb, rule_name, sidebar,
     };
     use gpui_kit::Rgba;
     fn luminance(color: Rgba) -> f32 {
@@ -791,10 +795,21 @@ mod tests {
                 a: 1.,
             };
             assert!(contrast(amber, wash) >= 4.5);
-            assert!(contrast(rgb(ON_AMBER), rgb(AMBER)) >= 4.5);
-            // Filled buttons: BG text at rest on TX, and on AMBER under the pointer.
+            assert!(contrast(rgb(ON_AMBER), amber_fill()) >= 4.5);
             assert!(contrast(rgb(BG), rgb(TX)) >= 4.5);
-            assert!(contrast(rgb(BG), rgb(AMBER)) >= 4.5);
+            // The outline of a filled mark, and a session that is not running.
+            assert!(contrast(rgb(AMBER), rgb(PANEL)) >= 3.);
+            for ground in [PANEL, HOVER].map(rgb) {
+                let (mark, a) = (rgb(DIM), sidebar::IDLE);
+                let mix = |a1: f32, b: f32| a1 * a + b * (1. - a);
+                let faded = Rgba {
+                    r: mix(mark.r, ground.r),
+                    g: mix(mark.g, ground.g),
+                    b: mix(mark.b, ground.b),
+                    a: 1.,
+                };
+                assert!(contrast(faded, ground) >= 3.);
+            }
         }
         LIGHT.set(false);
     }

@@ -149,10 +149,10 @@ impl Operation {
 
     fn progress(self) -> &'static str {
         match self {
-            Self::Host => "Starting host…",
+            Self::Host => "Starting to host…",
             Self::Show => "Creating invitation…",
             Self::Hide => "Closing invitation…",
-            Self::Join | Self::Connect => "Pairing with host…",
+            Self::Join | Self::Connect => "Pairing…",
             Self::Rename => "Saving name…",
             Self::Leave => "Leaving mesh…",
             Self::Request => "Waiting for approval on the other computer…",
@@ -1008,7 +1008,7 @@ impl Machines {
                          this phone and your computer, sign in to both with the same account, \
                          then come back here."
                     } else {
-                        "Connect both devices to the same tailnet to use the device mesh."
+                        "Install and connect Tailscale on both machines, signed in to the same account."
                     }))
                     .child(button("Get Tailscale ↗", TX, cx, |_, _, cx| {
                         cx.open_url("https://tailscale.com/download")
@@ -1027,10 +1027,12 @@ impl Machines {
                     actions = actions
                         .child(note(warning))
                         .child(
-                            run("Start hosting and show QR code", Operation::Host, cx)
-                                .bg(rgb(TX))
-                                .text_color(rgb(BG))
-                                .min_h(px(46.)),
+                            ui::button("host", "Start hosting and show QR code", ui::Kind::Primary)
+                                .min_h(px(46.))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.start(Operation::Host, cx);
+                                    cx.notify();
+                                })),
                         )
                         .child(
                             button("Cancel", MUTED, cx, |this, _, cx| this.back(cx)).min_h(px(46.)),
@@ -1074,13 +1076,13 @@ impl Machines {
                 {
                     actions = actions
                         .child(
-                            button("Scan QR code", TX, cx, |this, w, cx| {
-                                this.scan(false, w, cx)
-                            })
-                            .bg(rgb(TX))
-                            .text_color(rgb(BG))
-                            .min_h(px(46.))
-                            .font_weight(FontWeight::SEMIBOLD),
+                            ui::button("scan", "Scan QR code", ui::Kind::Primary)
+                                .min_h(px(46.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .on_click(cx.listener(|this, _, w, cx| {
+                                    this.scan(false, w, cx);
+                                    cx.notify();
+                                })),
                         )
                         .child(button("Choose a QR image", TX, cx, |this, w, cx| {
                             this.scan(true, w, cx)
@@ -1225,7 +1227,7 @@ impl Machines {
                         }
                     },
                 ))
-                .child(button("Open this host", TX, cx, |this, _, cx| {
+                .child(button("Show this computer’s sessions", TX, cx, |this, _, cx| {
                     this.select(String::new(), cx)
                 })),
             Page::Name { host, code, .. } => body
@@ -1290,7 +1292,7 @@ impl Machines {
                     }
                     body = body
                         .child(note(
-                            "Copy this build to the remote computer. \
+                            "Copy this build to the other computer. \
                             Updating Kernel restarts its login service.",
                         ))
                         .child(run("Install or update Kernel", Operation::Install, cx));
@@ -1304,12 +1306,12 @@ impl Machines {
                         body = body.child(note("This computer will start hosting."));
                     }
                     body = body.child(note(
-                        "All mesh devices can run commands and access files on both hosts.",
+                        "Every paired device can run commands and access files on both computers.",
                     ));
                     if ssh {
                         body = body
-                            .child(note("The remote host starts automatically at login."))
-                            .child(run("Pair installed host", Operation::Connect, cx));
+                            .child(note("The other computer starts hosting automatically at login."))
+                            .child(run("Pair this machine", Operation::Connect, cx));
                     } else {
                         body = body.child(run("Send pairing request", Operation::Request, cx));
                     }
@@ -1547,7 +1549,7 @@ impl Render for Machines {
             if let Some(status) = &self.status {
                 body = body.child(self.page(w, status, cx));
             } else {
-                body = body.child(note("Checking mesh status…"));
+                body = body.child(note("Checking your machines…"));
             }
         }
         let scroll_id = if matches!(self.page, Page::List) {

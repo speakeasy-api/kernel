@@ -15,7 +15,7 @@ mod actions;
 mod palette;
 mod settings;
 mod shortcuts;
-use settings::{is_light, rgb, scaled};
+use settings::{amber_fill, is_light, rgb, scaled};
 mod attention;
 mod audio;
 mod branches;
@@ -68,7 +68,7 @@ const TX: u32 = 0xebebea;
 const MUTED: u32 = 0xa8a8a5;
 const DIM: u32 = 0x858582;
 const AMBER: u32 = 0xf5b450;
-/// Text and icons on an AMBER fill.
+/// Text and icons on an [`settings::amber_fill`].
 const ON_AMBER: u32 = 0x1a1102;
 const GREEN: u32 = 0x8ed49e;
 const RED: u32 = 0xef8b8b;
@@ -203,7 +203,7 @@ enum Panel {
     Shortcuts,
     Rename(String),
     Delete(String),
-    RemoveWorkspace {
+    HideWorkspace {
         id: String,
         name: String,
     },
@@ -265,6 +265,8 @@ struct Kernel {
     transition: Instant,
     modal_start: Instant,
     notices: notices::Notices,
+    /// Height that notices take above an open dialog, as last laid out.
+    notice_inset: std::cell::Cell<f32>,
     dirty: bool,
     can_save: bool,
     search_sequence: u64,
@@ -361,6 +363,7 @@ impl Kernel {
             modal_start: Instant::now(),
             can_save: unreadable.is_none() && !benchmarking,
             notices: Default::default(),
+            notice_inset: Default::default(),
             dirty: false,
             search_sequence: 0,
             benchmarking,

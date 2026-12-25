@@ -252,13 +252,11 @@ impl RenderOnce for Button {
             "loading" => "Cancel loading",
             _ => "Play audio",
         };
-        row()
-            .id("audio-toggle")
+        ui::control("audio-toggle", Role::Button, hint)
             .tooltip(move |w, cx| Tooltip::new(hint).build(w, cx))
             .h(px(20.))
             .px(px(3.))
             .gap(px(3.))
-            .cursor_pointer()
             .hover(|s| s.bg(rgb(color()).opacity(0.15)))
             .child(content::file_icon(icon, color()))
             .when_some(time, |row, time| {

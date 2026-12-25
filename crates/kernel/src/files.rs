@@ -500,30 +500,32 @@ impl Kernel {
             let vh = (height - 60.).max(1.);
             let iw = width.min(vh * ratio) * 0.94 * if file.zoomed { 2.5 } else { 1. };
             let ih = iw / ratio;
-            let picture = div()
-                .id("zoom")
-                .flex_none()
-                .cursor_pointer()
-                .w(px(iw))
-                .h(px(ih))
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .on_click(cx.listener(move |app, event: &ClickEvent, _, cx| {
-                    let file = &mut app.files;
-                    let bounds = file.scroll.bounds();
-                    let delta = event.position() - bounds.center();
-                    file.zoomed = !file.zoomed;
-                    let offset = |size: f32, viewport: f32, d: Pixels| {
-                        let extent = (size * 2.5 - viewport).max(0.);
-                        px(-(extent * 0.5 + f32::from(d) * 2.5).clamp(0., extent))
-                    };
-                    file.scroll.set_offset(if file.zoomed {
-                        point(offset(iw, width, delta.x), offset(ih, vh, delta.y))
-                    } else {
-                        Point::default()
-                    });
-                    cx.notify();
-                }))
-                .child(img(image).size_full().object_fit(ObjectFit::Contain));
+            let picture = ui::control(
+                "zoom",
+                Role::Button,
+                if file.zoomed { "Zoom out" } else { "Zoom in" },
+            )
+            .flex_none()
+            .w(px(iw))
+            .h(px(ih))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(cx.listener(move |app, event: &ClickEvent, _, cx| {
+                let file = &mut app.files;
+                let bounds = file.scroll.bounds();
+                let delta = event.position() - bounds.center();
+                file.zoomed = !file.zoomed;
+                let offset = |size: f32, viewport: f32, d: Pixels| {
+                    let extent = (size * 2.5 - viewport).max(0.);
+                    px(-(extent * 0.5 + f32::from(d) * 2.5).clamp(0., extent))
+                };
+                file.scroll.set_offset(if file.zoomed {
+                    point(offset(iw, width, delta.x), offset(ih, vh, delta.y))
+                } else {
+                    Point::default()
+                });
+                cx.notify();
+            }))
+            .child(img(image).size_full().object_fit(ObjectFit::Contain));
             return backdrop.child(
                 col()
                     .size_full()

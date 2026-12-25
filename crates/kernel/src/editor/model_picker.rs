@@ -133,7 +133,7 @@ impl Editor {
         let can_switch = self.gate.lock.is_none() && !self.running && self.pending == 0;
         let status = match &self.model_picker.harnesses {
             None => Some("Checking harnesses…"),
-            Some(Err(_)) => Some("Discovery failed · Retry"),
+            Some(Err(_)) => Some("Couldn’t check for harnesses."),
             Some(Ok(others)) => {
                 tabs.extend(others.iter().map(|(name, h)| (name.as_str(), h, false)));
                 tabs.sort_by_key(|(_, h, _)| workspace::registered(h));
@@ -142,7 +142,7 @@ impl Editor {
                 } else if self.pending > 0 {
                     Some("You can switch when your attachments are added.")
                 } else if !self.fresh {
-                    Some("Another harness opens a new chat. This one stays here.")
+                    Some("Another harness opens a new session. This one stays here.")
                 } else if self.has_input(cx) {
                     Some("Your draft and attachments move with you.")
                 } else {
@@ -160,7 +160,7 @@ impl Editor {
             let title = if self.fresh {
                 format!("Switch to {name}")
             } else {
-                format!("Open a separate {name} chat in this workspace")
+                format!("Open a new {name} session in this workspace")
             };
             let color = if active { TX } else { MUTED };
             let label = if active {
@@ -222,14 +222,18 @@ impl Editor {
                         .mt(px(5.))
                         .text_size(scaled(11.))
                         .text_color(rgb(MUTED))
-                        .child(msg)
-                        .when(matches!(self.model_picker.harnesses, Some(Err(_))), |s| {
-                            s.cursor_pointer().on_click(cx.listener(|this, _, _, cx| {
-                                this.discover_harnesses(cx);
-                                cx.notify();
-                            }))
-                        }),
+                        .child(msg),
                 )
+            })
+            .when(matches!(self.model_picker.harnesses, Some(Err(_))), |s| {
+                s.child(row().mt(px(5.)).text_size(scaled(12.)).child(
+                    ui::button("retry-discovery", "Check again", ui::Kind::Secondary).on_click(
+                        cx.listener(|this, _, _, cx| {
+                            this.discover_harnesses(cx);
+                            cx.notify();
+                        }),
+                    ),
+                ))
             })
     }
 
@@ -237,6 +241,8 @@ impl Editor {
         let name = workspace::harness_name(&self.wire["harness"]);
         let mut list = col()
             .id("models")
+            .role(Role::ListBox)
+            .aria_label("Models")
             .min_h_0()
             .flex_1()
             .py(px(4.))

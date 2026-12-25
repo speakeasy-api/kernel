@@ -1206,9 +1206,13 @@ impl Kernel {
             if !live.agents.is_empty() && !self.has_inspector(w, cx) {
                 let working = live.agents.values().filter(|a| a.working()).count();
                 let idle = live.agents.len() - working;
+                let summary = format!(
+                    "{} agent{} · {working} working · {idle} idle",
+                    live.agents.len(),
+                    if live.agents.len() == 1 { "" } else { "s" }
+                );
                 rows.push(
-                    row()
-                        .id("agents")
+                    ui::control("agents", Role::Button, format!("Show {summary}"))
                         .w_full()
                         .min_h(px(if cfg!(mobile) || w.viewport_size().width < px(1024.) {
                             44.
@@ -1217,15 +1221,10 @@ impl Kernel {
                         }))
                         .flex_none()
                         .gap(px(12.))
-                        .cursor_pointer()
                         .text_color(rgb(MUTED))
                         .hover(|s| s.text_color(rgb(TX)))
                         .child(mono().flex_none().text_color(rgb(DIM)).child("agents"))
-                        .child(div().min_w_0().truncate().child(format!(
-                            "{} agent{} · {working} working · {idle} idle",
-                            live.agents.len(),
-                            if live.agents.len() == 1 { "" } else { "s" }
-                        )))
+                        .child(div().min_w_0().truncate().child(summary))
                         .on_click(cx.listener(|app, _, w, cx| app.show_dock(w, cx)))
                         .into_any_element(),
                 );
@@ -1241,48 +1240,56 @@ impl Kernel {
                         .map(Instant::elapsed)
                         .unwrap_or_default();
                     rows.push(
-                        row()
-                            .id(("background", i))
-                            .gap(px(12.))
-                            .flex_none()
-                            .min_h(px(if cfg!(mobile) || w.viewport_size().width < px(1024.) {
-                                44.
-                            } else {
-                                28.
-                            }))
-                            .text_color(rgb(MUTED))
-                            .cursor_pointer()
-                            .child(
-                                mono()
-                                    .flex_none()
-                                    .text_color(rgb(if selected { TX } else { DIM }))
-                                    .child("◔ background"),
-                            )
-                            .child(summary(&t.title))
-                            .child(
-                                mono()
-                                    .text_color(rgb(DIM))
-                                    .child(timeline::elapsed_label(elapsed)),
-                            )
-                            .child(
-                                action(if selected { "Stop ^K" } else { "Stop" })
-                                    .px_0()
-                                    .on_click(cx.listener({
-                                        let id = id.clone();
-                                        let key = key.clone();
-                                        move |app, _, _, cx| {
-                                            cx.stop_propagation();
-                                            app.tool_action(&key, &id, true, cx);
-                                        }
-                                    })),
-                            )
-                            .on_click(cx.listener(move |app, _, _, cx| {
-                                if let Some(live) = app.dock.live.get_mut(&key) {
-                                    live.selected_background = (!selected).then(|| id.clone());
-                                }
-                                cx.notify();
-                            }))
-                            .into_any_element(),
+                        ui::control(
+                            ("background", i),
+                            Role::Button,
+                            format!("Background command: {}", t.title),
+                        )
+                        .toggled(selected)
+                        .gap(px(12.))
+                        .flex_none()
+                        .min_h(px(if cfg!(mobile) || w.viewport_size().width < px(1024.) {
+                            44.
+                        } else {
+                            28.
+                        }))
+                        .text_color(rgb(MUTED))
+                        .child(
+                            mono()
+                                .flex_none()
+                                .text_color(rgb(if selected { TX } else { DIM }))
+                                .child("◔ background"),
+                        )
+                        .child(summary(&t.title))
+                        .child(
+                            mono()
+                                .text_color(rgb(DIM))
+                                .child(timeline::elapsed_label(elapsed)),
+                        )
+                        .child(
+                            action("Stop")
+                                .label(format!("Stop {}", t.title))
+                                .when(selected && cfg!(desktop), |b| {
+                                    b.shortcut(shortcuts::format("ctrl-k"))
+                                        .child(mono().child(shortcuts::format("ctrl-k")))
+                                })
+                                .px_0()
+                                .on_click(cx.listener({
+                                    let id = id.clone();
+                                    let key = key.clone();
+                                    move |app, _, _, cx| {
+                                        cx.stop_propagation();
+                                        app.tool_action(&key, &id, true, cx);
+                                    }
+                                })),
+                        )
+                        .on_click(cx.listener(move |app, _, _, cx| {
+                            if let Some(live) = app.dock.live.get_mut(&key) {
+                                live.selected_background = (!selected).then(|| id.clone());
+                            }
+                            cx.notify();
+                        }))
+                        .into_any_element(),
                     );
                 }
             }
@@ -1419,6 +1426,10 @@ impl Kernel {
                 };
                 harness_icon(harness, 14., color).into_any_element()
             };
+            let label = format!(
+                "Open agent {name}, {}",
+                if agent.working() { "working" } else { "idle" }
+            );
             let mut details = col().min_w_0().flex_1().gap(px(2.)).child(
                 div()
                     .truncate()
@@ -1444,22 +1455,24 @@ impl Kernel {
             }
             let target = id.to_owned();
             list = list.child(
-                div()
-                    .id(SharedString::from(format!("agent:{id}")))
-                    .flex()
-                    .flex_none()
-                    .w_full()
-                    .gap(px(10.))
-                    .py(px(8.))
-                    .pl(px(28. + 14. * depth as f32))
-                    .pr(px(20.))
-                    .cursor_pointer()
-                    .hover(|el| el.bg(rgb(HOVER)))
-                    .child(div().mt(px(2.)).flex_none().child(mark))
-                    .child(details)
-                    .on_click(cx.listener(move |app, _, w, cx| {
-                        app.inspect(Target::Child(target.clone()), String::new(), w, cx)
-                    })),
+                ui::control(
+                    SharedString::from(format!("agent:{id}")),
+                    Role::Button,
+                    label,
+                )
+                .items_start()
+                .flex_none()
+                .w_full()
+                .gap(px(10.))
+                .py(px(8.))
+                .pl(px(28. + 14. * depth as f32))
+                .pr(px(20.))
+                .hover(|el| el.bg(rgb(HOVER)))
+                .child(div().mt(px(2.)).flex_none().child(mark))
+                .child(details)
+                .on_click(cx.listener(move |app, _, w, cx| {
+                    app.inspect(Target::Child(target.clone()), String::new(), w, cx)
+                })),
             );
         }
         list

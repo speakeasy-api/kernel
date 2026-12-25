@@ -957,8 +957,12 @@ impl Kernel {
             None => return tabs.child(mono().child("Checking harnesses…")),
             Some(Err(_)) => {
                 return tabs.child(
-                    button("retry-discovery", "Discovery failed · Retry", false)
-                        .on_click(cx.listener(|a, _, w, cx| a.open_picker(a.selected, w, cx))),
+                    button(
+                        "retry-discovery",
+                        "Couldn’t check for harnesses · Check again",
+                        false,
+                    )
+                    .on_click(cx.listener(|a, _, w, cx| a.open_picker(a.selected, w, cx))),
                 );
             }
             Some(Ok(paths)) => paths,
@@ -1059,13 +1063,14 @@ impl Kernel {
         } else {
             body = body.child(row().flex_wrap().gap(px(4.)).children(
                 options.iter().enumerate().map(|(ix, opt)| {
-                    button(("picker", ix), text(&opt["name"]).to_owned(), i == ix).on_click(
-                        cx.listener(move |a, _, _, cx| {
+                    button(("picker", ix), text(&opt["name"]).to_owned(), i == ix)
+                        .role(Role::Tab)
+                        .aria_selected(i == ix)
+                        .on_click(cx.listener(move |a, _, _, cx| {
                             a.preferences.filter.take();
                             a.selected = ix;
                             cx.notify()
-                        }),
-                    )
+                        }))
                 }),
             ));
         }
@@ -1100,6 +1105,8 @@ impl Kernel {
         let mut matches = 0;
         let mut list = col()
             .id(("picker-choices", i))
+            .role(Role::ListBox)
+            .aria_label(text(&o["name"]).to_owned())
             .max_h(px(250.))
             .overflow_y_scroll()
             .gap(px(4.));
@@ -1133,6 +1140,8 @@ impl Kernel {
             };
             list = list.child(
                 button(("config-choice", ix), title, selected)
+                    .role(Role::ListBoxOption)
+                    .aria_selected(selected)
                     .flex_none()
                     .on_click(cx.listener(move |a, _, w, cx| {
                         let Some(key) = a.catalog.active.clone() else {

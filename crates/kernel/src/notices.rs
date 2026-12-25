@@ -9,7 +9,7 @@ const KEPT: usize = 12;
 // A click that opens another view also acknowledges what was already on screen.
 const SEEN: Duration = Duration::from_secs(5);
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum Severity {
     /// Something worked or is in progress.
     Info,
@@ -285,8 +285,8 @@ impl Notices {
         items.find_map(|n| Some((n.id, n.offer.as_ref().filter(|o| wanted(o))?)))
     }
 
-    /// Window-wide notices and those of the open session. Errors come first, so
-    /// a passing note never covers one, then the newest.
+    /// Window-wide notices and those of the open session. The most serious come
+    /// first, so a passing note never covers one, then the newest.
     fn visible(&self, active: Option<&str>) -> Vec<&Notice> {
         let mut shown: Vec<_> = self
             .items
@@ -294,7 +294,7 @@ impl Notices {
             .rev()
             .filter(|n| n.scope.is_none() || n.scope.as_deref() == active)
             .collect();
-        shown.sort_by_key(|n| n.severity != Severity::Error);
+        shown.sort_by_key(|n| std::cmp::Reverse(n.severity));
         shown
     }
 
@@ -821,6 +821,9 @@ mod tests {
         }
         assert_eq!(n.items.len(), KEPT);
         assert_eq!(n.items[0].explained.text, "first error");
+        n.push(Severity::Info, None, said("note"), now);
+        assert_eq!(texts(&n, None)[..2], ["first error", "11"]);
+        assert_eq!(texts(&n, None).last().unwrap(), "note");
     }
 
     #[::core::prelude::v1::test]

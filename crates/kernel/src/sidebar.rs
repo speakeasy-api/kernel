@@ -10,10 +10,12 @@ fn hint(text: impl Into<SharedString>) -> impl Fn(&mut Window, &mut App) -> AnyV
 
 const SHOW_FAMILIES: usize = 6;
 const WAITING_ROWS: usize = 4;
+/// Fades the mark of a session that is not running.
+pub(super) const IDLE: f32 = 0.8;
 
 enum SidebarRow {
     HiddenWorkspaces(usize),
-    RestoreWorkspace {
+    ShowWorkspace {
         id: String,
         template: String,
     },
@@ -48,7 +50,7 @@ impl Activity {
     fn name(self) -> &'static str {
         match self {
             Activity::Attention => "needs you",
-            Activity::Unread => "unread result",
+            Activity::Unread => "unread",
             Activity::Working => "working",
             Activity::Ready => "ready",
             Activity::Idle => "not running",
@@ -391,7 +393,7 @@ impl Kernel {
             Activity::Ready | Activity::Idle => DIM,
         };
         harness_icon(name, size, mark)
-            .when(activity == Activity::Idle, |el| el.opacity(0.6))
+            .when(activity == Activity::Idle, |el| el.opacity(IDLE))
             .into_any_element()
     }
 
@@ -586,7 +588,9 @@ impl Kernel {
         if e.pinned {
             spoken.push("pinned".into());
         }
-        if activity >= Activity::Ready && !status.is_empty() {
+        if let Some(unsent) = self.unsent_mark(&e.key) {
+            spoken.push(unsent);
+        } else if activity >= Activity::Ready && !status.is_empty() {
             spoken.push(format!("last active {status}"));
         }
         if remote {
@@ -641,6 +645,10 @@ impl Kernel {
                             activity.name(),
                             if e.pinned { " · pinned" } else { "" }
                         );
+                        if let Some(unsent) = self.unsent_mark(&e.key) {
+                            description.push_str(" · ");
+                            description.push_str(&unsent);
+                        }
                         if remote {
                             description.push_str(" · ");
                             description.push_str(&self.machine_label(&e.host));
@@ -756,7 +764,7 @@ impl Kernel {
         let mut removed = Vec::new();
         for (id, mut families) in groups(entries) {
             if settings.hidden_workspaces.contains(&id) {
-                removed.push(SidebarRow::RestoreWorkspace {
+                removed.push(SidebarRow::ShowWorkspace {
                     id,
                     template: families[0][0].key.clone(),
                 });
@@ -805,6 +813,9 @@ impl Kernel {
                         .find(|e| self.activity(e) == Activity::Working)
                         .map(|e| e.key.clone());
                     (key, format!("{busy} working"))
+                } else if let Some(e) = shown.clone().find(|e| self.unsent.held(&e.key).is_some()) {
+                    let held = shown.map(|e| self.unsent.count(&e.key)).sum::<usize>();
+                    (Some(e.key.clone()), format!("{held} unsent"))
                 } else if let Some(e) = shown.clone().find(|e| self.active() == Some(&e.key)) {
                     (Some(e.key.clone()), "Open".into())
                 } else {
@@ -820,7 +831,7 @@ impl Kernel {
                 continue;
             }
             let (shown, hidden, foldable) = fold(families, expanded, |e| {
-                e.pinned || self.active() == Some(&e.key)
+                e.pinned || self.active() == Some(&e.key) || self.unsent.held(&e.key).is_some()
             });
             for family in shown {
                 rows.extend(
@@ -922,15 +933,15 @@ impl Kernel {
                 cx.notify();
             }))
             .into_any_element(),
-            SidebarRow::RestoreWorkspace { id, template } => {
+            SidebarRow::ShowWorkspace { id, template } => {
                 let Some(entry) = self.catalog.get(template) else {
                     return div().into_any_element();
                 };
                 let id = id.clone();
                 ui::control(
-                    ("restore-workspace", i),
+                    ("show-workspace", i),
                     Role::Button,
-                    format!("Restore {} to the sidebar", workspace(entry)),
+                    format!("Show {} in the sidebar", workspace(entry)),
                 )
                 .h(row_height())
                 .px(px(18.))
@@ -941,7 +952,7 @@ impl Kernel {
                     s.tooltip(hint(checkout(entry).1.to_owned()))
                 })
                 .child(div().flex_1().min_w_0().truncate().child(workspace(entry)))
-                .child(div().text_color(rgb(DIM)).child("Restore"))
+                .child(div().text_color(rgb(DIM)).child("Show"))
                 .on_click(cx.listener(move |app, _, _, cx| {
                     app.catalog.settings.hidden_workspaces.remove(&id);
                     app.dirty = true;
@@ -993,7 +1004,7 @@ impl Kernel {
                 let host = entry.host.clone();
                 let name = workspace(entry);
                 let cwd = checkout(entry).1.to_owned();
-                let remove = Panel::RemoveWorkspace {
+                let hide = Panel::HideWorkspace {
                     id: id.clone(),
                     name: name.clone(),
                 };
@@ -1060,14 +1071,14 @@ impl Kernel {
                         }),
                 )
                 .child(
-                    action("remove-workspace", format!("Remove {name} from sidebar"))
+                    action("hide-workspace", format!("Hide {name} from the sidebar"))
                         .child(
                             icon("x", 14., DIM)
-                                .group_hover("remove-workspace", |s| s.text_color(rgb(TX))),
+                                .group_hover("hide-workspace", |s| s.text_color(rgb(TX))),
                         )
                         .on_click(cx.listener(move |app, _, w, cx| {
                             cx.stop_propagation();
-                            app.show(remove.clone(), w, cx);
+                            app.show(hide.clone(), w, cx);
                         })),
                 )
                 .child(
@@ -1198,7 +1209,7 @@ impl Kernel {
                             .flex_none()
                             .gap(px(8.))
                             .when(!cfg!(mobile), |el| {
-                                el.child(div().size(px(6.)).bg(rgb(AMBER)))
+                                el.child(div().size(px(6.)).bg(amber_fill()))
                             })
                             .child(
                                 div()

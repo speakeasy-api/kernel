@@ -69,7 +69,7 @@ impl Environment {
                 .as_str()
                 .filter(|s| !s.is_empty())
                 .map(str::to_owned)
-                .ok_or_else(|| "The host did not return the saved folder path.".into())
+                .ok_or_else(|| "The machine did not return the saved folder path.".into())
         }) {
             Ok(path) => self.saved = Some(path),
             Err(error) => self.transfer_error = Some(error),
@@ -277,20 +277,26 @@ impl Kernel {
                         }
                         let path = path.clone();
                         body = body.child(
-                            mono()
-                                .id(("worktree", index))
-                                .flex_none()
-                                .p(px(8.))
-                                .bg(rgb(HOVER))
-                                .cursor_pointer()
-                                .hover(|s| s.bg(rgb(EDGE)))
-                                .child(path.clone())
-                                .on_click(cx.listener(move |app, _, _, cx| {
+                            ui::control(
+                                ("worktree", index),
+                                Role::Button,
+                                format!("Review {path}"),
+                            )
+                            .font_family(MONO)
+                            .text_size(scaled(12.))
+                            .flex_none()
+                            .p(px(8.))
+                            .bg(rgb(HOVER))
+                            .hover(|s| s.bg(rgb(EDGE)))
+                            .child(path.clone())
+                            .on_click(cx.listener(
+                                move |app, _, _, cx| {
                                     if !app.environment.locked() {
                                         app.environment.path = path.clone();
                                         app.review_environment(cx);
                                     }
-                                })),
+                                },
+                            )),
                         );
                     }
                 }

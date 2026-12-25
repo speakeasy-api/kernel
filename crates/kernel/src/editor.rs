@@ -1564,7 +1564,7 @@ impl Editor {
             ]);
         }
         if self.wire["info"]["name"] == "kit" || caps["subagents"].is_object() {
-            local.push(("agents", "Show the agent roster"));
+            local.push(("agents", "Show or hide agents and tasks"));
         }
         local
     }
@@ -1604,7 +1604,7 @@ impl Editor {
                 out.extend(self.execution.hosts.iter().map(|(id, label)| OptionRow {
                     title: label.clone(),
                     detail: if id == &self.execution.current {
-                        "Workspace host".into()
+                        "Workspace machine".into()
                     } else {
                         String::new()
                     },
@@ -2259,7 +2259,7 @@ impl Editor {
             Menu::Force => {
                 let scope = self.force?;
                 let label = match scope {
-                    "global" => "All sessions on this host".to_owned(),
+                    "global" => "All sessions on this machine".to_owned(),
                     "harness" => format!(
                         "All {} sessions",
                         workspace::harness_name(&self.wire["harness"])
@@ -2652,10 +2652,9 @@ impl Editor {
                 })
                 .when_some(manage, |s, action| {
                     s.child(
-                        row()
-                            .id("session-settings")
+                        ui::control("session-settings", Role::Button, action)
                             .p(px(7.))
-                            .cursor_pointer()
+                            .min_h(px(if touch_targets(w) { 44. } else { 32. }))
                             .hover(|s| s.bg(rgb(HOVER)))
                             .child(action)
                             .on_click(cx.listener(|this, _, _, cx| {
@@ -2674,6 +2673,8 @@ impl Editor {
                 .child(
                     col()
                         .id("editor-options")
+                        .role(Role::ListBox)
+                        .aria_label(heading.to_owned())
                         .min_h_0()
                         .max_h(max_height)
                         .overflow_y_scroll()
@@ -2689,7 +2690,7 @@ impl Editor {
                                     row.border_t_1().border_color(rgb(LINE))
                                 })
                                 .cursor_pointer()
-                                .when(i == self.selected, |s| s.bg(rgb(EDGE)))
+                                .when(i == self.selected, |s| s.bg(rgb(HOVER)))
                                 .hover(|s| s.bg(rgb(HOVER)))
                                 .child(
                                     mono()
@@ -3002,17 +3003,17 @@ impl Editor {
                     .justify_center()
                     .gap(px(5.))
                     .bg(rgb(TX))
-                    .hover(|s| s.bg(rgb(AMBER)))
+                    .group("send")
+                    .text_color(rgb(BG))
+                    .hover(|s| s.bg(amber_fill()).text_color(rgb(ON_AMBER)))
                     .tooltip(tip(delivery.map_or_else(
                         || format!("Send ({})", shortcuts::format("enter")),
                         |d| d.explain(false),
                     )))
                     .blocked(send_blocked)
-                    .child(icon("up", 16., BG))
+                    .child(icon("up", 16., BG).group_hover("send", |s| s.text_color(rgb(ON_AMBER))))
                     .when(delivery.is_some() && width > px(440.), |s| {
-                        s.pl(px(8.))
-                            .pr(px(10.))
-                            .child(mono().text_color(rgb(BG)).child(action))
+                        s.pl(px(8.)).pr(px(10.)).child(mono().child(action))
                     })
                     .on_click(cx.listener(|this, _, w, cx| this.submit(w, cx))),
             )

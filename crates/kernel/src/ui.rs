@@ -199,7 +199,7 @@ pub(super) fn button(
                 .border_color(rgb(TX))
                 .bg(rgb(TX))
                 .text_color(rgb(BG))
-                .hover(|s| s.bg(rgb(AMBER)).border_color(rgb(AMBER))),
+                .hover(|s| s.bg(amber_fill()).text_color(rgb(ON_AMBER))),
             Kind::Secondary => s
                 .border_color(rgb(EDGE))
                 .text_color(rgb(TX))
@@ -252,7 +252,6 @@ pub(super) fn checkbox(
 }
 
 /// One of several exclusive choices. Put it in a [`radio_group`].
-#[allow(dead_code, reason = "bespoke radio rows adopt this next")]
 pub(super) fn radio(
     id: impl Into<ElementId>,
     label: impl Into<SharedString>,
@@ -277,8 +276,8 @@ pub(super) fn radio_mark(selected: bool) -> Div {
         .border_color(rgb(if selected { AMBER } else { MUTED }))
         .justify_center()
         .when(selected, |s| {
-            s.bg(rgb(AMBER))
-                .child(div().size(px(4.)).rounded_full().bg(rgb(BG)))
+            s.bg(amber_fill())
+                .child(div().size(px(4.)).rounded_full().bg(rgb(ON_AMBER)))
         })
 }
 

@@ -785,7 +785,7 @@ impl RenderOnce for FileChip {
         let open = owner.clone();
         let href = target.clone();
         row()
-            .gap(px(5.8))
+            .gap(px(2.))
             .flex_none()
             .line_height(scaled(20.))
             .child(
@@ -819,13 +819,19 @@ impl RenderOnce for FileChip {
             .child(
                 ui::control("copy-path", Role::Button, "Copy path")
                     .when(copying, |s| s.label("Copied"))
-                    .mx(px(-4.))
-                    .px(px(4.))
-                    .font_family(MONO)
-                    .text_size(scaled(11.6))
-                    .text_color(rgb(MUTED))
-                    .hover(|s| s.text_color(rgb(TX)))
-                    .child(if copying { "Copied" } else { "Copy path" })
+                    .tooltip(move |w, cx| {
+                        gpui_kit::component::tooltip::Tooltip::new(if copying {
+                            "Copied"
+                        } else {
+                            "Copy path"
+                        })
+                        .build(w, cx)
+                    })
+                    .size(px(20.))
+                    .mr(px(-3.))
+                    .justify_center()
+                    .hover(|s| s.bg(rgb(EDGE)))
+                    .child(icon(if copying { "check" } else { "copy" }, 13., MUTED))
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(move |_, _, cx| {
                         cx.stop_propagation();
@@ -1222,18 +1228,20 @@ pub(super) fn render_acp(
                     }));
                     continue;
                 }
+                let text = mono()
+                    .text_color(rgb(MUTED))
+                    .child(format!("File · {label}"));
+                let Some(path) = target else {
+                    view = view.child(text);
+                    continue;
+                };
                 view.child(
-                    mono()
-                        .id(id)
-                        .text_color(rgb(MUTED))
-                        .child(format!("File · {label}"))
-                        .when_some(target, |s, path| {
-                            s.cursor_pointer()
-                                .hover(|s| s.text_color(rgb(TX)))
-                                .on_click(cx.listener(move |_, _, _, cx| {
-                                    cx.emit(TimelineEvent::Open(path.clone()))
-                                }))
-                        }),
+                    ui::control(id, Role::Link, format!("Open {label}"))
+                        .hover(|s| s.bg(rgb(HOVER)))
+                        .on_click(cx.listener(move |_, _, _, cx| {
+                            cx.emit(TimelineEvent::Open(path.clone()))
+                        }))
+                        .child(text),
                 )
             }
             MediaKind::Terminal(name) => {

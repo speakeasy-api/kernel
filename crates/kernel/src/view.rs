@@ -47,6 +47,20 @@ pub(super) fn button(id: &'static str, label: impl Into<SharedString>) -> ui::Co
         .h(px(if cfg!(mobile) { ui::TOUCH } else { 38. }))
         .justify_start()
 }
+/// The buttons that end a dialog. The way out comes first and the action last.
+pub(super) fn dialog_actions() -> Div {
+    row()
+        .flex_none()
+        .justify_end()
+        .flex_wrap()
+        .p(px(14.))
+        .pt_0()
+        .gap(px(8.))
+}
+/// What a dialog says, spaced to match its title and [`dialog_actions`].
+pub(super) fn dialog_text() -> Div {
+    col().p(px(14.)).gap(px(8.)).line_height(scaled(20.))
+}
 fn shell_word(text: &str) -> String {
     let plain = |c: char| c.is_ascii_alphanumeric() || "/._-+:@%".contains(c);
     if !text.is_empty() && text.chars().all(plain) {
@@ -62,6 +76,12 @@ fn progress(since: Instant, duration: f32, w: &mut Window) -> f32 {
     }
     1. - (1. - t).powi(3)
 }
+fn cancel(cx: &Context<Kernel>) -> ui::Control {
+    ui::button("cancel", "Cancel", ui::Kind::Secondary)
+        .on_click(cx.listener(|app, _, w, cx| app.show(Panel::None, w, cx)))
+}
+/// The width of a dialog that asks one question.
+const CONFIRM: f32 = 460.;
 impl Kernel {
     /// Whether a dialog covers the page. Workspace is a page of its own.
     pub(super) fn dialog_open(&self) -> bool {
@@ -74,16 +94,16 @@ impl Kernel {
             Panel::Archive => "Archived sessions",
             Panel::Rename(_) => "Rename session",
             Panel::Delete(_) => "Delete archived session?",
-            Panel::RemoveWorkspace { .. } => "Remove workspace from sidebar?",
+            Panel::HideWorkspace { .. } => "Hide workspace?",
             Panel::Dock => "Agents and tasks",
-            Panel::Environment => "Environment changes",
-            Panel::Preferences => "Session preferences",
+            Panel::Environment => "Workspace changes",
+            Panel::Preferences => "Session settings",
             Panel::Settings => "Settings",
             Panel::Shortcuts => "Keyboard shortcuts",
             Panel::Machines => "Machines",
             Panel::Search => "Search sessions and commands",
             Panel::File => "File preview",
-            Panel::Configuration => "Configuration",
+            Panel::Configuration => "Session settings",
             Panel::Report(ref title, _) => return title.clone().into(),
             Panel::Confirm(ref action) => action.heading(),
             Panel::Model(..) => "Switch model?",
@@ -426,9 +446,9 @@ impl Kernel {
             "Disconnected"
         } else if let Some(event) = session.state.pending.first() {
             if event["kind"] == "permission" {
-                "Awaiting approval"
+                "Approve"
             } else {
-                "Question waiting"
+                "Answer"
             }
         } else if session.state.compacting {
             "Compacting"
@@ -471,22 +491,32 @@ impl Kernel {
             } else {
                 status.to_owned()
             });
+        let name = self.session_title(entry);
         let heading = div()
-            .id("timeline-title")
             .min_w_0()
             .max_w_full()
             .truncate()
             .font_weight(FontWeight::MEDIUM)
             .text_size(scaled(14.))
-            .when(!narrow, |el| el.flex_none())
-            .child(self.session_title(entry))
-            .when_some(session.views.as_ref(), |label, views| {
+            .child(name.clone());
+        let heading = match &session.views {
+            Some(views) => {
                 let timeline = views.timeline.clone();
-                label
-                    .cursor_pointer()
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(move |_, _, cx| timeline.update(cx, |t, cx| t.top(cx)))
-            });
+                ui::control(
+                    "timeline-title",
+                    Role::Button,
+                    format!("{name}. Go to the start of the conversation"),
+                )
+                .min_w_0()
+                .max_w_full()
+                .when(!narrow, |el| el.flex_none())
+                .child(heading)
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(move |_, _, cx| timeline.update(cx, |t, cx| t.top(cx)))
+                .into_any_element()
+            }
+            None => heading.into_any_element(),
+        };
         let mut metadata = format!(
             "{} · {}",
             workspace::harness_name(&entry.harness),
@@ -508,10 +538,9 @@ impl Kernel {
             .when_some(entry.session_id.as_ref(), |info, id| {
                 let resume = session.wire["info"]["name"] == "kit"
                     && session.wire["capabilities"]["session"]["resume"].is_object();
-                let (words, label, copy) = if resume {
+                let (label, copy) = if resume {
                     let root = entry.harness["cwd"].as_str().unwrap_or_default();
                     (
-                        "Copy resume command",
                         "Copy the command that resumes this session in a terminal",
                         format!(
                             "kit tui --root {} --resume {}",
@@ -520,18 +549,9 @@ impl Kernel {
                         ),
                     )
                 } else {
-                    ("Copy session ID", "Copy this session’s ID", id.clone())
+                    ("Copy this session’s ID", id.clone())
                 };
-                info.child(
-                    div()
-                        .flex_none()
-                        .font_family(MONO)
-                        .text_size(scaled(11.))
-                        .child(
-                            content::CopyButton::icon("session-id", label, copy.into())
-                                .words(words),
-                        ),
-                )
+                info.child(content::CopyButton::icon("session-id", label, copy.into()))
             });
         let labels = div()
             .flex()
@@ -956,26 +976,22 @@ impl Render for Kernel {
             );
         }
         if self.dialog_open() {
-            let overlay = self.overlay(
-                available,
-                f32::from(size.height - insets.top - insets.bottom),
-                w,
-                cx,
-            );
-            // Notices and pairing requests stay reachable from the dialog.
-            // Beside a narrow dialog they leave its title and close button clear.
+            // Notices and pairing requests stay reachable from the dialog. They sit
+            // beside it, or above it where there is no room.
             let dialog = match self.panel {
                 Panel::Machines => 448.,
-                Panel::Preferences => 480.,
-                _ => available,
+                Panel::Preferences | Panel::Configuration => 480.,
+                Panel::Confirm(_) | Panel::Delete(_) | Panel::HideWorkspace { .. } => CONFIRM,
+                Panel::Model(..) => CONFIRM,
+                Panel::Search => 560.,
+                Panel::File => available,
+                Panel::Environment => 820.,
+                _ => 590.,
             };
-            let beside = (available + dialog) / 2.;
-            let left = if available - beside >= 340. {
-                beside
-            } else {
-                0.
-            };
-            let notices = self.notices_view(left, 0., cx);
+            let height = f32::from(size.height - insets.top - insets.bottom);
+            let edge = (available + dialog) / 2.;
+            let beside = available - edge >= 340.;
+            let notices = self.notices_view(if beside { edge } else { 0. }, 0., cx);
             // Alerts wait behind the dialog. A notice would cover them.
             if notices.is_none() {
                 layout = layout.children(self.toasts(false, cx).map(|toasts| {
@@ -985,6 +1001,42 @@ impl Render for Kernel {
                         .right(px(inspector_width + 16.))
                 }));
             }
+            let above = notices.is_some() && !beside;
+            if !above {
+                self.notice_inset.set(0.);
+            }
+            let inset = self.notice_inset.get();
+            let overlay = self
+                .overlay(available, height - inset, w, cx)
+                .when(above, |el| el.pt(px(inset)));
+            let notices = notices.map(|stack| {
+                if !above {
+                    return stack.into_any_element();
+                }
+                let app = cx.weak_entity();
+                let limit = height * 0.5;
+                // The stack grows and shrinks, so the dialog follows its real height.
+                stack
+                    .on_children_prepainted(move |cards, _, cx| {
+                        let (Some(first), Some(last)) = (cards.first(), cards.last()) else {
+                            return;
+                        };
+                        let used = f32::from(last.bottom() - first.top()) + 20.;
+                        let used = used.min(limit).round();
+                        let app = app.clone();
+                        cx.defer(move |cx| {
+                            let _ = app.update(cx, |app, cx| {
+                                if app.notice_inset.replace(used) != used {
+                                    cx.notify();
+                                }
+                            });
+                        });
+                    })
+                    .id("notices")
+                    .max_h(px(limit - 10.))
+                    .overflow_y_scroll()
+                    .into_any_element()
+            });
             let layer = div().absolute().inset_0().child(overlay).children(notices);
             layout = layout.child(self.dialog.layer(self.dialog_title(), layer));
         }
@@ -1140,58 +1192,62 @@ impl Kernel {
                 }
             }
             Panel::Rename(_) => {
-                pane = pane.child(button("save", "Save name").on_click(cx.listener(
-                    |a, _, w, cx| {
-                        a.rename(cx);
-                        a.show(Panel::None, w, cx)
-                    },
-                )))
+                pane = pane.child(dialog_actions().child(cancel(cx)).child(
+                    ui::button("save", "Save name", ui::Kind::Primary).on_click(cx.listener(
+                        |a, _, w, cx| {
+                            a.rename(cx);
+                            a.show(Panel::None, w, cx)
+                        },
+                    )),
+                ))
             }
-            Panel::RemoveWorkspace { id, name } => {
+            Panel::HideWorkspace { id, name } => {
                 let id = id.clone();
                 pane = pane
-                    .child(content.child(format!(
-                        "Removing “{name}” keeps its files and sessions intact. You can restore it from Hidden workspaces."
+                    .w(px(width.min(CONFIRM)))
+                    .child(dialog_text().child(format!(
+                        "“{name}” leaves the sidebar. Its files and sessions stay, and you can show it again from Hidden workspaces."
                     )))
                     .child(
-                        row()
-                            .justify_end()
-                            .child(button("cancel-remove-workspace", "Cancel").on_click(
-                                cx.listener(|app, _, w, cx| app.show(Panel::None, w, cx)),
-                            ))
-                            .child(button("confirm-remove-workspace", "Remove").on_click(
-                                cx.listener(move |app, _, w, cx| {
+                        dialog_actions().child(cancel(cx)).child(
+                            ui::button("confirm-hide-workspace", "Hide workspace", ui::Kind::Primary)
+                                .on_click(cx.listener(move |app, _, w, cx| {
                                     app.catalog.settings.hidden_workspaces.insert(id.clone());
                                     app.show_hidden_workspaces = false;
                                     app.dirty = true;
                                     app.show(Panel::None, w, cx);
-                                }),
-                            )),
+                                })),
+                        ),
                     );
             }
             Panel::Delete(key) => {
                 let key = key.clone();
                 if let Some(e) = self.catalog.get(&key) {
+                    let title = title(e);
+                    let harness = workspace::harness_name(&e.harness);
                     let note = if e.features.as_ref().is_some_and(|f| f["delete"] == true) {
-                        "This will delete the session from the harness."
+                        format!(
+                            "{harness} deletes “{title}” and its conversation. You can’t undo this."
+                        )
                     } else {
-                        "This harness does not advertise deletion. Only the saved reference will be removed."
+                        format!(
+                            "Kernel forgets “{title}”. {harness} can’t delete sessions, so it keeps its own copy of the conversation."
+                        )
                     };
-                    pane = pane
-                        .child(div().p(px(14.)).child(title(e)))
-                        .child(div().px(px(14.)).text_color(rgb(MUTED)).child(note))
-                        .when_some(self.unsent.held(&key), |el, held| {
-                            el.child(div().px(px(14.)).pt(px(8.)).child(format!(
+                    pane = pane.child(dialog_text().child(note).when_some(
+                        self.unsent.held(&key),
+                        |el, held| {
+                            el.child(format!(
                                 "{} will be deleted too.",
                                 lifecycle::unsent_label(held.len())
-                            )))
-                        });
+                            ))
+                        },
+                    ));
                 }
-                pane = pane.child(
-                    row()
-                        .justify_end()
+                pane = pane.w(px(width.min(CONFIRM))).child(
+                    dialog_actions()
                         .child(
-                            button("cancel-delete", "Cancel")
+                            ui::button("cancel", "Cancel", ui::Kind::Secondary)
                                 .on_click(cx.listener(|a, _, w, cx| a.show(Panel::Archive, w, cx))),
                         )
                         .child(
@@ -1210,7 +1266,7 @@ impl Kernel {
             }
             Panel::Confirm(action) => {
                 pane = pane
-                    .w(px(width.min(460.)))
+                    .w(px(width.min(CONFIRM)))
                     .child(self.confirm_body(action, cx))
             }
             Panel::Settings => pane = pane.child(content.child(self.settings_controls(cx))),
@@ -1221,16 +1277,12 @@ impl Kernel {
                 )
             }
             Panel::Model(_, _, warning) => {
-                content = content.child(format!(
-                    "The conversation uses {} tokens. The new model has a {} token window.",
-                    warning["guarded_tokens"].as_str().unwrap_or("unknown"),
-                    warning["target_window"]
-                ));
-                for (action, label) in [
-                    ("compact", "Compact first"),
-                    ("continue", "Continue anyway"),
+                let mut buttons = dialog_actions().child(cancel(cx));
+                for (action, label, kind) in [
+                    ("continue", "Switch anyway", ui::Kind::Secondary),
+                    ("compact", "Compact and switch", ui::Kind::Primary),
                 ] {
-                    content = content.child(button(action, label).on_click(cx.listener(
+                    buttons = buttons.child(ui::button(action, label, kind).on_click(cx.listener(
                         move |a, _, w, cx| {
                             if let Panel::Model(id, value, warning) = &a.panel
                                 && let Some(key) = a.active()
@@ -1246,7 +1298,18 @@ impl Kernel {
                         },
                     )));
                 }
-                pane = pane.child(content);
+                pane = pane
+                    .w(px(width.min(CONFIRM)))
+                    .child(
+                        dialog_text()
+                            .child(format!(
+                                "The conversation uses {} tokens. The new model has a {} token window.",
+                                warning["guarded_tokens"].as_str().unwrap_or("unknown"),
+                                warning["target_window"]
+                            ))
+                            .child("Compacting replaces older messages with a summary so that the rest fits."),
+                    )
+                    .child(buttons);
             }
             Panel::Actions => {
                 let mut items: Vec<_> = self

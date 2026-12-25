@@ -60,22 +60,22 @@ Kernel looks on `PATH` and in common CLI install directories. For other location
 
 ## Connect machines over Tailscale
 
-Connect both devices to the same tailnet. Allow TCP `47631` to each host over Tailscale. In **All machines**, desktop Kernel uses the local Tailscale CLI to list devices. Online means connected to Tailscale; it doesn't imply Kernel is installed or paired. Select **Connect** next to a machine and choose a method:
+Connect both devices to the same tailnet. Allow TCP `47631` over Tailscale to each machine that hosts sessions. In **All machines**, desktop Kernel uses the local Tailscale CLI to list devices. Online means connected to Tailscale; it doesn't imply Kernel is installed or paired. Select **Connect** next to a machine and choose a method:
 
 - **In Kernel:** Open Kernel on the other computer before it joins a mesh. Allow TCP `47632` to that computer over Tailscale. Send a pairing request, check the requesting machine's name and IP, and approve within 90 seconds. Both computers will host sessions.
-- **Over SSH:** Use an existing passwordless SSH login with a verified host key for the Tailscale IP. Enter the remote username and check the connection to see Kernel and harness versions or availability. Install or update from a computer with the same OS and CPU architecture (signed macOS app or Linux binary), then choose **Pair installed host**. Pairing uses the remote user's credential store and enables a login service (LaunchAgent on macOS, systemd user service on Linux). The remote user needs a login session with an accessible keychain or Secret Service. The daemon and desktop app have separate memberships; only one can host on the same address. Use **SSH** beside a paired host to check or update it. Updating restarts its managed daemon.
+- **Over SSH:** Use an existing passwordless SSH login with a verified host key for the Tailscale IP. Enter the remote username and check the connection to see Kernel and harness versions or availability. Install or update from a computer with the same OS and CPU architecture (signed macOS app or Linux binary), then choose **Pair this machine**. Pairing uses the remote user's credential store and enables a login service (LaunchAgent on macOS, systemd user service on Linux). The remote user needs a login session with an accessible keychain or Secret Service. The daemon and desktop app have separate memberships; only one can host on the same address. Use **SSH** beside a paired machine to check or update it. Updating restarts its managed daemon.
 
 ### QR code or invitation
 
 1. Install [Tailscale](https://tailscale.com/download) and connect both devices to the same tailnet. Kernel detects the active Tailscale IPv4 address. If it can’t identify one, **Machines** offers a download link and automatically checks again. Local desktop sessions do not require Tailscale.
 2. On the first computer choose **All machines → Host this computer → Start hosting and show QR code**. Allow incoming TCP on port `47631` over Tailscale. The QR is a single-use invitation, valid for two minutes. Closing it cancels the invitation. Use **Pair with QR code** to invite another device.
-3. On iOS, choose **Scan QR code** and allow camera access, or choose a QR image. On desktop, use **Copy invitation** on the host, then **Paste invitation → Review invitation** on the other computer.
-4. Check the host name and choose **Pair device**. To share a second computer, join it first, then choose **Host this computer** there.
-5. Open **All machines** to browse sessions across hosts. Select a session to attach to its harness and replay recent activity.
+3. On iOS, choose **Scan QR code** and allow camera access, or choose a QR image. On desktop, use **Copy invitation** on the first computer, then **Paste invitation → Review invitation** on the other computer.
+4. Check the machine name and choose **Pair device**. To share a second computer, join it first, then choose **Host this computer** there.
+5. Open **All machines** to browse sessions across machines. Select a session to attach to its harness and replay recent activity.
 
-Pair once. Kernel saves membership and discovered hosts in the system credential store. On launch it restores your mesh and, if enabled, resumes hosting as soon as Tailscale is available. **Leave mesh** stops hosting and forgets membership on that device. A suspended phone reconnects when iOS lets Kernel run again.
+Pair once. Kernel saves membership and discovered machines in the system credential store. On launch it restores your mesh and, if enabled, resumes hosting as soon as Tailscale is available. **Leave mesh** stops hosting and forgets membership on that device. A suspended phone reconnects when iOS lets Kernel run again.
 
-Each peer retries independently, backing off to about 33 seconds. No particular host or minimum number of machines must stay online. Cached sessions remain listed when a machine goes offline. Kernel retries session metadata updates, never prompts or approval decisions. If a host is reachable only through another connected device, **Machines** shows the intermediate hop. Keep that device awake and connected. There is no Kernel relay service. Tailscale encrypts each link, but the bridge sees forwarded data. **Pair only mutually trusted devices:** membership allows command execution as the host user, and bridging can reach hosts without a direct Tailscale ACL path.
+Each peer retries independently, backing off to about 33 seconds. No particular machine or minimum number of machines must stay online. Cached sessions remain listed when a machine goes offline. Kernel retries session metadata updates, never prompts or approval decisions. If a machine is reachable only through another connected device, **Machines** shows the intermediate hop. Keep that device awake and connected. There is no Kernel relay service. Tailscale encrypts each link, but the bridge sees forwarded data. **Pair only mutually trusted devices:** membership allows command execution as the host user, and bridging can reach machines without a direct Tailscale ACL path.
 
 For a headless computer, run the desktop binary from a shell with the harnesses on `PATH`. The following command auto-detects the local address and prints a single-use QR code to the terminal:
 
@@ -87,13 +87,13 @@ After the first `--pair`, use `kernel --daemon` to restore the daemon’s enroll
 
 For unattended hosts without a system credential store you can supply a stable `KERNEL_MESH_KEY` (32 random bytes in hex) in the daemon environment. With that variable set, `kernel --daemon` starts without printing an invitation. Optionally pass the local Tailscale IPv4 address followed by seed host IPs on the same mesh.
 
-Each host persists its name and shared session catalog in its application data directory. Saved references, archives, history and drafts on each client are scoped to the selected mesh and host. Harnesses retain their own conversation history.
+Each host persists its name and shared session catalog in its application data directory. Saved references, archives, history and drafts on each client are scoped to the selected mesh and machine. Harnesses retain their own conversation history.
 
-## Workspace environments
+## Workspaces on other machines
 
 Select **+** beside a project, then choose a machine in the blank session’s composer. If you choose a different computer, Kernel prepares a separate checkout there when you send the first prompt. Cancel during preparation to keep your draft and attachments. After the first prompt, the session stays on its machine.
 
-You can also choose **New environment** from search to start a separate session from an existing conversation. Both hosts must be online during the transfer, and the selected harness must be installed and signed in on the destination. Reopening a session from another device attaches to it on its host.
+You can also choose **Copy workspace to another machine** from search to start a separate session from an existing conversation. Both machines must be online during the transfer, and the selected harness must be installed and signed in on the destination. Reopening a session from another device attaches to it on its machine.
 
 - **Git checkouts:** Kernel transfers the current commit and its history, the staged index, unstaged edits and non-ignored untracked files. No push, stash or user commit is needed. A private repository cache on the destination reduces repeat transfers. Use a checkout with an initial commit and complete history. Other branches, remotes, submodule contents, LFS storage, ignored dependencies and machine-local settings aren't provisioned. Install dependencies on the destination as needed.
 - **Other folders:** Kernel snapshots the whole directory, including hidden files. Repeat transfers reuse matching blocks from the previous snapshot. Links that escape the folder and special files are unsupported. Choose a project directory that contains only material intended for the destination.

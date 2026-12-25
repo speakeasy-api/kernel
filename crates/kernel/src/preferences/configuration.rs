@@ -27,9 +27,9 @@ fn enabled(o: &Value, running: bool, locked: bool) -> bool {
     !locked && (!running || o["category"].as_str().unwrap_or(text(&o["configId"])) == "mode")
 }
 
-fn trigger(id: impl Into<ElementId>) -> Stateful<Div> {
-    row()
-        .id(id)
+fn trigger(id: impl Into<ElementId>, role: Role, label: impl Into<SharedString>) -> ui::Control {
+    ui::control(id, role, label)
+        .hover(|s| s.bg(rgb(HOVER)))
         .min_h(px(44.))
         .px(px(8.))
         .gap(px(8.))
@@ -41,7 +41,8 @@ impl Kernel {
     fn choose_setting(&mut self, id: &str, value: Value, w: &mut Window, cx: &mut Context<Self>) {
         let save = self.preferences.sheet.save_default;
         self.preferences.sheet = Sheet::default();
-        w.blur(cx);
+        // The chosen row is gone. Focus on the dialog also closes a phone keyboard.
+        w.focus(&self.dialog.handle, cx);
         cx.notify();
         let Some(key) = self.active() else { return };
         let Some(session) = self.sessions.get(key).filter(|s| s.connected()) else {
@@ -90,6 +91,8 @@ impl Kernel {
         }
         let mut list = col()
             .id("setting-choices")
+            .role(Role::ListBox)
+            .aria_label(text(&o["name"]).to_owned())
             .max_h(w.viewport_size().height * 0.4)
             .overflow_y_scroll();
         let mut last = None;
@@ -109,33 +112,43 @@ impl Kernel {
             last = Some(group);
             let id = text(&o["configId"]).to_owned();
             list = list.child(
-                trigger(("setting-choice", i))
-                    .cursor_pointer()
-                    .hover(|el| el.bg(rgb(HOVER)))
-                    .child(
-                        col()
-                            .min_w_0()
-                            .flex_1()
-                            .child(if name.is_empty() {
-                                label(&value)
-                            } else {
-                                name.to_owned()
-                            })
-                            .when_some(item["description"].as_str(), |el, d| {
-                                el.child(
-                                    div()
-                                        .text_size(scaled(11.))
-                                        .text_color(rgb(MUTED))
-                                        .child(d.to_owned()),
-                                )
-                            }),
-                    )
-                    .when(value == o["currentValue"], |el| {
-                        el.child(icon("check", 16., TX))
-                    })
-                    .on_click(cx.listener(move |app, _, w, cx| {
-                        app.choose_setting(&id, value.clone(), w, cx)
-                    })),
+                trigger(
+                    ("setting-choice", i),
+                    Role::ListBoxOption,
+                    if name.is_empty() {
+                        label(&value)
+                    } else {
+                        name.to_owned()
+                    },
+                )
+                .aria_selected(value == o["currentValue"])
+                .when_some(item["description"].as_str(), |el, d| {
+                    el.aria_description(d.to_owned())
+                })
+                .child(
+                    col()
+                        .min_w_0()
+                        .flex_1()
+                        .child(if name.is_empty() {
+                            label(&value)
+                        } else {
+                            name.to_owned()
+                        })
+                        .when_some(item["description"].as_str(), |el, d| {
+                            el.child(
+                                div()
+                                    .text_size(scaled(11.))
+                                    .text_color(rgb(MUTED))
+                                    .child(d.to_owned()),
+                            )
+                        }),
+                )
+                .when(value == o["currentValue"], |el| {
+                    el.child(icon("check", 16., TX))
+                })
+                .on_click(
+                    cx.listener(move |app, _, w, cx| app.choose_setting(&id, value.clone(), w, cx)),
+                ),
             );
         }
         if last.is_none() {
@@ -175,11 +188,14 @@ impl Kernel {
             .font_family(MONO)
             .text_size(scaled(13.))
             .child(
-                trigger("configuration-heading")
-                    .pr_0()
+                row()
+                    .min_h(px(44.))
+                    .flex_none()
+                    .justify_between()
+                    .pl(px(8.))
                     .border_b_1()
                     .border_color(rgb(LINE))
-                    .child("Configuration")
+                    .child("Session settings")
                     .child(view::dialog_close(cx)),
             );
         if let Some(s) = self.session() {
@@ -187,6 +203,11 @@ impl Kernel {
                 || self
                     .active()
                     .is_none_or(|key| self.preferences_blocked(key));
+            let waiting = if locked {
+                "The agent is not ready to change this."
+            } else {
+                "This can change when the turn ends."
+            };
             for (i, o) in controls(&s.state.config).into_iter().enumerate() {
                 let id = text(&o["configId"]).to_owned();
                 let on = o["currentValue"] == true;
@@ -198,7 +219,17 @@ impl Kernel {
                     "mode" if !boolean => "Mode",
                     _ => text(&o["name"]),
                 };
-                let mut row = trigger(("configuration", i)).child(
+                let mut row = if boolean {
+                    trigger(("configuration", i), Role::Switch, name.to_owned()).toggled(on)
+                } else {
+                    trigger(
+                        ("configuration", i),
+                        Role::Button,
+                        format!("{name}: {}", value_name(o)),
+                    )
+                    .aria_expanded(open)
+                }
+                .child(
                     div()
                         .text_color(rgb(if boolean { TX } else { MUTED }))
                         .child(name.to_owned()),
@@ -230,40 +261,33 @@ impl Kernel {
                         )
                         .child(icon("chevron-down", 14., MUTED));
                 }
-                body = body.child(row.when(disabled, |el| el.opacity(0.55)).when(
-                    !disabled,
-                    |el| {
-                        el.cursor_pointer()
-                            .on_click(cx.listener(move |a, _, w, cx| {
-                                a.preferences.sheet = Sheet::default();
-                                if boolean {
-                                    a.choose_setting(&id, json!(!on), w, cx);
-                                } else {
-                                    if !open {
-                                        a.preferences.sheet.open = Some(id.clone());
-                                    }
-                                    w.blur(cx);
-                                    cx.notify();
+                body = body.child(
+                    row.blocked(disabled.then_some(waiting))
+                        .on_click(cx.listener(move |a, _, w, cx| {
+                            a.preferences.sheet = Sheet::default();
+                            if boolean {
+                                a.choose_setting(&id, json!(!on), w, cx);
+                            } else {
+                                if !open {
+                                    a.preferences.sheet.open = Some(id.clone());
                                 }
-                            }))
-                    },
-                ));
+                                cx.notify();
+                            }
+                        })),
+                );
                 if open && !disabled {
                     body = body.child(self.setting_choices(o, kit_defaults(&s.wire), w, cx));
                 }
             }
             body = body.child(
-                trigger("save-as-profile")
+                trigger("save-as-profile", Role::Button, "Save as profile")
                     .justify_start()
                     .border_t_1()
                     .border_color(rgb(LINE))
                     .child(icon("bookmark", 16., TX))
                     .child("Save as profile")
-                    .when(locked, |el| el.opacity(0.55))
-                    .when(!locked, |el| {
-                        el.cursor_pointer()
-                            .on_click(cx.listener(|a, _, w, cx| a.open_profile_form(false, w, cx)))
-                    }),
+                    .blocked(locked.then_some(waiting))
+                    .on_click(cx.listener(|a, _, w, cx| a.open_profile_form(false, w, cx))),
             );
         }
         div()
@@ -337,7 +361,7 @@ impl Kernel {
             self.show(Panel::None, w, cx);
         } else {
             self.preferences.sheet.profile = None;
-            w.blur(cx);
+            w.focus(&self.dialog.handle, cx);
             cx.notify();
         }
     }
@@ -358,7 +382,7 @@ impl Kernel {
         if self.preferences.sheet.open.is_some() {
             if key.key == "escape" {
                 self.preferences.sheet = Sheet::default();
-                w.blur(cx);
+                w.focus(&self.dialog.handle, cx);
                 cx.notify();
                 return true;
             }
@@ -395,9 +419,13 @@ impl Kernel {
         if !p.existing.is_empty() {
             form = form.child(settings::caption("Or replace settings in"));
         }
+        let mut existing = ui::radio_group("existing-profiles", "Replace an existing profile")
+            .flex()
+            .flex_col()
+            .gap(px(4.));
         for (i, name) in p.existing.iter().cloned().enumerate() {
-            form = form.child(
-                button(
+            existing = existing.child(
+                ui::radio(
                     ("existing-profile", i),
                     name.clone(),
                     p.replace.as_ref() == Some(&name),
@@ -411,6 +439,7 @@ impl Kernel {
                 })),
             );
         }
+        form = form.when(!p.existing.is_empty(), |el| el.child(existing));
         let overwrite = p.replace.is_some();
         let name = p
             .replace
@@ -469,6 +498,7 @@ impl Kernel {
             .flex()
             .items_center()
             .justify_center()
+            .pt(px(self.notice_inset.get()))
             .bg(rgba(0x00000066))
             .occlude()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())

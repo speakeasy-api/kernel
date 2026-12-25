@@ -24,7 +24,7 @@ pub(super) enum Action {
 impl Action {
     pub(super) fn heading(&self) -> &'static str {
         match self {
-            Action::Archive(_) => "Archive active session?",
+            Action::Archive(_) => "Archive this session?",
             Action::Close(_) => "Close session?",
             Action::Quit => "Quit Kernel?",
         }
@@ -805,20 +805,9 @@ impl Kernel {
         };
         let action = action.clone();
         col()
+            .child(view::dialog_text().children(lines.into_iter().map(|line| div().child(line))))
             .child(
-                col()
-                    .p(px(14.))
-                    .gap(px(8.))
-                    .line_height(scaled(20.))
-                    .children(lines.into_iter().map(|line| div().child(line))),
-            )
-            .child(
-                row()
-                    .justify_end()
-                    .flex_wrap()
-                    .p(px(14.))
-                    .pt_0()
-                    .gap(px(8.))
+                view::dialog_actions()
                     .child(
                         ui::button("keep", keep, Kind::Secondary)
                             .when_some(self.lifecycle.focus.as_ref(), |el, focus| {

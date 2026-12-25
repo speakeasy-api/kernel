@@ -273,6 +273,10 @@ impl Kernel {
         entries.into_iter().map(|e| e.key.clone()).collect()
     }
 
+    pub(super) fn unsent_mark(&self, key: &str) -> Option<String> {
+        Some(format!("{} unsent", self.unsent.held(key)?.len()))
+    }
+
     /// The state or age shown beside a session, and its color.
     pub(super) fn session_status(&self, e: &Entry) -> (String, u32) {
         match self.activity(e) {
@@ -291,6 +295,8 @@ impl Kernel {
             }
             Activity::Unread => ("Unread".into(), GREEN),
             Activity::Working => ("Working".into(), MUTED),
+            // Paused messages wait for the user, who may not remember where.
+            _ if let Some(unsent) = self.unsent_mark(&e.key) => (unsent, AMBER),
             Activity::Ready | Activity::Idle => (
                 chrono::DateTime::parse_from_rfc3339(e.sort_time())
                     .map(|date| age(chrono::Utc::now().timestamp() - date.timestamp()))
@@ -427,7 +433,7 @@ impl Kernel {
                 }) {
                     add(Model, "Choose model");
                 }
-                add(Panel(super::Panel::Preferences), "Session preferences");
+                add(Panel(super::Panel::Preferences), "Session settings");
                 if s.wire["info"]["name"] == "kit"
                     || s.wire["capabilities"]["session"]["subagents"].is_object()
                     || !s.state.agents.is_empty()
@@ -438,14 +444,14 @@ impl Kernel {
                 add(Thoughts, "Expand or fold thoughts");
                 add(Browse, "Browse this workspace’s sessions");
                 if self.online().len() > 1 {
-                    add(Transfer, "New environment");
+                    add(Transfer, "Copy workspace to another machine");
                 }
             }
             if self
                 .current()
                 .is_some_and(|e| !e.host.is_empty() || self.mesh["hosting"].is_string())
             {
-                add(Changes, "Review environment changes");
+                add(Changes, "Review workspace changes");
             }
             if !s.connecting {
                 add(
@@ -782,12 +788,11 @@ impl Kernel {
                 narrow,
                 |pane| {
                     pane.child(
-                        row()
-                            .id("close-palette")
+                        ui::control("close-palette", Role::Button, "Close")
                             .justify_center()
                             .h(px(44.))
                             .flex_none()
-                            .cursor_pointer()
+                            .hover(|s| s.bg(rgb(HOVER)))
                             .child("Close")
                             .on_click(cx.listener(|app, _, w, cx| app.show(Panel::None, w, cx))),
                     )

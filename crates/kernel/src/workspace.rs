@@ -472,7 +472,7 @@ fn transfer_addresses(
                 .as_str()
                 .filter(|ip| !ip.is_empty())
                 .map(String::from)
-                .ok_or("Enable hosting on this machine first.")
+                .ok_or("Start hosting this computer in Machines first.")
         } else {
             Ok(host.to_string())
         }
@@ -2379,9 +2379,9 @@ impl Workspace {
                     .border_1()
                     .border_color(rgb(MUTED))
                     .when(enabled, |el| {
-                        el.bg(rgb(AMBER))
+                        el.bg(amber_fill())
                             .border_color(rgb(AMBER))
-                            .child(icon("check", 12., BG))
+                            .child(icon("check", 12., ON_AMBER))
                     }),
             )
             .child(
@@ -2730,6 +2730,8 @@ impl Workspace {
         let harness = harness_name(&self.listed);
         let mut rows = col()
             .id("workspace-sessions")
+            .role(Role::ListBox)
+            .aria_label("Sessions")
             .min_h_0()
             .overflow_y_scroll()
             .track_scroll(&self.session_scroll);
@@ -2749,6 +2751,9 @@ impl Workspace {
             rows = rows.child(
                 row()
                     .id(("session", i))
+                    .role(Role::ListBoxOption)
+                    .aria_label(format!("{label}, {harness} {age}"))
+                    .aria_selected(self.session_index == index)
                     .px(px(14.))
                     .min_h(px(if width < 1024. || cfg!(mobile) {
                         44.
@@ -2918,9 +2923,11 @@ impl Render for Workspace {
             .min_h(px(if mobile { 44. } else { 36. }))
             .font_weight(FontWeight::MEDIUM)
             .when(ready, |b| {
-                b.bg(rgb(AMBER))
+                b.bg(amber_fill())
+                    .border_1()
+                    .border_color(rgb(AMBER))
                     .text_color(rgb(ON_AMBER))
-                    .hover(|b| b.bg(rgb(AMBER)))
+                    .hover(|b| b.bg(amber_fill()))
             })
             .when(!ready, |b| b.border_color(rgb(EDGE)).text_color(rgb(TX)))
             .disabled(launching)
@@ -3043,7 +3050,7 @@ impl Render for Workspace {
             Page::Form | Page::Profiles | Page::Manage | Page::Folder | Page::Sessions => {
                 unreachable!()
             }
-            Page::Transfer => ("New environment", self.destinations(cx)),
+            Page::Transfer => ("Copy workspace to another machine", self.destinations(cx)),
             Page::Preparing => (
                 "Preparing workspace",
                 col().gap(px(8.)).child(self.progress.clone()),
