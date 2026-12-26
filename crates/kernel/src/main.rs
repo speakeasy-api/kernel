@@ -46,6 +46,7 @@ mod network;
 mod notices;
 mod overview;
 mod questions;
+mod retention;
 mod review;
 mod runtime;
 mod sessions;
@@ -57,6 +58,7 @@ mod transcript;
 mod ui;
 mod unsent;
 mod view;
+mod watchdog;
 mod workspace;
 use editor::{Editor, EditorEvent};
 use history::{Catalog, Entry, Outcome};
@@ -190,6 +192,7 @@ struct Session {
     // When the current connection attempt began.
     since: Option<Instant>,
     attaching: Vec<Value>,
+    prepared_replay: Option<Box<sessions::PreparedReplay>>,
     state: Transcript,
     // Something failed here outside of a turn, and the user has not looked yet.
     flagged: bool,
@@ -502,17 +505,27 @@ impl Kernel {
                     .update(cx, |app, cx| app.may_quit(w, cx))
                     .unwrap_or(true)
             });
+            let monitor = watchdog::Watchdog::start();
+            let batches = monitor.clone();
+            let backlog = rx.downgrade();
             cx.spawn_in(w, async move |this, cx| {
                 while let Ok(first) = rx.recv().await {
+                    let start = Instant::now();
+                    batches.beat(rx.len(), None);
                     if this
                         .update_in(cx, |app, w, cx| {
-                            let more = std::iter::from_fn(|| rx.try_recv().ok()).take(127);
-                            app.receive(std::iter::once(first).chain(more), w, cx);
+                            app.receive(runtime::slice(first, &rx, start), w, cx);
                         })
                         .is_err()
                     {
                         break;
                     }
+                    batches.beat(rx.len(), Some(start.elapsed()));
+                    // A ready recv() does not yield. Return to the platform loop
+                    // even if producers continuously refill the queue.
+                    cx.background_executor()
+                        .timer(Duration::from_millis(1))
+                        .await;
                 }
             })
             .detach();
@@ -523,11 +536,13 @@ impl Kernel {
                         .await;
                     if this
                         .update_in(cx, |app, w, cx| {
+                            monitor.beat(backlog.upgrade().map_or(0, |rx| rx.len()), None);
                             app.attention_tick(w, cx);
                             app.audio_tick(cx);
                             app.feedback_tick(cx);
                             app.lifecycle_tick(w, cx);
                             if app.tick % 4 == 0 {
+                                app.trim_inactive(cx);
                                 app.sample_progress(cx);
                             }
                             app.flush();

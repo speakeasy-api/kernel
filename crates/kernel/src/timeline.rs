@@ -870,6 +870,8 @@ pub(super) struct Timeline {
     pub(super) cwd: String,
     pub(super) file_search: bool,
     revision: Option<u64>,
+    last_sync: Instant,
+    cached_bytes: std::cell::OnceCell<usize>,
     clock: Option<Task<()>>,
     running: bool,
     compacting: bool,
@@ -930,6 +932,8 @@ impl Timeline {
             cwd: String::new(),
             file_search: false,
             revision: None,
+            last_sync: Instant::now(),
+            cached_bytes: Default::default(),
             clock: None,
             running: false,
             compacting: false,
@@ -1742,7 +1746,84 @@ impl Timeline {
         group
     }
 
+    /// Estimate the rebuildable payload once when this view goes off screen.
+    /// The transcript owns the original text and shares binary media via Arc.
+    pub(super) fn cache_usage(&self) -> (Instant, usize) {
+        fn json_bytes(value: &Value) -> usize {
+            use std::mem::size_of;
+            match value {
+                Value::String(s) => s.capacity(),
+                Value::Array(a) => {
+                    a.capacity() * size_of::<Value>() + a.iter().map(json_bytes).sum::<usize>()
+                }
+                Value::Object(o) => o
+                    .iter()
+                    .map(|(k, v)| size_of::<(String, Value)>() + k.capacity() + json_bytes(v))
+                    .sum(),
+                _ => 0,
+            }
+        }
+        let bytes = self.cached_bytes.get_or_init(|| {
+            let mut bytes = 0;
+            if let Some(resend) = self.recovery.as_ref().and_then(|r| r.resend.as_ref()) {
+                bytes +=
+                    resend.text.capacity() + resend.blocks.iter().map(json_bytes).sum::<usize>();
+            }
+            for row in &self.turns {
+                bytes += row.prompt.len();
+                bytes += row
+                    .replies
+                    .iter()
+                    .map(|(_, text, _)| text.len())
+                    .sum::<usize>();
+                bytes += row.plans.iter().map(json_bytes).sum::<usize>();
+                for tool in row.tools.iter().chain(&row.terminals) {
+                    bytes += tool.body.len() + tool.diff.len() + tool.raw.len();
+                    bytes += tool.pretty.as_ref().map_or(0, |s| s.len());
+                    bytes += json_bytes(&tool.raw_input) + json_bytes(&tool.raw_output);
+                }
+            }
+            bytes + self.find.as_ref().map_or(0, find::Find::index_bytes)
+        });
+        (self.last_sync, *bytes)
+    }
+
+    /// Keep the list, row revisions, inspector selection and per-tool display
+    /// choices intact. The next sync fills the same rows from the transcript,
+    /// even when the agent hasn't sent an update in the meantime.
+    pub(super) fn release_cache(&mut self, cx: &mut Context<Self>) {
+        self.clock = None;
+        self.recovery = None;
+        self.revision = None;
+        self.cached_bytes = std::cell::OnceCell::from(0);
+        if let Some(find) = &mut self.find {
+            find.release_index();
+        }
+        let mut values = Vec::new();
+        for row in &mut self.turns {
+            row.prompt = SharedString::default();
+            row.prompt_media = Vec::new();
+            row.replies = Vec::new();
+            values.append(&mut row.plans);
+            for tool in row.tools.iter_mut().chain(&mut row.terminals) {
+                tool.body = SharedString::default();
+                tool.diff = SharedString::default();
+                tool.stats = (0, 0);
+                tool.raw_json = false;
+                tool.pretty = None;
+                tool.raw = SharedString::default();
+                tool.media = Vec::new();
+                tool.excerpt.take();
+                values.push(tool.raw_input.take());
+                values.push(tool.raw_output.take());
+            }
+        }
+        // Large structured tool results can contain many thousands of nodes.
+        cx.background_spawn(async move { drop(values) }).detach();
+    }
+
     pub(super) fn sync(&mut self, transcript: &Transcript, cx: &mut Context<Self>) {
+        self.last_sync = Instant::now();
         let inspecting = self.inspecting();
         if self.reconcile(transcript) {
             if self.inspecting() != inspecting {
@@ -1778,6 +1859,8 @@ impl Timeline {
         {
             return false;
         }
+        self.cached_bytes.take();
+        let restoring = self.revision.is_none();
         let len = transcript.turns.len();
         let old = self.turns.len();
         if self.list.is_following_tail() || len < old {
@@ -1831,7 +1914,7 @@ impl Timeline {
         for (index, (row, turn)) in self.turns.iter_mut().zip(&transcript.turns).enumerate() {
             let appended = index >= old;
             let changed = row.revision != turn.revision;
-            if appended || changed {
+            if restoring || appended || changed {
                 let existing = row.tools.len();
                 row.sync(turn, transcript.root.as_deref());
                 if self.expand_thoughts {
@@ -2873,6 +2956,42 @@ mod tests {
         json!({"sessionUpdate":"tool_call", "toolCallId":id, "title":id, "kind":kind,
             "status":status, "rawOutput":raw,
             "content":[{"type":"content", "content":{"type":"text", "text":text}}]})
+    }
+
+    #[gpui_kit::test]
+    fn released_rows_rebuild_without_an_agent_update(cx: &mut gpui_kit::TestAppContext) {
+        let mut transcript = Transcript::default();
+        transcript.connected(&json!({"sessionId":"root"}));
+        transcript.submit("question".into(), false);
+        let update = call(
+            "search",
+            "search",
+            "completed",
+            "found",
+            json!({"text":"raw result"}),
+        );
+        transcript.event(&json!({"kind":"update","data":{"sessionId":"root","update":update}}));
+        transcript.finish(Ok("done".into()));
+        cx.update(|cx| {
+            let timeline = cx.new(|_| Timeline::new());
+            timeline.update(cx, |view, cx| {
+                view.sync(&transcript, cx);
+                view.selected = Some((0, 0));
+                view.turns[0].tools[0].open = true;
+                let bytes = view.cache_usage().1;
+                assert!(bytes > 0);
+                view.release_cache(cx);
+                assert_eq!(view.cache_usage().1, 0);
+                assert!(view.turns[0].tools[0].body.is_empty());
+                view.sync(&transcript, cx);
+                assert_eq!(view.cache_usage().1, bytes);
+                assert_eq!(view.selected, Some((0, 0)));
+                let tool = &view.turns[0].tools[0];
+                assert!(tool.open);
+                assert_eq!(tool.body.as_ref(), "found");
+                assert_eq!(tool.raw_output["text"], "raw result");
+            });
+        });
     }
 
     #[::core::prelude::v1::test]

@@ -159,6 +159,8 @@ impl Results {
     /// The neighbor of the active match, wrapping at both ends.
     fn neighbor(&self, forward: bool) -> Option<(usize, usize)> {
         let (turn, nth) = self.current?;
+        // The current match survives eviction, but navigation waits for its index.
+        self.turns.get(turn)?.hits.get(nth)?;
         if forward {
             if nth + 1 < self.hits(turn) {
                 return Some((turn, nth + 1));
@@ -246,6 +248,29 @@ pub(super) struct Find {
 }
 
 impl Find {
+    pub(super) fn index_bytes(&self) -> usize {
+        self.results
+            .turns
+            .iter()
+            .map(|turn| {
+                turn.hits.capacity() * size_of::<Hit>()
+                    + turn.leaves.capacity() * size_of::<Leaf>()
+                    + turn
+                        .leaves
+                        .iter()
+                        .map(|leaf| leaf.text.capacity())
+                        .sum::<usize>()
+            })
+            .sum()
+    }
+
+    pub(super) fn release_index(&mut self) {
+        self.task = None;
+        // Preserve the query and current match. refind rebuilds the index
+        // when the timeline returns, including any changes made meanwhile.
+        self.results.turns = Vec::new();
+    }
+
     fn count(&self) -> SharedString {
         match (&self.pattern, self.results.total) {
             (None, _) => "".into(),
@@ -366,6 +391,7 @@ impl Timeline {
         let Some(find) = self.find.take() else {
             return;
         };
+        self.cached_bytes.take();
         if !self.list.is_following_tail() {
             self.list.scroll_by(px(-find_height(window)));
         }
@@ -435,6 +461,8 @@ impl Timeline {
             let _ = this.update(cx, |this, cx| {
                 if let Some(find) = &mut this.find {
                     find.task = None;
+                    // The index can arrive after the last transcript revision.
+                    this.cached_bytes.take();
                     for (turn, indexed) in done {
                         if let Some(slot) = find.results.turns.get_mut(turn) {
                             *slot = indexed;

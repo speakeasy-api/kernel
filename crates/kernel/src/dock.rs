@@ -19,7 +19,7 @@ pub(super) struct Dock {
 }
 
 #[derive(Default)]
-struct Live {
+pub(super) struct Live {
     root: String,
     alias: String,
     backlog: Vec<Value>,
@@ -223,6 +223,18 @@ fn tokens(n: u64) -> String {
 }
 
 impl Live {
+    pub(super) fn connected(alias: String, wire: &Value) -> Self {
+        let mut live = Live {
+            root: wire["sessionId"].as_str().unwrap_or_default().into(),
+            alias,
+            ..Default::default()
+        };
+        if let Some(events) = wire["meshReplay"].as_array() {
+            live.replay(events);
+        }
+        live
+    }
+
     fn agent(&mut self, id: &str) -> &mut Agent {
         self.agents.entry(id.into()).or_insert_with(|| {
             let mut agent = Agent {
@@ -681,19 +693,17 @@ fn follows(sessions: &mut HashMap<String, Session>, key: &str, p: &Pending) -> b
 }
 
 impl Kernel {
+    #[cfg(test)]
     pub(super) fn dock_connected(&mut self, key: &str, wire: &Value) {
+        let live = Live::connected(self.sessions[key].alias.clone(), wire);
+        self.install_dock(key, wire, live);
+    }
+
+    pub(super) fn install_dock(&mut self, key: &str, wire: &Value, mut live: Live) {
         let Some(s) = self.sessions.get(key) else {
             return;
         };
         let alias = s.alias.clone();
-        let mut live = Live {
-            root: wire["sessionId"].as_str().unwrap_or_default().into(),
-            alias: alias.clone(),
-            ..Default::default()
-        };
-        if let Some(events) = wire["meshReplay"].as_array() {
-            live.replay(events);
-        }
         if let Some(old) = self.dock.live.remove(key) {
             for event in old.backlog {
                 live.event(&event);

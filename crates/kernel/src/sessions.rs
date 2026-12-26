@@ -2,6 +2,48 @@ use super::*;
 
 const HOST_RETRIES: u8 = 2;
 
+/// The main conversation and its child agents see the same immutable snapshot.
+/// Build both on the service worker and discard the raw events there.
+pub(super) struct PreparedReplay {
+    state: Transcript,
+    live: dock::Live,
+}
+
+impl PreparedReplay {
+    fn new(alias: String, wire: &Value) -> Self {
+        let mut state = Transcript::default();
+        state.connected(wire);
+        let live = dock::Live::connected(alias, wire);
+        Self { state, live }
+    }
+}
+
+pub(super) fn prepare_replay(
+    alias: String,
+    remote: bool,
+    wire: &mut Value,
+    done: runtime::Callback,
+) -> runtime::Callback {
+    if !valid_identity(None, wire) || !wire["meshReplay"].is_array() {
+        return done;
+    }
+    wire["connectionId"] = json!(alias);
+    wire["remote"] = json!(remote);
+    let replay = Box::new(PreparedReplay::new(alias.clone(), wire));
+    wire.as_object_mut().unwrap().remove("meshReplay");
+    Box::new(move |app, result, w, cx| {
+        // A disconnect or a new attempt can overtake preparation. Only this
+        // attempt's callback may consume the snapshot, after identity checks.
+        if let Some(key) = app.aliases.get(&alias)
+            && let Some(session) = app.sessions.get_mut(key)
+            && session.alias == alias
+        {
+            session.prepared_replay = Some(replay);
+        }
+        done(app, result, w, cx);
+    })
+}
+
 // These failures precede dispatch. A disconnect can mean only the reply was lost.
 pub(super) fn host_rejected(error: &str) -> bool {
     matches!(
@@ -568,6 +610,7 @@ impl Kernel {
             session.host_retries = 0;
         }
         let remote_recovery = only && self.catalog.get(key).is_some_and(|e| !e.host.is_empty());
+        let prepared = session.prepared_replay.take();
         let early = std::mem::take(&mut session.attaching);
         let mut wire = match result {
             Ok(data) if data["sessionId"].is_string() => data,
@@ -630,9 +673,19 @@ impl Kernel {
         session.stopping = None;
         session.redirect = None;
         session.closing = false;
-        session.state = Transcript::default();
-        session.state.revision = revision;
-        session.state.connected(&wire);
+        let PreparedReplay { mut state, live } = match prepared {
+            Some(replay) => *replay,
+            None => PreparedReplay::new(session.alias.clone(), &wire),
+        };
+        // Replay was built from zero. The existing rows can be newer than
+        // when the connection started; rebase before applying live events.
+        state.revision += revision;
+        if revision != 0 {
+            for turn in &mut state.turns {
+                turn.revision += revision;
+            }
+        }
+        session.state = state;
         for event in &early {
             session.state.event(event);
         }
@@ -643,7 +696,7 @@ impl Kernel {
             entry.unseen = None;
         }
         let ended = (busy && !session.state.running).then(|| session.state.outcome());
-        self.dock_connected(key, &wire);
+        self.install_dock(key, &wire, live);
         for event in &early {
             self.dock_event(key, event);
         }
@@ -1293,6 +1346,47 @@ impl Kernel {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ::core::prelude::v1::test;
+
+    #[gpui_kit::test]
+    fn worker_replay_precedes_queued_updates_and_restores_children(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let (app, cx) = lifecycle::tests::open(cx);
+        app.update_in(cx, |app, w, cx| {
+            let mut jobs = state_tests::serve(app);
+            let key = lifecycle::tests::add(app, "root", true, w, cx);
+            let s = app.sessions.get_mut(&key).unwrap();
+            app.aliases.remove(&s.alias);
+            s.alias.clear();
+            s.state.revision = 100;
+            assert!(app.connect(&key, json!("resume"), false));
+            let (args, done) = state_tests::take(&mut jobs, "acp_connect").remove(0);
+            let alias = args["connectionId"].as_str().unwrap().to_owned();
+            let chunk = |text: &str| {
+                json!({"connectionId":alias,"kind":"update","data":{
+                    "sessionId":"root","update":{"sessionUpdate":"agent_message_chunk",
+                    "messageId":"msg","content":{"text":text}}
+                }})
+            };
+            let mut wire = json!({"sessionId":"root","meshReplayTruncated":true,"meshReplay":[
+                chunk("A"),
+                {"kind":"update","connectionId":alias,"data":{"sessionId":"child",
+                    "update":{"sessionUpdate":"state_update","state":"running"}}}
+            ]});
+            let done = prepare_replay(alias.clone(), false, &mut wire, done);
+            assert!(wire.get("meshReplay").is_none());
+            app.events("acp-events", json!([chunk("B")]), w, cx);
+            done(app, Ok(wire), w, cx);
+            let s = &app.sessions[&key];
+            assert!(s.prepared_replay.is_none());
+            assert!(s.connected() && s.state.truncated);
+            assert_eq!(s.state.turns[0].reply, "AB");
+            assert!(s.state.turns[0].revision > 100);
+            assert_eq!(app.background(&key).agents, 1);
+        });
+    }
+
     #[::core::prelude::v1::test]
     fn resumes_require_an_exact_identity_but_forks_get_a_new_one() {
         let wire = json!({"sessionId":"child"});

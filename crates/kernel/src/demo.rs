@@ -1462,7 +1462,7 @@ fn send(out: &async_channel::Sender<Message>, host: &str, alias: &str, kind: &st
         format!("mesh-events-{}", host.replace('.', "-"))
     };
     let event = json!([{"connectionId":alias, "kind":kind, "data":data}]);
-    let _ = out.try_send(Message::Event(name, event));
+    let _ = out.send_blocking(Message::Event(name, event));
 }
 
 /// Stands in for the service on the runtime thread.
@@ -1483,12 +1483,12 @@ pub(super) fn serve(mut jobs: mpsc::UnboundedReceiver<Job>, out: async_channel::
             // The catalog was loaded from, and only knows, the scratch root.
             Job::Save(catalog) => {
                 if let Err(error) = catalog.save() {
-                    let _ = out.try_send(Message::Error(error));
+                    let _ = out.send_blocking(Message::Error(error));
                 }
             }
             Job::Write(task, done) => {
                 let result = task().map(|_| Value::Null);
-                let _ = out.try_send(Message::Result(done, result));
+                let _ = out.send_blocking(Message::Result(done, result));
             }
             Job::Call(host, command, args, done) => {
                 let steer = args["params"]["steerId"].as_str().map(str::to_owned);
@@ -1498,17 +1498,17 @@ pub(super) fn serve(mut jobs: mpsc::UnboundedReceiver<Job>, out: async_channel::
                         continue;
                     }
                     Some("kernel/withdraw_steer") => {
-                        let _ = out.try_send(Message::Result(done, Ok(json!({}))));
+                        let _ = out.send_blocking(Message::Result(done, Ok(json!({}))));
                         if let Some(done) = steer.and_then(|id| steers.remove(&id)) {
                             let error = Err("Agent error: {\"code\":-32800}".into());
-                            let _ = out.try_send(Message::Result(done, error));
+                            let _ = out.send_blocking(Message::Result(done, error));
                         }
                         continue;
                     }
                     _ => {}
                 }
                 if let Some(result) = demo.reply(&host, &command, &args) {
-                    let _ = out.try_send(Message::Result(done, result));
+                    let _ = out.send_blocking(Message::Result(done, result));
                 }
             }
         }
