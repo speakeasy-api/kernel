@@ -792,6 +792,9 @@ impl Kernel {
                         ui::button("more-notices", label, ui::Kind::Quiet)
                             .aria_expanded(open)
                             .bg(rgb(PANEL))
+                            .border_1()
+                            .border_color(rgb(EDGE))
+                            .occlude()
                             .text_color(rgb(if pairing && limit == 0 { AMBER } else { MUTED }))
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                             .on_click(cx.listener(move |app, _, _, cx| {
@@ -821,8 +824,8 @@ impl Kernel {
         )
     }
 
-    /// Notices and alerts about other sessions, in a strip of their own above the
-    /// page. It takes space, so nothing being read or answered is ever covered.
+    /// Notices and alerts about other sessions, laid over the top of the page. They
+    /// take no space, so the page does not move when one comes or goes.
     pub(super) fn alerts(&self, w: &Window, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
         // A dialog shows the notices itself. The rest waits until it closes.
         if self.dialog_open() {
@@ -834,12 +837,12 @@ impl Kernel {
         cards.splice(first..first, requests);
         cards.extend(outcomes);
         let height = w.viewport_size().height;
-        // The request on screen and the composer need the room of a short window.
+        // In a short window the stack must not reach the request or the composer.
         let asking = self.question.is_some();
         let small = cfg!(mobile) || height < px(760.);
         let short = asking || small;
         let limit = match (asking, small) {
-            // Even one card would push the composer and its Stop button away.
+            // Even one card could cover the request being answered.
             (true, true) => 0,
             (false, false) => SHOWN,
             _ => 1,
@@ -848,8 +851,6 @@ impl Kernel {
         Some(
             stack
                 .id("alerts")
-                .flex_none()
-                .w_full()
                 .py(px(8.))
                 .max_h(height * if short { 0.3 } else { 0.45 })
                 .overflow_y_scroll(),

@@ -1116,9 +1116,11 @@ impl Render for Kernel {
         } else {
             (available * 0.38).clamp(340., 600.)
         };
-        // The form has no header, so the strip or a full-width form clears the
-        // window controls and the sidebar button itself.
-        let top = if !launching || cfg!(mobile) {
+        // The form has no header, so a full-width form clears the window controls
+        // and the sidebar button itself.
+        let clear = launching && cfg!(desktop) && self.compact;
+        // Alerts lie over the page, and clear the same controls where it does not.
+        let top = if !launching || cfg!(mobile) || clear {
             0.
         } else if side == 0. {
             48.
@@ -1126,8 +1128,7 @@ impl Render for Kernel {
             10.
         };
         let alerts = self.alerts(w, cx);
-        let clear = alerts.is_none() && launching && cfg!(desktop) && self.compact;
-        let alerts = alerts.map(|strip| div().flex_none().w_full().pt(px(top)).child(strip));
+        let alerts = alerts.map(|strip| strip.absolute().top(px(top)).left_0().right_0());
         // Tab starts on the page, where the work is, and reaches the sidebar last.
         let body = col()
             .tab_group()
@@ -1159,13 +1160,20 @@ impl Render for Kernel {
                 el.child(self.header(side, cfg!(mobile) || page < 760., w, cx))
             })
             .when(self.benchmarking && cfg!(desktop), |el| el.pt(px(52.)))
-            .children(alerts)
             .when(clear, |el| el.pt(px(40.)))
             .child(
-                self.main_view(w, cx)
+                col()
                     .relative()
-                    .top(px(7. * (1. - t)))
-                    .opacity(t),
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .child(
+                        self.main_view(w, cx)
+                            .relative()
+                            .top(px(7. * (1. - t)))
+                            .opacity(t),
+                    )
+                    .children(alerts),
             );
         let mut layout = div().relative().flex().size_full().overflow_hidden();
         if side > 0. {
