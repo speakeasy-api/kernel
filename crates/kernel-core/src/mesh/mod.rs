@@ -55,6 +55,7 @@ type Response = Result<Value, String>;
 type Pending = HashMap<String, (String, oneshot::Sender<Response>)>;
 
 struct Link {
+    client_ip: Option<String>,
     tx: mpsc::Sender<Frame>,
     routes: Routes,
     outgoing: bool,
@@ -134,7 +135,7 @@ struct Node {
     inbox: mpsc::Sender<(String, Body)>,
     stop: watch::Sender<bool>,
     #[cfg(desktop)]
-    hosting: std::sync::OnceLock<(String, Arc<pair::Invitations>)>,
+    hosting: std::sync::OnceLock<(Arc<Node>, Arc<pair::Invitations>)>,
 }
 
 impl Node {
@@ -263,8 +264,17 @@ impl Node {
 
     async fn link(
         self: &Arc<Self>,
+        stream: impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+        expected: Option<&str>,
+    ) -> io::Result<()> {
+        self.link_from(stream, expected, None).await
+    }
+
+    async fn link_from(
+        self: &Arc<Self>,
         mut stream: impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
         expected: Option<&str>,
+        source: Option<String>,
     ) -> io::Result<()> {
         let outgoing = expected.is_some();
         let peer = timeout(CONNECT, async {
@@ -306,6 +316,9 @@ impl Node {
             g.links.insert(
                 peer.clone(),
                 Link {
+                    // UUID clients have no routable host ID. Match them to discovery
+                    // by the accepted socket address for the lifetime of this link.
+                    client_ip: source.filter(|_| Uuid::parse_str(&peer).is_ok()),
                     tx: tx.clone(),
                     routes: Routes::new(),
                     outgoing,
@@ -436,6 +449,7 @@ pub struct Status {
     mobile: bool,
     joined: bool,
     hosts: Routes,
+    connected_clients: BTreeSet<String>,
     known: BTreeSet<String>,
     reconnecting: bool,
     warning: Option<String>,
@@ -473,13 +487,13 @@ pub async fn mesh_status(app: AppHandle, client: &Client) -> Result<Status, Stri
 #[cfg(desktop)]
 pub async fn mesh_invite(client: &Client, show: bool) -> Result<Option<String>, String> {
     let current = client.runtime.lock().await;
-    let (ip, invites) = current
+    let (host, invites) = current
         .node
         .as_ref()
         .and_then(|node| node.hosting.get())
         .ok_or("Start hosting first")?;
     if show {
-        Ok(Some(invites.issue(ip)))
+        Ok(Some(invites.issue(&host.id)))
     } else {
         invites.cancel();
         Ok(None)

@@ -19,6 +19,14 @@ impl Retry {
 }
 
 impl Graph {
+    #[cfg(desktop)]
+    pub(super) fn connected_clients(&self) -> BTreeSet<String> {
+        self.links
+            .values()
+            .filter_map(|link| link.client_ip.clone())
+            .collect()
+    }
+
     pub(super) fn due(&mut self, me: &str, now: Instant) -> Vec<String> {
         let mut due = Vec::new();
         for host in &self.seeds {
@@ -103,6 +111,7 @@ pub(super) struct Runtime {
     pub(super) node: Option<Arc<Node>>,
     local: Option<String>,
     tailnet: Option<Tailnet>,
+    hostname: Arc<Mutex<Option<String>>>,
     asked: Option<Instant>,
     failures: u8,
     pub(super) warning: Option<String>,
@@ -219,12 +228,14 @@ impl Runtime {
             self.disconnect();
             self.local = local.map(str::to_owned);
             self.tailnet = None;
+            self.hostname = Default::default();
             self.asked = None;
         }
         let mut probe = false;
         if let Some(local) = local.filter(|_| self.asked.is_none_or(|at| at.elapsed() >= TAILNET)) {
             match tailnet::lookup(local).await {
-                tailnet::Lookup::Known(tailnet) => {
+                tailnet::Lookup::Known(tailnet, hostname) => {
+                    *self.hostname.lock().unwrap() = hostname;
                     self.tailnet = Some(tailnet);
                     self.failures = 0;
                     self.asked = Some(Instant::now());
@@ -330,7 +341,14 @@ impl Runtime {
             let node = self.node.as_ref().unwrap();
             if node.hosting.get().is_none() {
                 let sessions = _client.sessions(app);
-                daemon::start_local(node, _local.into(), member.tailnet, sessions).await?;
+                daemon::start_local(
+                    node,
+                    _local.into(),
+                    member.tailnet,
+                    self.hostname.clone(),
+                    sessions,
+                )
+                .await?;
             } else if !node.graph.lock().unwrap().links.contains_key(_local) {
                 // The listener exited. A fresh node owns the replacement listener.
                 self.disconnect();
@@ -381,7 +399,13 @@ impl Runtime {
                 })
                 .collect(),
             #[cfg(desktop)]
-            hosting: hosted.map(|(ip, _)| ip.clone()),
+            hosting: hosted.map(|(host, _)| host.id.clone()),
+            #[cfg(desktop)]
+            connected_clients: hosted
+                .map(|(host, _)| host.graph.lock().unwrap().connected_clients())
+                .unwrap_or_default(),
+            #[cfg(mobile)]
+            connected_clients: BTreeSet::new(),
             #[cfg(desktop)]
             inviting: hosted.is_some_and(|(_, invites)| invites.active()),
             #[cfg(mobile)]

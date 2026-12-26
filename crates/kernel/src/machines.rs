@@ -27,6 +27,7 @@ struct Status {
     network: Option<String>,
     local: Option<String>,
     known: BTreeSet<String>,
+    connected_clients: BTreeSet<String>,
     hosts: BTreeMap<String, Vec<String>>,
     reconnecting: bool,
     warning: Option<String>,
@@ -49,6 +50,12 @@ impl Paused {
 }
 
 impl Status {
+    fn available(&self, ip: &str, hosts: &BTreeSet<String>) -> bool {
+        self.local.as_deref() != Some(ip)
+            && !hosts.contains(ip)
+            && !self.connected_clients.contains(ip)
+    }
+
     fn hosted_elsewhere(&self) -> bool {
         !self.mobile
             && self.hosting.is_none()
@@ -73,6 +80,13 @@ struct Peer {
     ip: String,
     os: String,
     online: bool,
+}
+
+impl Peer {
+    fn phone(&self) -> bool {
+        let os = self.os.to_lowercase();
+        os.contains("ios") || os.contains("android")
+    }
 }
 
 // Limits enforced by kernel_core::mesh.
@@ -107,11 +121,11 @@ enum Page {
         copied: bool,
         issued: Instant,
     },
-    Name {
+    Pair {
         host: String,
-        code: Option<String>,
-        select: bool,
+        code: String,
     },
+    Rename(String),
     Connect {
         peer: Peer,
         ssh: bool,
@@ -383,20 +397,22 @@ impl Machines {
                 };
                 call("", "mesh_leave", json!({"network":mesh.network}), cx);
             }
-            Join | Rename => {
-                let Page::Name { host, code, .. } = &self.page else {
+            Join => {
+                let Page::Pair { code, .. } = &self.page else {
                     unreachable!()
                 };
-                if let Some(code) = code {
-                    call("", "mesh_join", json!({"code":code}), cx);
-                } else {
-                    call(
-                        host,
-                        "mesh_info",
-                        json!({"name":self.name.read(cx).value().trim()}),
-                        cx,
-                    );
-                }
+                call("", "mesh_join", json!({"code":code}), cx);
+            }
+            Rename => {
+                let Page::Rename(host) = &self.page else {
+                    unreachable!()
+                };
+                call(
+                    host,
+                    "mesh_info",
+                    json!({"name":self.name.read(cx).value().trim()}),
+                    cx,
+                );
             }
             Request | Check | Install | Connect => {
                 let Page::Connect { peer, checked, .. } = &mut self.page else {
@@ -474,13 +490,6 @@ impl Machines {
                 };
                 if let Err(e) = result.and_then(|value| self.finish(op, command, value, cx)) {
                     self.error = Some(e);
-                    // Joining and naming are separate calls. Only the name failed.
-                    if matches!(op, Operation::Rename)
-                        && matches!(self.page, Page::Name { select: true, .. })
-                    {
-                        self.message =
-                            Some("This device is paired. Only its name was not saved.".into());
-                    }
                 }
                 if self.pending.is_none() {
                     call("", "mesh_status", json!({}), cx);
@@ -530,26 +539,13 @@ impl Machines {
             }
             Join => {
                 let host = value.as_str().ok_or("Missing paired host")?.to_string();
-                if self.name.read(cx).value().trim().is_empty() {
-                    self.select(host, cx);
-                } else {
-                    self.page = Page::Name {
-                        host,
-                        code: None,
-                        select: true,
-                    };
-                    self.start(Rename, cx);
-                }
+                self.select(host, cx);
             }
             Rename => {
-                if let Page::Name { host, select, .. } = std::mem::take(&mut self.page) {
+                if let Page::Rename(host) = std::mem::take(&mut self.page) {
                     self.cache_name(host.clone(), &value);
                     let name = self.label(&host);
-                    if select {
-                        self.select(host, cx);
-                    } else {
-                        self.message = Some(format!("Saved. It is now shown as {name}."));
-                    }
+                    self.message = Some(format!("Saved. It is now shown as {name}."));
                 }
             }
             Request | Connect if command == "mesh_join" => {
@@ -636,11 +632,9 @@ impl Machines {
             return;
         };
         self.invitation.update(cx, |s, cx| s.set_value("", w, cx));
-        self.name.update(cx, |s, cx| s.set_value("", w, cx));
-        self.navigate(Page::Name {
+        self.navigate(Page::Pair {
             host: host.into(),
-            code: Some(code.into()),
-            select: true,
+            code: code.into(),
         });
     }
 }
@@ -725,8 +719,14 @@ impl Machines {
     fn label(&self, host: &str) -> String {
         self.names
             .get(host)
-            .filter(|s| !s.is_empty())
+            .filter(|name| !name.is_empty() && *name != host)
             .cloned()
+            .or_else(|| {
+                self.peers
+                    .iter()
+                    .find(|p| p.ip == host)
+                    .map(|p| p.name.clone())
+            })
             .unwrap_or_else(|| host.into())
     }
 
@@ -828,11 +828,7 @@ impl Machines {
                             let name = this.names.get(&id).cloned().unwrap_or_default();
                             this.name
                                 .update(cx, |input, cx| input.set_value(name, w, cx));
-                            this.navigate(Page::Name {
-                                host: id.clone(),
-                                code: None,
-                                select: false,
-                            });
+                            this.navigate(Page::Rename(id.clone()));
                             cx.notify();
                         })),
                 )
@@ -879,7 +875,7 @@ impl Machines {
         let (online, offline): (Vec<_>, Vec<_>) = self
             .peers
             .iter()
-            .filter(|p| !hosts.contains(&p.ip) && Some(&p.ip) != s.local.as_ref())
+            .filter(|p| s.available(&p.ip, hosts))
             .partition(|p| p.online);
         if online.is_empty() && offline.is_empty() {
             return view.child(note("No other machines found."));
@@ -937,8 +933,7 @@ impl Machines {
     }
 
     fn peer_row(&self, peer: &Peer, s: &Status, cx: &Context<Self>) -> ui::Control {
-        let os = peer.os.to_lowercase();
-        let phone = os.contains("ios") || os.contains("android");
+        let phone = peer.phone();
         let hosting = s.hosting.is_some();
         ui::control(
             SharedString::from(format!("peer:{}", peer.ip)),
@@ -1028,6 +1023,35 @@ impl Machines {
             }
             for host in &hosts {
                 rows = rows.child(self.host_row(host, s, cx));
+            }
+            for ip in s.connected_clients.difference(&hosts) {
+                if s.local.as_ref() == Some(ip) {
+                    continue;
+                }
+                let peer = self.peers.iter().find(|p| &p.ip == ip);
+                let name = peer.map_or(ip, |p| &p.name);
+                let device = if peer.is_some_and(Peer::phone) {
+                    "phone"
+                } else {
+                    "monitor"
+                };
+                rows = rows.child(
+                    row()
+                        .border_t_1()
+                        .border_color(rgb(LINE))
+                        .min_h(px(56.))
+                        .px(px(8.))
+                        .gap(px(12.))
+                        .child(icon(device, 16., MUTED))
+                        .child(
+                            col()
+                                .flex_1()
+                                .min_w_0()
+                                .gap(px(2.))
+                                .child(div().truncate().child(name.clone()))
+                                .child(note("Connected")),
+                        ),
+                );
             }
             view = view.child(rows);
         }
@@ -1318,22 +1342,17 @@ impl Machines {
                 .child(button("Show this computer’s sessions", TX, cx, |this, _, cx| {
                     this.select(String::new(), cx)
                 })),
-            Page::Name { host, code, .. } => body
-                .child(if code.is_some() {
-                    format!("Pair with {host}?")
-                } else {
-                    format!("Rename {host}")
-                })
-                .child(note(
-                    "This name appears beside sessions on every paired device. \
-                    Leave it blank to use the address. Maximum 64 characters.",
-                ))
+            Page::Pair { host, .. } => {
+                let name = self.label(host);
+                body.child(format!("Pair with {name}?"))
+                    .when(name != *host, |el| el.child(note(host.clone())))
+                    .child(run("Pair device", Operation::Join, cx))
+            }
+            Page::Rename(host) => body
+                .child(format!("Rename {}", self.label(host)))
+                .child(note("This name appears on every paired device. Leave it blank to use the Tailscale name. Maximum 64 characters."))
                 .child(field(&self.name))
-                .child(if code.is_some() {
-                    run("Pair device", Operation::Join, cx)
-                } else {
-                    run("Save name", Operation::Rename, cx)
-                }),
+                .child(run("Save name", Operation::Rename, cx)),
             Page::Connect {
                 peer,
                 ssh,
@@ -1731,6 +1750,21 @@ mod tests {
         assert_eq!(invitation_host(&code.replace("100.64", "100.128")), None);
         assert_eq!(invitation_host(&code.replace("fe", "zz")), None);
         assert_eq!(invitation_host(&code.replace("v2", "v1")), None);
+    }
+
+    #[test]
+    fn connected_phone_is_neither_available_nor_a_session_host() {
+        let ip = "100.64.1.2";
+        let mut s: Status = serde_json::from_value(json!({
+            "hosting": "100.64.1.1", "connected_clients": [ip]
+        }))
+        .unwrap();
+        let hosts = s.remotes();
+        assert!(!hosts.contains(ip));
+        assert!(!s.available(ip, &hosts));
+        assert!(s.available("100.64.1.3", &hosts));
+        s.connected_clients.clear();
+        assert!(s.available(ip, &hosts));
     }
 
     #[test]

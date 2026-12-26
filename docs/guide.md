@@ -57,8 +57,10 @@ Connect both devices to the same tailnet. Allow TCP `47631` over Tailscale to ea
 1. Install [Tailscale](https://tailscale.com/download) and connect both devices to the same tailnet. Kernel detects the active Tailscale IPv4 address. If it can’t identify one, **Machines** offers a download link and automatically checks again. Local desktop sessions do not require Tailscale.
 2. On the first computer choose **All machines → Host this computer → Start hosting and show QR code**. Allow incoming TCP on port `47631` over Tailscale. The QR is a single-use invitation, valid for two minutes. Closing it cancels the invitation. Use **Pair with QR code** to invite another device.
 3. On iOS, choose **Scan QR code** and allow camera access, or choose a QR image. On desktop, use **Copy invitation** on the first computer, then **Paste invitation → Review invitation** on the other computer.
-4. Check the machine name and choose **Pair device**. To share a second computer, join it first, then choose **Host this computer** there.
+4. Check the machine address and choose **Pair device**. To share a second computer, join it first, then choose **Host this computer** there.
 5. Open **All machines** to browse sessions across machines. Select a session to attach to its harness and replay recent activity.
+
+Kernel uses the Tailscale hostname by default, or the IP address if no name is available. To choose a name for all paired devices, select the pencil beside the computer in **All machines**. Clear the name and save to restore the default.
 
 Pair once. A mesh belongs to one tailnet, and each tailnet can have its own. If you switch Tailscale to another account, Kernel uses the mesh of that tailnet, or offers to set one up. The other meshes wait under **All machines** until you switch back. **Forget** removes one.
 

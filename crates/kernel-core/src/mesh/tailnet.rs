@@ -20,7 +20,7 @@ impl Tailnet {
 /// What Tailscale says about the connected tailnet.
 #[cfg_attr(mobile, allow(dead_code))]
 pub(super) enum Lookup {
-    Known(Tailnet),
+    Known(Tailnet, Option<String>),
     /// There is nothing to ask on this device.
     Unavailable,
     /// It did not answer, or it was changing over. Ask again soon.
@@ -40,13 +40,15 @@ pub(super) async fn lookup(local: &str) -> Lookup {
     };
     let limit = std::time::Duration::from_secs(3);
     match tokio::time::timeout(limit, discovery::status(cli)).await {
-        Ok(Ok(bytes)) => identify(&bytes, local).map_or(Lookup::Failed, Lookup::Known),
+        Ok(Ok(bytes)) => {
+            identify(&bytes, local).map_or(Lookup::Failed, |(net, name)| Lookup::Known(net, name))
+        }
         _ => Lookup::Failed,
     }
 }
 
 #[cfg(desktop)]
-fn identify(bytes: &[u8], local: &str) -> Option<Tailnet> {
+fn identify(bytes: &[u8], local: &str) -> Option<(Tailnet, Option<String>)> {
     let status: serde_json::Value = serde_json::from_slice(bytes).ok()?;
     // During a switch the answer can still describe the previous tailnet.
     let own = status["Self"]["TailscaleIPs"].as_array()?;
@@ -56,10 +58,14 @@ fn identify(bytes: &[u8], local: &str) -> Option<Tailnet> {
     let tailnet = &status["CurrentTailnet"];
     let text = |key: &str| tailnet[key].as_str().filter(|s| !s.is_empty());
     let name = text("Name").or_else(|| text("MagicDNSSuffix"))?;
-    Some(Tailnet {
-        id: text("StableID").unwrap_or(name).into(),
-        name: name.into(),
-    })
+    let hostname = super::discovery::hostname(&status["Self"]).map(str::to_owned);
+    Some((
+        Tailnet {
+            id: text("StableID").unwrap_or(name).into(),
+            name: name.into(),
+        },
+        hostname,
+    ))
 }
 
 pub(crate) fn local_ip() -> Option<String> {
@@ -184,11 +190,12 @@ mod tests {
     fn a_tailnet_is_known_by_its_own_id() {
         let status = |id: &str, ip: &str| {
             serde_json::to_vec(&serde_json::json!({"BackendState":"Running",
-                "Self":{"TailscaleIPs":[ip, "fd7a::1"]},
+                "Self":{"HostName":"work-mac","TailscaleIPs":[ip, "fd7a::1"]},
                 "CurrentTailnet":{"Name":"work.example","StableID":id}}))
             .unwrap()
         };
-        let known = identify(&status("T1", "100.64.1.1"), "100.64.1.1").unwrap();
+        let (known, hostname) = identify(&status("T1", "100.64.1.1"), "100.64.1.1").unwrap();
+        assert_eq!(hostname.as_deref(), Some("work-mac"));
         assert_eq!(
             (known.id.as_str(), known.name.as_str()),
             ("T1", "work.example")
@@ -196,7 +203,7 @@ mod tests {
         // An answer from before the switch.
         assert!(identify(&status("T1", "100.64.9.9"), "100.64.1.1").is_none());
         // An older Tailscale. Its update must not look like another tailnet.
-        let old = identify(&status("", "100.64.1.1"), "100.64.1.1").unwrap();
+        let (old, _) = identify(&status("", "100.64.1.1"), "100.64.1.1").unwrap();
         assert!(old.same(&known) && known.same(&old));
         let other = Tailnet {
             id: "T2".into(),

@@ -46,6 +46,31 @@ async fn connect(a: &Arc<Node>, b: &Arc<Node>) {
     y.unwrap();
 }
 
+#[cfg(desktop)]
+#[tokio::test]
+async fn connected_clients_follow_live_phone_links() {
+    let (host, _rx) = node("100.64.1.1");
+    let (phone, _phone_rx) = node(&Uuid::new_v4().to_string());
+    let ip = "100.64.1.2".to_string();
+    let (a, b) = tokio::io::duplex(4096);
+    let (x, y) = tokio::join!(
+        phone.link(a, Some(&host.id)),
+        host.link_from(b, None, Some(ip.clone()))
+    );
+    x.unwrap();
+    y.unwrap();
+    let clients = || host.graph.lock().unwrap().connected_clients();
+    assert_eq!(clients(), BTreeSet::from([ip]));
+    phone.stop.send_replace(true);
+    timeout(Duration::from_secs(3), async {
+        while !clients().is_empty() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
 async fn wait_for(node: &Node, dest: &Node, length: usize) {
     timeout(Duration::from_secs(3), async {
         loop {
@@ -384,6 +409,7 @@ async fn local_tailnet_host_and_second_client() {
         &desktop,
         ip.clone(),
         None,
+        Default::default(),
         sessions::Sessions::start(|_| {}),
     )
     .await

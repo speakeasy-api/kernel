@@ -29,7 +29,7 @@ impl Drop for Outgoing {
 
 pub(super) async fn outgoing(client: &Client) -> Result<Outgoing, String> {
     let runtime = client.runtime.lock().await;
-    let (ip, invites) = runtime
+    let (host, invites) = runtime
         .node
         .as_ref()
         .and_then(|node| node.hosting.get())
@@ -39,7 +39,7 @@ pub(super) async fn outgoing(client: &Client) -> Result<Outgoing, String> {
     }
     Ok(Outgoing {
         invitations: invites.clone(),
-        code: invites.issue(ip),
+        code: invites.issue(&host.id),
     })
 }
 

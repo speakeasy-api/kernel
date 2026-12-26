@@ -152,6 +152,7 @@ struct Server {
     sessions: Arc<Sessions>,
     metadata: Metadata,
     path: PathBuf,
+    hostname: Arc<Mutex<Option<String>>>,
     tailnet: Option<Tailnet>,
 }
 
@@ -161,6 +162,7 @@ impl Server {
         key: String,
         seeds: Vec<String>,
         tailnet: Option<Tailnet>,
+        hostname: Arc<Mutex<Option<String>>>,
         sessions: Arc<Sessions>,
     ) -> Result<Self, String> {
         let ip = address(&bind)?;
@@ -182,6 +184,7 @@ impl Server {
             rx,
             metadata: Metadata::load(&path).await?,
             path,
+            hostname,
             tailnet,
         })
     }
@@ -201,7 +204,17 @@ impl Server {
             self.metadata.update(&self.path, command, args).await?;
         }
         if command == "mesh_info" {
-            Ok(json!({"name": self.metadata.name, "states": self.sessions.status().await?}))
+            // Keep the override separate so a Tailscale rename follows through to clients.
+            let name = if self.metadata.name.is_empty() {
+                self.hostname
+                    .lock()
+                    .unwrap()
+                    .clone()
+                    .unwrap_or_else(|| self.node.id.clone())
+            } else {
+                self.metadata.name.clone()
+            };
+            Ok(json!({"name": name, "states": self.sessions.status().await?}))
         } else {
             let sessions = Value::Array(
                 self.metadata
@@ -304,7 +317,7 @@ impl Server {
                     tokio::spawn(async move {
                         use tokio::io::AsyncReadExt;
                         match timeout(CONNECT, socket.read_u8()).await {
-                            Ok(Ok(pair::LINK)) => { let _ = node.link(socket, None).await; }
+                            Ok(Ok(pair::LINK)) => { let _ = node.link_from(socket, None, Some(source.ip().to_string())).await; }
                             Ok(Ok(pair::JOIN)) => { let _ = timeout(CONNECT,invites.redeem(&mut socket, &welcome)).await; }
                             _ => (),
                         }
@@ -337,7 +350,7 @@ pub async fn enroll() -> Result<(), String> {
     pair::parse(&code)?;
     let mut saved = membership::load(SERVICE).await?;
     let local = recovery::interface().await?;
-    let tailnet = known(local.as_deref()).await;
+    let (tailnet, _) = known(local.as_deref()).await;
     if local.is_some() && saved.current(tailnet.as_ref(), local.as_deref()).is_some() {
         return Err(
             "Daemon is already enrolled on this tailnet. Stop it and use --daemon --forget before changing meshes."
@@ -353,10 +366,13 @@ pub async fn enroll() -> Result<(), String> {
     membership::save(SERVICE, &saved).await
 }
 
-async fn known(local: Option<&str>) -> Option<Tailnet> {
-    match tailnet::lookup(local?).await {
-        tailnet::Lookup::Known(tailnet) => Some(tailnet),
-        _ => None,
+async fn known(local: Option<&str>) -> (Option<Tailnet>, Option<String>) {
+    let Some(local) = local else {
+        return (None, None);
+    };
+    match tailnet::lookup(local).await {
+        tailnet::Lookup::Known(tailnet, hostname) => (Some(tailnet), hostname),
+        _ => (None, None),
     }
 }
 
@@ -402,7 +418,7 @@ pub async fn serve(
                 _ = tokio::time::sleep(Duration::from_secs(3)) => continue,
             }
         };
-        let tailnet = known(Some(&bind)).await;
+        let (tailnet, hostname) = known(Some(&bind)).await;
         // A key from the environment is for whichever tailnet this is.
         let current = if managed {
             meshes.current(tailnet.as_ref(), Some(&bind))
@@ -433,6 +449,7 @@ pub async fn serve(
             member.key.clone(),
             member.peers.iter().cloned().collect(),
             member.tailnet.clone(),
+            Arc::new(Mutex::new(hostname)),
             sessions.clone(),
         )
         .await?;
@@ -487,15 +504,24 @@ pub(super) async fn start_local(
     client: &Arc<Node>,
     bind: String,
     tailnet: Option<Tailnet>,
+    hostname: Arc<Mutex<Option<String>>>,
     sessions: Arc<Sessions>,
 ) -> Result<(), String> {
-    let server = Server::bind(bind.clone(), client.key.clone(), vec![], tailnet, sessions).await?;
+    let server = Server::bind(
+        bind.clone(),
+        client.key.clone(),
+        vec![],
+        tailnet,
+        hostname,
+        sessions,
+    )
+    .await?;
     let (a, b) = tokio::io::duplex(256 * 1024);
     let (local, remote) = tokio::join!(client.link(a, Some(&bind)), server.node.link(b, None));
     local.and(remote).map_err(|e| e.to_string())?;
     client
         .hosting
-        .set((bind, server.invites.clone()))
+        .set((server.node.clone(), server.invites.clone()))
         .map_err(|_| "Already hosting")?;
     let mut stop = client.stop.subscribe();
     tokio::spawn(server.run(async move {
@@ -524,6 +550,7 @@ mod tests {
             listener: TcpListener::bind("127.0.0.1:0").await.unwrap(),
             metadata: Metadata::default(),
             path: path.clone(),
+            hostname: Arc::new(Mutex::new(Some("work-mac".into()))),
             tailnet: None,
         };
         let (stop, done) = oneshot::channel();
@@ -569,6 +596,10 @@ mod tests {
                     .unwrap(),
                 json!({"name":name,"states":{}})
             );
+            let reset = desktop.call(address.clone(), "mesh_info".into(), json!({"name":""})).await.unwrap();
+            assert_eq!(reset["name"], "work-mac");
+            let info = phone.call(address.clone(), "mesh_info".into(), json!({})).await.unwrap();
+            assert_eq!(info["name"], "work-mac");
             let changes = json!({"changes":{"session":{"title":"From desktop"}}, "archiveChanges":{"root":"session"}});
             desktop
                 .call(address.clone(), "mesh_catalog".into(), changes)
@@ -588,7 +619,7 @@ mod tests {
         stop.send(()).unwrap();
         task.await.unwrap().unwrap();
         let reloaded = Metadata::load(&path).await.unwrap();
-        assert_eq!(reloaded.name, "ø".repeat(64));
+        assert!(reloaded.name.is_empty());
         assert_eq!(reloaded.catalog["session"]["title"], "From desktop");
         tokio::fs::remove_file(path).await.unwrap();
     }

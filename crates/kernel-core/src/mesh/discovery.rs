@@ -76,6 +76,17 @@ fn label(value: &Value) -> Option<&str> {
         .filter(|s| !s.is_empty() && !s.contains(char::is_control))
 }
 
+pub(super) fn hostname(peer: &Value) -> Option<&str> {
+    label(&peer["HostName"])
+        .filter(|name| !name.eq_ignore_ascii_case("localhost"))
+        .or_else(|| {
+            label(&peer["DNSName"])?
+                .split('.')
+                .next()
+                .filter(|s| !s.is_empty())
+        })
+}
+
 fn inventory(bytes: &[u8]) -> Result<Vec<Peer>, String> {
     let status: Value = serde_json::from_slice(bytes).map_err(|_| UNAVAILABLE)?;
     if status["BackendState"] != "Running" {
@@ -104,15 +115,7 @@ fn inventory(bytes: &[u8]) -> Result<Vec<Peer>, String> {
         if !seen.insert(ip) {
             continue;
         }
-        let name = label(&peer["HostName"])
-            .filter(|name| !name.eq_ignore_ascii_case("localhost"))
-            .or_else(|| {
-                label(&peer["DNSName"])?
-                    .split('.')
-                    .next()
-                    .filter(|s| !s.is_empty())
-            })
-            .unwrap_or(ip);
+        let name = hostname(peer).unwrap_or(ip);
         peers.push(Peer {
             ip: ip.into(),
             name: name.into(),
