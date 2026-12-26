@@ -16,7 +16,9 @@ export LC_ALL=C
 export PATH="$HOME/.local/bin:$HOME/.cargo/bin:$HOME/.bun/bin:$HOME/.npm-global/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
 fail() { echo "$1" >&2; exit 1; }
 os=$(uname -s)
-label=com.danielkov.kernel.daemon
+label=com.inlucent.kernel.daemon
+# The names before the app moved to its present identifier.
+former=com.danielkov.kernel
 case "$os" in
   Darwin)
     app=/Applications/Kernel.app
@@ -25,15 +27,16 @@ case "$os" in
     unit=$HOME/Library/LaunchAgents/$label.plist
     ;;
   Linux)
-    bin=$HOME/.local/share/com.danielkov.kernel/bin/kernel
+    bin=$HOME/.local/share/com.inlucent.kernel/bin/kernel
     unit=$HOME/.config/systemd/user/$label.service
     ;;
   *) fail 'SSH setup requires macOS or Linux.' ;;
 esac
-# Older desktop versions open a window for unrecognized options.
-current() { [ -x "$bin" ] && grep -aq -- --enroll "$bin"; }
+# Older versions can't pair with this one, and some open a window for
+# unrecognized options.
+current() { [ -x "$bin" ] && grep -aq -- "$label" "$bin"; }
 verify() {
-  [ ! -L "$1" ] && codesign --verify --deep --strict '-R=identifier "com.danielkov.kernel" and certificate leaf[subject.OU] = "TAMRUK8SL6"' "$1" || fail 'Kernel signature verification failed.'
+  [ ! -L "$1" ] && codesign --verify --deep --strict '-R=(identifier "com.inlucent.kernel" or identifier "com.danielkov.kernel") and certificate leaf[subject.OU] = "TAMRUK8SL6"' "$1" || fail 'Kernel signature verification failed.'
 }
 "#;
 
@@ -68,6 +71,11 @@ mv "$stage/Kernel.app" "$app"
 "#;
 
 const INSTALL_LINUX: &str = r#"
+data=$HOME/.local/share
+if [ -d "$data/$former" ] && [ ! -L "$data/$former" ] && [ ! -e "$data/com.inlucent.kernel" ]; then
+  mv "$data/$former" "$data/com.inlucent.kernel"
+  ln -s "$data/com.inlucent.kernel" "$data/$former"
+fi
 mkdir -p "$(dirname "$bin")"
 stage=$(mktemp "$bin.XXXXXXXX")
 trap 'rm -f "$stage"' EXIT
@@ -122,6 +130,8 @@ if [ "$os" = Darwin ]; then
 <key>ThrottleInterval</key><integer>30</integer>
 </dict></plist>
 EOF
+  launchctl bootout "$domain/$former.daemon" 2>/dev/null || :
+  rm -f "$HOME/Library/LaunchAgents/$former.daemon.plist"
   launchctl bootout "$domain/$label" 2>/dev/null || :
   launchctl bootstrap "$domain" "$unit"
 else
@@ -129,12 +139,14 @@ else
 [Unit]
 Description=Kernel session host
 [Service]
-ExecStart=%h/.local/share/com.danielkov.kernel/bin/kernel --daemon
+ExecStart=%h/.local/share/com.inlucent.kernel/bin/kernel --daemon
 Restart=on-failure
 RestartSec=30
 [Install]
 WantedBy=default.target
 EOF
+  systemctl --user disable --now "$former.daemon.service" 2>/dev/null || :
+  rm -f "$HOME/.config/systemd/user/$former.daemon.service"
   systemctl --user daemon-reload
   systemctl --user enable "$label.service"
   systemctl --user restart "$label.service"

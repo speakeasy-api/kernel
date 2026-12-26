@@ -30,6 +30,22 @@ struct Status {
     hosts: BTreeMap<String, Vec<String>>,
     reconnecting: bool,
     warning: Option<String>,
+    tailnet: Option<String>,
+    paused: Vec<Paused>,
+}
+
+/// A mesh of another tailnet.
+#[derive(Clone, Deserialize)]
+struct Paused {
+    network: String,
+    tailnet: Option<String>,
+    machines: usize,
+}
+
+impl Paused {
+    fn name(&self) -> &str {
+        self.tailnet.as_deref().unwrap_or("another tailnet")
+    }
 }
 
 impl Status {
@@ -84,6 +100,7 @@ enum Page {
     List,
     Host,
     Leave,
+    Forget(Paused),
     Invite {
         code: String,
         qr: Rc<QrCode>,
@@ -111,6 +128,7 @@ enum Operation {
     Join,
     Rename,
     Leave,
+    Forget,
     Request,
     Check,
     Install,
@@ -154,7 +172,7 @@ impl Operation {
             Self::Hide => "Closing invitation…",
             Self::Join | Self::Connect => "Pairing…",
             Self::Rename => "Saving name…",
-            Self::Leave => "Leaving mesh…",
+            Self::Leave | Self::Forget => "Leaving mesh…",
             Self::Request => "Waiting for approval on the other computer…",
             Self::Check => "Checking Kernel and harnesses…",
             Self::Install => "Installing Kernel. This can take a few minutes…",
@@ -190,7 +208,7 @@ pub(super) struct Machines {
 impl EventEmitter<MachineEvent> for Machines {}
 
 fn invitation_host(code: &str) -> Option<&str> {
-    let (host, key) = code.strip_prefix("kernel:pair:v1:")?.split_once(':')?;
+    let (host, key) = code.strip_prefix("kernel:pair:v2:")?.split_once(':')?;
     if !matches!(
         host.parse::<std::net::Ipv4Addr>().ok()?.octets(),
         [100, 64..=127, _, _]
@@ -359,6 +377,12 @@ impl Machines {
             Host => call("", "mesh_join", json!({"code":null}), cx),
             Show | Hide => call("", "mesh_invite", json!({"show":matches!(op,Show)}), cx),
             Leave => call("", "mesh_leave", json!({}), cx),
+            Forget => {
+                let Page::Forget(mesh) = &self.page else {
+                    unreachable!()
+                };
+                call("", "mesh_leave", json!({"network":mesh.network}), cx);
+            }
             Join | Rename => {
                 let Page::Name { host, code, .. } = &self.page else {
                     unreachable!()
@@ -495,6 +519,7 @@ impl Machines {
                 };
             }
             Hide => {}
+            Forget => self.navigate(Page::List),
             Leave => {
                 self.active = false;
                 self.page = Page::List;
@@ -649,7 +674,7 @@ fn button(
 fn run(label: &'static str, op: Operation, cx: &Context<Machines>) -> ui::Control {
     button(
         label,
-        if matches!(op, Operation::Leave) {
+        if matches!(op, Operation::Leave | Operation::Forget) {
             RED
         } else {
             TX
@@ -1186,7 +1211,46 @@ impl Machines {
                     }),
             );
         }
+        if !confirming {
+            view = view.children(s.paused.iter().map(|mesh| Self::paused_row(mesh, cx)));
+        }
         view
+    }
+
+    fn paused_row(mesh: &Paused, cx: &Context<Self>) -> impl IntoElement + use<> {
+        let name = mesh.name().to_owned();
+        let machines = match mesh.machines {
+            1 => "1 machine".into(),
+            n => format!("{n} machines"),
+        };
+        let page = mesh.clone();
+        row()
+            .id(SharedString::from(format!("mesh:{}", mesh.network)))
+            .mt(px(14.))
+            .pt(px(8.))
+            .gap(px(8.))
+            .border_t_1()
+            .border_color(rgb(EDGE))
+            .child(
+                col()
+                    .flex_1()
+                    .min_w_0()
+                    .child(div().truncate().child(name.clone()))
+                    .child(
+                        note(format!("{machines} · Switch Tailscale to it to connect"))
+                            .text_size(scaled(12.))
+                            .line_height(scaled(18.)),
+                    ),
+            )
+            .child(
+                button("Forget", MUTED, cx, move |this, _, _| {
+                    this.navigate(Page::Forget(page.clone()))
+                })
+                .label(format!("Forget the machines on {name}"))
+                .border_0()
+                .px(px(8.))
+                .min_h(px(44.)),
+            )
     }
 
     fn page(&self, w: &Window, s: &Status, cx: &Context<Self>) -> Div {
@@ -1200,6 +1264,12 @@ impl Machines {
                 })
                 .child(note("It loses access to your other machines. Pair it again to reconnect."))
                 .child(run("Disconnect", Operation::Leave, cx)),
+            Page::Forget(mesh) => body
+                .child(format!("Forget the machines on {}?", mesh.name()))
+                .child(note(
+                    "This device can’t connect to them until you pair it again.",
+                ))
+                .child(run("Forget", Operation::Forget, cx)),
             Page::Invite { issued, .. } if issued.elapsed() >= INVITATION => body
                 .child(
                     row()
@@ -1538,8 +1608,13 @@ impl Render for Machines {
                             .text_size(scaled(12.))
                             .text_color(rgb(MUTED))
                             .child(div().size(px(6.)).bg(rgb(GREEN)))
-                            .child("Tailscale")
-                            .child(mono().ml(px(2.)).child(ip.clone())),
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .child(s.tailnet.clone().unwrap_or_else(|| "Tailscale".into())),
+                            )
+                            .child(mono().flex_none().ml(px(2.)).child(ip.clone())),
                     );
                 }
                 if let Some(warning) = &s.warning
@@ -1650,12 +1725,12 @@ mod tests {
 
     #[test]
     fn review_requires_a_complete_tailnet_invitation() {
-        let code = format!("kernel:pair:v1:100.64.1.2:{}", "fe".repeat(32));
+        let code = format!("kernel:pair:v2:100.64.1.2:{}", "fe".repeat(32));
         assert_eq!(invitation_host(&code), Some("100.64.1.2"));
         assert_eq!(invitation_host(&code[..code.len() - 1]), None);
         assert_eq!(invitation_host(&code.replace("100.64", "100.128")), None);
         assert_eq!(invitation_host(&code.replace("fe", "zz")), None);
-        assert_eq!(invitation_host(&code.replace("v1", "v2")), None);
+        assert_eq!(invitation_host(&code.replace("v2", "v1")), None);
     }
 
     #[test]

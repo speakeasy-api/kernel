@@ -17,7 +17,7 @@ pub struct Peer {
     pub online: bool,
 }
 
-fn cli() -> Option<PathBuf> {
+pub(super) fn cli() -> Option<PathBuf> {
     let exe = if cfg!(windows) {
         "tailscale.exe"
     } else {
@@ -38,7 +38,7 @@ fn cli() -> Option<PathBuf> {
         .find(|path| path.is_absolute() && path.is_file())
 }
 
-async fn status(path: PathBuf) -> Result<Vec<u8>, String> {
+pub(super) async fn status(path: PathBuf) -> Result<Vec<u8>, String> {
     let mut command = Command::new(path);
     #[cfg(windows)]
     command.creation_flags(0x08000000); // CREATE_NO_WINDOW

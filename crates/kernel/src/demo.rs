@@ -491,6 +491,8 @@ impl World {
             active: None,
             mesh: json!({
                 "mobile":cfg!(mobile), "joined":true, "network":NETWORK, "local":LOCAL,
+                "tailnet":"harbor.example",
+                "paused":[{"network":"home", "tailnet":"maya@home.example", "machines":2}],
                 "hosting":if cfg!(mobile) { Value::Null } else { json!(LOCAL) },
                 "inviting":false, "reconnecting":false, "warning":null,
                 "known":[STUDIO, BUILDER, LAPTOP],
@@ -1555,11 +1557,15 @@ impl Demo {
             ]),
             "mesh_invite" => {
                 self.world.mesh["inviting"] = args["show"].clone();
-                json!(format!("kernel:pair:v1:{LOCAL}:{}", "d3".repeat(32)))
+                json!(format!("kernel:pair:v2:{LOCAL}:{}", "d3".repeat(32)))
             }
             "mesh_join" => {
                 self.world.mesh = World::new("machines").mesh;
                 json!(if args["code"].is_string() { STUDIO } else { LOCAL })
+            }
+            "mesh_leave" if args["network"].is_string() => {
+                self.world.mesh["paused"] = json!([]);
+                Value::Null
             }
             "mesh_leave" => {
                 let local = self.world.mesh["local"].clone();

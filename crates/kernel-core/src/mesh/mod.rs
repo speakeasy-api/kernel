@@ -13,6 +13,7 @@ mod recovery;
 pub(crate) use recovery::supervise;
 mod pair;
 use membership::Membership;
+use tailnet::Tailnet;
 #[cfg(desktop)]
 mod attachments;
 #[cfg(all(desktop, unix))]
@@ -46,6 +47,10 @@ use wire::{address, Body, Frame, Routes, PORT};
 
 const DEPTH: usize = 12;
 const CONNECT: Duration = Duration::from_secs(5);
+fn valid_key(key: &str) -> bool {
+    key.len() == 64 && key.bytes().all(|c| c.is_ascii_hexdigit())
+}
+
 type Response = Result<Value, String>;
 type Pending = HashMap<String, (String, oneshot::Sender<Response>)>;
 
@@ -138,7 +143,7 @@ impl Node {
         key: String,
         inbox: mpsc::Sender<(String, Body)>,
     ) -> Result<Arc<Self>, String> {
-        if key.len() != 64 || !key.bytes().all(|c| c.is_ascii_hexdigit()) {
+        if !valid_key(&key) {
             return Err("Enter a 64-digit hexadecimal mesh key".into());
         }
         Ok(Arc::new(Self {
@@ -438,6 +443,17 @@ pub struct Status {
     local: Option<String>,
     hosting: Option<String>,
     inviting: bool,
+    /// The connected tailnet, where it is known.
+    tailnet: Option<String>,
+    /// The meshes of other tailnets. They wait until this device is back there.
+    paused: Vec<Paused>,
+}
+
+#[derive(Serialize)]
+pub struct Paused {
+    network: String,
+    tailnet: Option<String>,
+    machines: usize,
 }
 
 pub async fn mesh_status(app: AppHandle, client: &Client) -> Result<Status, String> {
@@ -488,39 +504,38 @@ async fn join(
         .await?
         .ok_or("Connect Tailscale to use the device mesh.")?;
     let mut runtime = client.runtime.lock().await;
-    runtime.restore(&app).await?;
-    let (host, desired) = if let Some(code) = code {
-        if runtime.member.is_some() {
+    runtime.locate(&app, Some(&local)).await?;
+    let (host, mut desired) = if let Some(code) = code {
+        if runtime.member().is_some() {
             return Err(
                 "Disconnect this device in Machines before you pair it with another group.".into(),
             );
         }
-        let (host, key) = pair::join(&code).await?;
-        (
-            host.clone(),
-            Membership {
-                key,
-                hosting: host_after_pairing,
-                peers: BTreeSet::from([host]),
-            },
-        )
+        let (host, welcome) = pair::join(&code).await?;
+        let mut member = Membership::new(welcome.key, host_after_pairing);
+        member.peers.insert(host.clone());
+        member.tailnet = welcome.tailnet;
+        (host, member)
     } else {
         #[cfg(mobile)]
         return Err("Scan a Kernel pairing code.".into());
         #[cfg(desktop)]
         {
-            let mut desired = runtime.member.clone().unwrap_or_else(|| Membership {
-                key: pair::random_key(),
-                hosting: true,
-                peers: BTreeSet::new(),
-            });
+            let mut desired = runtime
+                .member()
+                .cloned()
+                .unwrap_or_else(|| Membership::new(pair::random_key(), true));
             desired.hosting = true;
             (local.clone(), desired)
         }
     };
     // A redeemed invitation is single-use. Keep the membership even if the
     // network drops before the authenticated link can be established.
-    runtime.member = Some(desired);
+    if let Some(tailnet) = runtime.tailnet() {
+        desired.tailnet = Some(tailnet.clone());
+    }
+    desired.address = Some(local.clone());
+    runtime.enter(desired);
     runtime.reconcile(&app, client, Some(&local)).await;
     if (host_after_pairing || host == local) && runtime.status(Some(local)).hosting.is_none() {
         return Err(runtime
@@ -542,27 +557,19 @@ async fn join(
     }
     Ok(host)
 }
-pub async fn mesh_leave(app: AppHandle, client: &Client) -> Result<(), String> {
+/// Leave the current mesh, or a paused one by its network.
+pub async fn mesh_leave(
+    app: AppHandle,
+    client: &Client,
+    network: Option<String>,
+) -> Result<(), String> {
     let mut runtime = client.runtime.lock().await;
+    let current = runtime.leave(&app, network.as_deref()).await?;
     #[cfg(desktop)]
-    {
-        runtime.restore(&app).await?;
-        if let Some(key) = runtime
-            .member
-            .as_ref()
-            .filter(|m| m.hosting)
-            .map(|m| m.key.clone())
-        {
-            runtime.disconnect();
-            workspaces::leave(&key).await?;
-        }
-    }
-    membership::clear(app.identifier).await?;
-    runtime.forget();
-    #[cfg(desktop)]
-    if let Some(sessions) = client.sessions.get() {
+    if let Some(sessions) = client.sessions.get().filter(|_| current) {
         sessions.leave();
     }
+    let _ = current;
     Ok(())
 }
 pub async fn mesh_call(client: &Client, host: String, command: String, args: Value) -> Response {

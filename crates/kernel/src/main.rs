@@ -175,7 +175,7 @@ fn storage_root() -> Result<PathBuf, String> {
             .filter(|p| p.is_absolute())
             .unwrap_or_else(|| home.join(".local/share"))
     };
-    Ok(base.join("com.danielkov.kernel"))
+    Ok(base.join(kernel_core::IDENTIFIER))
 }
 
 #[derive(Default)]
@@ -829,6 +829,10 @@ fn main() {
     // Demo mode stops here for the list and never runs the backend's startup.
     if demo::init() || (!demo::active() && kernel_core::bootstrap()) {
         return;
+    }
+    #[cfg(not(target_os = "ios"))]
+    if !demo::active() && !bench::requested() {
+        kernel_core::adopt_data();
     }
     #[cfg(target_os = "ios")]
     let application = gpui_platform::application();

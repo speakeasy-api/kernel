@@ -7,13 +7,16 @@ import shutil
 import subprocess
 
 
-REQUIREMENT = 'identifier "com.danielkov.kernel" and certificate leaf[subject.OU] = "TAMRUK8SL6"'
+TEAM = 'certificate leaf[subject.OU] = "TAMRUK8SL6"'
+REQUIREMENT = f'identifier "com.inlucent.kernel" and {TEAM}'
+# An installed copy can still have the earlier identifier.
+INSTALLED = f'(identifier "com.inlucent.kernel" or identifier "com.danielkov.kernel") and {TEAM}'
 
 
-def verify(app):
+def verify(app, requirement=REQUIREMENT):
     if app.is_symlink() or not app.is_dir():
         raise ValueError(f"Expected an app bundle at {app}")
-    subprocess.run(["codesign", "--verify", "--deep", "--strict", f"-R={REQUIREMENT}", app], check=True)
+    subprocess.run(["codesign", "--verify", "--deep", "--strict", f"-R={requirement}", app], check=True)
 
 
 def install(build, destination):
@@ -22,7 +25,7 @@ def install(build, destination):
         build.rename(destination)
         return
 
-    verify(destination)
+    verify(destination, INSTALLED)
     # macOS RENAME_SWAP keeps the installed path available throughout the update.
     # The previous app ends up at the disposable build path, not in Applications.
     libc = ctypes.CDLL(None, use_errno=True)

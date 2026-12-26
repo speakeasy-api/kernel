@@ -6,12 +6,21 @@ use chacha20poly1305::{aead::Aead, ChaCha20Poly1305, KeyInit};
 use chacha20poly1305::{aead::OsRng, AeadCore};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
-const PREFIX: &str = "kernel:pair:v1:";
+const PREFIX: &str = "kernel:pair:v2:";
+const MAX_WELCOME: usize = 1024;
 pub const JOIN: u8 = 1;
 pub const LINK: u8 = 2;
 const INVALID: &str = "Not a Kernel pairing code. Scan the QR code in Machines.";
 const EXPIRED: &str =
     "This pairing code expired or was already used. Show a new code on the other computer.";
+
+/// What a new device receives.
+#[derive(Clone, Debug, PartialEq, Serialize, serde::Deserialize)]
+pub(super) struct Welcome {
+    pub key: String,
+    /// A phone can't ask Tailscale which tailnet it is on, so the host says it.
+    pub tailnet: Option<Tailnet>,
+}
 
 #[cfg(desktop)]
 pub(crate) fn random_key() -> String {
@@ -84,7 +93,7 @@ impl Invitations {
     pub async fn redeem(
         &self,
         io: &mut (impl AsyncRead + AsyncWrite + Unpin),
-        key: &str,
+        welcome: &Welcome,
     ) -> io::Result<()> {
         let token = self.token().ok_or_else(|| io::Error::other(EXPIRED))?;
         wire::authenticate(io, token.as_bytes(), false).await?;
@@ -96,9 +105,10 @@ impl Invitations {
             .ok_or_else(|| io::Error::other(EXPIRED))?;
         let nonce = ChaCha20Poly1305::generate_nonce(&mut OsRng);
         let sealed = cipher(&token)
-            .encrypt(&nonce, key.as_bytes())
+            .encrypt(&nonce, serde_json::to_vec(welcome)?.as_slice())
             .map_err(|_| io::Error::other("Could not seal invitation"))?;
         io.write_all(&nonce).await?;
+        io.write_u16(sealed.len() as u16).await?;
         io.write_all(&sealed).await
     }
 }
@@ -106,24 +116,32 @@ impl Invitations {
 async fn receive(
     io: &mut (impl AsyncRead + AsyncWrite + Unpin),
     token: &str,
-) -> Result<String, String> {
+) -> Result<Welcome, String> {
     wire::authenticate(io, token.as_bytes(), true)
         .await
         .map_err(|_| EXPIRED)?;
     let mut nonce = [0; 12];
-    let mut sealed = [0; 80];
     io.read_exact(&mut nonce).await.map_err(|_| EXPIRED)?;
+    let size = io.read_u16().await.map_err(|_| EXPIRED)? as usize;
+    if size > MAX_WELCOME {
+        return Err(INVALID.into());
+    }
+    let mut sealed = vec![0; size];
     io.read_exact(&mut sealed).await.map_err(|_| EXPIRED)?;
-    let key = cipher(token)
+    let bytes = cipher(token)
         .decrypt((&nonce).into(), sealed.as_slice())
         .map_err(|_| INVALID)?;
-    String::from_utf8(key).map_err(|_| INVALID.into())
+    let welcome: Welcome = serde_json::from_slice(&bytes).map_err(|_| INVALID)?;
+    if !valid_key(&welcome.key) {
+        return Err(INVALID.into());
+    }
+    Ok(welcome)
 }
 
-pub(super) async fn join(code: &str) -> Result<(String, String), String> {
+pub(super) async fn join(code: &str) -> Result<(String, Welcome), String> {
     let (host, token) = parse(code)?;
     let ip = address(host)?;
-    let key = timeout(CONNECT, async {
+    let welcome = timeout(CONNECT, async {
         let mut stream = TcpStream::connect((ip, PORT)).await.map_err(|_| {
             "Cannot reach the other computer. Check Tailscale and make sure Kernel is hosting there."
         })?;
@@ -135,7 +153,7 @@ pub(super) async fn join(code: &str) -> Result<(String, String), String> {
     })
     .await
     .map_err(|_| "Pairing timed out. Check Tailscale and the other computer’s firewall.")??;
-    Ok((host.into(), key))
+    Ok((host.into(), welcome))
 }
 
 #[cfg(all(test, desktop))]
@@ -144,9 +162,15 @@ mod tests {
     #[tokio::test]
     async fn invitations_require_proof_and_are_single_use() {
         let invites = Invitations::default();
-        let key = random_key();
+        let key = Welcome {
+            key: random_key(),
+            tailnet: Some(Tailnet {
+                id: "T1".into(),
+                name: "work.example".into(),
+            }),
+        };
         let code = invites.issue("100.64.1.2");
-        assert!(!code.contains(&key));
+        assert!(!code.contains(&key.key));
         let (_, token) = parse(&code).unwrap();
         let (mut a, mut b) = tokio::io::duplex(256);
         let wrong = random_key();

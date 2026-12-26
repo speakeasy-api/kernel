@@ -1,5 +1,6 @@
 //! Membership outlives individual listeners, TCP links and interface changes.
 use super::*;
+use membership::Meshes;
 use std::time::Instant;
 
 #[derive(Default)]
@@ -46,6 +47,33 @@ pub(super) async fn interface() -> Result<Option<String>, String> {
         .map_err(|e| e.to_string())
 }
 
+/// Whether a machine of this mesh is reachable from here.
+async fn answers(member: &Membership, local: &str) -> bool {
+    let try_one = |host: String| {
+        let key = member.key.clone();
+        async move {
+            let ip = address(&host).ok()?;
+            let mut stream = TcpStream::connect((ip, PORT)).await.ok()?;
+            tokio::io::AsyncWriteExt::write_u8(&mut stream, pair::LINK)
+                .await
+                .ok()?;
+            wire::authenticate(&mut stream, key.as_bytes(), true)
+                .await
+                .ok()
+        }
+    };
+    let mut tries = tokio::task::JoinSet::new();
+    for host in member.peers.iter().filter(|ip| *ip != local).take(8) {
+        tries.spawn(timeout(Duration::from_secs(3), try_one(host.clone())));
+    }
+    while let Some(result) = tries.join_next().await {
+        if matches!(result, Ok(Ok(Some(())))) {
+            return true;
+        }
+    }
+    false
+}
+
 // Desktop recovery continues even when the window is hidden.
 pub(crate) async fn supervise(app: AppHandle) {
     let mut tick = interval(Duration::from_secs(5));
@@ -61,26 +89,49 @@ pub(crate) async fn supervise(app: AppHandle) {
     }
 }
 
+/// How long an answer about the tailnet holds while the address stays the same.
+const TAILNET: Duration = Duration::from_secs(30);
+
 #[derive(Default)]
 pub(super) struct Runtime {
     loaded: bool,
     interrupted: BTreeSet<String>,
-    saved: Option<Membership>,
-    pub(super) member: Option<Membership>,
+    saved: Meshes,
+    meshes: Meshes,
+    /// The key of the mesh for this tailnet, which comes first in `meshes`.
+    active: Option<String>,
     pub(super) node: Option<Arc<Node>>,
     local: Option<String>,
+    tailnet: Option<Tailnet>,
+    asked: Option<Instant>,
+    failures: u8,
     pub(super) warning: Option<String>,
 }
 
 impl Runtime {
     pub(super) async fn restore(&mut self, app: &AppHandle) -> Result<(), String> {
         if !self.loaded {
-            let stored = membership::load(app.identifier).await?;
-            self.saved = stored.clone();
-            self.member = stored;
+            self.saved = membership::load(app.identifier).await?;
+            self.meshes = self.saved.clone();
             self.loaded = true;
         }
         Ok(())
+    }
+
+    pub(super) fn member(&self) -> Option<&Membership> {
+        let key = self.active.as_ref()?;
+        self.meshes.meshes.iter().find(|m| m.key == *key)
+    }
+
+    pub(super) fn tailnet(&self) -> Option<&Tailnet> {
+        self.tailnet.as_ref()
+    }
+
+    /// Connected to a tailnet that has no mesh yet. Until the first look, that
+    /// isn't known.
+    #[cfg(desktop)]
+    pub(super) fn unpaired(&self) -> bool {
+        self.local.is_some() && self.asked.is_some() && self.active.is_none()
     }
 
     pub(super) fn disconnect(&mut self) {
@@ -100,16 +151,50 @@ impl Runtime {
         std::mem::take(&mut self.interrupted)
     }
 
-    pub(super) fn forget(&mut self) {
+    pub(super) fn enter(&mut self, member: Membership) {
         self.disconnect();
-        *self = Self {
-            loaded: true,
-            ..Self::default()
+        self.active = Some(member.key.clone());
+        self.meshes.enter(member);
+    }
+
+    /// Forget a mesh. Returns whether it was the current one.
+    pub(super) async fn leave(
+        &mut self,
+        app: &AppHandle,
+        network: Option<&str>,
+    ) -> Result<bool, String> {
+        self.restore(app).await?;
+        self.remember();
+        let active = self.member().map(Membership::network);
+        let Some(network) = network.or(active.as_deref()) else {
+            return Ok(false);
         };
+        let mut rest = self.meshes.clone();
+        rest.meshes.retain(|m| m.network() != network);
+        if active.as_deref() == Some(network) {
+            self.disconnect();
+        }
+        membership::save(app.identifier, &rest).await?;
+        self.saved = rest;
+        Ok(self.forget(network))
+    }
+
+    pub(super) fn forget(&mut self, network: &str) -> bool {
+        let current = self.member().is_some_and(|m| m.network() == network);
+        if current {
+            self.disconnect();
+            self.active = None;
+            self.interrupted.clear();
+        }
+        self.meshes.meshes.retain(|m| m.network() != network);
+        current
     }
 
     pub(super) fn remember(&mut self) {
-        if let (Some(member), Some(node)) = (&mut self.member, &self.node) {
+        let (Some(node), Some(key)) = (&self.node, &self.active) else {
+            return;
+        };
+        if let Some(member) = self.meshes.meshes.iter_mut().find(|m| m.key == *key) {
             member.peers.extend(
                 node.graph
                     .lock()
@@ -122,6 +207,75 @@ impl Runtime {
         }
     }
 
+    /// Find out which tailnet this device is on and switch to its mesh.
+    pub(super) async fn locate(
+        &mut self,
+        app: &AppHandle,
+        local: Option<&str>,
+    ) -> Result<(), String> {
+        self.restore(app).await?;
+        self.remember();
+        if self.local.as_deref() != local {
+            self.disconnect();
+            self.local = local.map(str::to_owned);
+            self.tailnet = None;
+            self.asked = None;
+        }
+        let mut probe = false;
+        if let Some(local) = local.filter(|_| self.asked.is_none_or(|at| at.elapsed() >= TAILNET)) {
+            match tailnet::lookup(local).await {
+                tailnet::Lookup::Known(tailnet) => {
+                    self.tailnet = Some(tailnet);
+                    self.failures = 0;
+                    self.asked = Some(Instant::now());
+                }
+                tailnet::Lookup::Unavailable => {
+                    probe = true;
+                    self.asked = Some(Instant::now());
+                }
+                // It can fail for a moment during a switch, or always.
+                tailnet::Lookup::Failed => {
+                    self.failures += 1;
+                    if self.failures >= 3 {
+                        self.failures = 0;
+                        probe = true;
+                        self.asked = Some(Instant::now());
+                    }
+                }
+            }
+        }
+        let mut current = self.meshes.current(self.tailnet.as_ref(), local);
+        // Tailscale gave this device another address, and there is nothing to
+        // ask about the tailnet. The mesh whose machines answer is the one.
+        if let Some(local) = local.filter(|_| probe && current.is_none()) {
+            for (i, member) in self.meshes.meshes.iter().enumerate() {
+                if answers(member, local).await {
+                    current = Some(i);
+                    break;
+                }
+            }
+        }
+        let Some(i) = current else {
+            self.disconnect();
+            self.active = None;
+            return Ok(());
+        };
+        let mut member = self.meshes.meshes[i].clone();
+        if self.active.as_ref() != Some(&member.key) {
+            self.disconnect();
+            self.active = Some(member.key.clone());
+        }
+        if let Some(local) = local {
+            member.peers.remove(local);
+            member.address = Some(local.into());
+            if self.tailnet.is_some() {
+                member.tailnet.clone_from(&self.tailnet);
+            }
+        }
+        self.meshes.enter(member);
+        Ok(())
+    }
+
     pub(super) async fn reconcile(
         &mut self,
         app: &AppHandle,
@@ -129,28 +283,19 @@ impl Runtime {
         local: Option<&str>,
     ) {
         self.warning = None;
-        if let Err(error) = self.restore(app).await {
+        if let Err(error) = self.locate(app, local).await {
             self.warning = Some(error);
             return;
         }
-        self.remember();
-        if self.local.as_deref() != local {
-            self.disconnect();
-            self.local = local.map(str::to_owned);
-        }
-        let Some(member) = self.member.as_mut() else {
-            return;
-        };
-        if let Some(local) = local {
-            member.peers.remove(local);
-        }
-        if self.saved.as_ref() != Some(member) {
-            match membership::save(app.identifier, member).await {
-                Ok(()) => self.saved = Some(member.clone()),
+        if self.saved != self.meshes {
+            match membership::save(app.identifier, &self.meshes).await {
+                Ok(()) => self.saved = self.meshes.clone(),
                 Err(e) => self.warning = Some(format!("Could not remember this mesh: {e}")),
             }
         }
-        let Some(local) = local else { return };
+        let Some(local) = local.filter(|_| self.active.is_some()) else {
+            return;
+        };
         if let Err(error) = self.connect(app, client, local).await {
             self.warning = Some(error);
         }
@@ -162,7 +307,7 @@ impl Runtime {
         _client: &Client,
         _local: &str,
     ) -> Result<(), String> {
-        let member = self.member.as_ref().unwrap();
+        let member = self.member().ok_or("Join a mesh first")?.clone();
         if self.node.is_none() {
             let (tx, mut rx) = mpsc::channel(128);
             let node = Node::new(Uuid::new_v4().to_string(), member.key.clone(), tx)?;
@@ -184,7 +329,8 @@ impl Runtime {
         if member.hosting {
             let node = self.node.as_ref().unwrap();
             if node.hosting.get().is_none() {
-                daemon::start_local(node, _local.into(), _client.sessions(app)).await?;
+                let sessions = _client.sessions(app);
+                daemon::start_local(node, _local.into(), member.tailnet, sessions).await?;
             } else if !node.graph.lock().unwrap().links.contains_key(_local) {
                 // The listener exited. A fresh node owns the replacement listener.
                 self.disconnect();
@@ -202,12 +348,9 @@ impl Runtime {
         hosts.retain(|k, _| address(k).is_ok());
         #[cfg(desktop)]
         let hosted = self.node.as_ref().and_then(|node| node.hosting.get());
-        let known = self
-            .member
-            .as_ref()
-            .map(|m| m.peers.clone())
-            .unwrap_or_default();
-        let reconnecting = self.member.as_ref().is_some_and(|m| {
+        let member = self.member();
+        let known = member.map(|m| m.peers.clone()).unwrap_or_default();
+        let reconnecting = member.is_some_and(|m| {
             local.is_none()
                 || known.iter().any(|id| !hosts.contains_key(id))
                 || (m.hosting && !local.as_ref().is_some_and(|ip| hosts.contains_key(ip)))
@@ -219,11 +362,24 @@ impl Runtime {
             known,
             reconnecting,
             warning: self.warning.clone(),
-            network: self
-                .member
+            network: member.map(Membership::network),
+            joined: member.is_some(),
+            tailnet: self
+                .tailnet
                 .as_ref()
-                .map(|m| format!("{:x}", Sha256::digest(m.key.as_bytes()))),
-            joined: self.member.is_some(),
+                .or(member.and_then(|m| m.tailnet.as_ref()))
+                .map(|t| t.name.clone()),
+            paused: self
+                .meshes
+                .meshes
+                .iter()
+                .filter(|m| self.active.as_ref() != Some(&m.key))
+                .map(|m| Paused {
+                    network: m.network(),
+                    tailnet: m.tailnet.as_ref().map(|t| t.name.clone()),
+                    machines: m.peers.len(),
+                })
+                .collect(),
             #[cfg(desktop)]
             hosting: hosted.map(|(ip, _)| ip.clone()),
             #[cfg(desktop)]

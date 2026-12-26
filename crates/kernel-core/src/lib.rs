@@ -17,7 +17,12 @@ pub mod recall;
 #[cfg(desktop)]
 mod startup;
 #[cfg(desktop)]
+pub use startup::adopt_data;
+#[cfg(desktop)]
 use startup::data_dir;
+
+/// The bundle identifier, which also names the data folder and credentials.
+pub const IDENTIFIER: &str = "com.inlucent.kernel";
 
 use serde::{de::DeserializeOwned, Serialize};
 use serde_json::Value;
@@ -56,8 +61,14 @@ pub fn bootstrap() -> bool {
         }
         Some("--management-stdio") => management_stdio().map_err(|e| e.to_string()),
         #[cfg(all(desktop, unix))]
-        Some("--session-host") => startup::session_host().map_err(|e| e.to_string()),
-        Some("--daemon") => startup::daemon(),
+        Some("--session-host") => {
+            adopt_data();
+            startup::session_host().map_err(|e| e.to_string())
+        }
+        Some("--daemon") => {
+            adopt_data();
+            startup::daemon()
+        }
         _ => {
             #[cfg(all(desktop, unix))]
             {
@@ -126,7 +137,7 @@ impl Service {
         let app = AppHandle {
             client: Arc::default(),
             events: Events(Arc::new(emit)),
-            identifier: "com.danielkov.kernel",
+            identifier: IDENTIFIER,
             #[cfg(desktop)]
             version: env!("CARGO_PKG_VERSION"),
         };
@@ -170,7 +181,10 @@ impl Service {
                 };
                 value(mesh::mesh_join(app.clone(), client, code).await?)
             }
-            "mesh_leave" => value(mesh::mesh_leave(app.clone(), client).await?),
+            "mesh_leave" => {
+                let network = args["network"].as_str().map(str::to_owned);
+                value(mesh::mesh_leave(app.clone(), client, network).await?)
+            }
             "mesh_call" => {
                 mesh::mesh_call(
                     client,

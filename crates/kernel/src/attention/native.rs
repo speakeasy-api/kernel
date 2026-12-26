@@ -61,7 +61,7 @@ mod gpui_backend {
 
     pub fn init(cx: &mut App) {
         // Windows refuses toasts from an unidentified app; set before any window.
-        cx.set_app_identity("com.danielkov.kernel", "Kernel");
+        cx.set_app_identity(kernel_core::IDENTIFIER, "Kernel");
         cx.on_system_notification_response(|response, _| {
             if let Ok(target) = serde_json::from_str(&response.tag) {
                 OPENED.set(Some(target));

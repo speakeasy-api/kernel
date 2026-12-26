@@ -1,5 +1,6 @@
 use super::sessions::Sessions;
 use super::*;
+use membership::Meshes;
 use serde_json::json;
 use std::path::PathBuf;
 use tokio::net::TcpListener;
@@ -151,6 +152,7 @@ struct Server {
     sessions: Arc<Sessions>,
     metadata: Metadata,
     path: PathBuf,
+    tailnet: Option<Tailnet>,
 }
 
 impl Server {
@@ -158,6 +160,7 @@ impl Server {
         bind: String,
         key: String,
         seeds: Vec<String>,
+        tailnet: Option<Tailnet>,
         sessions: Arc<Sessions>,
     ) -> Result<Self, String> {
         let ip = address(&bind)?;
@@ -179,6 +182,7 @@ impl Server {
             rx,
             metadata: Metadata::load(&path).await?,
             path,
+            tailnet,
         })
     }
 
@@ -295,12 +299,13 @@ impl Server {
                     };
                     if address(&source.ip().to_string()).is_err() { continue; }
                     let node = self.node.clone();
-                    let invites=self.invites.clone();
+                    let invites = self.invites.clone();
+                    let welcome = pair::Welcome { key: node.key.clone(), tailnet: self.tailnet.clone() };
                     tokio::spawn(async move {
                         use tokio::io::AsyncReadExt;
                         match timeout(CONNECT, socket.read_u8()).await {
                             Ok(Ok(pair::LINK)) => { let _ = node.link(socket, None).await; }
-                            Ok(Ok(pair::JOIN)) => { let _ = timeout(CONNECT,invites.redeem(&mut socket,&node.key)).await; }
+                            Ok(Ok(pair::JOIN)) => { let _ = timeout(CONNECT,invites.redeem(&mut socket, &welcome)).await; }
                             _ => (),
                         }
                     });
@@ -316,7 +321,7 @@ impl Server {
 }
 
 // An explicitly managed daemon never reads or changes the desktop's membership.
-const SERVICE: &str = "com.danielkov.kernel.daemon";
+const SERVICE: &str = "com.inlucent.kernel.daemon";
 
 /// Receive the single-use invitation on stdin, never in argv or a service file.
 pub async fn enroll() -> Result<(), String> {
@@ -330,22 +335,29 @@ pub async fn enroll() -> Result<(), String> {
         return Err("Invitation too long".into());
     }
     pair::parse(&code)?;
-    if membership::load(SERVICE).await?.is_some() {
+    let mut saved = membership::load(SERVICE).await?;
+    let local = recovery::interface().await?;
+    let tailnet = known(local.as_deref()).await;
+    if local.is_some() && saved.current(tailnet.as_ref(), local.as_deref()).is_some() {
         return Err(
-            "Daemon is already enrolled. Stop it and use --daemon --forget before changing meshes."
+            "Daemon is already enrolled on this tailnet. Stop it and use --daemon --forget before changing meshes."
                 .into(),
         );
     }
-    let (host, key) = pair::join(&code).await?;
-    membership::save(
-        SERVICE,
-        &Membership {
-            key,
-            hosting: true,
-            peers: BTreeSet::from([host]),
-        },
-    )
-    .await
+    let (host, welcome) = pair::join(&code).await?;
+    let mut member = Membership::new(welcome.key, true);
+    member.peers.insert(host);
+    member.tailnet = tailnet.or(welcome.tailnet);
+    member.address = local;
+    saved.enter(member);
+    membership::save(SERVICE, &saved).await
+}
+
+async fn known(local: Option<&str>) -> Option<Tailnet> {
+    match tailnet::lookup(local?).await {
+        tailnet::Lookup::Known(tailnet) => Some(tailnet),
+        _ => None,
+    }
 }
 
 pub async fn serve(
@@ -355,40 +367,27 @@ pub async fn serve(
     forget: bool,
 ) -> Result<(), String> {
     if forget {
-        if let Some(member) = membership::load(SERVICE).await? {
-            workspaces::leave(&member.key).await?;
-        }
-        return membership::clear(SERVICE).await;
+        return membership::save(SERVICE, &Meshes::default()).await;
     }
     for id in &addresses {
         address(id)?;
     }
     let fixed = addresses.first().cloned();
     let managed = key.is_none();
-    let mut member = if let Some(key) = key {
-        if key.len() != 64 || !key.bytes().all(|c| c.is_ascii_hexdigit()) {
+    let mut meshes = if let Some(key) = key {
+        if !valid_key(&key) {
             return Err("Set KERNEL_MESH_KEY to 32 random bytes in hex".into());
         }
-        Membership {
-            key,
-            hosting: true,
-            peers: BTreeSet::new(),
-        }
-    } else if let Some(saved) = membership::load(SERVICE).await? {
-        saved
-    } else if pair {
-        Membership {
-            key: pair::random_key(),
-            hosting: true,
-            peers: BTreeSet::new(),
+        Meshes {
+            meshes: vec![Membership::new(key, true)],
         }
     } else {
-        return Err("Use --pair once or set KERNEL_MESH_KEY".into());
+        membership::load(SERVICE).await?
     };
-    member.peers.extend(addresses.into_iter().skip(1));
-    if managed {
-        membership::save(SERVICE, &member).await?;
+    if meshes.meshes.is_empty() && !pair {
+        return Err("Use --pair once or set KERNEL_MESH_KEY".into());
     }
+    let seeds: Vec<_> = addresses.into_iter().skip(1).collect();
     let sessions = Sessions::start(|_| {});
     let mut invite = pair;
     let shutdown = tokio::signal::ctrl_c();
@@ -403,11 +402,37 @@ pub async fn serve(
                 _ = tokio::time::sleep(Duration::from_secs(3)) => continue,
             }
         };
+        let tailnet = known(Some(&bind)).await;
+        // A key from the environment is for whichever tailnet this is.
+        let current = if managed {
+            meshes.current(tailnet.as_ref(), Some(&bind))
+        } else {
+            Some(0)
+        };
+        let mut member = match current {
+            Some(i) => meshes.meshes[i].clone(),
+            None if invite => Membership::new(pair::random_key(), true),
+            // Wait for a tailnet that has a mesh.
+            None => {
+                tokio::select! {
+                    _ = &mut shutdown => break,
+                    _ = tokio::time::sleep(Duration::from_secs(10)) => continue,
+                }
+            }
+        };
+        member.peers.extend(seeds.iter().cloned());
         member.peers.remove(&bind);
+        member.address = Some(bind.clone());
+        member.tailnet = tailnet.or(member.tailnet);
+        meshes.enter(member.clone());
+        if managed {
+            membership::save(SERVICE, &meshes).await?;
+        }
         let server = Server::bind(
             bind.clone(),
             member.key.clone(),
             member.peers.iter().cloned().collect(),
+            member.tailnet.clone(),
             sessions.clone(),
         )
         .await?;
@@ -435,12 +460,11 @@ pub async fn serve(
                     }
                     let peers = node.graph.lock().unwrap().seeds.clone();
                     if peers != member.peers {
-                        let updated = Membership {
-                            peers,
-                            ..member.clone()
-                        };
+                        let mut updated = meshes.clone();
+                        updated.meshes[0].peers.clone_from(&peers);
                         if !managed || membership::save(SERVICE, &updated).await.is_ok() {
-                            member = updated;
+                            meshes = updated;
+                            member.peers = peers;
                         }
                     }
                     if recovery::interface().await.ok().flatten().as_ref() != Some(&bind) {
@@ -462,9 +486,10 @@ pub async fn serve(
 pub(super) async fn start_local(
     client: &Arc<Node>,
     bind: String,
+    tailnet: Option<Tailnet>,
     sessions: Arc<Sessions>,
 ) -> Result<(), String> {
-    let server = Server::bind(bind.clone(), client.key.clone(), vec![], sessions).await?;
+    let server = Server::bind(bind.clone(), client.key.clone(), vec![], tailnet, sessions).await?;
     let (a, b) = tokio::io::duplex(256 * 1024);
     let (local, remote) = tokio::join!(client.link(a, Some(&bind)), server.node.link(b, None));
     local.and(remote).map_err(|e| e.to_string())?;
@@ -499,6 +524,7 @@ mod tests {
             listener: TcpListener::bind("127.0.0.1:0").await.unwrap(),
             metadata: Metadata::default(),
             path: path.clone(),
+            tailnet: None,
         };
         let (stop, done) = oneshot::channel();
         let task = tokio::spawn(server.run(async {

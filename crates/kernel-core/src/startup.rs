@@ -6,6 +6,11 @@ pub(crate) fn data_dir() -> Result<std::path::PathBuf, String> {
     if cfg!(test) {
         return Ok(std::env::temp_dir().join(format!("kernel-core-test-{}", std::process::id())));
     }
+    Ok(data_root()?.join(crate::IDENTIFIER))
+}
+
+#[cfg(desktop)]
+fn data_root() -> Result<std::path::PathBuf, String> {
     #[cfg(target_os = "macos")]
     let root = std::env::home_dir().map(|p| p.join("Library/Application Support"));
     #[cfg(target_os = "windows")]
@@ -15,9 +20,85 @@ pub(crate) fn data_dir() -> Result<std::path::PathBuf, String> {
         .map(std::path::PathBuf::from)
         .filter(|p| p.is_absolute())
         .or_else(|| std::env::home_dir().map(|p| p.join(".local/share")));
-    Ok(root
-        .ok_or("Missing application data directory")?
-        .join("com.danielkov.kernel"))
+    root.ok_or_else(|| "Missing application data directory".into())
+}
+
+/// Move the data folder from the app's old identifier.
+#[cfg(desktop)]
+pub fn adopt_data() {
+    #[cfg(all(unix, debug_assertions))]
+    if crate::test_session_dir().is_some() {
+        return;
+    }
+    if let Ok(root) = data_root() {
+        #[cfg(unix)]
+        let used = mesh::keeper::uses_old_data;
+        #[cfg(not(unix))]
+        let used = || false;
+        move_data(
+            &root.join("com.danielkov.kernel"),
+            &root.join(crate::IDENTIFIER),
+            used,
+        );
+    }
+}
+
+#[cfg(desktop)]
+fn move_data(old: &std::path::Path, new: &std::path::Path, used: impl Fn() -> bool) {
+    let Ok(meta) = old.symlink_metadata() else {
+        return;
+    };
+    if meta.is_symlink() {
+        if std::fs::read_link(old).is_ok_and(|to| to == new) && !used() {
+            let _ = std::fs::remove_file(old);
+        }
+    } else if new.symlink_metadata().is_err() {
+        if let Err(error) = std::fs::rename(old, new) {
+            eprintln!("Could not move {}: {error}", old.display());
+            return;
+        }
+        // Session hosts from before the move still use the old path.
+        #[cfg(unix)]
+        if used() {
+            let _ = std::os::unix::fs::symlink(new, old);
+        }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod data_tests {
+    use super::move_data;
+    use std::fs;
+
+    #[test]
+    fn old_hosts_keep_their_path_to_the_data() {
+        let dir = tempfile::tempdir().unwrap();
+        let (old, new) = (dir.path().join("old"), dir.path().join("new"));
+        move_data(&old, &new, || true);
+        assert!(!new.exists());
+        fs::create_dir(&old).unwrap();
+        fs::write(old.join("file"), "saved").unwrap();
+        move_data(&old, &new, || true);
+        assert!(!new.is_symlink());
+        assert_eq!(fs::read(new.join("file")).unwrap(), b"saved");
+        fs::write(old.join("late"), "from a host").unwrap();
+        assert!(new.join("late").exists());
+        move_data(&old, &new, || true);
+        assert!(old.is_symlink());
+        move_data(&old, &new, || false);
+        assert!(old.symlink_metadata().is_err() && new.join("file").exists());
+    }
+
+    #[test]
+    fn a_data_folder_is_never_replaced() {
+        let dir = tempfile::tempdir().unwrap();
+        let (old, new) = (dir.path().join("old"), dir.path().join("new"));
+        fs::create_dir(&old).unwrap();
+        fs::create_dir(&new).unwrap();
+        fs::write(new.join("file"), "current").unwrap();
+        move_data(&old, &new, || false);
+        assert!(old.is_dir() && new.join("file").exists());
+    }
 }
 
 /// Each live session is a child process with three pipes; the default limit of

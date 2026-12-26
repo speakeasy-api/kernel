@@ -380,9 +380,14 @@ async fn local_tailnet_host_and_second_client() {
     let key = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
     let (tx, _rx) = mpsc::channel(8);
     let desktop = Node::new(Uuid::new_v4().to_string(), key.clone(), tx.clone()).unwrap();
-    daemon::start_local(&desktop, ip.clone(), sessions::Sessions::start(|_| {}))
-        .await
-        .unwrap();
+    daemon::start_local(
+        &desktop,
+        ip.clone(),
+        None,
+        sessions::Sessions::start(|_| {}),
+    )
+    .await
+    .unwrap();
     assert!(
         tailnet::local_ip().as_deref() == Some(ip.as_str()),
         "Tailscale detection failed"
@@ -390,9 +395,9 @@ async fn local_tailnet_host_and_second_client() {
     let (_, invites) = desktop.hosting.get().unwrap();
     let code = invites.issue(&ip);
     let (scanned_host, membership) = pair::join(&code).await.unwrap();
-    assert!(scanned_host == ip && membership == key);
+    assert!(scanned_host == ip && membership.key == key);
     assert!(pair::join(&code).await.is_err());
-    let phone = Node::new(Uuid::new_v4().to_string(), membership, tx).unwrap();
+    let phone = Node::new(Uuid::new_v4().to_string(), membership.key, tx).unwrap();
     phone.dial(&ip).await.unwrap();
     wait_for(&desktop, &phone, 2).await;
     let reference = json!({"sessionId":"existing", "title":"Existing Mac session"});
@@ -445,12 +450,11 @@ async fn remembered_peers_survive_withdrawal_and_leave_clears_them() {
     bridge.stop.send_replace(true);
     wait_for(&phone, &host, 0).await;
     let mut runtime = recovery::Runtime::default();
+    let other = Membership::new("b".repeat(64), false);
+    runtime.enter(other.clone());
+    let member = Membership::new(phone.key.clone(), false);
+    runtime.enter(member.clone());
     runtime.node = Some(phone.clone());
-    runtime.member = Some(Membership {
-        key: phone.key.clone(),
-        hosting: false,
-        peers: BTreeSet::new(),
-    });
     runtime.remember();
     let offline = runtime.status(None);
     assert!(offline.joined && offline.reconnecting && offline.hosts.is_empty());
@@ -460,7 +464,15 @@ async fn remembered_peers_survive_withdrawal_and_leave_clears_them() {
     assert!(runtime.take_interruptions().contains(&host.id));
     assert!(runtime.take_interruptions().is_empty());
     assert!(!runtime.status(Some("100.64.1.1".into())).reconnecting);
-    runtime.forget();
+    // Forgetting a paused mesh leaves this one alone.
+    assert_eq!(
+        json!(runtime.status(None))["paused"][0]["network"],
+        other.network()
+    );
+    assert!(!runtime.forget(&other.network()));
+    assert!(!*phone.stop.borrow());
+    assert_eq!(json!(runtime.status(None))["paused"], json!([]));
+    assert!(runtime.forget(&member.network()));
     assert!(*phone.stop.borrow());
     assert!(!runtime.status(None).joined);
     assert!(runtime.status(None).known.is_empty());

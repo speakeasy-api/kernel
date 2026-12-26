@@ -135,7 +135,7 @@ impl Catalog {
         catalog.root = root;
         if catalog
             .root
-            .ends_with("Application Support/com.danielkov.kernel")
+            .ends_with("Application Support/com.inlucent.kernel")
             && let Some(library) = catalog.root.parent().and_then(Path::parent)
         {
             let website = library.join("WebKit/com.danielkov.kernel/WebsiteData");
@@ -883,7 +883,7 @@ mod tests {
     #[test]
     fn refresh_webkit_preserves_native_overrides() {
         let temp = std::env::temp_dir().join(Uuid::new_v4().to_string());
-        let root = temp.join("Application Support/com.danielkov.kernel");
+        let root = temp.join("Application Support/com.inlucent.kernel");
         let mut catalog = Catalog::load(root.clone()).unwrap();
         catalog.merge_remote("", &json!([row()]));
         let key = catalog.sessions[0].key.clone();
@@ -942,7 +942,7 @@ mod tests {
     #[test]
     fn webkit_import_and_native_recovery() {
         let temp = std::env::temp_dir().join(Uuid::new_v4().to_string());
-        let root = temp.join("Application Support/com.danielkov.kernel");
+        let root = temp.join("Application Support/com.inlucent.kernel");
         let dir = temp.join("WebKit/com.danielkov.kernel/WebsiteData/Default/one/two/LocalStorage");
         fs::create_dir_all(&dir).unwrap();
         let db_path = dir.join("localstorage.sqlite3");

@@ -23,6 +23,7 @@ use uuid::Uuid;
 
 const CHUNK: usize = 2 * 1024 * 1024;
 const BLOCK: usize = 128 * 1024;
+const PROJECTS: &str = "projects.json";
 
 // Git negotiates objects itself. For directory snapshots, the receiver offers
 // hashes from its previous archive at the same offsets. A null block copies
@@ -79,12 +80,36 @@ fn decode_blocks(reply: Value, previous: &[u8], expected: usize) -> Result<Vec<u
     Ok(bytes)
 }
 
-fn profile(key: &str) -> Result<PathBuf, String> {
-    let mesh = format!("{:x}", Sha256::digest(key.as_bytes()));
-    Ok(crate::data_dir()?.join("workspaces").join(mesh))
-}
-pub(super) async fn leave(key: &str) -> Result<(), String> {
-    legacy::stop(&profile(key)?).await
+/// Copies and project IDs belong to this machine. Earlier builds kept them in a
+/// folder for each mesh, where pairing again would lose them.
+async fn adopt(home: &Path) -> Result<(), String> {
+    let folders: Vec<PathBuf> = match fs::read_dir(home) {
+        Ok(entries) => entries.flatten().map(|e| e.path()).collect(),
+        Err(_) => return Ok(()),
+    };
+    for old in folders {
+        let name = old.file_name().unwrap_or_default().to_string_lossy();
+        if name.len() != 64 || !name.bytes().all(|c| c.is_ascii_hexdigit()) {
+            continue;
+        }
+        legacy::stop(&old).await?;
+        for kind in ["environments", "cache"] {
+            let Ok(entries) = fs::read_dir(old.join(kind)) else {
+                continue;
+            };
+            private_dir(&home.join(kind))?;
+            for entry in entries.flatten() {
+                let to = home.join(kind).join(entry.file_name());
+                if !to.exists() {
+                    fs::rename(entry.path(), to).map_err(io)?;
+                }
+            }
+            let _ = fs::remove_dir(old.join(kind));
+        }
+        // Anything else in there stays.
+        let _ = fs::remove_dir(&old);
+    }
+    Ok(())
 }
 
 #[derive(Clone, Copy, Serialize, Deserialize)]
@@ -144,6 +169,9 @@ pub(super) struct Store {
     node: Arc<Node>,
     home: PathBuf,
     root: PathBuf,
+    /// Project IDs by folder. An ID never changes, not even with the address
+    /// or the mesh, because copies on other machines refer to it.
+    projects: Mutex<HashMap<String, Uuid>>,
     records: Mutex<Vec<Record>>,
     exports: Mutex<HashMap<Uuid, Export>>,
     jobs: Mutex<HashMap<Uuid, String>>,
@@ -205,8 +233,8 @@ fn private_dir(path: &Path) -> Result<(), String> {
 }
 impl Store {
     pub(super) async fn attach(node: Arc<Node>) -> Result<Arc<Self>, String> {
-        let home = profile(&node.key)?;
-        legacy::stop(&home).await?;
+        let home = crate::data_dir()?.join("workspaces");
+        adopt(&home).await?;
         let root = std::env::home_dir()
             .ok_or("Missing home directory")?
             .join("Kernel Environments");
@@ -226,7 +254,15 @@ impl Store {
                 }
             }
         }
+        let projects = match fs::read(home.join(PROJECTS)) {
+            Ok(bytes) => {
+                serde_json::from_slice(&bytes).map_err(|e| format!("Invalid project list: {e}"))?
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => HashMap::new(),
+            Err(e) => return Err(io(e)),
+        };
         Ok(Arc::new(Self {
+            projects: Mutex::new(projects),
             home,
             root,
             node,
@@ -288,14 +324,9 @@ impl Store {
         if let Some(record) = self.record(root) {
             return (record.project.clone(), Some(record));
         }
-        let mut digest = Sha256::new();
-        digest.update(self.node.id.as_bytes());
-        digest.update([0]);
-        digest.update(root.as_os_str().as_encoded_bytes());
-        let id = Uuid::from_slice(&digest.finalize()[..16]).unwrap();
         (
             Project {
-                workspace_id: id,
+                workspace_id: self.project_id(root),
                 workspace_name: root
                     .file_name()
                     .unwrap_or_default()
@@ -305,6 +336,37 @@ impl Store {
             },
             None,
         )
+    }
+
+    fn project_id(&self, root: &Path) -> Uuid {
+        let mut projects = self.projects.lock().unwrap();
+        let key = root.to_string_lossy();
+        if let Some(id) = projects.get(key.as_ref()) {
+            return *id;
+        }
+        // Earlier builds worked it out like this every time, so copies made
+        // with them still match.
+        let mut digest = Sha256::new();
+        digest.update(self.node.id.as_bytes());
+        digest.update([0]);
+        digest.update(root.as_os_str().as_encoded_bytes());
+        let id = Uuid::from_slice(&digest.finalize()[..16]).unwrap();
+        projects.insert(key.into_owned(), id);
+        if let Err(error) = self.save_projects(&projects) {
+            eprintln!("Could not save the project list: {error}");
+        }
+        id
+    }
+
+    fn save_projects(&self, projects: &HashMap<String, Uuid>) -> Result<(), String> {
+        private_dir(&self.home)?;
+        let temp = self.home.join(format!("{PROJECTS}.tmp"));
+        fs::write(
+            &temp,
+            serde_json::to_vec(projects).map_err(|e| e.to_string())?,
+        )
+        .map_err(io)?;
+        fs::rename(temp, self.home.join(PROJECTS)).map_err(io)
     }
 
     pub(super) fn identify(&self, value: &mut Value) {

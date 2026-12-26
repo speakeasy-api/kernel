@@ -150,7 +150,7 @@ pub async fn listen(app: AppHandle) {
         let client = &app.client;
         let available = {
             let mut runtime = client.runtime.lock().await;
-            runtime.restore(&app).await.is_ok() && runtime.member.is_none()
+            runtime.restore(&app).await.is_ok() && runtime.unpaired()
         };
         let local = if available {
             recovery::interface().await.ok().flatten()

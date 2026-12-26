@@ -1,6 +1,66 @@
 //! Distinguish a Tailscale tunnel from carrier NAT on a physical interface.
 use super::address;
+use serde::{Deserialize, Serialize};
 use std::net::IpAddr;
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Tailnet {
+    pub id: String,
+    pub name: String,
+}
+
+impl Tailnet {
+    /// Older Tailscale versions have no stable ID, so the name stands in for it.
+    pub fn same(&self, other: &Self) -> bool {
+        self.id == other.id
+            || (self.name == other.name && (self.id == self.name || other.id == other.name))
+    }
+}
+
+/// What Tailscale says about the connected tailnet.
+#[cfg_attr(mobile, allow(dead_code))]
+pub(super) enum Lookup {
+    Known(Tailnet),
+    /// There is nothing to ask on this device.
+    Unavailable,
+    /// It did not answer, or it was changing over. Ask again soon.
+    Failed,
+}
+
+#[cfg(mobile)]
+pub(super) async fn lookup(_: &str) -> Lookup {
+    Lookup::Unavailable
+}
+
+#[cfg(desktop)]
+pub(super) async fn lookup(local: &str) -> Lookup {
+    use super::discovery;
+    let Some(cli) = discovery::cli() else {
+        return Lookup::Unavailable;
+    };
+    let limit = std::time::Duration::from_secs(3);
+    match tokio::time::timeout(limit, discovery::status(cli)).await {
+        Ok(Ok(bytes)) => identify(&bytes, local).map_or(Lookup::Failed, Lookup::Known),
+        _ => Lookup::Failed,
+    }
+}
+
+#[cfg(desktop)]
+fn identify(bytes: &[u8], local: &str) -> Option<Tailnet> {
+    let status: serde_json::Value = serde_json::from_slice(bytes).ok()?;
+    // During a switch the answer can still describe the previous tailnet.
+    let own = status["Self"]["TailscaleIPs"].as_array()?;
+    if status["BackendState"] != "Running" || !own.iter().any(|ip| ip == local) {
+        return None;
+    }
+    let tailnet = &status["CurrentTailnet"];
+    let text = |key: &str| tailnet[key].as_str().filter(|s| !s.is_empty());
+    let name = text("Name").or_else(|| text("MagicDNSSuffix"))?;
+    Some(Tailnet {
+        id: text("StableID").unwrap_or(name).into(),
+        name: name.into(),
+    })
+}
 
 pub(crate) fn local_ip() -> Option<String> {
     let interfaces = if_addrs::get_if_addrs().ok()?;
@@ -118,6 +178,32 @@ fn read_cli() -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(desktop)]
+    #[test]
+    fn a_tailnet_is_known_by_its_own_id() {
+        let status = |id: &str, ip: &str| {
+            serde_json::to_vec(&serde_json::json!({"BackendState":"Running",
+                "Self":{"TailscaleIPs":[ip, "fd7a::1"]},
+                "CurrentTailnet":{"Name":"work.example","StableID":id}}))
+            .unwrap()
+        };
+        let known = identify(&status("T1", "100.64.1.1"), "100.64.1.1").unwrap();
+        assert_eq!(
+            (known.id.as_str(), known.name.as_str()),
+            ("T1", "work.example")
+        );
+        // An answer from before the switch.
+        assert!(identify(&status("T1", "100.64.9.9"), "100.64.1.1").is_none());
+        // An older Tailscale. Its update must not look like another tailnet.
+        let old = identify(&status("", "100.64.1.1"), "100.64.1.1").unwrap();
+        assert!(old.same(&known) && known.same(&old));
+        let other = Tailnet {
+            id: "T2".into(),
+            name: "work.example".into(),
+        };
+        assert!(!other.same(&known));
+    }
 
     #[test]
     fn named_adapter_beats_generic_cgnat() {

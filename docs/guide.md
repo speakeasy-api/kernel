@@ -60,7 +60,9 @@ Connect both devices to the same tailnet. Allow TCP `47631` over Tailscale to ea
 4. Check the machine name and choose **Pair device**. To share a second computer, join it first, then choose **Host this computer** there.
 5. Open **All machines** to browse sessions across machines. Select a session to attach to its harness and replay recent activity.
 
-Pair once. Kernel saves membership and discovered machines in the system credential store. On launch it restores your mesh and, if enabled, resumes hosting as soon as Tailscale is available. **Disconnect this computer** (or phone) under All machines stops hosting and forgets membership on that device. iOS suspends Kernel soon after you leave it: no alerts arrive until you open Kernel again, and it then reconnects.
+Pair once. A mesh belongs to one tailnet, and each tailnet can have its own. If you switch Tailscale to another account, Kernel uses the mesh of that tailnet, or offers to set one up. The other meshes wait under **All machines** until you switch back. **Forget** removes one.
+
+Kernel saves membership and discovered machines in the system credential store. On launch it restores the mesh of the current tailnet and, if enabled, resumes hosting as soon as Tailscale is available. **Disconnect this computer** (or phone) under All machines stops hosting and forgets that mesh on that device. iOS suspends Kernel soon after you leave it: no alerts arrive until you open Kernel again, and it then reconnects.
 
 If a viewer disconnects, the execution machine keeps working turns and unanswered requests alive. After two minutes without a route, Kernel drops the viewer. It reclaims a remote session only after it has been idle without viewers for another two minutes. When Kit advertises `kit/session/status`, Kernel also checks that background work has settled. Reconnecting restores working and waiting sessions without sending queued prompts. **End agent process** and leaving the mesh can still end remote sessions.
 
@@ -74,7 +76,7 @@ For a headless computer, run the desktop binary from a shell with the harnesses 
 kernel --daemon --pair
 ```
 
-After the first `--pair`, use `kernel --daemon` to restore the daemon’s enrollment, or `kernel --daemon --pair` to invite another device into it. The daemon waits for Tailscale if it starts offline. It has its own credential, separate from the desktop app. Stop it and run `kernel --daemon --forget` to clear that enrollment.
+After the first `--pair`, use `kernel --daemon` to restore the daemon’s enrollment, or `kernel --daemon --pair` to invite another device into it. The daemon waits for Tailscale if it starts offline. It has its own credential, separate from the desktop app. Stop it and run `kernel --daemon --forget` to clear its enrollment on every tailnet.
 
 For unattended hosts without a system credential store you can supply a stable `KERNEL_MESH_KEY` (32 random bytes in hex) in the daemon environment. With that variable set, `kernel --daemon` starts without printing an invitation. Optionally pass the local Tailscale IPv4 address followed by seed host IPs on the same mesh.
 

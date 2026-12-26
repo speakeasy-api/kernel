@@ -99,6 +99,7 @@ if [[ $(uname) == Darwin ]]; then
 (allow process-exec* (literal "$work/kernel"))
 (deny file-write* (subpath "$HOME"))
 (deny file-read* file-write* (subpath "$HOME/Library/Keychains"))
+(deny file-read* file-write* (subpath "$HOME/Library/Application Support/com.inlucent.kernel"))
 (deny file-read* file-write* (subpath "$HOME/Library/Application Support/com.danielkov.kernel"))
 (deny mach-lookup (global-name "com.apple.SecurityServer") (global-name "com.apple.securityd.xpc"))
 (deny mach-lookup (global-name "com.apple.pasteboard.1"))

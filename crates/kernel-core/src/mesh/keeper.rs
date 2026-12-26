@@ -66,7 +66,8 @@ const PREFIX: &str = if cfg!(debug_assertions) { "dev-" } else { "" };
 // From v9 a host can say who else views a session, and ends it for all of them.
 // From v10 a host tells the desktop which ACP version an agent speaks, and steers
 // any v2 agent.
-pub(super) const HOST_PROTOCOL: u32 = 10;
+// Through v10 a host uses the data folder of the old app identifier.
+pub(super) const HOST_PROTOCOL: u32 = 11;
 
 fn endpoint() -> io::Result<PathBuf> {
     Ok(socket_dir()?.join(format!("{PREFIX}v{HOST_PROTOCOL}.sock")))
@@ -103,6 +104,20 @@ fn previous_hosts(current: &Path) -> io::Result<Vec<PathBuf>> {
     }
     paths.sort();
     Ok(paths)
+}
+
+/// Whether a host still runs that started with the old data folder.
+pub(crate) fn uses_old_data() -> bool {
+    // A development build doesn't see the hosts of the installed app.
+    if cfg!(debug_assertions) {
+        return true;
+    }
+    let hosts = endpoint().and_then(|path| previous_hosts(&path));
+    hosts.map_or(true, |paths| {
+        paths
+            .iter()
+            .any(|path| std::os::unix::net::UnixStream::connect(path).is_ok())
+    })
 }
 
 fn host_command() -> io::Result<std::process::Command> {

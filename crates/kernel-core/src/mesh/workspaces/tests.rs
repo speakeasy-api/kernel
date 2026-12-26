@@ -205,3 +205,49 @@ fn folder_delta_reuses_unchanged_blocks_and_rejects_short_reads() {
     );
     assert!(decode_blocks(wire, &[], current.len()).is_err());
 }
+
+fn store(address: &str, dir: &Path) -> Arc<Store> {
+    let (tx, _) = tokio::sync::mpsc::channel(1);
+    let node = Node::new(address.into(), "a".repeat(64), tx).unwrap();
+    Store::open(node, dir.join("data"), dir.join("environments")).unwrap()
+}
+
+#[tokio::test]
+async fn a_project_keeps_its_id_in_another_mesh() {
+    let tmp = tempfile::tempdir().unwrap();
+    let project = tmp.path().join("project");
+    let id = |address, path: &Path| store(address, tmp.path()).project(path).0.workspace_id;
+    let first = id("100.64.1.1", &project);
+    // The ID that earlier builds gave it.
+    let mut digest = Sha256::new();
+    digest.update(b"100.64.1.1\0");
+    digest.update(project.as_os_str().as_encoded_bytes());
+    assert_eq!(first, Uuid::from_slice(&digest.finalize()[..16]).unwrap());
+    assert_eq!(id("100.64.9.9", &project), first);
+    assert_ne!(id("100.64.9.9", &tmp.path().join("other")), first);
+}
+
+#[tokio::test]
+async fn copies_from_mesh_folders_move_to_the_machine() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("data");
+    for (mesh, name) in [("a", "one"), ("b", "two")] {
+        let old = home.join(mesh.repeat(64));
+        fs::create_dir_all(old.join("environments")).unwrap();
+        fs::create_dir_all(old.join("cache").join(name)).unwrap();
+        let record = json!({
+            "project": {"workspaceId":Uuid::new_v4(), "workspaceName":name, "provider":"git"},
+            "root":"/copy", "base":"abc", "environment":Uuid::new_v4()
+        });
+        let file = old.join("environments").join(format!("{name}.json"));
+        fs::write(file, record.to_string()).unwrap();
+    }
+    fs::write(home.join("b".repeat(64)).join("kept"), "x").unwrap();
+    adopt(&home).await.unwrap();
+    adopt(&home).await.unwrap();
+    let records = store("100.64.1.1", tmp.path());
+    assert_eq!(records.records.lock().unwrap().len(), 2);
+    assert!(home.join("cache/one").is_dir() && home.join("cache/two").is_dir());
+    assert!(!home.join("a".repeat(64)).exists());
+    assert!(home.join("b".repeat(64)).join("kept").exists());
+}
