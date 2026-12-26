@@ -1332,22 +1332,52 @@ pub async fn acp_read_text(path: String) -> Result<String, String> {
     String::from_utf8(bytes).map_err(|_| "Preview requires UTF-8 text.".into())
 }
 
+/// Resolve both paths on the session host, including symlinks. Automatic
+/// previews have a narrower scope than files explicitly opened by the user.
+pub async fn preview_image(root: String, path: String) -> Result<Value, String> {
+    let root = tokio::fs::canonicalize(root)
+        .await
+        .map_err(|e| e.to_string())?;
+    let path = tokio::fs::canonicalize(path)
+        .await
+        .map_err(|e| e.to_string())?;
+    if !path.starts_with(root) || !media_mime(&path).is_some_and(|mime| mime.starts_with("image/"))
+    {
+        return Err("Not an image in this workspace".into());
+    }
+    read_media(&path).await
+}
+
 /// Reads a local image or audio file so it can be sent or previewed.
 pub async fn acp_read_media(path: String) -> Result<Value, String> {
-    let path = std::path::PathBuf::from(path);
-    let mime = media_mime(&path)
-        .ok_or("Only PNG, JPEG, GIF, WebP, SVG, WAV, and MP3 files can be read")?;
-    let size = tokio::fs::metadata(&path)
-        .await
-        .map_err(|e| format!("Cannot read {}: {e}", path.display()))?
-        .len();
-    if size > MAX_ATTACHMENT {
-        return Err("Files larger than 10 MiB cannot be attached".into());
-    }
-    let bytes = tokio::fs::read(&path)
+    read_media(std::path::Path::new(&path)).await
+}
+
+async fn read_media(path: &std::path::Path) -> Result<Value, String> {
+    let mime =
+        media_mime(path).ok_or("Only PNG, JPEG, GIF, WebP, SVG, WAV, and MP3 files can be read")?;
+    let metadata = tokio::fs::metadata(path)
         .await
         .map_err(|e| format!("Cannot read {}: {e}", path.display()))?;
-    Ok(json!({"mimeType":mime,"data":base64(&bytes),"size":size}))
+    if !metadata.is_file() {
+        return Err("Only regular files can be previewed.".into());
+    }
+    const LARGE: &str = "Files larger than 10 MiB cannot be attached";
+    if metadata.len() > MAX_ATTACHMENT {
+        return Err(LARGE.into());
+    }
+    let file = tokio::fs::File::open(path)
+        .await
+        .map_err(|e| format!("Cannot read {}: {e}", path.display()))?;
+    let mut bytes = Vec::with_capacity(metadata.len() as usize);
+    file.take(MAX_ATTACHMENT + 1)
+        .read_to_end(&mut bytes)
+        .await
+        .map_err(|e| e.to_string())?;
+    if bytes.len() as u64 > MAX_ATTACHMENT {
+        return Err(LARGE.into());
+    }
+    Ok(json!({"mimeType":mime,"data":base64(&bytes),"size":bytes.len()}))
 }
 /// Deletes a catalog session from its own short-lived connection, so it works
 /// whether or not a session is open. Kit refuses to delete a locked session.

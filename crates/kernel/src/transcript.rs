@@ -290,7 +290,12 @@ fn append_content(
                         "audio" => mime.starts_with("audio/") && !mime.contains([',', ';']),
                         _ => matches!(
                             mime,
-                            "image/png" | "image/jpeg" | "image/jpg" | "image/gif" | "image/webp"
+                            "image/png"
+                                | "image/jpeg"
+                                | "image/jpg"
+                                | "image/gif"
+                                | "image/webp"
+                                | "image/svg+xml"
                         ),
                     };
                     let source = v["data"]

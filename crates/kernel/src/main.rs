@@ -59,6 +59,7 @@ mod ui;
 mod unsent;
 mod view;
 mod watchdog;
+mod web_image;
 mod workspace;
 use editor::{Editor, EditorEvent};
 use history::{Catalog, Entry, Outcome};

@@ -67,7 +67,11 @@ impl Runtime {
                                     .as_str()
                                     .filter(|_| command == "acp_connect")
                                     .map(str::to_owned);
-                                let mut result = service.call(&host, &command, args).await;
+                                let mut result = if host.is_empty() && command == "web_image" {
+                                    web_image::fetch(args).await
+                                } else {
+                                    service.call(&host, &command, args).await
+                                };
                                 let done = if let (Some(alias), Ok(wire)) = (viewer, &mut result) {
                                     tokio::task::block_in_place(|| {
                                         sessions::prepare_replay(

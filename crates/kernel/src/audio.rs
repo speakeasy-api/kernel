@@ -216,7 +216,7 @@ impl RenderOnce for Button {
         let Some((app, key, source)) = self
             .owner
             .read_with(cx, |view, _| {
-                let (app, key) = view.audio.clone()?;
+                let (app, key) = view.session.clone()?;
                 let source = match self.source {
                     Source::Path(path) => Source::Path(file_links::resolve(&view.cwd, &path)?),
                     inline => inline,

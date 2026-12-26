@@ -88,6 +88,49 @@ fn open_session(app: &mut Kernel, id: &str, w: &mut Window, cx: &mut Context<Ker
 }
 
 #[gpui_kit::test]
+fn inline_image_loads_once_from_the_session_host(cx: &mut TestAppContext) {
+    let (app, cx) = open(cx);
+    let mut jobs = app.update_in(cx, |app, w, cx| {
+        let jobs = serve(app);
+        let key = open_session(app, "art", w, cx);
+        app.catalog.get_mut(&key).unwrap().host = "studio".into();
+        work_on(app, &key);
+        update(
+            app,
+            "art",
+            json!({"sessionUpdate":"agent_message_chunk","messageId":"m",
+            "content":{"type":"text","text":"![Sigils](images/first%20draft.png)"}}),
+            w,
+            cx,
+        );
+        app.sync(w, cx);
+        jobs
+    });
+    cx.run_until_parked();
+    let mut images = std::iter::from_fn(|| jobs.try_recv().ok()).filter_map(|job| {
+        if let Job::Call(host, command, args, done) = job
+            && command == "acp_preview_image"
+        {
+            assert_eq!(host, "studio");
+            assert_eq!(
+                args,
+                json!({"root":"/work/art", "path":"/work/art/images/first draft.png"})
+            );
+            return Some(done);
+        }
+        None
+    });
+    let done = images.next().expect("render requested the image");
+    assert!(images.next().is_none());
+    app.update_in(cx, |app, w, cx| {
+        let media = json!({"mimeType":"image/png", "data":"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="});
+        done(app, Ok(media), w, cx);
+    });
+    cx.run_until_parked();
+    assert!(take(&mut jobs, "acp_preview_image").is_empty());
+}
+
+#[gpui_kit::test]
 fn stopped_host_resumes_the_same_conversation_and_retries_twice(cx: &mut TestAppContext) {
     let (app, cx) = open(cx);
     app.update_in(cx, |app, w, cx| {

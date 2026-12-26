@@ -127,6 +127,9 @@ pub async fn dispatch(state: &acp::Backend, command: &str, args: Value) -> Resul
                 .await
                 .map(Value::String)
         }
+        "acp_preview_image" => {
+            return acp::preview_image(args.take("root")?, args.take("path")?).await
+        }
         "acp_read_media" => return acp::acp_read_media(args.take("path")?).await,
         "kit_cli" => {
             return acp::kit_cli(args.take("executable")?, args.take("args")?)
@@ -142,6 +145,35 @@ pub async fn dispatch(state: &acp::Backend, command: &str, args: Value) -> Resul
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    #[tokio::test]
+    async fn preview_image_checks_the_real_workspace_path() {
+        let state = acp::Backend::default();
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("session");
+        std::fs::create_dir(&root).unwrap();
+        let preview = |name: &str| {
+            dispatch(
+                &state,
+                "acp_preview_image",
+                json!({"root":root,"path":root.join(name)}),
+            )
+        };
+        std::fs::write(root.join("art.svg"), "<svg/>").unwrap();
+        let media = preview("art.svg").await.unwrap();
+        assert_eq!(media["mimeType"], "image/svg+xml");
+        assert_eq!(media["data"], "PHN2Zy8+");
+        std::fs::write(root.join("audio.wav"), "audio").unwrap();
+        assert!(preview("audio.wav").await.is_err());
+        std::fs::write(tmp.path().join("outside.png"), "outside").unwrap();
+        assert!(preview("../outside.png").await.is_err());
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink("../outside.png", root.join("link.png")).unwrap();
+            assert!(preview("link.png").await.is_err());
+        }
+    }
 
     #[tokio::test]
     async fn only_dispatches_known_commands_with_matching_arguments() {

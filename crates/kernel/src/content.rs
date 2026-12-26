@@ -358,7 +358,7 @@ enum Block {
     Code(Code),
     Table(Table),
     Image {
-        image: Option<Arc<Image>>,
+        source: Arc<str>,
         alt: String,
     },
     Rule,
@@ -485,7 +485,7 @@ fn parse(markdown: &str) -> Vec<Block> {
             Event::End(TagEnd::Image) => {
                 if let Some((src, alt)) = image.take() {
                     blocks.push(Block::Image {
-                        image: inline_image(&src),
+                        source: src.into(),
                         alt,
                     });
                 }
@@ -599,17 +599,6 @@ struct Document {
     pending: HashMap<Code, Task<()>>,
 }
 impl Document {
-    fn release_images(&mut self, cx: &mut App) {
-        for block in &self.blocks {
-            if let Block::Image {
-                image: Some(image), ..
-            } = block
-            {
-                image.clone().release_asset(cx);
-            }
-        }
-    }
-
     fn replace(&mut self, text: &str, cx: &mut Context<Self>) {
         let light = is_light();
         if self.light != light {
@@ -619,17 +608,7 @@ impl Document {
         }
         self.source.clear();
         self.source.push_str(text);
-        let blocks = parse(text);
-        for block in &blocks {
-            if let Block::Image {
-                image: Some(image), ..
-            } = block
-            {
-                image.claim_asset(cx);
-            }
-        }
-        self.release_images(cx);
-        self.blocks = blocks;
+        self.blocks = parse(text);
         let visible = |key: &Code| {
             self.blocks
                 .iter()
@@ -1006,29 +985,64 @@ fn prose(body: &Rich, source: &str, marks: Option<&Marks>, cx: &Context<Timeline
         .child(line.flex_1().min_w_0())
 }
 
-// Never hand a transcript-provided resource name, path or URL to GPUI's
-// resource loader. Inline raster data only; links require a user click.
-pub(super) fn inline_image(src: &str) -> Option<Arc<Image>> {
+// Give GPUI bytes, never a transcript-provided resource name or URL.
+fn inline_image(src: &str) -> Option<Arc<Image>> {
     let (header, data) = src.split_once(',')?;
-    let format = match header {
-        "data:image/png;base64" => ImageFormat::Png,
-        "data:image/jpeg;base64" | "data:image/jpg;base64" => ImageFormat::Jpeg,
-        "data:image/webp;base64" => ImageFormat::Webp,
-        "data:image/gif;base64" => ImageFormat::Gif,
+    image_bytes(header.strip_prefix("data:")?.strip_suffix(";base64")?, data)
+}
+
+pub(super) fn image_bytes(mime: &str, data: &str) -> Option<Arc<Image>> {
+    let format = match mime {
+        "image/png" => ImageFormat::Png,
+        "image/jpeg" | "image/jpg" => ImageFormat::Jpeg,
+        "image/webp" => ImageFormat::Webp,
+        "image/gif" => ImageFormat::Gif,
+        // Static rendering, never a web document.
+        "image/svg+xml" => ImageFormat::Svg,
         _ => return None,
     };
     if data.is_empty() || data.len() > 16 * 1024 * 1024 {
         return None;
     }
-    Some(Arc::new(Image::from_bytes(
-        format,
-        STANDARD.decode(data).ok()?,
-    )))
+    let bytes = STANDARD.decode(data).ok()?;
+    if mime == "image/svg+xml" && !self_contained_svg(&bytes) {
+        return None;
+    }
+    Some(Arc::new(Image::from_bytes(format, bytes)))
+}
+
+// GPUI's static SVG renderer can still read files named in image hrefs.
+// Allow internal references and embedded rasters, never a second file.
+fn self_contained_svg(bytes: &[u8]) -> bool {
+    let Ok(text) = std::str::from_utf8(bytes) else {
+        return false;
+    };
+    let Ok(svg) = roxmltree::Document::parse(text) else {
+        return false;
+    };
+    svg.descendants()
+        .filter(|n| matches!(n.tag_name().name(), "image" | "feImage"))
+        .flat_map(|node| node.attributes())
+        .filter(|a| a.name() == "href")
+        .all(|a| {
+            a.value().starts_with('#')
+                || matches!(
+                    a.value().split_once(','),
+                    Some((
+                        "data:image/png;base64"
+                            | "data:image/jpeg;base64"
+                            | "data:image/gif;base64"
+                            | "data:image/webp;base64",
+                        _
+                    ))
+                )
+        })
 }
 
 #[derive(gpui_kit::IntoElement)]
 struct Picture {
-    image: Option<Arc<Image>>,
+    owner: WeakEntity<Timeline>,
+    source: Option<Arc<str>>,
     alt: String,
 }
 
@@ -1039,13 +1053,31 @@ impl RenderOnce for Picture {
         } else {
             self.alt
         };
+        let state = window.use_keyed_state(("preview", self.owner.entity_id()), cx, |_, cx| {
+            cx.on_release(Preview::release).detach();
+            Preview::default()
+        });
+        if state.read(cx).source != self.source {
+            state.update(cx, |preview, cx| {
+                preview.release(cx);
+                preview.source = self.source;
+                preview.loading = preview.load(&self.owner, cx).is_some();
+            });
+        }
+        let preview = state.read(cx);
+        if preview.loading {
+            return mono()
+                .text_color(rgb(MUTED))
+                .child(caption)
+                .into_any_element();
+        }
         let unavailable = move || {
             mono()
                 .text_color(rgb(MUTED))
                 .child(format!("{caption} · Preview unavailable"))
                 .into_any_element()
         };
-        let Some(image) = self.image else {
+        let Some(image) = preview.image.clone() else {
             return unavailable();
         };
         // GPUI clamps the two intrinsic dimensions independently. Scale the box
@@ -1136,12 +1168,78 @@ fn link_target(url: &str) -> Option<String> {
     Some(path)
 }
 
+fn image_request(src: &str, cwd: &str, entry: &Entry) -> Option<(String, &'static str, Value)> {
+    if src.starts_with("https://") || src.starts_with("http://") {
+        return Some((String::new(), "web_image", json!({"url":src})));
+    }
+    let root = entry.harness["cwd"]
+        .as_str()
+        .filter(|root| !root.is_empty())?;
+    let base = if cwd.is_empty() { root } else { cwd };
+    let path = file_links::resolve(base, &link_target(src)?)?;
+    if file_links::kind(&path) != "image" {
+        return None;
+    }
+    Some((
+        entry.host.clone(),
+        "acp_preview_image",
+        json!({"root":root,"path":path}),
+    ))
+}
+
 #[derive(Default)]
 struct Preview {
     source: Option<Arc<str>>,
     image: Option<Arc<Image>>,
+    loading: bool,
 }
 impl Preview {
+    // Return Some only when a request is in flight. The keyed state survives
+    // streamed edits but drops its assets when the row leaves the viewport.
+    fn load(&mut self, owner: &WeakEntity<Timeline>, cx: &mut Context<Self>) -> Option<()> {
+        let src = self.source.clone()?;
+        if src.starts_with("data:") {
+            self.set_image(inline_image(&src), cx);
+            return None;
+        }
+        let state = cx.weak_entity();
+        let (app, key, cwd) = owner
+            .read_with(cx, |view, _| {
+                let (app, key) = view.session.clone()?;
+                Some((app, key, view.cwd.clone()))
+            })
+            .ok()??;
+        let app = app.upgrade()?;
+        let app = app.read(cx);
+        let (host, command, args) = image_request(&src, &cwd, app.catalog.get(&key)?)?;
+        app.service.as_ref()?.call(
+            host,
+            command.into(),
+            args,
+            Box::new(move |_, result, _, cx| {
+                let _ = state.update(cx, |preview, cx| {
+                    if preview
+                        .source
+                        .as_ref()
+                        .is_some_and(|current| Arc::ptr_eq(current, &src))
+                    {
+                        preview.loading = false;
+                        preview.set_image(result.ok().as_ref().and_then(files::image_asset), cx);
+                        cx.notify();
+                    }
+                });
+            }),
+        );
+        Some(())
+    }
+
+    fn set_image(&mut self, image: Option<Arc<Image>>, cx: &mut App) {
+        if let Some(image) = &image {
+            image.claim_asset(cx);
+        }
+        self.image = image;
+    }
+
     fn release(&mut self, cx: &mut App) {
         if let Some(image) = self.image.take() {
             image.release_asset(cx);
@@ -1228,26 +1326,11 @@ fn render_content(
         let label = item.label.clone();
         let id = format!("{key}-attachment-{i}");
         view = match &item.kind {
-            MediaKind::Image(source) => {
-                let state = window.use_keyed_state(ElementId::from(id), cx, |_, cx| {
-                    cx.on_release(Preview::release).detach();
-                    Preview::default()
-                });
-                if state.read(cx).source != *source {
-                    state.update(cx, |preview, cx| {
-                        preview.release(cx);
-                        preview.source.clone_from(source);
-                        preview.image = source.as_deref().and_then(inline_image);
-                        if let Some(image) = &preview.image {
-                            image.claim_asset(cx);
-                        }
-                    });
-                }
-                view.child(Picture {
-                    image: state.read(cx).image.clone(),
-                    alt: label,
-                })
-            }
+            MediaKind::Image(source) => view.child(div().id(id).child(Picture {
+                owner: cx.weak_entity(),
+                source: source.clone(),
+                alt: label,
+            })),
             MediaKind::Audio(Some(uri)) => view.child(
                 row()
                     .id(id)
@@ -1363,10 +1446,7 @@ fn render_marked(
     cx: &mut Context<Timeline>,
 ) -> AnyElement {
     let id = id.into();
-    let state = window.use_keyed_state(id.clone(), cx, |_, cx| {
-        cx.on_release(Document::release_images).detach();
-        Document::default()
-    });
+    let state = window.use_keyed_state(id.clone(), cx, |_, _| Document::default());
     if state.read(cx).source != text || state.read(cx).light != is_light() {
         state.update(cx, |doc, cx| doc.replace(text, cx));
     }
@@ -1402,8 +1482,9 @@ fn render_marked(
                         .text_color(rgb(MUTED))
                 })
                 .into_any_element(),
-            Block::Image { image, alt } => Picture {
-                image: image.clone(),
+            Block::Image { source, alt } => Picture {
+                owner: cx.weak_entity(),
+                source: Some(source.clone()),
                 alt: alt.clone(),
             }
             .into_any_element(),
@@ -1573,11 +1654,9 @@ mod tests {
         assert!(blocks.iter().any(
             |b| matches!(b,Block::Table(table) if table.rows.len()==2 && table.rows.iter().all(|r|r.len()==2))
         ));
-        assert!(
-            blocks
-                .iter()
-                .any(|b| matches!(b, Block::Image { image: None, .. }))
-        );
+        assert!(blocks.iter().any(
+            |b| matches!(b, Block::Image { source, .. } if source.as_ref() == "file:///tmp/a")
+        ));
     }
 
     #[::core::prelude::v1::test]
@@ -1596,12 +1675,56 @@ mod tests {
     }
 
     #[::core::prelude::v1::test]
-    fn previews_are_inline_rasters_only() {
+    fn image_requests_resolve_markdown_paths_and_keep_web_urls_intact() {
+        let mut entry = Entry::default();
+        entry.host = "studio".into();
+        entry.harness = json!({"cwd":"/work"});
+        for src in [
+            "../art/a%23b.svg",
+            "file:///work/art/a%23b.svg",
+            "/work/art/a%23b.svg",
+        ] {
+            let (host, command, args) = image_request(src, "/work/docs", &entry).unwrap();
+            assert_eq!(host, "studio");
+            assert_eq!(command, "acp_preview_image");
+            assert_eq!(args, json!({"path":"/work/art/a#b.svg", "root":"/work"}));
+        }
+        let url = "https://example.org/image?id=3";
+        let (host, command, args) = image_request(url, "", &entry).unwrap();
+        assert!(host.is_empty());
+        assert_eq!(command, "web_image");
+        assert_eq!(args, json!({"url":url}));
+        for src in [
+            "file://host/x.png",
+            "//host/x.png",
+            "a.wav",
+            "foo.html",
+            "javascript:x.png",
+        ] {
+            assert!(image_request(src, "", &entry).is_none());
+        }
+    }
+
+    #[::core::prelude::v1::test]
+    fn svg_previews_cannot_load_other_files() {
+        let svg = |body| {
+            image_bytes(
+                "image/svg+xml",
+                &STANDARD.encode(format!("<svg>{body}</svg>")),
+            )
+        };
+        assert!(svg("<path d='M0 0' />").is_some());
+        assert!(svg("<image href='/private/image.png' />").is_none());
+        assert!(svg("<feImage href='../other.svg' />").is_none());
+    }
+
+    #[::core::prelude::v1::test]
+    fn inline_images_only_decode_supported_data() {
         for src in [
             "/tmp/a.png",
             "file:///tmp/a",
             "https://example.org/a",
-            "data:image/svg+xml;base64,AAAA",
+            "data:text/html;base64,AAAA",
             "data:image/png;base64,?",
         ] {
             assert!(inline_image(src).is_none());

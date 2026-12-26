@@ -21,6 +21,8 @@ image = { version = "0.25", default-features = false, features = ["gif", "jpeg",
 libc.workspace = true
 pulldown-cmark = "0.13"
 regex = "1"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-native-roots"] }
+roxmltree = "0.21"
 serde.workspace = true
 serde_json.workspace = true
 two-face = { version = "0.5.2", default-features = false, features = ["syntect-fancy"] }

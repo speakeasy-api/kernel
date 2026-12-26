@@ -862,7 +862,7 @@ pub(super) struct Missing {
 }
 
 pub(super) struct Timeline {
-    pub(super) audio: Option<(WeakEntity<Kernel>, String)>,
+    pub(super) session: Option<(WeakEntity<Kernel>, String)>,
     pub(super) list: ListState,
     turns: Vec<Message>,
     unread: bool,
@@ -915,7 +915,7 @@ impl Timeline {
         let owner = cx.weak_entity();
         cx.new(|_| {
             let mut view = Self::new();
-            view.audio = Some((owner, key.to_owned()));
+            view.session = Some((owner, key.to_owned()));
             view.cwd = cwd.to_owned();
             view
         })
@@ -925,7 +925,7 @@ impl Timeline {
         let list = ListState::new(0, ListAlignment::Top, px(400.));
         list.set_follow_mode(FollowMode::Tail);
         Self {
-            audio: None,
+            session: None,
             list,
             turns: Vec::new(),
             unread: false,

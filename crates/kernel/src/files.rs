@@ -73,21 +73,8 @@ pub(super) fn language(path: &str) -> &str {
     }
 }
 
-fn image_asset(media: &Value) -> Option<Arc<Image>> {
-    let mime = media["mimeType"].as_str()?;
-    let data = media["data"].as_str()?;
-    if data.is_empty() || data.len() > 16 * 1024 * 1024 {
-        return None;
-    }
-    if mime == "image/svg+xml" {
-        // Use GPUI's static renderer only, never execute SVG as a web document.
-        use base64::{Engine as _, engine::general_purpose::STANDARD};
-        return Some(Arc::new(Image::from_bytes(
-            ImageFormat::Svg,
-            STANDARD.decode(data).ok()?,
-        )));
-    }
-    content::inline_image(&format!("data:{mime};base64,{data}"))
+pub(super) fn image_asset(media: &Value) -> Option<Arc<Image>> {
+    content::image_bytes(media["mimeType"].as_str()?, media["data"].as_str()?)
 }
 
 struct Source {
