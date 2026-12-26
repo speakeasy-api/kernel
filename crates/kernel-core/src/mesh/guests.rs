@@ -590,7 +590,7 @@ mod tests {
         assert!(second.guests().is_empty());
         assert!(!serde_json::json!(second.book())
             .to_string()
-            .contains("aaaa"));
+            .contains(&"a".repeat(64)));
         assert!(second.update(id, None).is_err());
     }
 

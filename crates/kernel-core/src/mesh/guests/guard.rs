@@ -539,6 +539,14 @@ mod tests {
             .dispatch(local, "acp_connect", launch.clone())
             .await
             .unwrap();
+        // The agent reports its work just after it answers.
+        timeout(Duration::from_secs(5), async {
+            while !sessions.states().contains_key("same") {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
         let (tx, _) = mpsc::channel(8);
         let node = Node::new(HOST.into(), "a".repeat(64), tx).unwrap();
         sessions.attach_host(node.clone());
