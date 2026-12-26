@@ -238,6 +238,9 @@ impl Kernel {
                     said.extend(turn.parts.iter().map(|part| (false, part.clone())));
                 }
                 loaded.push((entry.key.clone(), said));
+            } else if self.foreign(&entry.host) {
+                // Only what is open here can be searched.
+                continue;
             } else if self.offline(entry) {
                 offline += 1;
             } else {

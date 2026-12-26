@@ -625,6 +625,7 @@ struct Message {
     revision: u64,
     prompt: SharedString,
     prompt_time: SharedString,
+    sender: Option<SharedString>,
     reply_times: Vec<SharedString>,
     prompt_media: Vec<Media>,
     replies: Vec<(usize, SharedString, Vec<Media>)>,
@@ -663,6 +664,7 @@ impl Message {
         if self.prompt_time.is_empty() && !self.prompt.is_empty() {
             self.prompt_time = message_time(turn.prompt_at);
         }
+        self.sender = turn.sender.clone().map(Into::into);
         self.reply_times.truncate(self.replies.len());
         while self.reply_times.len() < self.replies.len() {
             self.reply_times.push(message_time(
@@ -885,6 +887,8 @@ pub(super) struct Timeline {
     pub stopping: bool,
     /// Why an existing conversation has nothing to show.
     pub missing: Option<Missing>,
+    /// Someone else's session, which has no forks of ours.
+    pub foreign: bool,
     agents: HashMap<String, Value>,
     selected_agent: Option<String>,
     selected: Option<(usize, usize)>,
@@ -943,6 +947,7 @@ impl Timeline {
             disconnected: false,
             stopping: false,
             missing: None,
+            foreign: false,
             agents: HashMap::new(),
             selected_agent: None,
             selected: None,
@@ -2357,8 +2362,14 @@ impl Timeline {
                     cx,
                 ));
         } else if !message.prompt.is_empty() {
-            let mut actions = row().child(message.prompt_time.clone());
+            let mut actions = row()
+                .children(message.sender.clone().map(|name| {
+                    let label = div().min_w_0().truncate().mr(px(8.));
+                    label.text_color(rgb(TX)).child(name)
+                }))
+                .child(message.prompt_time.clone());
             if !self.running
+                && !self.foreign
                 && let Some(id) = message.rewind_id()
             {
                 let id = id.clone();

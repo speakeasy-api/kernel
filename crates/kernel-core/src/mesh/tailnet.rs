@@ -17,6 +17,34 @@ impl Tailnet {
     }
 }
 
+/// The login of the person whose device has this address. A device that belongs to
+/// a tag instead of a person has none.
+#[cfg(desktop)]
+pub(super) async fn login(ip: String) -> Option<String> {
+    let mut command = tokio::process::Command::new(super::discovery::cli()?);
+    #[cfg(windows)]
+    command.creation_flags(0x08000000); // CREATE_NO_WINDOW
+    let run = command
+        .args(["whois", "--json", &ip])
+        .stdin(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .output();
+    let output = tokio::time::timeout(std::time::Duration::from_secs(4), run).await;
+    let output = output.ok()?.ok().filter(|o| o.status.success())?;
+    person(&output.stdout)
+}
+
+#[cfg(desktop)]
+fn person(bytes: &[u8]) -> Option<String> {
+    let found: serde_json::Value = serde_json::from_slice(bytes).ok()?;
+    let tagged = found["Node"]["Tags"]
+        .as_array()
+        .is_some_and(|t| !t.is_empty());
+    let login = found["UserProfile"]["LoginName"].as_str()?.trim();
+    let valid = !login.is_empty() && !login.contains(char::is_control);
+    (!tagged && valid).then(|| login.to_owned())
+}
+
 /// What Tailscale says about the connected tailnet.
 #[cfg_attr(mobile, allow(dead_code))]
 pub(super) enum Lookup {
@@ -184,6 +212,22 @@ fn read_cli() -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(desktop)]
+    #[test]
+    fn only_a_person_can_be_a_guest() {
+        let who = |tags: serde_json::Value| {
+            let found = serde_json::json!({"Node":{"Tags":tags},
+                "UserProfile":{"LoginName":"sam@work.example"}});
+            person(&serde_json::to_vec(&found).unwrap())
+        };
+        assert_eq!(
+            who(serde_json::Value::Null).as_deref(),
+            Some("sam@work.example")
+        );
+        assert_eq!(who(serde_json::json!(["tag:ci"])), None);
+        assert_eq!(person(b"no such peer"), None);
+    }
 
     #[cfg(desktop)]
     #[test]

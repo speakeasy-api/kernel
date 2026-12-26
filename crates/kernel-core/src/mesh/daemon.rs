@@ -32,13 +32,13 @@ async fn directories(args: Value) -> Response {
 
 // The device, not the ephemeral mesh key, owns its history and display name.
 #[derive(Clone, Default, Serialize, serde::Deserialize, PartialEq)]
-struct Metadata {
-    name: String,
+pub(super) struct Metadata {
+    pub name: String,
     // Null is a tombstone: bootstrapping from a stale client must not resurrect a deletion.
-    catalog: BTreeMap<String, Value>,
+    pub catalog: BTreeMap<String, Value>,
     // Conversation -> archived version. A restore blocks stale archive seeds.
     #[serde(default)]
-    archives: BTreeMap<String, Option<String>>,
+    pub archives: BTreeMap<String, Option<String>>,
 }
 
 #[cfg(not(test))]
@@ -52,6 +52,16 @@ fn metadata_path() -> Result<PathBuf, String> {
 }
 
 impl Metadata {
+    // Keep the override separate so a Tailscale rename follows through to clients.
+    pub(super) fn name(&self, hostname: &Mutex<Option<String>>, id: &str) -> String {
+        if self.name.is_empty() {
+            let hostname = hostname.lock().unwrap().clone();
+            hostname.unwrap_or_else(|| id.into())
+        } else {
+            self.name.clone()
+        }
+    }
+
     async fn load(path: &std::path::Path) -> Result<Self, String> {
         match tokio::fs::read(path).await {
             Ok(bytes) => {
@@ -151,6 +161,8 @@ struct Server {
     rx: mpsc::Receiver<(String, Body)>,
     sessions: Arc<Sessions>,
     metadata: Metadata,
+    /// The same, for the connections of guests.
+    published: Arc<Mutex<Metadata>>,
     path: PathBuf,
     hostname: Arc<Mutex<Option<String>>>,
     tailnet: Option<Tailnet>,
@@ -163,11 +175,12 @@ impl Server {
         seeds: Vec<String>,
         tailnet: Option<Tailnet>,
         hostname: Arc<Mutex<Option<String>>>,
+        guests: Arc<Guests>,
         sessions: Arc<Sessions>,
     ) -> Result<Self, String> {
         let ip = address(&bind)?;
         let (tx, rx) = mpsc::channel(128);
-        let node = Node::new(bind, key, tx)?;
+        let node = Node::with_guests(bind, key, tx, guests)?;
         for seed in seeds {
             address(&seed)?;
             node.graph.lock().unwrap().seeds.insert(seed);
@@ -176,13 +189,15 @@ impl Server {
             .await
             .map_err(|e| format!("Cannot host on {ip}:{PORT}: {e}"))?;
         let path = metadata_path()?;
+        let metadata = Metadata::load(&path).await?;
         Ok(Self {
             listener,
             invites: Default::default(),
             sessions,
             node,
             rx,
-            metadata: Metadata::load(&path).await?,
+            published: Arc::new(Mutex::new(metadata.clone())),
+            metadata,
             path,
             hostname,
             tailnet,
@@ -190,8 +205,11 @@ impl Server {
     }
 
     fn sweep(&mut self) {
-        let graph = self.node.graph.lock().unwrap();
-        self.sessions.sweep(&graph.routes);
+        let mut routes = self.node.graph.lock().unwrap().routes.clone();
+        for guest in self.node.guests.clients() {
+            routes.insert(guest.clone(), vec![guest]);
+        }
+        self.sessions.sweep(&routes);
     }
 
     async fn metadata(&mut self, command: &str, args: &Value) -> Response {
@@ -202,18 +220,10 @@ impl Server {
             || args["archiveChanges"].is_object()
         {
             self.metadata.update(&self.path, command, args).await?;
+            *self.published.lock().unwrap() = self.metadata.clone();
         }
         if command == "mesh_info" {
-            // Keep the override separate so a Tailscale rename follows through to clients.
-            let name = if self.metadata.name.is_empty() {
-                self.hostname
-                    .lock()
-                    .unwrap()
-                    .clone()
-                    .unwrap_or_else(|| self.node.id.clone())
-            } else {
-                self.metadata.name.clone()
-            };
+            let name = self.metadata.name(&self.hostname, &self.node.id);
             Ok(json!({"name": name, "states": self.sessions.status().await?}))
         } else {
             let sessions = Value::Array(
@@ -249,6 +259,15 @@ impl Server {
                     Ok(store) => store.export(from.clone(), command, args).await,
                     Err(error) => Err(error),
                 };
+                let _ = node.send(from, Body::Reply { id, result }).await;
+            });
+            return;
+        }
+        // Sent by our other hosts as well as by clients.
+        if command == "mesh_guests" {
+            let result = self.node.guests.exchange(args);
+            let node = self.node.clone();
+            tokio::spawn(async move {
                 let _ = node.send(from, Body::Reply { id, result }).await;
             });
             return;
@@ -300,6 +319,13 @@ impl Server {
         let store = workspaces::Store::attach(self.node.clone()).await;
         self.sessions.attach_host(self.node.clone());
         self.node.start();
+        let desk = guests::Desk {
+            node: self.node.clone(),
+            sessions: self.sessions.clone(),
+            store: store.clone(),
+            metadata: self.published.clone(),
+            hostname: self.hostname.clone(),
+        };
         let mut sweep = interval(Duration::from_secs(15));
         tokio::pin!(stop);
         let result = loop {
@@ -314,10 +340,20 @@ impl Server {
                     let node = self.node.clone();
                     let invites = self.invites.clone();
                     let welcome = pair::Welcome { key: node.key.clone(), tailnet: self.tailnet.clone() };
+                    let desk = desk.clone();
                     tokio::spawn(async move {
                         use tokio::io::AsyncReadExt;
+                        let caller = tailnet::login(source.ip().to_string());
                         match timeout(CONNECT, socket.read_u8()).await {
                             Ok(Ok(pair::LINK)) => { let _ = node.link_from(socket, None, Some(source.ip().to_string())).await; }
+                            Ok(Ok(guests::LINK)) => {
+                                let _ = socket.set_nodelay(true);
+                                let _ = desk.serve(socket, caller).await;
+                            }
+                            Ok(Ok(guests::JOIN)) => {
+                                let owner = tailnet::login(node.id.clone());
+                                let _ = timeout(CONNECT * 2, node.guests.redeem(&mut socket, owner, caller)).await;
+                            }
                             Ok(Ok(pair::JOIN)) => { let _ = timeout(CONNECT,invites.redeem(&mut socket, &welcome)).await; }
                             _ => (),
                         }
@@ -450,6 +486,7 @@ pub async fn serve(
             member.peers.iter().cloned().collect(),
             member.tailnet.clone(),
             Arc::new(Mutex::new(hostname)),
+            Arc::new(Guests::new(member.guests.clone())),
             sessions.clone(),
         )
         .await?;
@@ -476,12 +513,15 @@ pub async fn serve(
                         _ = tokio::time::sleep(Duration::from_secs(5)) => (),
                     }
                     let peers = node.graph.lock().unwrap().seeds.clone();
-                    if peers != member.peers {
+                    let guests = node.guests.book();
+                    if peers != member.peers || guests != member.guests {
                         let mut updated = meshes.clone();
                         updated.meshes[0].peers.clone_from(&peers);
+                        updated.meshes[0].guests.clone_from(&guests);
                         if !managed || membership::save(SERVICE, &updated).await.is_ok() {
                             meshes = updated;
                             member.peers = peers;
+                            member.guests = guests;
                         }
                     }
                     if recovery::interface().await.ok().flatten().as_ref() != Some(&bind) {
@@ -513,6 +553,7 @@ pub(super) async fn start_local(
         vec![],
         tailnet,
         hostname,
+        client.guests.clone(),
         sessions,
     )
     .await?;
@@ -549,6 +590,7 @@ mod tests {
             invites: Default::default(),
             listener: TcpListener::bind("127.0.0.1:0").await.unwrap(),
             metadata: Metadata::default(),
+            published: Arc::default(),
             path: path.clone(),
             hostname: Arc::new(Mutex::new(Some("work-mac".into()))),
             tailnet: None,

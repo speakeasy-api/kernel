@@ -455,7 +455,10 @@ impl Kernel {
         let (Some(entry), Some(s)) = (self.catalog.get(key), self.sessions.get(key)) else {
             return;
         };
-        if s.connecting {
+        if self.foreign(&entry.host) {
+            // Its agent is the owner's to end.
+            self.close_now(key, false, false);
+        } else if s.connecting {
             self.warn(
                 Some(key),
                 "This session is still connecting. Try again in a moment.",

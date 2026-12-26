@@ -390,7 +390,7 @@ impl Kernel {
             );
         }
 
-        if cfg!(desktop) && self.host.is_empty() {
+        if cfg!(desktop) && self.own_machine().is_empty() {
             let enabled = self.management.enabled;
             let management = ui::checkbox("management", "Session management", enabled).on_click(
                 cx.listener(move |app, _, _, cx| {
@@ -407,7 +407,7 @@ impl Kernel {
             ));
             body = body.child(section().child(management).child(help.mt(px(8.))));
         }
-        let machine = self.machine_name(&self.host);
+        let machine = self.machine_name(self.own_machine());
         let warning = hint(format!(
             "Approve requests on {machine} without asking you, including commands that delete or publish."
         ));
@@ -446,7 +446,7 @@ impl Kernel {
         {
             return &session.route;
         }
-        &self.host
+        self.own_machine()
     }
 }
 

@@ -43,6 +43,8 @@ pub struct Transcript {
     remote: bool,
     connection: Option<String>,
     backlog: Vec<Value>,
+    /// The guest whose message comes next.
+    sender: Option<String>,
     users: HashMap<String, usize>,
     submissions: VecDeque<usize>,
     echoes: VecDeque<usize>,
@@ -83,6 +85,8 @@ pub struct Turn {
     pub tools: Vec<Tool>,
     pub revision: u64,
     pub steer: bool,
+    /// Which guest wrote the prompt.
+    pub(super) sender: Option<String>,
     pub message_id: Option<String>,
     pub(super) marker: Option<String>,
     pub(super) prompt_at: Option<Instant>,
@@ -640,6 +644,10 @@ impl Transcript {
                 None => self.unanswered("stopped"),
             },
             "approval-state" => self.approvals = d.clone(),
+            "sender" => {
+                let name = d["name"].as_str().filter(|_| d["you"] != true);
+                self.sender = name.map(str::to_owned);
+            }
             "permission-auto" => {
                 if !d["toolCallId"].is_string() {
                     return;
@@ -1306,7 +1314,11 @@ impl Transcript {
             .prompt_at
             .get_or_insert_with(|| self.replay_at.unwrap_or_else(Instant::now));
 
+        let own = self.echoes.contains(&index);
         self.echoes.retain(|&i| i != index);
+        if let Some(name) = self.sender.take().filter(|_| !own) {
+            self.turns[index].sender = Some(name);
+        }
         let continued = chunk && self.turns[index].received;
         self.received(index, u, continued);
         if !id.is_empty() {
@@ -1881,6 +1893,31 @@ mod tests {
             .filter(|t| t.category == "decision")
             .map(|t| t.title.as_str())
             .collect()
+    }
+
+    #[test]
+    fn the_messages_and_answers_of_guests_carry_their_name() {
+        let mut t = session();
+        let sender = |you| json!({"kind":"sender", "data":{"name":"kim@example.com", "you":you}});
+        let said = |id| {
+            update(
+                "root",
+                json!({"sessionUpdate":"user_message", "messageId":id, "content":[{"text":id}]}),
+            )
+        };
+        t.event(&sender(false));
+        t.event(&said("theirs"));
+        t.event(&said("ours"));
+        t.event(&sender(true));
+        t.event(&said("own"));
+        let names: Vec<_> = t.turns.iter().map(|t| t.sender.as_deref()).collect();
+        assert_eq!(names, [Some("kim@example.com"), None, None]);
+        t.event(&asked("1"));
+        t.event(&resolved(
+            "1",
+            json!({"by":"device", "name":"kim@example.com", "optionId":"once"}),
+        ));
+        assert!(decisions(&t)[0].starts_with("kim@example.com approved"));
     }
 
     #[test]

@@ -574,6 +574,8 @@ pub(super) fn record(
     let subject = format!("{subject}{child}");
     let who = match decision["by"].as_str() {
         Some("you") => "You",
+        // A guest, who is not one of the user's own devices.
+        Some(_) if decision["name"].is_string() => decision["name"].as_str().unwrap_or_default(),
         Some("agent") => "The parent agent",
         Some(_) => "Another device",
         None => "",

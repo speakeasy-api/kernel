@@ -409,6 +409,14 @@ impl Kernel {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if id.is_none()
+            && let Some(owner) = self.owner(&host)
+        {
+            let text = format!("Only {owner} can start sessions on this machine.");
+            self.warn(None, text);
+            cx.notify();
+            return;
+        }
         let existing = if id.is_some() {
             self.catalog.visible().into_iter().find(|e| {
                 e.session_id == id

@@ -2280,3 +2280,90 @@ fn a_v2_agent_takes_a_message_during_a_tool_call(cx: &mut TestAppContext) {
         assert_eq!(app.sessions[&key].queued.len(), 1);
     });
 }
+
+fn shared(access: &str) -> Value {
+    json!({"joined":true, "network":"net", "local":"100.64.1.1", "hosts":{"theirs":["theirs"], "mine":["mine"]},
+        "shared":{"theirs":{"link":"l", "owner":"sam@example.com", "access":access}}})
+}
+
+#[gpui_kit::test]
+fn a_shared_session_is_only_followed_until_its_owner_allows_more(cx: &mut TestAppContext) {
+    let (app, cx) = open(cx);
+    app.update_in(cx, |app, w, cx| {
+        let mut jobs = serve(app);
+        let key = open_session(app, "a", w, cx);
+        let entry = app.catalog.get_mut(&key).unwrap();
+        (entry.host, entry.network) = ("theirs".into(), "net".into());
+        let status = shared("read");
+        app.apply_status(status, w, cx);
+        app.sessions.get_mut(&key).unwrap().route = "theirs".into();
+        let ask = json!({"requestId":"r", "sessionId":"a", "options":[]});
+        let s = app.sessions.get_mut(&key).unwrap();
+        s.wire = json!({"sessionId":"a"});
+        s.connecting = false;
+        s.state
+            .pending
+            .push(json!({"kind":"permission", "data":ask}));
+        app.sync(w, cx);
+
+        assert!(app.sessions[&key].connected());
+        assert!(app.question.is_none(), "only its owner answers");
+        assert!(!asks(app, &key, w, cx));
+        let entry = app.catalog.get(&key).unwrap().clone();
+        assert!(app.read_only(&entry));
+        let actions = app.session_actions(&entry);
+        assert!(
+            actions
+                .iter()
+                .all(|(a, ..)| *a == palette::SessionAction::Pin)
+        );
+        assert!(!app.online().contains(&"theirs".to_owned()));
+        assert!(app.online().contains(&"mine".to_owned()));
+
+        // Nothing of ours reaches their catalog, and no agent starts there.
+        calls(&mut jobs);
+        app.publish(&key);
+        app.start_in("theirs".into(), entry.harness.clone(), w, cx);
+        assert!(calls(&mut jobs).is_empty());
+        assert_eq!(app.active(), Some(key.as_str()));
+
+        app.mesh["shared"]["theirs"]["access"] = json!("write");
+        app.sync(w, cx);
+        assert!(app.question.is_some());
+        assert!(asks(app, &key, w, cx), "the user drives it now");
+    });
+}
+
+#[gpui_kit::test]
+fn sessions_leave_with_the_machine_that_is_no_longer_shared(cx: &mut TestAppContext) {
+    let (app, cx) = open(cx);
+    app.update_in(cx, |app, w, cx| {
+        let mut jobs = serve(app);
+        app.apply_status(shared("read"), w, cx);
+        let polls = calls(&mut jobs);
+        let catalogs = polls.iter().filter(|(name, ..)| name == "mesh_catalog");
+        let seeded = catalogs.filter(|(_, args, _)| args["seed"].is_array());
+        assert_eq!(seeded.count(), 1, "only our own machine gets our list");
+        let row = json!([{"sessionId":"x", "cwd":"/a", "executable":"agent", "args":[]}]);
+        app.catalog.merge_remote("theirs", &row);
+        app.catalog.merge_remote("mine", &row);
+        // Out of reach, but still shared.
+        let mut status = shared("read");
+        status["hosts"] = json!({});
+        status["shared"]["theirs"]["access"] = Value::Null;
+        app.apply_status(status.clone(), w, cx);
+        assert_eq!(app.catalog.sessions.len(), 2);
+        // Another tailnet says nothing about this one.
+        app.apply_status(json!({"joined":true, "network":"other", "hosts":{}}), w, cx);
+        assert_eq!(app.catalog.sessions.len(), 2);
+        status["shared"] = json!({});
+        app.apply_status(status, w, cx);
+        let hosts: Vec<_> = app
+            .catalog
+            .sessions
+            .iter()
+            .map(|e| e.host.as_str())
+            .collect();
+        assert_eq!(hosts, ["mine"]);
+    });
+}

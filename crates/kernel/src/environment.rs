@@ -309,6 +309,10 @@ impl Kernel {
             );
             return;
         };
+        if self.read_only(entry) {
+            self.warn(None, "You can read this session, but not its files.");
+            return;
+        }
         let Some(path) = entry.harness["cwd"].as_str().filter(|p| !p.is_empty()) else {
             return;
         };

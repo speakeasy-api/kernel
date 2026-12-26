@@ -820,6 +820,9 @@ impl Kernel {
     /// Its state stays visible after it was looked at, but it no longer asks. Putting a session away settles what happened to it, but
     /// never a question that its agent still waits on.
     pub(super) fn asks(&self, e: &Entry) -> bool {
+        if self.foreign(&e.host) && !self.takes_part(e) {
+            return false;
+        }
         match self.activity(e) {
             Activity::Attention => listed(e) || self.blocked(e) == Some(true),
             // Still waiting while this window attaches to it.
@@ -833,7 +836,14 @@ impl Kernel {
     pub(super) fn unread_reply(&self, e: &Entry) -> bool {
         e.unseen == Some(Outcome::Finished)
             && listed(e)
+            && (!self.foreign(&e.host) || self.takes_part(e))
             && matches!(self.activity(e), Activity::Unread | Activity::Background)
+    }
+
+    /// Whether the user drives someone else's session from here. The others
+    /// are for their owner to look after.
+    fn takes_part(&self, e: &Entry) -> bool {
+        !self.read_only(e) && self.sessions.get(&e.key).is_some_and(|s| s.connected())
     }
 
     pub(super) fn waits(&self, e: &Entry) -> bool {
@@ -2011,23 +2021,25 @@ impl Kernel {
                             app.show(hide.clone(), w, cx);
                         })),
                 )
-                .child(
-                    action("new-in-workspace", format!("New session in {name}"))
-                        .child(
-                            icon("plus", 14., DIM)
-                                .group_hover("new-in-workspace", |s| s.text_color(rgb(TX))),
-                        )
-                        .on_click(cx.listener(move |a, _, w, cx| {
-                            cx.stop_propagation();
-                            if !host.is_empty() && a.mesh["hosts"].get(&host).is_none() {
-                                let name = a.machine_label(&host);
-                                a.fail(None, "", &format!("{name} is offline."));
-                                cx.notify();
-                                return;
-                            }
-                            a.start_in(host.clone(), h.clone(), w, cx);
-                        })),
-                )
+                .when(!self.foreign(&host), |el| {
+                    el.child(
+                        action("new-in-workspace", format!("New session in {name}"))
+                            .child(
+                                icon("plus", 14., DIM)
+                                    .group_hover("new-in-workspace", |s| s.text_color(rgb(TX))),
+                            )
+                            .on_click(cx.listener(move |a, _, w, cx| {
+                                cx.stop_propagation();
+                                if !host.is_empty() && a.mesh["hosts"].get(&host).is_none() {
+                                    let name = a.machine_label(&host);
+                                    a.fail(None, "", &format!("{name} is offline."));
+                                    cx.notify();
+                                    return;
+                                }
+                                a.start_in(host.clone(), h.clone(), w, cx);
+                            })),
+                    )
+                })
                 .on_click(cx.listener(move |a, _, _, cx| {
                     a.fold_workspace(&id, cx);
                 }))

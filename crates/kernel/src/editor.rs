@@ -544,6 +544,19 @@ impl Gate {
         }
         self
     }
+    /// The session of someone who lets this user follow it, and no more.
+    pub(super) fn read_only(mut self) -> Self {
+        if self
+            .lock
+            .is_none_or(|lock| !lock.lost() && lock != Lock::Connecting)
+        {
+            self.lock = Some(Lock::Agent(
+                "You can read this session. Its owner can also let you write.",
+            ));
+        }
+        self.unstoppable = true;
+        self
+    }
     pub(super) fn new(session: &Session, configuring: bool) -> Self {
         let lock = if session.connecting {
             Some(Lock::Connecting)

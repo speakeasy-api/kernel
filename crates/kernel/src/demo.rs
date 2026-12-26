@@ -185,6 +185,9 @@ const SCENES: &[(&str, &str)] = &[
     ("shortcuts", "Keyboard shortcut list"),
     ("settings", "Settings"),
     ("machines", "Paired and discovered machines"),
+    ("guests", "Guests, and a machine that someone shares"),
+    ("guest", "What a guest can do"),
+    ("shared", "Someone else's session that can only be read"),
     ("pairing", "Pairing invitation with QR code"),
     ("pairing-expired", "Pairing invitation that ran out of time"),
     ("pairing-request", "Incoming pairing request"),
@@ -441,6 +444,8 @@ const LOCAL: &str = "100.64.10.1";
 const STUDIO: &str = "100.64.10.2";
 const BUILDER: &str = "100.64.10.3";
 const LAPTOP: &str = "100.64.10.4";
+/// The machine of someone else.
+const THEIRS: &str = "100.64.10.20";
 const KIT: &str = "/opt/homebrew/bin/kit";
 const CLAUDE: &str = "/opt/homebrew/bin/claude-agent-acp";
 const CODEX: &str = "/opt/homebrew/bin/codex-acp";
@@ -749,8 +754,22 @@ impl World {
             "disconnected" => Some("exited"),
             "force" => Some("forced"),
             "remote" => Some("remote"),
+            "shared" => Some("theirs"),
             _ => Some("refunds"),
         };
+        if let "guests" | "guest" | "shared" = scene {
+            world.mesh["hosts"][THEIRS] = json!([THEIRS]);
+            world.mesh["shared"] =
+                json!({THEIRS:{"link":"link", "owner":"sam@harbor.example", "access":"read"}});
+            world.mesh["guests"] = json!([{"id":"guest", "login":"kim@harbor.example", "viewing":true,
+                "machines":{LOCAL:"write", BUILDER:"read"}, "projects":{"ferry-api":"ferry-api"}}]);
+            let mut entry = json!({"key":"theirs", "sessionId":"theirs", "title":"Group bookings for schools",
+                "host":THEIRS, "network":NETWORK, "savedAt":stamp(3), "harness":harness("claude", "/Users/sam/code/groups"),
+                "features":{"resume":true, "fork":true, "list":true, "rename":true}});
+            entry["harness"]["workspaceId"] = json!("groups");
+            entry["harness"]["workspaceName"] = json!("groups");
+            world.sessions.push(entry);
+        }
         // Kit has no way to stop one agent, and Claude Code does.
         if scene == "agents-stop"
             && let Some(entry) = world.sessions.iter_mut().find(|s| s["key"] == "roster")
@@ -1529,6 +1548,7 @@ impl Demo {
                 (STUDIO, "Studio"),
                 (BUILDER, "Build server"),
                 (LAPTOP, "Travel laptop"),
+                (THEIRS, "Sam’s workstation"),
             ]
             .into_iter()
             .find(|(ip, _)| *ip == id)
@@ -1573,6 +1593,30 @@ impl Demo {
                 self.world.mesh["local"] = local;
                 Value::Null
             }
+            "mesh_share" => {
+                self.world.mesh["offering"] = json!(!args["terms"].is_null());
+                if args["terms"].is_null() {
+                    Value::Null
+                } else {
+                    json!(format!("kernel:guest:v1:{LOCAL}:{}", "d3".repeat(32)))
+                }
+            }
+            "mesh_guest" => {
+                if args["terms"].is_null() {
+                    self.world.mesh["guests"] = json!([]);
+                } else {
+                    for field in ["machines", "projects"] {
+                        self.world.mesh["guests"][0][field] = args["terms"][field].clone();
+                    }
+                }
+                Value::Null
+            }
+            "mesh_unlink" => {
+                self.world.mesh["shared"] = json!({});
+                self.world.mesh["hosts"].as_object_mut().unwrap().remove(THEIRS);
+                Value::Null
+            }
+            "mesh_accept" => json!(THEIRS),
             "mesh_provision" => json!("Kernel 0.1.0 · Kit and Codex are available."),
             "mesh_request" | "mesh_respond" | "workspace_cancel" => Value::Null,
             "mesh_directories" => {
@@ -2466,7 +2510,11 @@ fn stage(app: &mut Kernel, scene: &str, w: &mut Window, cx: &mut Context<Kernel>
             app.open_environment(w, cx);
         }
         "settings" | "force-older" => app.show(Panel::Settings, w, cx),
-        "machines" => app.show(Panel::Machines, w, cx),
+        "machines" | "guests" => app.show(Panel::Machines, w, cx),
+        "guest" => {
+            app.show(Panel::Machines, w, cx);
+            app.machines.update(cx, |m, cx| m.edit_guest(cx));
+        }
         "pairing" => {
             app.show(Panel::Machines, w, cx);
             app.machines.update(cx, |m, cx| m.invite(cx));

@@ -197,6 +197,18 @@ impl Service {
             #[cfg(desktop)]
             "mesh_invite" => value(mesh::mesh_invite(client, take(&mut args, "show")?).await?),
             #[cfg(desktop)]
+            "mesh_share" => value(mesh::mesh_share(client, take(&mut args, "terms")?).await?),
+            "mesh_guest" => {
+                let (id, terms) = (take(&mut args, "id")?, take(&mut args, "terms")?);
+                value(mesh::mesh_guest(app.clone(), client, id, terms).await?)
+            }
+            "mesh_unlink" => {
+                value(mesh::mesh_unlink(app.clone(), client, take(&mut args, "id")?).await?)
+            }
+            "mesh_accept" => {
+                value(mesh::mesh_accept(app.clone(), client, take(&mut args, "code")?).await?)
+            }
+            #[cfg(desktop)]
             "mesh_discover" => value(mesh::discovery::mesh_discover().await?),
             #[cfg(desktop)]
             "mesh_request" => {

@@ -100,6 +100,8 @@ impl Kernel {
         let gate = editor::Gate::new(session, self.preferences_blocked(&entry.key));
         if self.over(entry, session) {
             gate.ended()
+        } else if self.read_only(entry) {
+            gate.read_only()
         } else {
             gate
         }

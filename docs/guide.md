@@ -5,6 +5,7 @@ How Kernel behaves in detail. For an overview and build instructions, see the [p
 - [Start a session](#start-a-session)
 - [Working in a session](#working-in-a-session)
 - [Connect machines over Tailscale](#connect-machines-over-tailscale)
+- [Share sessions with a colleague](#share-sessions-with-a-colleague)
 - [Workspaces on other machines](#workspaces-on-other-machines)
 - [Quitting and upgrading](#quitting-and-upgrading)
 - [Protocol support](#protocol-support)
@@ -83,6 +84,22 @@ After the first `--pair`, use `kernel --daemon` to restore the daemon’s enroll
 For unattended hosts without a system credential store you can supply a stable `KERNEL_MESH_KEY` (32 random bytes in hex) in the daemon environment. With that variable set, `kernel --daemon` starts without printing an invitation. Optionally pass the local Tailscale IPv4 address followed by seed host IPs on the same mesh.
 
 Each host persists its name and shared session catalog in its application data directory. Saved references, archives, history and drafts on each client are scoped to the selected mesh and machine. Harnesses retain their own conversation history.
+
+## Share sessions with a colleague
+
+A guest sees only what you choose, and joins with a mesh of their own. They must be on the same tailnet, and every machine involved needs a Kernel version with guests.
+
+1. In **All machines**, select **Invite a guest**. This computer must host.
+2. For each of your machines, choose **No access**, **Read** or **Write**. Then choose the projects. Copies of a project on your other machines, and its Git worktrees, count as the same project.
+3. Select **Create invitation**, and send it to your colleague. It works once, for ten minutes, and only on this tailnet.
+4. They select **Open a guest invitation** in **All machines** and paste it. A phone can open one after it is paired with a computer of its owner.
+
+Your guest appears under **Guests** with their Tailscale login. Select them to change what they can do, or to stop sharing. A change applies at once, on all of your machines that are online, and on the others when they reconnect.
+
+- **Read:** they see the conversations of these projects, but can’t send, answer, or open files and changes. Opening a stopped session starts its agent to load the history.
+- **Write:** they drive the session as you do: they send and stop work, answer requests, change the model and mode, force approve for that session, and open files and changes in its folder. Their messages and answers show their login. **The agent acts as you**, so with Write they can reach anything on that machine that the agent can, not only the shared projects. Only give it to people you trust with that.
+
+Guests can never start, rename, archive or end sessions, change your settings, invite others, or reach machines that you did not choose. Kernel doesn’t pass anything from your guest’s other devices on to your mesh.
 
 ## Workspaces on other machines
 

@@ -11,7 +11,9 @@ use requests::outgoing;
 mod membership;
 mod recovery;
 pub(crate) use recovery::supervise;
+mod guests;
 mod pair;
+use guests::Guests;
 use membership::Membership;
 use tailnet::Tailnet;
 #[cfg(desktop)]
@@ -110,9 +112,11 @@ impl Graph {
                     .filter(|id| address(id).is_ok() && !routes.contains_key(*id))
                     .cloned(),
             );
-            self.routes = routes;
+            let old = std::mem::replace(&mut self.routes, routes);
+            // Requests to a machine shared with us have no route, and end with
+            // its connection.
             self.pending
-                .retain(|_, (dest, _)| self.routes.contains_key(dest));
+                .retain(|_, (dest, _)| self.routes.contains_key(dest) || !old.contains_key(dest));
             for link in self.links.values() {
                 let _ = link.tx.try_send(Frame::Routes(self.routes.clone()));
             }
@@ -134,15 +138,26 @@ struct Node {
     graph: Mutex<Graph>,
     inbox: mpsc::Sender<(String, Body)>,
     stop: watch::Sender<bool>,
+    guests: Arc<Guests>,
     #[cfg(desktop)]
     hosting: std::sync::OnceLock<(Arc<Node>, Arc<pair::Invitations>)>,
 }
 
 impl Node {
+    #[cfg(test)]
     fn new(
         id: String,
         key: String,
         inbox: mpsc::Sender<(String, Body)>,
+    ) -> Result<Arc<Self>, String> {
+        Self::with_guests(id, key, inbox, Arc::default())
+    }
+
+    fn with_guests(
+        id: String,
+        key: String,
+        inbox: mpsc::Sender<(String, Body)>,
+        guests: Arc<Guests>,
     ) -> Result<Arc<Self>, String> {
         if !valid_key(&key) {
             return Err("Enter a 64-digit hexadecimal mesh key".into());
@@ -153,6 +168,7 @@ impl Node {
             graph: Mutex::default(),
             inbox,
             stop: watch::channel(false).0,
+            guests,
             #[cfg(desktop)]
             hosting: Default::default(),
         }))
@@ -191,6 +207,7 @@ impl Node {
         let limit = match command.as_str() {
             "mesh_info"
             | "mesh_catalog"
+            | "mesh_guests"
             | "workspace_progress"
             | "workspace_cancel"
             | "workspace_review_cancel"
@@ -204,7 +221,23 @@ impl Node {
             args,
         };
         let result = async {
-            self.forward(self.id.clone(), to, DEPTH as u8, body).await?;
+            // Only for our own requests. What others in the mesh send through
+            // this device must never reach a machine that is shared with us.
+            let own = self.graph.lock().unwrap().routes.contains_key(&to);
+            if let Some(tx) = self.guests.next(&to).filter(|_| !own) {
+                let frame = Frame::Data {
+                    from: String::new(),
+                    to,
+                    hops: 0,
+                    body,
+                };
+                timeout(Duration::from_secs(30), tx.send(frame))
+                    .await
+                    .map_err(|_| "Mesh connection busy")?
+                    .map_err(|_| "Host offline")?;
+            } else {
+                self.forward(self.id.clone(), to, DEPTH as u8, body).await?;
+            }
             timeout(Duration::from_secs(limit), rx)
                 .await
                 .map_err(|_| "Remote request timed out")?
@@ -216,6 +249,7 @@ impl Node {
     }
 
     fn start(self: &Arc<Self>) {
+        guests::start(self);
         let node = self.clone();
         let mut stop = self.stop.subscribe();
         tokio::spawn(async move {
@@ -461,6 +495,12 @@ pub struct Status {
     tailnet: Option<String>,
     /// The meshes of other tailnets. They wait until this device is back there.
     paused: Vec<Paused>,
+    /// Who can see something of this mesh.
+    guests: Vec<guests::Guest>,
+    /// The machines that others share with us, by address.
+    shared: BTreeMap<String, guests::Host>,
+    /// Whether a guest invitation is open.
+    offering: bool,
 }
 
 #[derive(Serialize)]
@@ -571,6 +611,76 @@ async fn join(
     }
     Ok(host)
 }
+/// Invite a colleague, or without terms, withdraw the open invitation.
+#[cfg(desktop)]
+pub async fn mesh_share(
+    client: &Client,
+    terms: Option<guests::Terms>,
+) -> Result<Option<String>, String> {
+    let current = client.runtime.lock().await;
+    let (host, _) = (current.node.as_ref())
+        .and_then(|node| node.hosting.get())
+        .ok_or("Start hosting first")?;
+    host.guests.offer(&host.id, terms)
+}
+
+/// Change what a guest can do, or without terms, stop sharing with them.
+pub async fn mesh_guest(
+    app: AppHandle,
+    client: &Client,
+    id: Uuid,
+    terms: Option<guests::Terms>,
+) -> Result<(), String> {
+    let mut runtime = client.runtime.lock().await;
+    let node = runtime.node.clone().ok_or("Join a mesh first")?;
+    node.guests.update(id, terms)?;
+    runtime.store(&app).await
+}
+
+/// Forget a colleague's mesh on all of our devices.
+pub async fn mesh_unlink(app: AppHandle, client: &Client, id: Uuid) -> Result<(), String> {
+    let mut runtime = client.runtime.lock().await;
+    let node = runtime.node.clone().ok_or("Join a mesh first")?;
+    node.guests.unlink(id);
+    runtime.store(&app).await
+}
+
+/// Accept a colleague's invitation.
+pub async fn mesh_accept(app: AppHandle, client: &Client, code: String) -> Result<String, String> {
+    if guests::parse(&code).is_none() {
+        return Err("Not a Kernel guest invitation.".into());
+    }
+    let local = recovery::interface()
+        .await?
+        .ok_or("Connect Tailscale to open the invitation.")?;
+    let mut runtime = client.runtime.lock().await;
+    runtime.locate(&app, Some(&local)).await?;
+    if runtime.member().is_none() {
+        #[cfg(mobile)]
+        return Err("Pair this phone with your own computer first.".into());
+        // The link needs a mesh of ours to live in. This one has no machines yet.
+        #[cfg(desktop)]
+        {
+            let mut member = Membership::new(pair::random_key(), false);
+            member.tailnet = runtime.tailnet().cloned();
+            member.address = Some(local.clone());
+            runtime.enter(member);
+        }
+    }
+    runtime.reconcile(&app, client, Some(&local)).await;
+    let node = runtime.node.clone().ok_or("Connect Tailscale first")?;
+    let host = guests::accept(&node, &code).await?;
+    runtime.store(&app).await?;
+    drop(runtime);
+    let _ = timeout(CONNECT, async {
+        while node.guests.next(&host).is_none() {
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+    })
+    .await;
+    Ok(host)
+}
+
 /// Leave the current mesh, or a paused one by its network.
 pub async fn mesh_leave(
     app: AppHandle,

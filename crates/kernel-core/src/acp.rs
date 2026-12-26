@@ -159,6 +159,9 @@ impl Backend {
         self.outbox
             .push(json!({"connectionId":id,"kind":"action-resolved","data":decision}));
     }
+    pub fn push(&self, event: Value) {
+        self.outbox.push(event);
+    }
     pub fn events(&self) -> broadcast::Receiver<Value> {
         self.outbox
             .remote

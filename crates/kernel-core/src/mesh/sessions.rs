@@ -228,7 +228,12 @@ fn decision(client: &str, command: &str, args: &Value, question: Option<&Value>)
 }
 
 /// Viewers learn whether they decided or another device did, but not which one.
+/// A guest goes by name.
 fn name_decider(event: &mut Value, client: &str) {
+    if event["kind"] == "sender" {
+        event["data"]["you"] = json!(event["data"]["client"] == client);
+        event["data"]["client"].take();
+    }
     if event["kind"] != "action-resolved" {
         return;
     }
@@ -237,6 +242,10 @@ fn name_decider(event: &mut Value, client: &str) {
     };
     if data.remove("device") == Some(json!(true)) {
         let you = data["by"] == client;
+        if let Some(name) = data["by"].as_str().and_then(guests::login) {
+            let name = json!(name);
+            data.insert("name".into(), name);
+        }
         data["by"] = json!(if you { "you" } else { "device" });
     }
 }
@@ -300,6 +309,10 @@ impl Sessions {
     pub async fn send_remote(&self, client: String, events: Vec<Value>) {
         let host = self.host.lock().unwrap().clone();
         if let Some(node) = host {
+            if client.starts_with(guests::CLIENT) {
+                node.guests.deliver(&client, events);
+                return;
+            }
             let _ = node.send(client, Body::Events(Value::Array(events))).await;
         }
     }
@@ -583,6 +596,20 @@ impl Sessions {
                 return Ok(json!(session.viewers.len() - 1));
             }
             let id = id.clone();
+            // The agent only knows one user. Say whose message comes next.
+            let sends = matches!(
+                args["method"].as_str(),
+                Some("session/prompt" | "session/inject" | "kernel/steer")
+            );
+            if let Some(name) = guests::login(&client).filter(|_| sends) {
+                let sender = json!({"name":name, "client":client});
+                let event = json!({"connectionId":id, "kind":"sender", "data":sender});
+                if prompt && self.backend.is_legacy(&id) {
+                    session.remember(&event);
+                } else {
+                    self.backend.push(event);
+                }
+            }
             // V1 has no turn-start notification or user echo. The initiating
             // viewer renders these optimistically; retain them for new viewers.
             if prompt && self.backend.is_legacy(&id) {

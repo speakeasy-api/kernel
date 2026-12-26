@@ -28,6 +28,8 @@ pub struct Membership {
     /// This device's own address there. It identifies the tailnet where
     /// Tailscale can't be asked, as on iOS.
     pub address: Option<String>,
+    #[serde(default)]
+    pub guests: super::guests::Book,
 }
 
 impl Membership {
@@ -38,6 +40,7 @@ impl Membership {
             peers: BTreeSet::new(),
             tailnet: None,
             address: None,
+            guests: Default::default(),
         }
     }
 

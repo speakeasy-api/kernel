@@ -7,7 +7,7 @@ use chacha20poly1305::{aead::OsRng, AeadCore};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 const PREFIX: &str = "kernel:pair:v2:";
-const MAX_WELCOME: usize = 1024;
+const MAX_WELCOME: usize = 4096;
 pub const JOIN: u8 = 1;
 pub const LINK: u8 = 2;
 const INVALID: &str = "Not a Kernel pairing code. Scan the QR code in Machines.";
@@ -103,20 +103,41 @@ impl Invitations {
             .unwrap()
             .take_if(|(current, expires)| *current == token && std::time::Instant::now() < *expires)
             .ok_or_else(|| io::Error::other(EXPIRED))?;
-        let nonce = ChaCha20Poly1305::generate_nonce(&mut OsRng);
-        let sealed = cipher(&token)
-            .encrypt(&nonce, serde_json::to_vec(welcome)?.as_slice())
-            .map_err(|_| io::Error::other("Could not seal invitation"))?;
-        io.write_all(&nonce).await?;
-        io.write_u16(sealed.len() as u16).await?;
-        io.write_all(&sealed).await
+        seal(io, &token, welcome).await
     }
+}
+
+#[cfg(desktop)]
+pub(super) async fn seal(
+    io: &mut (impl AsyncWrite + Unpin),
+    token: &str,
+    welcome: &impl Serialize,
+) -> io::Result<()> {
+    let nonce = ChaCha20Poly1305::generate_nonce(&mut OsRng);
+    let sealed = cipher(token)
+        .encrypt(&nonce, serde_json::to_vec(welcome)?.as_slice())
+        .map_err(|_| io::Error::other("Could not seal invitation"))?;
+    io.write_all(&nonce).await?;
+    io.write_u16(sealed.len() as u16).await?;
+    io.write_all(&sealed).await
 }
 
 async fn receive(
     io: &mut (impl AsyncRead + AsyncWrite + Unpin),
     token: &str,
 ) -> Result<Welcome, String> {
+    let welcome: Welcome = open(io, token).await?;
+    if !valid_key(&welcome.key) {
+        return Err(INVALID.into());
+    }
+    Ok(welcome)
+}
+
+/// Prove to have the invitation and read what `seal` wrote.
+pub(super) async fn open<T: serde::de::DeserializeOwned>(
+    io: &mut (impl AsyncRead + AsyncWrite + Unpin),
+    token: &str,
+) -> Result<T, String> {
     wire::authenticate(io, token.as_bytes(), true)
         .await
         .map_err(|_| EXPIRED)?;
@@ -131,11 +152,7 @@ async fn receive(
     let bytes = cipher(token)
         .decrypt((&nonce).into(), sealed.as_slice())
         .map_err(|_| INVALID)?;
-    let welcome: Welcome = serde_json::from_slice(&bytes).map_err(|_| INVALID)?;
-    if !valid_key(&welcome.key) {
-        return Err(INVALID.into());
-    }
-    Ok(welcome)
+    serde_json::from_slice(&bytes).map_err(|_| INVALID.into())
 }
 
 pub(super) async fn join(code: &str) -> Result<(String, Welcome), String> {

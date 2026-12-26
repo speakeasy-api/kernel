@@ -1,7 +1,7 @@
 use super::*;
 use gpui_kit::component::live_region::LiveRegion;
 use qrcode::{Color, QrCode};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::rc::Rc;
 
@@ -33,7 +33,66 @@ struct Status {
     warning: Option<String>,
     tailnet: Option<String>,
     paused: Vec<Paused>,
+    guests: Vec<Guest>,
+    shared: BTreeMap<String, Shared>,
+    offering: bool,
 }
+
+/// What a guest can do with the sessions on one machine.
+#[derive(Clone, Copy, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+enum Access {
+    Read,
+    Write,
+}
+
+/// Someone who can see part of this mesh.
+#[derive(Clone, Default, Deserialize)]
+#[serde(default)]
+struct Guest {
+    /// Empty until the invitation is accepted.
+    id: String,
+    login: String,
+    machines: BTreeMap<String, Access>,
+    projects: BTreeMap<String, String>,
+    viewing: bool,
+}
+
+impl Guest {
+    fn terms(&self) -> Value {
+        json!({"machines":self.machines, "projects":self.projects})
+    }
+    fn complete(&self) -> bool {
+        !self.machines.is_empty() && !self.projects.is_empty()
+    }
+    fn summary(&self) -> String {
+        let count = |n: usize, what: &str| match n {
+            1 => format!("1 {what}"),
+            n => format!("{n} {what}s"),
+        };
+        if !self.complete() {
+            return "Sees nothing".into();
+        }
+        let writes = self.machines.values().any(|a| *a == Access::Write);
+        format!(
+            "{} · {} on {}",
+            if writes { "Can write" } else { "Can read" },
+            count(self.projects.len(), "project"),
+            count(self.machines.len(), "machine"),
+        )
+    }
+}
+
+/// A machine that someone else lets us use.
+#[derive(Clone, Deserialize)]
+struct Shared {
+    link: String,
+    owner: String,
+    access: Option<Access>,
+}
+
+/// Projects by ID, with the machines that have sessions in them.
+pub(super) type Projects = BTreeMap<String, (String, BTreeSet<String>)>;
 
 /// A mesh of another tailnet.
 #[derive(Clone, Deserialize)]
@@ -54,6 +113,7 @@ impl Status {
         self.local.as_deref() != Some(ip)
             && !hosts.contains(ip)
             && !self.connected_clients.contains(ip)
+            && !self.shared.contains_key(ip)
     }
 
     fn hosted_elsewhere(&self) -> bool {
@@ -67,10 +127,17 @@ impl Status {
     fn remotes(&self) -> BTreeSet<String> {
         let mut peers = self.known.clone();
         peers.extend(self.hosts.keys().cloned());
+        peers.retain(|ip| !self.shared.contains_key(ip));
         if let Some(host) = self.hosting.as_ref().or(self.local.as_ref()) {
             peers.remove(host);
         }
         peers
+    }
+    /// Every machine of this mesh that a guest could get access to.
+    fn own(&self) -> Vec<String> {
+        let this =
+            (self.hosting.iter()).chain(self.local.iter().filter(|_| self.hosted_elsewhere()));
+        this.cloned().chain(self.remotes()).collect()
     }
 }
 
@@ -92,6 +159,7 @@ impl Peer {
 // Limits enforced by kernel_core::mesh.
 const APPROVAL: Duration = Duration::from_secs(90);
 const INVITATION: Duration = Duration::from_secs(120);
+const GUEST_INVITATION: Duration = Duration::from_secs(600);
 const ARMING: Duration = Duration::from_millis(800);
 
 fn remaining(age: Duration, limit: Duration) -> String {
@@ -126,6 +194,16 @@ enum Page {
         code: String,
     },
     Rename(String),
+    /// What a guest can do, before or after inviting them.
+    Guest(Guest),
+    Offer {
+        code: String,
+        copied: bool,
+        issued: Instant,
+    },
+    Unshare(Guest),
+    Accept(String),
+    Unlink(Shared),
     Connect {
         peer: Peer,
         ssh: bool,
@@ -147,6 +225,12 @@ enum Operation {
     Check,
     Install,
     Connect,
+    Share,
+    Withdraw,
+    Update,
+    Unshare,
+    Accept,
+    Unlink,
 }
 
 impl Operation {
@@ -190,6 +274,12 @@ impl Operation {
             Self::Request => "Waiting for approval on the other computer…",
             Self::Check => "Checking Kernel and harnesses…",
             Self::Install => "Installing Kernel. This can take a few minutes…",
+            Self::Share => "Creating invitation…",
+            Self::Withdraw => "Withdrawing invitation…",
+            Self::Update => "Saving…",
+            Self::Unshare => "Ending access…",
+            Self::Accept => "Opening invitation…",
+            Self::Unlink => "Removing…",
         }
     }
 }
@@ -217,12 +307,16 @@ pub(super) struct Machines {
     paste_open: bool,
     filter: Option<String>,
     names: BTreeMap<String, String>,
+    pub(super) projects: Projects,
 }
 
 impl EventEmitter<MachineEvent> for Machines {}
 
-fn invitation_host(code: &str) -> Option<&str> {
-    let (host, key) = code.strip_prefix("kernel:pair:v2:")?.split_once(':')?;
+const PAIR: &str = "kernel:pair:v2:";
+const GUEST: &str = "kernel:guest:v1:";
+
+fn invitation_host<'a>(code: &'a str, kind: &str) -> Option<&'a str> {
+    let (host, key) = code.strip_prefix(kind)?.split_once(':')?;
     if !matches!(
         host.parse::<std::net::Ipv4Addr>().ok()?.octets(),
         [100, 64..=127, _, _]
@@ -285,6 +379,7 @@ impl Machines {
             paste_open: false,
             filter: None,
             names: BTreeMap::new(),
+            projects: Projects::new(),
         }
     }
 
@@ -333,6 +428,15 @@ impl Machines {
         self.start(Operation::Show, cx);
     }
 
+    /// Show what the first guest can do.
+    pub(super) fn edit_guest(&mut self, cx: &mut Context<Self>) {
+        let guest = self.status.as_ref().and_then(|s| s.guests.first());
+        if let Some(guest) = guest.cloned() {
+            self.navigate(Page::Guest(guest));
+            cx.notify();
+        }
+    }
+
     fn discover(&mut self, cx: &mut Context<Self>) {
         if !self.discovering {
             self.discovering = true;
@@ -369,6 +473,13 @@ impl Machines {
                 );
             }
         }
+        if let Page::Offer { issued, .. } = &self.page
+            && !status.offering
+            && issued.elapsed() + Duration::from_secs(2) < GUEST_INVITATION
+        {
+            self.navigate(Page::List);
+            self.message = Some("The invitation was accepted.".into());
+        }
         self.status = Some(status);
         if discover && self.active {
             self.discover(cx);
@@ -402,6 +513,38 @@ impl Machines {
                     unreachable!()
                 };
                 call("", "mesh_join", json!({"code":code}), cx);
+            }
+            Share => {
+                let Page::Guest(guest) = &self.page else {
+                    unreachable!()
+                };
+                call("", "mesh_share", json!({"terms":guest.terms()}), cx);
+            }
+            Withdraw => call("", "mesh_share", json!({"terms":null}), cx),
+            Update => {
+                let Page::Guest(guest) = &self.page else {
+                    unreachable!()
+                };
+                let args = json!({"id":guest.id, "terms":guest.terms()});
+                call("", "mesh_guest", args, cx);
+            }
+            Unshare => {
+                let Page::Unshare(guest) = &self.page else {
+                    unreachable!()
+                };
+                call("", "mesh_guest", json!({"id":guest.id, "terms":null}), cx);
+            }
+            Accept => {
+                let Page::Accept(code) = &self.page else {
+                    unreachable!()
+                };
+                call("", "mesh_accept", json!({"code":code}), cx);
+            }
+            Unlink => {
+                let Page::Unlink(shared) = &self.page else {
+                    unreachable!()
+                };
+                call("", "mesh_unlink", json!({"id":shared.link}), cx);
             }
             Rename => {
                 let Page::Rename(host) = &self.page else {
@@ -528,6 +671,18 @@ impl Machines {
                 };
             }
             Hide => {}
+            Share => {
+                self.page = Page::Offer {
+                    code: value.as_str().ok_or("Missing invitation")?.to_string(),
+                    copied: false,
+                    issued: self.started,
+                };
+            }
+            Withdraw | Update | Unshare | Unlink => self.navigate(Page::List),
+            Accept => {
+                self.navigate(Page::List);
+                self.message = Some("Done. What they share with you is in your sidebar.".into());
+            }
             Forget => self.navigate(Page::List),
             Leave => {
                 self.active = false;
@@ -627,15 +782,25 @@ impl Machines {
 
     fn review(&mut self, code: &str, w: &mut Window, cx: &mut Context<Self>) {
         let code = code.trim();
-        let Some(host) = invitation_host(code) else {
-            self.error = Some("Use a complete Kernel pairing code or invitation.".into());
+        let joined = self.status.as_ref().is_some_and(|s| s.joined);
+        let page = if invitation_host(code, GUEST).is_some() {
+            Page::Accept(code.into())
+        } else if let Some(host) = invitation_host(code, PAIR).filter(|_| !joined) {
+            Page::Pair {
+                host: host.into(),
+                code: code.into(),
+            }
+        } else {
+            self.error = Some(if joined && code.starts_with(PAIR) {
+                "This invitation pairs your own devices, and this one is already paired.".into()
+            } else {
+                "Use a complete Kernel invitation.".into()
+            });
             return;
         };
         self.invitation.update(cx, |s, cx| s.set_value("", w, cx));
-        self.navigate(Page::Pair {
-            host: host.into(),
-            code: code.into(),
-        });
+        self.paste_open = false;
+        self.navigate(page);
     }
 }
 /// Removes this device from the group of paired machines.
@@ -649,6 +814,13 @@ fn disconnect(s: &Status) -> &'static str {
 
 fn note(text: impl Into<SharedString>) -> Div {
     div().text_color(rgb(MUTED)).child(text.into())
+}
+
+fn small(text: impl Into<SharedString>) -> Div {
+    note(text)
+        .truncate()
+        .text_size(scaled(12.))
+        .line_height(scaled(18.))
 }
 
 fn button(
@@ -668,7 +840,10 @@ fn button(
 fn run(label: &'static str, op: Operation, cx: &Context<Machines>) -> ui::Control {
     button(
         label,
-        if matches!(op, Operation::Leave | Operation::Forget) {
+        if matches!(
+            op,
+            Operation::Leave | Operation::Forget | Operation::Unshare | Operation::Unlink
+        ) {
             RED
         } else {
             TX
@@ -1055,6 +1230,11 @@ impl Machines {
             }
             view = view.child(rows);
         }
+        if s.joined && !confirming {
+            view = view
+                .children(self.guests(s, cx))
+                .children(self.shared(s, cx));
+        }
         if !s.mobile && s.local.is_some() && !confirming {
             view = view.child(self.discovery(w, s, &hosts, cx));
         }
@@ -1159,40 +1339,7 @@ impl Machines {
                             this.scan(true, w, cx)
                         }));
                 }
-                actions = actions.child(
-                    ui::control("paste-invitation", Role::Button, "Paste invitation")
-                        .aria_expanded(self.paste_open)
-                        .min_h(px(44.))
-                        .justify_center()
-                        .gap(px(6.))
-                        .hover(|el| el.bg(rgb(HOVER)))
-                        .child(icon(
-                            if self.paste_open {
-                                "chevron-down"
-                            } else {
-                                "chevron"
-                            },
-                            14.,
-                            MUTED,
-                        ))
-                        .child("Paste invitation")
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.paste_open = !this.paste_open;
-                            cx.notify();
-                        })),
-                );
-                if self.paste_open {
-                    actions = actions
-                        .child(note("Invitation"))
-                        .child(field(&self.invitation))
-                        .child(
-                            button("Review invitation", TX, cx, |this, w, cx| {
-                                let text = this.invitation.read(cx).value();
-                                this.review(&text, w, cx);
-                            })
-                            .min_h(px(42.)),
-                        );
-                }
+                actions = self.paste(actions, "Paste invitation", cx);
             }
         }
         if s.local.is_none() || reconnecting || can_host || !s.joined {
@@ -1239,6 +1386,323 @@ impl Machines {
             view = view.children(s.paused.iter().map(|mesh| Self::paused_row(mesh, cx)));
         }
         view
+    }
+
+    fn paste(&self, view: Div, label: &'static str, cx: &Context<Self>) -> Div {
+        let chevron = if self.paste_open {
+            "chevron-down"
+        } else {
+            "chevron"
+        };
+        let view = view.child(
+            ui::control("paste-invitation", Role::Button, label)
+                .aria_expanded(self.paste_open)
+                .min_h(px(44.))
+                .justify_center()
+                .gap(px(6.))
+                .hover(|el| el.bg(rgb(HOVER)))
+                .child(icon(chevron, 14., MUTED))
+                .child(label)
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.paste_open = !this.paste_open;
+                    cx.notify();
+                })),
+        );
+        if !self.paste_open {
+            return view;
+        }
+        view.child(note("Invitation"))
+            .child(field(&self.invitation))
+            .child(
+                button("Review invitation", TX, cx, |this, w, cx| {
+                    let text = this.invitation.read(cx).value();
+                    this.review(&text, w, cx);
+                })
+                .min_h(px(42.)),
+            )
+    }
+
+    /// People who can see part of this mesh.
+    fn guests(&self, s: &Status, cx: &Context<Self>) -> Option<Div> {
+        // Only a machine that listens can take the answer to an invitation.
+        let invites = s.hosting.is_some() && s.local.is_some();
+        if !invites && s.guests.is_empty() {
+            return None;
+        }
+        let mut view = col().mt(px(14.)).child(
+            row()
+                .min_h(px(44.))
+                .justify_between()
+                .child(settings::caption("Guests").text_color(rgb(MUTED)))
+                .when(invites && !s.offering, |el| {
+                    let mut guest = Guest::default();
+                    let this = s.hosting.clone().unwrap_or_default();
+                    guest.machines.insert(this, Access::Read);
+                    el.child(
+                        button("Invite a guest", TX, cx, move |this, _, _| {
+                            this.navigate(Page::Guest(guest.clone()))
+                        })
+                        .border_0()
+                        .px(px(8.)),
+                    )
+                }),
+        );
+        if s.offering {
+            view = view.child(
+                row()
+                    .min_h(px(44.))
+                    .px(px(8.))
+                    .justify_between()
+                    .border_t_1()
+                    .border_color(rgb(LINE))
+                    .child(note("An invitation is open"))
+                    .child(
+                        run("Withdraw", Operation::Withdraw, cx)
+                            .border_0()
+                            .px(px(8.)),
+                    ),
+            );
+        }
+        for guest in &s.guests {
+            let page = guest.clone();
+            let detail = if guest.viewing {
+                format!("{} · Here now", guest.summary())
+            } else {
+                guest.summary()
+            };
+            view = view.child(
+                ui::control(
+                    SharedString::from(format!("guest:{}", guest.id)),
+                    Role::Button,
+                    format!("Change what {} can do", guest.login),
+                )
+                .aria_description(detail.clone())
+                .min_h(px(55.))
+                .px(px(8.))
+                .gap(px(12.))
+                .border_t_1()
+                .border_color(rgb(LINE))
+                .hover(|el| el.bg(rgb(HOVER)))
+                .child(
+                    col()
+                        .flex_1()
+                        .min_w_0()
+                        .gap(px(2.))
+                        .child(div().truncate().child(guest.login.clone()))
+                        .child(small(detail)),
+                )
+                .child(icon("chevron", 13., MUTED))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.navigate(Page::Guest(page.clone()));
+                    cx.notify();
+                })),
+            );
+        }
+        Some(view)
+    }
+
+    /// Machines of other people.
+    fn shared(&self, s: &Status, cx: &Context<Self>) -> Option<Div> {
+        let mut view = col().mt(px(14.));
+        let mut owners = BTreeMap::<&str, Vec<(&String, &Shared)>>::new();
+        for (ip, shared) in &s.shared {
+            owners.entry(&shared.link).or_default().push((ip, shared));
+        }
+        for machines in owners.values() {
+            let link = machines[0].1.clone();
+            let owner = link.owner.clone();
+            view = view.child(
+                row()
+                    .min_h(px(44.))
+                    .gap(px(8.))
+                    .justify_between()
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(scaled(12.))
+                            .text_color(rgb(MUTED))
+                            .child(format!("Shared by {owner}")),
+                    )
+                    .child(
+                        button("Remove", MUTED, cx, move |this, _, _| {
+                            this.navigate(Page::Unlink(link.clone()))
+                        })
+                        .label(format!("Remove what {owner} shares"))
+                        .border_0()
+                        .px(px(8.)),
+                    ),
+            );
+            for (ip, shared) in machines {
+                let name = self.label(ip);
+                let detail = match shared.access {
+                    Some(Access::Write) => "You can read and write",
+                    Some(Access::Read) => "You can read",
+                    None => "Offline",
+                };
+                let id = ip.to_string();
+                let selected = self.filter.as_ref() == Some(*ip);
+                view = view.child(
+                    ui::control(
+                        SharedString::from(format!("shared:{ip}")),
+                        Role::Button,
+                        format!("Show sessions on {name}"),
+                    )
+                    .aria_description(detail)
+                    .aria_selected(selected)
+                    .min_h(px(55.))
+                    .px(px(8.))
+                    .gap(px(12.))
+                    .border_t_1()
+                    .border_color(rgb(LINE))
+                    .when(selected, |el| el.bg(rgb(HOVER)))
+                    .when(shared.access.is_none(), |el| el.text_color(rgb(MUTED)))
+                    .hover(|el| el.bg(rgb(HOVER)))
+                    .child(icon("monitor", 16., MUTED))
+                    .child(
+                        col()
+                            .flex_1()
+                            .min_w_0()
+                            .gap(px(2.))
+                            .child(div().truncate().child(name))
+                            .child(small(detail)),
+                    )
+                    .when(selected, |el| el.child(icon("check", 16., TX)))
+                    .on_click(cx.listener(move |this, _, _, cx| this.select(id.clone(), cx))),
+                );
+            }
+        }
+        if s.local.is_some() {
+            view = self.paste(view, "Open a guest invitation", cx);
+        }
+        (s.local.is_some() || !s.shared.is_empty()).then_some(view)
+    }
+
+    fn guest_page(&self, guest: &Guest, s: &Status, cx: &Context<Self>) -> Div {
+        let new = guest.id.is_empty();
+        let mut body = col()
+            .gap(px(14.))
+            .child(if new {
+                "Choose what your guest can see.".to_owned()
+            } else {
+                guest.login.clone()
+            })
+            .child(settings::caption("Machines").text_color(rgb(MUTED)));
+        let mut machines = s.own();
+        machines.extend(guest.machines.keys().cloned());
+        let mut seen = BTreeSet::new();
+        machines.retain(|ip| seen.insert(ip.clone()));
+        for ip in &machines {
+            let name = if s.hosting.as_ref() == Some(ip) {
+                "This computer".to_owned()
+            } else {
+                self.label(ip)
+            };
+            let now = guest.machines.get(ip).copied();
+            let mut cells = ui::radio_group(
+                SharedString::from(format!("access:{ip}")),
+                format!("Access to {name}"),
+            )
+            .flex()
+            .w_full()
+            .border_1()
+            .border_color(rgb(EDGE));
+            for (label, access) in [
+                ("No access", None),
+                ("Read", Some(Access::Read)),
+                ("Write", Some(Access::Write)),
+            ] {
+                let ip = ip.clone();
+                cells = cells.child(ui::segment(label, label, now == access).on_click(
+                    cx.listener(move |this, _, _, cx| {
+                        if let Page::Guest(guest) = &mut this.page {
+                            match access {
+                                Some(access) => guest.machines.insert(ip.clone(), access),
+                                None => guest.machines.remove(&ip),
+                            };
+                        }
+                        cx.notify();
+                    }),
+                ));
+            }
+            body = body.child(col().gap(px(6.)).child(name).child(cells));
+        }
+        if guest.machines.values().any(|a| *a == Access::Write) {
+            body = body.child(note(
+                "With Write they drive your sessions as you do. The agent acts as you, so it can \
+                 reach anything on that machine, not only the projects below.",
+            ));
+        }
+        body = body.child(settings::caption("Projects").text_color(rgb(MUTED)));
+        let mut projects = self.projects.clone();
+        for (id, name) in &guest.projects {
+            projects
+                .entry(id.clone())
+                .or_insert_with(|| (name.clone(), BTreeSet::new()));
+        }
+        let mut projects: Vec<_> = projects.into_iter().collect();
+        projects.sort_by_key(|(id, (name, _))| (name.to_lowercase(), id.clone()));
+        if projects.is_empty() {
+            body = body.child(note("There are no projects with sessions yet."));
+        }
+        let mut list = col().gap(px(2.));
+        for (id, (name, hosts)) in &projects {
+            // Two projects can have the same name.
+            let twin = projects.iter().any(|(i, (n, _))| i != id && n == name);
+            let on: Vec<_> = hosts
+                .iter()
+                .map(|host| {
+                    if host.is_empty() {
+                        "This computer".into()
+                    } else {
+                        self.label(host)
+                    }
+                })
+                .collect();
+            let label = if twin && !on.is_empty() {
+                format!("{name} ({})", on.join(", "))
+            } else {
+                name.clone()
+            };
+            let checked = guest.projects.contains_key(id);
+            let (key, name) = (id.clone(), name.clone());
+            list = list.child(
+                ui::checkbox(SharedString::from(format!("project:{id}")), label, checked).on_click(
+                    cx.listener(move |this, _, _, cx| {
+                        if let Page::Guest(guest) = &mut this.page
+                            && guest.projects.remove(&key).is_none()
+                        {
+                            guest.projects.insert(key.clone(), name.clone());
+                        }
+                        cx.notify();
+                    }),
+                ),
+            );
+        }
+        body = body.child(list).child(note(
+            "They see every session of these projects on the machines above.",
+        ));
+        let (label, op) = if new {
+            ("Create invitation", Operation::Share)
+        } else {
+            ("Save", Operation::Update)
+        };
+        let blocked = !guest.complete();
+        body = body.child(
+            ui::button("save-guest", label, ui::Kind::Primary)
+                .blocked(blocked.then_some("Choose at least one machine and one project"))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.start(op, cx);
+                    cx.notify();
+                })),
+        );
+        if !new {
+            let guest = guest.clone();
+            body = body.child(button("Stop sharing", RED, cx, move |this, _, _| {
+                this.navigate(Page::Unshare(guest.clone()))
+            }));
+        }
+        body
     }
 
     fn paused_row(mesh: &Paused, cx: &Context<Self>) -> impl IntoElement + use<> {
@@ -1348,6 +1812,61 @@ impl Machines {
                     .when(name != *host, |el| el.child(note(host.clone())))
                     .child(run("Pair device", Operation::Join, cx))
             }
+            Page::Guest(guest) => self.guest_page(guest, s, cx),
+            Page::Offer { issued, .. } if issued.elapsed() >= GUEST_INVITATION => {
+                body.child("This invitation expired. Go back to create a new one.")
+            }
+            Page::Offer { copied, issued, .. } => body
+                .child("Send this invitation to your guest.")
+                .child(note(
+                    "They open it in Kernel, in Machines. It works once, on this tailnet. \
+                     They then appear under Guests with their Tailscale login.",
+                ))
+                .child(
+                    row()
+                        .gap(px(6.))
+                        .child(note("Expires in"))
+                        .child(mono().child(remaining(issued.elapsed(), GUEST_INVITATION))),
+                )
+                .child(button(
+                    if *copied {
+                        "Invitation copied"
+                    } else {
+                        "Copy invitation"
+                    },
+                    TX,
+                    cx,
+                    |this, _, cx| {
+                        if let Page::Offer { code, copied, .. } = &mut this.page {
+                            cx.write_to_clipboard(ClipboardItem::new_string(code.clone()));
+                            *copied = true;
+                        }
+                    },
+                ))
+                .child(run("Withdraw invitation", Operation::Withdraw, cx)),
+            Page::Unshare(guest) => body
+                .child(format!("Stop sharing with {}?", guest.login))
+                .child(note(
+                    "They lose access to all of your machines at once. You can invite them again.",
+                ))
+                .child(run("Stop sharing", Operation::Unshare, cx)),
+            Page::Accept(code) => {
+                let host = invitation_host(code, GUEST).unwrap_or_default();
+                let name = self.label(host);
+                body.child(format!("Open the invitation from {name}?"))
+                    .when(name != host, |el| el.child(note(host.to_owned())))
+                    .child(note(
+                        "You see the sessions they share. They see your Tailscale login, and \
+                         nothing of your machines.",
+                    ))
+                    .child(run("Open invitation", Operation::Accept, cx))
+            }
+            Page::Unlink(shared) => body
+                .child(format!("Remove what {} shares with you?", shared.owner))
+                .child(note(
+                    "Their sessions disappear from all of your devices. To see them again, you need a new invitation.",
+                ))
+                .child(run("Remove", Operation::Unlink, cx)),
             Page::Rename(host) => body
                 .child(format!("Rename {}", self.label(host)))
                 .child(note("This name appears on every paired device. Leave it blank to use the Tailscale name. Maximum 64 characters."))
@@ -1448,7 +1967,7 @@ impl Machines {
 
     /// Whether something on screen shows the time left.
     pub(super) fn counting(&self) -> bool {
-        !self.requests.is_empty() || matches!(self.page, Page::Invite { .. })
+        !self.requests.is_empty() || matches!(self.page, Page::Invite { .. } | Page::Offer { .. })
     }
 
     /// A pairing request floats over the window. It must be noticed, but it
@@ -1579,6 +2098,10 @@ impl Render for Machines {
         let mut body = col().gap(px(12.)).flex_none();
         let title = if matches!(self.page, Page::Invite { .. }) {
             "Pair a device"
+        } else if matches!(&self.page, Page::Offer { .. })
+            || matches!(&self.page, Page::Guest(guest) if guest.id.is_empty())
+        {
+            "Invite a guest"
         } else if self.status.as_ref().is_some_and(|s| s.mobile && !s.joined) {
             "Connect a computer"
         } else {
@@ -1704,7 +2227,10 @@ impl Render for Machines {
 
 #[cfg(test)]
 mod tests {
-    use super::{APPROVAL, BTreeSet, Duration, Request, Status, invitation_host, json, remaining};
+    use super::{
+        APPROVAL, BTreeSet, Duration, GUEST, PAIR, Request, Status, invitation_host, json,
+        remaining,
+    };
 
     #[test]
     fn countdowns_never_claim_zero_early_or_go_negative() {
@@ -1745,11 +2271,14 @@ mod tests {
     #[test]
     fn review_requires_a_complete_tailnet_invitation() {
         let code = format!("kernel:pair:v2:100.64.1.2:{}", "fe".repeat(32));
-        assert_eq!(invitation_host(&code), Some("100.64.1.2"));
-        assert_eq!(invitation_host(&code[..code.len() - 1]), None);
-        assert_eq!(invitation_host(&code.replace("100.64", "100.128")), None);
-        assert_eq!(invitation_host(&code.replace("fe", "zz")), None);
-        assert_eq!(invitation_host(&code.replace("v2", "v1")), None);
+        assert_eq!(invitation_host(&code, PAIR), Some("100.64.1.2"));
+        assert_eq!(invitation_host(&code[..code.len() - 1], PAIR), None);
+        assert_eq!(
+            invitation_host(&code.replace("100.64", "100.128"), PAIR),
+            None
+        );
+        assert_eq!(invitation_host(&code.replace("fe", "zz"), PAIR), None);
+        assert_eq!(invitation_host(&code.replace("v2", "v1"), PAIR), None);
     }
 
     #[test]
@@ -1765,6 +2294,28 @@ mod tests {
         assert!(s.available("100.64.1.3", &hosts));
         s.connected_clients.clear();
         assert!(s.available(ip, &hosts));
+    }
+
+    #[test]
+    fn machines_of_others_are_never_treated_as_ours() {
+        let theirs = "100.64.2.1";
+        let s: Status = serde_json::from_value(json!({
+            "hosting": "100.64.1.1", "known": ["100.64.1.2"],
+            "hosts": {theirs: [theirs]},
+            "shared": {theirs: {"link":"l", "owner":"sam@example.com", "access":"read"}},
+            "guests": [{"id":"g", "login":"kim@example.com", "machines":{"100.64.1.1":"write"},
+                "projects":{"p":"api"}, "viewing":true}]
+        }))
+        .unwrap();
+        assert!(!s.remotes().contains(theirs));
+        assert_eq!(s.own(), ["100.64.1.1", "100.64.1.2"]);
+        assert!(!s.available(theirs, &s.remotes()));
+        assert_eq!(s.guests[0].summary(), "Can write · 1 project on 1 machine");
+        let terms = json!({"machines":{"100.64.1.1":"write"}, "projects":{"p":"api"}});
+        assert_eq!(s.guests[0].terms(), terms);
+        let code = format!("kernel:guest:v1:{theirs}:{}", "fe".repeat(32));
+        assert_eq!(invitation_host(&code, GUEST), Some(theirs));
+        assert_eq!(invitation_host(&code, PAIR), None);
     }
 
     #[test]

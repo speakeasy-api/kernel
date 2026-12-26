@@ -324,6 +324,10 @@ impl Kernel {
                 "pin",
             ));
         }
+        // The rest is up to the owner.
+        if self.foreign(&e.host) {
+            return actions;
+        }
         if rename && online {
             actions.push((SessionAction::Rename, "Rename", "pencil"));
         }
@@ -432,7 +436,9 @@ impl Kernel {
             if !connected && !s.connecting {
                 add(&mut talk, connection.clone(), "Reconnect session");
             }
-            if self.current().is_some_and(|e| !e.workspace_draft) {
+            let own = self.current().is_none_or(|e| !self.foreign(&e.host));
+            let writes = self.current().is_none_or(|e| !self.read_only(e));
+            if self.current().is_some_and(|e| !e.workspace_draft) && writes {
                 add(&mut talk, Changes, "Review workspace changes");
             }
             if connected
@@ -448,19 +454,27 @@ impl Kernel {
             if connected {
                 add(&mut talk, Copy, "Copy the last reply");
                 add(&mut talk, Thoughts, "Expand or fold thoughts");
-                if s.state.config.iter().any(|c| {
-                    c["category"] == "model"
-                        || (c["category"].is_null() && c["configId"] == "model")
-                }) {
+                if writes
+                    && s.state.config.iter().any(|c| {
+                        c["category"] == "model"
+                            || (c["category"].is_null() && c["configId"] == "model")
+                    })
+                {
                     add(&mut agent, Model, "Choose model");
                 }
                 let settings = Panel(super::Panel::Configuration);
-                add(&mut agent, settings, "Session settings");
-                add(&mut agent, Browse, "Browse this workspace’s sessions");
-                if self.online().len() > 1 {
+                if writes {
+                    add(&mut agent, settings, "Session settings");
+                }
+                if own {
+                    add(&mut agent, Browse, "Browse this workspace’s sessions");
+                }
+                if own && self.online().len() > 1 {
                     add(&mut agent, Transfer, "Copy workspace to another machine");
                 }
-                add(&mut agent, connection, "End agent process");
+                if own {
+                    add(&mut agent, connection, "End agent process");
+                }
             }
         }
         let mut groups = vec![("Conversation", talk), ("Session", keep), ("Agent", agent)];
@@ -525,6 +539,8 @@ impl Kernel {
                 .cmp(&listed(a))
                 .then_with(|| b.sort_time().cmp(a.sort_time()))
         });
+        let mut startable = entries.clone();
+        startable.retain(|e| !self.foreign(&e.host));
         let launch = |entry: &Entry| {
             (
                 Command::Launch(entry.key.clone()),
@@ -559,7 +575,7 @@ impl Kernel {
                 .take(RECENT_LIMIT)
                 .collect();
             app.extend(
-                templates(&entries, &self.host)
+                templates(&startable, &self.host)
                     .into_iter()
                     .take(WORKSPACE_LIMIT)
                     .map(launch),
@@ -573,7 +589,7 @@ impl Kernel {
                 .collect();
             return (rows, 0);
         }
-        app.extend(templates(&entries, &self.host).into_iter().map(launch));
+        app.extend(templates(&startable, &self.host).into_iter().map(launch));
         let mut actions: Vec<_> = session
             .into_iter()
             .chain(app)

@@ -10,6 +10,16 @@ pub(super) struct Retry {
 }
 
 impl Retry {
+    /// Whether it is time. If so, no other attempt starts until this one is over.
+    pub(super) fn start(&mut self) -> bool {
+        let now = Instant::now();
+        let due = self.after.is_none_or(|at| now >= at);
+        if due {
+            self.after = Some(now + Duration::from_secs(24 * 60 * 60));
+        }
+        due
+    }
+
     pub(super) fn failed(&mut self) {
         let delay = 1u64 << self.attempts.min(5);
         self.attempts = self.attempts.saturating_add(1);
@@ -204,6 +214,7 @@ impl Runtime {
             return;
         };
         if let Some(member) = self.meshes.meshes.iter_mut().find(|m| m.key == *key) {
+            member.guests = node.guests.book();
             member.peers.extend(
                 node.graph
                     .lock()
@@ -287,6 +298,16 @@ impl Runtime {
         Ok(())
     }
 
+    /// Save now what usually waits for the next round.
+    pub(super) async fn store(&mut self, app: &AppHandle) -> Result<(), String> {
+        self.remember();
+        if self.saved != self.meshes {
+            membership::save(app.identifier, &self.meshes).await?;
+            self.saved = self.meshes.clone();
+        }
+        Ok(())
+    }
+
     pub(super) async fn reconcile(
         &mut self,
         app: &AppHandle,
@@ -321,7 +342,9 @@ impl Runtime {
         let member = self.member().ok_or("Join a mesh first")?.clone();
         if self.node.is_none() {
             let (tx, mut rx) = mpsc::channel(128);
-            let node = Node::new(Uuid::new_v4().to_string(), member.key.clone(), tx)?;
+            let guests = Arc::new(Guests::new(member.guests.clone()));
+            let id = Uuid::new_v4().to_string();
+            let node = Node::with_guests(id, member.key.clone(), tx, guests)?;
             node.graph.lock().unwrap().seeds.clone_from(&member.peers);
             let sink = app.events.clone();
             tokio::spawn(async move {
@@ -373,7 +396,25 @@ impl Runtime {
                 || known.iter().any(|id| !hosts.contains_key(id))
                 || (m.hosting && !local.as_ref().is_some_and(|ip| hosts.contains_key(ip)))
         });
+        // What is shared stays known while there is no connection.
+        let guests = match &self.node {
+            Some(node) => node.guests.clone(),
+            None => Arc::new(Guests::new(
+                member.map(|m| m.guests.clone()).unwrap_or_default(),
+            )),
+        };
+        let mut shared = guests.hosts();
+        shared.retain(|ip, _| !known.contains(ip) && !hosts.contains_key(ip));
+        for (ip, _) in shared.iter().filter(|(_, host)| host.online()) {
+            hosts.insert(ip.clone(), vec![ip.clone()]);
+        }
         Status {
+            shared,
+            guests: guests.guests(),
+            #[cfg(desktop)]
+            offering: guests.offering(),
+            #[cfg(mobile)]
+            offering: false,
             mobile: cfg!(mobile),
             local,
             hosts,

@@ -240,7 +240,7 @@ impl Store {
             .join("Kernel Environments");
         Self::open(node, home, root)
     }
-    fn open(node: Arc<Node>, home: PathBuf, root: PathBuf) -> Result<Arc<Self>, String> {
+    pub(super) fn open(node: Arc<Node>, home: PathBuf, root: PathBuf) -> Result<Arc<Self>, String> {
         let mut records = vec![];
         let index = home.join("environments");
         if index.exists() {

@@ -733,7 +733,7 @@ impl Kernel {
         if agent.is_some() {
             return header;
         }
-        let changes = !entry.workspace_draft;
+        let changes = !entry.workspace_draft && !self.read_only(entry);
         if changes && w.viewport_size().width >= px(560.) {
             header = header.child(
                 button("changes", "Changes")
@@ -799,18 +799,21 @@ impl Kernel {
                         })),
                 )
             })
-            .when(session.connected() && !session.closing, |el| {
-                let key = entry.key.clone();
-                el.child(
-                    button("end-agent", "End agent")
-                        .label(format!(
-                            "End agent process for {}",
-                            self.session_title(entry)
-                        ))
-                        .text_color(rgb(MUTED))
-                        .on_click(cx.listener(move |a, _, w, cx| a.close_session(&key, w, cx))),
-                )
-            })
+            .when(
+                session.connected() && !session.closing && !self.foreign(&entry.host),
+                |el| {
+                    let key = entry.key.clone();
+                    el.child(
+                        button("end-agent", "End agent")
+                            .label(format!(
+                                "End agent process for {}",
+                                self.session_title(entry)
+                            ))
+                            .text_color(rgb(MUTED))
+                            .on_click(cx.listener(move |a, _, w, cx| a.close_session(&key, w, cx))),
+                    )
+                },
+            )
             .child(
                 control("more")
                     .size(px(26.))

@@ -703,7 +703,11 @@ impl Kernel {
             let shown = self.question.as_ref().filter(|(k, _)| *k == key);
             let place = shown.map_or(0, |_| self.question_place);
             let place = questions::pick(&state.pending, shown.map(|(_, e)| e), place);
-            let asked = state.pending.get(place).filter(|_| !preview);
+            // Only the owner answers a session that this user can just read.
+            let reads = self.current().is_some_and(|e| self.read_only(e));
+            let foreign = self.current().is_some_and(|e| self.foreign(&e.host));
+            views.timeline.update(cx, |t, _| t.foreign = foreign);
+            let asked = state.pending.get(place).filter(|_| !preview && !reads);
             views.editor.update(cx, |ed, cx| {
                 self.sync_execution(ed, &key, preview, cx);
                 let gate = gate.asking(asked, session);
@@ -718,6 +722,7 @@ impl Kernel {
                     .update(cx, |ed, cx| ed.resume_model_picker(query, w, cx));
             }
             if session.connected()
+                && !reads
                 && let Some(event) = state.pending.get(place)
             {
                 let shown = Some((key.clone(), event.clone()));

@@ -67,7 +67,8 @@ const PREFIX: &str = if cfg!(debug_assertions) { "dev-" } else { "" };
 // From v10 a host tells the desktop which ACP version an agent speaks, and steers
 // any v2 agent.
 // Through v10 a host uses the data folder of the old app identifier.
-pub(super) const HOST_PROTOCOL: u32 = 11;
+// From v12 a host says which guest sent a message or answered.
+pub(super) const HOST_PROTOCOL: u32 = 12;
 
 fn endpoint() -> io::Result<PathBuf> {
     Ok(socket_dir()?.join(format!("{PREFIX}v{HOST_PROTOCOL}.sock")))
@@ -116,6 +117,10 @@ pub(crate) fn uses_old_data() -> bool {
     hosts.map_or(true, |paths| {
         paths
             .iter()
+            .filter(|path| {
+                let name = path.file_name().unwrap_or_default().to_string_lossy();
+                socket_protocol(&name).is_some_and(|n| n <= 10)
+            })
             .any(|path| std::os::unix::net::UnixStream::connect(path).is_ok())
     })
 }

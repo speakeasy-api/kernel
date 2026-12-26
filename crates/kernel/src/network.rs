@@ -23,6 +23,9 @@ fn scope(network: &str, host: &str) -> String {
 struct Cache {
     pending: HashMap<String, Changes>,
     names: HashMap<String, String>,
+    /// Machines of other people. Their sessions are never ours to edit.
+    #[serde(default)]
+    shared: HashSet<String>,
 }
 
 impl Cache {
@@ -181,12 +184,73 @@ impl Kernel {
     pub(super) fn show_machine(&mut self, id: Option<&str>) {
         self.mesh_sync.filter = id.map(str::to_owned);
     }
+    /// Whether the machine belongs to someone who shares it with us.
+    pub(super) fn foreign(&self, host: &str) -> bool {
+        !host.is_empty() && self.mesh["shared"].get(host).is_some()
+    }
+    /// Who shares the machine of this session, if it isn't ours.
+    pub(super) fn owner(&self, host: &str) -> Option<&str> {
+        self.mesh["shared"].get(host)?["owner"].as_str()
+    }
+    /// Whether the session belongs to someone who only lets us read it.
+    pub(super) fn read_only(&self, entry: &Entry) -> bool {
+        self.foreign(&entry.host) && self.mesh["shared"][&entry.host]["access"] != "write"
+    }
+    /// The machine whose settings apply, and where new work starts.
+    pub(super) fn own_machine(&self) -> &str {
+        if self.foreign(&self.host) {
+            ""
+        } else {
+            &self.host
+        }
+    }
+    /// Forget the sessions of machines that are no longer shared with us.
+    fn sync_shared(&mut self, status: &Value, cx: &App) {
+        let Some(network) = status["network"].as_str() else {
+            return;
+        };
+        let shared = status["shared"].as_object();
+        let now: HashSet<_> = shared
+            .into_iter()
+            .flat_map(|hosts| hosts.keys())
+            .map(|host| scope(network, host))
+            .collect();
+        let gone: HashSet<_> = {
+            let cache = self.mesh_sync.cache();
+            let here = |key: &&String| {
+                serde_json::from_str::<(String, String)>(key).is_ok_and(|(n, _)| n == network)
+            };
+            let old = cache.shared.iter().filter(here);
+            old.filter(|key| !now.contains(*key)).cloned().collect()
+        };
+        if gone.is_empty() && now.is_subset(&self.mesh_sync.cache().shared) {
+            return;
+        }
+        let lost: Vec<_> = (self.catalog.sessions.iter())
+            .filter(|e| gone.contains(&scope(&e.network, &e.host)))
+            .map(|e| e.key.clone())
+            .collect();
+        for key in &lost {
+            self.drop_session(key, cx);
+        }
+        self.catalog.sessions.retain(|e| !lost.contains(&e.key));
+        {
+            let mut cache = self.mesh_sync.cache();
+            cache.shared.retain(|key| !gone.contains(key));
+            cache.names.retain(|key, _| !gone.contains(key));
+            cache.pending.retain(|key, _| !now.contains(key));
+            cache.shared.extend(now);
+        }
+        self.dirty = true;
+        self.mesh_sync.persist();
+    }
+    /// The machines of this mesh that are within reach.
     pub(super) fn online(&self) -> Vec<String> {
         let mut hosts: Vec<String> = self.mesh["hosts"]
             .as_object()
             .into_iter()
             .flat_map(|m| m.keys())
-            .filter(|k| local_host(&self.mesh) != Some(k.as_str()))
+            .filter(|k| local_host(&self.mesh) != Some(k.as_str()) && !self.foreign(k))
             .cloned()
             .collect();
         if cfg!(desktop) {
@@ -348,6 +412,7 @@ impl Kernel {
         let interrupted = std::mem::take(&mut self.mesh_sync.interrupted);
         let stale = reset || interrupted || route_reset(&self.mesh, &status, elapsed);
         let network = status["network"].as_str().unwrap_or_default();
+        self.sync_shared(&status, cx);
         if reset {
             self.cancel_preparation(cx);
             self.network_epoch += 1;
@@ -401,6 +466,7 @@ impl Kernel {
             stale
                 || status["hosts"].get(id).is_none()
                 || self.mesh["hosts"][id] != status["hosts"][id]
+                || self.mesh["shared"][id]["access"] != status["shared"][id]["access"]
                 || (self.mesh["hosting"] == id) != (status["hosting"] == id)
         };
         let restored = self
@@ -437,7 +503,8 @@ impl Kernel {
             .cloned()
             .collect();
         for id in &ids {
-            if invalid(id) && reachable(&status, id) {
+            // The transcripts of others are only read when asked for.
+            if invalid(id) && reachable(&status, id) && status["shared"].get(id).is_none() {
                 self.mesh_sync
                     .recovery
                     .insert(id.clone(), RemoteRecovery::default());
@@ -451,7 +518,8 @@ impl Kernel {
         }
         if cfg!(mobile) && self.host.is_empty() {
             self.host = ids
-                .first()
+                .iter()
+                .find(|id| status["shared"].get(id.as_str()).is_none())
                 .cloned()
                 .or_else(|| status["known"][0].as_str().map(String::from))
                 .unwrap_or_default();
@@ -472,6 +540,29 @@ impl Kernel {
             }
         }
         self.mesh = status;
+        if self.panel == Panel::Machines {
+            let mut projects = machines::Projects::new();
+            for e in self.catalog.visible() {
+                let (id, name) = (&e.harness["workspaceId"], &e.harness["workspaceName"]);
+                if e.archived || self.foreign(&e.host) {
+                    continue;
+                }
+                // The host only knows projects by their ID.
+                if let Some(id) = id
+                    .as_str()
+                    .filter(|id| demo::active() || Uuid::parse_str(id).is_ok())
+                {
+                    let name = name
+                        .as_str()
+                        .map_or_else(|| view::workspace(e), str::to_owned);
+                    let project = projects
+                        .entry(id.to_owned())
+                        .or_insert_with(|| (name, Default::default()));
+                    project.1.insert(e.host.clone());
+                }
+            }
+            self.machines.update(cx, |m, _| m.projects = projects);
+        }
         for id in ids {
             self.sync_info(&id);
             self.sync_catalog(&id);
@@ -571,7 +662,9 @@ impl Kernel {
                     && local_host(&app.mesh) == Some(peer.as_str());
                 app.hosts.insert(peer.clone(), info);
                 app.recover_remote(&peer);
-                app.sync_rules(&peer);
+                if !app.foreign(&peer) {
+                    app.sync_rules(&peer);
+                }
                 if local_viewer && !app.mesh_sync.tried_viewer {
                     app.mesh_sync.tried_viewer = true;
                     app.recover_viewer(w, cx);
@@ -615,6 +708,7 @@ impl Kernel {
             id.into()
         };
         let key = scope(self.mesh["network"].as_str().unwrap_or_default(), &host);
+        let foreign = self.foreign(id);
         let snapshot = self.mesh_sync.cache().pending.get(&key).cloned();
         let mut args = json!({"includeArchives":true});
         if let Some(changes) = &snapshot {
@@ -625,7 +719,7 @@ impl Kernel {
                 args["archiveChanges"] = json!(changes.archives);
             }
         }
-        if !self.mesh_sync.seeded.contains(id) {
+        if !foreign && !self.mesh_sync.seeded.contains(id) {
             let mut seed = vec![];
             let mut archive = json!({});
             for entry in self
@@ -713,7 +807,13 @@ impl Kernel {
         }
     }
     pub(super) fn publish_entry(&self, e: &Entry, remove: bool) {
-        if self.service.is_none() {
+        if self.service.is_none()
+            || self
+                .mesh_sync
+                .cache()
+                .shared
+                .contains(&scope(&e.network, &e.host))
+        {
             return;
         }
         let Some((id, value, root)) = reference(e) else {
