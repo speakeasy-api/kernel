@@ -41,6 +41,10 @@ fn isolated(program: &Path, root: &Path) -> Command {
 #[test]
 fn active_turn_survives_client_restart() {
     if let Ok(phase) = env::var("KEEPER_CLIENT_PHASE") {
+        #[cfg(target_os = "macos")]
+        if phase == "force" {
+            env::set_current_dir(env::var_os("HOME").unwrap()).unwrap();
+        }
         let root = env::current_dir().unwrap();
         assert_eq!(env::var_os("HOME").unwrap(), root.as_os_str());
         assert_eq!(
@@ -134,7 +138,7 @@ async fn client(phase: &str) {
             }
         }
     });
-    if phase == "start" {
+    if phase == "start" || phase == "force" {
         let launch = json!({"connectionId":"A", "attach":"new", "cwd":env::current_dir().unwrap(),
             "executable":"/bin/sh", "args":["fixture.sh"], "additionalDirectories":[]});
         let wire = service.call("", "acp_connect", launch).await.unwrap();
@@ -145,6 +149,10 @@ async fn client(phase: &str) {
             result = service.call("", "acp_request", prompt) => panic!("prompt completed early: {result:?}"),
             request = next_event(&mut events, "A", |event| event["kind"] == "permission") => {
                 fs::write("pending", request["data"]["requestId"].as_str().unwrap()).unwrap();
+                if phase == "force" {
+                    fs::write("viewer", std::process::id().to_string()).unwrap();
+                    std::future::pending::<()>().await;
+                }
             }
         }
     } else {
@@ -235,4 +243,144 @@ async fn next_event(
             return event;
         }
     }
+}
+
+/// Run with `cargo test -p kernel --test keeper force_quit -- --ignored`
+/// in a logged-in macOS desktop. Only the private fixture app is terminated.
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "requires a macOS GUI login and launches a temporary app"]
+fn force_quit_preserves_active_turn() {
+    let temp = tempfile::Builder::new()
+        .prefix("kernel-force-")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let name = root.file_name().unwrap().to_str().unwrap();
+    let app = root.join("Viewer.app");
+    fs::create_dir_all(app.join("Contents/MacOS")).unwrap();
+    fs::create_dir(root.join("keeper")).unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(root.join("keeper"), fs::Permissions::from_mode(0o700)).unwrap();
+    fs::write(root.join("fixture.sh"), include_str!("fixtures/keeper.sh")).unwrap();
+    fs::copy(
+        env::current_exe().unwrap(),
+        app.join("Contents/MacOS/viewer"),
+    )
+    .unwrap();
+    fs::write(
+        app.join("Contents/Info.plist"),
+        format!(
+            r#"<plist version="1.0"><dict>
+        <key>CFBundleIdentifier</key><string>com.inlucent.{name}</string>
+        <key>CFBundleExecutable</key><string>viewer</string>
+        <key>CFBundlePackageType</key><string>APPL</string>
+    </dict></plist>"#
+        ),
+    )
+    .unwrap();
+    struct Job(String);
+    impl Drop for Job {
+        fn drop(&mut self) {
+            let _ = Command::new("/bin/launchctl")
+                .args(["bootout", &self.0])
+                .output();
+        }
+    }
+    let job_guard = Job(format!(
+        "gui/{}/com.inlucent.kernel.test-host.{name}",
+        unsafe { libc::geteuid() }
+    ));
+    let output = root.join("output");
+    assert!(
+        Command::new("/usr/bin/open")
+            .args(["-ng"])
+            .arg(&app)
+            .arg("--stderr")
+            .arg(&output)
+            .args([
+                "--env",
+                "KEEPER_CLIENT_PHASE=force",
+                "--env",
+                &format!("HOME={}", root.display()),
+                "--env",
+                &format!("KERNEL_TEST_SESSION_DIR={}/keeper", root.display()),
+                "--env",
+                concat!("KERNEL_TEST_HOST_BINARY=", env!("CARGO_BIN_EXE_kernel")),
+                "--args",
+                "--exact",
+                "active_turn_survives_client_restart",
+                "--nocapture"
+            ])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let start = Instant::now();
+    while !root.join("viewer").exists() {
+        assert!(
+            start.elapsed() < Duration::from_secs(12),
+            "viewer failed: {:?}",
+            fs::read_to_string(&output)
+        );
+        thread::sleep(Duration::from_millis(50));
+    }
+    // Confirm this is an independent job, rather than merely a new process group.
+    let job = Command::new("/bin/launchctl")
+        .args(["print", &job_guard.0])
+        .output()
+        .unwrap();
+    assert!(job.status.success());
+    assert!(String::from_utf8_lossy(&job.stdout).contains("state = running"));
+    let diagnostics =
+        root.join("Library/Application Support/com.inlucent.kernel/session-lifecycle.jsonl");
+    let started = fs::read_to_string(&diagnostics).unwrap();
+    let host = started
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .find(|event| event["event"] == "host_started")
+        .unwrap();
+    assert!(String::from_utf8_lossy(&job.stdout).contains(&format!("pid = {}", host["hostPid"])));
+    let pid: i32 = fs::read_to_string(root.join("viewer"))
+        .unwrap()
+        .parse()
+        .unwrap();
+    let script = format!(
+        r#"ObjC.import('AppKit');
+        let viewer = $.NSRunningApplication.runningApplicationWithProcessIdentifier({pid});
+        if (ObjC.unwrap(viewer.bundleIdentifier) !== 'com.inlucent.{name}' || !viewer.forceTerminate) throw Error('Force Quit failed');"#
+    );
+    assert!(
+        Command::new("/usr/bin/osascript")
+            .args(["-l", "JavaScript", "-e", &script])
+            .status()
+            .unwrap()
+            .success()
+    );
+    while unsafe { libc::kill(pid, 0) } == 0 {
+        assert!(
+            start.elapsed() < Duration::from_secs(15),
+            "viewer did not terminate"
+        );
+        thread::sleep(Duration::from_millis(50));
+    }
+    assert!(
+        isolated(&env::current_exe().unwrap(), &root)
+            .args([
+                "--exact",
+                "active_turn_survives_client_restart",
+                "--nocapture"
+            ])
+            .env("KEEPER_CLIENT_PHASE", "resume")
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert_eq!(
+        fs::read_to_string(root.join("launches"))
+            .unwrap()
+            .lines()
+            .count(),
+        1
+    );
 }

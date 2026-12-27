@@ -63,7 +63,7 @@ pub fn bootstrap() -> bool {
         #[cfg(all(desktop, unix))]
         Some("--session-host") => {
             adopt_data();
-            startup::session_host().map_err(|e| e.to_string())
+            lifecycle::run_host(startup::session_host).map_err(|e| e.to_string())
         }
         Some("--daemon") => {
             adopt_data();

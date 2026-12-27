@@ -52,6 +52,19 @@ pub(super) fn host_rejected(error: &str) -> bool {
     )
 }
 
+fn resume_after_crash(entry: &Entry) -> bool {
+    entry.host.is_empty()
+        && !entry.archived
+        && !entry.workspace_draft
+        && entry.session_id.as_ref().is_some_and(|id| !id.is_empty())
+        && entry.resume_after_crash == entry.session_id
+        && entry.features.as_ref().is_some_and(|f| f["resume"] == true)
+}
+
+fn recover_local(entry: &Entry) -> bool {
+    entry.host.is_empty() && !entry.archived && (entry.running || resume_after_crash(entry))
+}
+
 fn attach_args(entry: &Entry, alias: &str, attach: Value, only: bool) -> Value {
     let h = &entry.harness;
     json!({"executable":h["executable"],"args":h["args"],"cwd":h["cwd"],
@@ -290,18 +303,18 @@ impl Kernel {
     pub(super) fn recover(&mut self) {
         self.refresh_titles();
         self.call("", "acp_running", json!({}), |app, r, w, cx| match r {
-            Ok(running) => {
+            Ok(running) if running.is_array() => {
                 app.catalog.merge_running("", &running);
                 app.recovering = app
                     .catalog
                     .visible()
                     .into_iter()
-                    .filter(|e| e.host.is_empty() && e.running && !e.archived)
+                    .filter(|e| recover_local(e))
                     .map(|e| e.key.clone())
                     .collect();
                 if app.session().is_none()
                     && app.current().is_none_or(|entry| {
-                        !entry.running && entry.host.is_empty()
+                        !recover_local(entry) && entry.host.is_empty()
                             || entry.workspace_draft
                             || entry.archived
                             || entry.title.trim().is_empty()
@@ -312,11 +325,7 @@ impl Kernel {
                         .sessions
                         .iter()
                         .filter(|e| {
-                            e.running
-                                && e.host.is_empty()
-                                && !e.archived
-                                && !e.workspace_draft
-                                && !e.title.trim().is_empty()
+                            recover_local(e) && !e.workspace_draft && !e.title.trim().is_empty()
                         })
                         .max_by_key(|e| &e.saved_at)
                         .map(|e| e.key.clone());
@@ -333,13 +342,22 @@ impl Kernel {
                 app.dirty = true;
                 app.recover_next();
             }
+            Ok(_) => (),
             Err(e) => app.fail(None, "Could not find running sessions.", &e),
         });
     }
     // Serialize keeper snapshots: one long session can have megabytes of replay.
     fn recover_next(&mut self) {
+        if self.lifecycle.recovering_local {
+            return;
+        }
         while let Some(key) = self.recovering.pop_front() {
-            if self.connect(&key, json!("resume"), true) {
+            if self.catalog.get(&key).is_some_and(recover_local)
+                && !self.deleting.contains(&key)
+                && !self.is_stopping(&key)
+                && self.connect(&key, json!("resume"), true)
+            {
+                self.lifecycle.recovering_local = true;
                 break;
             }
         }
@@ -523,7 +541,10 @@ impl Kernel {
             return false;
         }
         let alias = Uuid::new_v4().to_string();
-        let mut args = attach_args(entry, &alias, attach.clone(), only || viewer);
+        // Resume attaches to a surviving process first. Only a previously
+        // attached local conversation absent from the snapshot may relaunch.
+        let relaunch = only && host.is_empty() && !entry.running && resume_after_crash(entry);
+        let mut args = attach_args(entry, &alias, attach.clone(), (only && !relaunch) || viewer);
         if host.is_empty() {
             args["management"] = self
                 .management
@@ -595,7 +616,8 @@ impl Kernel {
                     app.finish_preparation(&key, w, cx);
                 }
             }
-            if only && !remote_recovery {
+            if only && host.is_empty() {
+                app.lifecycle.recovering_local = false;
                 app.recover_next();
             }
         });
@@ -631,6 +653,9 @@ impl Kernel {
                     // subscription. Leave selection and saved history alone.
                     return;
                 }
+                if let Some(entry) = self.catalog.get_mut(key) {
+                    self.dirty |= entry.resume_after_crash.take().is_some();
+                }
                 let error = result
                     .err()
                     .unwrap_or_else(|| "The harness did not return a session ID.".into());
@@ -665,6 +690,11 @@ impl Kernel {
         }
         let caps = &wire["capabilities"]["session"];
         let resume = caps["resume"].is_object();
+        entry.resume_after_crash = if resume && entry.host.is_empty() && session.route.is_empty() {
+            entry.session_id.clone()
+        } else {
+            None
+        };
         entry.features = Some(json!({
             "resume":resume, "fork":resume && caps["fork"].is_object(),
             "list":caps["list"].is_object(), "delete":caps["delete"].is_object(),
@@ -788,6 +818,11 @@ impl Kernel {
             let busy = s.state.running;
             s.state.event(event);
             let exited = event["kind"] == "exit";
+            let lost_host = exited
+                && host.is_empty()
+                && s.connected()
+                && !s.closing
+                && event["data"]["hostDisconnected"] == true;
             // Somebody stopped the turn. What follows is no result of a refusal.
             if event["kind"] == "action-resolved" && event["data"]["requestId"].is_null() {
                 s.redirect = None;
@@ -810,6 +845,14 @@ impl Kernel {
                 }
             }
             if exited {
+                if let Some(entry) = self.catalog.get_mut(&key) {
+                    entry.running = false;
+                    if lost_host && resume_after_crash(entry) {
+                        self.recovering.push_back(key.clone());
+                    } else {
+                        self.dirty |= entry.resume_after_crash.take().is_some();
+                    }
+                }
                 // Reconnecting must not resend anything by itself.
                 self.hold_undelivered(&key);
                 self.hold_queue(&key);
@@ -836,6 +879,7 @@ impl Kernel {
             }
             self.dequeue(&key, cx);
         }
+        self.recover_next();
     }
     /// The one place that decides what the end of a turn means.
     fn turn_ended(&mut self, key: &str, w: &mut Window, cx: &mut Context<Self>) {

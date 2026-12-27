@@ -513,6 +513,7 @@ impl Kernel {
                 while let Ok(first) = rx.recv().await {
                     let start = Instant::now();
                     batches.beat(rx.len(), None);
+                    batches.activity("receive");
                     if this
                         .update_in(cx, |app, w, cx| {
                             app.receive(runtime::slice(first, &rx, start), w, cx);
@@ -538,14 +539,18 @@ impl Kernel {
                     if this
                         .update_in(cx, |app, w, cx| {
                             monitor.beat(backlog.upgrade().map_or(0, |rx| rx.len()), None);
+                            monitor.activity("periodic_tick");
                             app.attention_tick(w, cx);
                             app.audio_tick(cx);
                             app.feedback_tick(cx);
                             app.lifecycle_tick(w, cx);
                             if app.tick % 4 == 0 {
+                                monitor.activity("trim_inactive");
                                 app.trim_inactive(cx);
+                                monitor.activity("sample_progress");
                                 app.sample_progress(cx);
                             }
+                            monitor.activity("flush");
                             app.flush();
                             app.tick += 1;
                             // Discover an already-running desktop viewer promptly;
@@ -554,8 +559,10 @@ impl Kernel {
                                 && app.restore_key.is_some()
                                 && app.session().is_none();
                             if app.tick % 8 == 0 || (starting && app.tick % 2 == 0) {
+                                monitor.activity("refresh_mesh");
                                 app.refresh_mesh()
                             }
+                            monitor.activity("event_loop");
                             if app.tick == 12 {
                                 cx.notify();
                             }

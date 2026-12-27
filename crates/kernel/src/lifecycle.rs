@@ -220,6 +220,7 @@ pub(super) struct Lifecycle {
     // Activity of local agents that this window has not attached to.
     local: Value,
     polling: bool,
+    pub(super) recovering_local: bool,
     focus: Option<FocusHandle>,
     // How many other devices have the session open whose end is being asked about.
     others: Option<u64>,
@@ -607,6 +608,7 @@ impl Kernel {
             self.aliases.remove(&s.alias);
         }
         if let Some(entry) = self.catalog.get_mut(key) {
+            self.dirty |= entry.resume_after_crash.take().is_some();
             entry.unseen = None;
         }
         // The last poll can still describe the process that just ended.
@@ -785,9 +787,19 @@ impl Kernel {
         losses
     }
 
+    // On a normal quit only surviving processes should be reattached. In
+    // particular, let the keeper retire idle agents while Kernel is closed.
+    fn clean_quit(&mut self) {
+        for entry in &mut self.catalog.sessions {
+            self.dirty |= entry.resume_after_crash.take().is_some();
+        }
+        self.flush();
+    }
+
     /// Whether the window may close now. Otherwise asks the user first.
     pub(super) fn may_quit(&mut self, w: &mut Window, cx: &mut Context<Self>) -> bool {
         if self.benchmarking || self.losses(cx) == Losses::default() {
+            self.clean_quit();
             return true;
         }
         // Holding the shortcut repeats it, so asking again is not an answer.
@@ -1014,7 +1026,10 @@ impl Kernel {
                     self.close_now(&key, true, true);
                 }
             }
-            Action::Quit => cx.quit(),
+            Action::Quit => {
+                self.clean_quit();
+                cx.quit();
+            }
         }
         self.advance_stops(w, cx);
         cx.notify();

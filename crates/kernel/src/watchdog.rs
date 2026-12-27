@@ -16,6 +16,17 @@ impl Watchdog {
         }
     }
 
+    /// Record the active operation without resetting the stall clock. A force
+    /// quit can interrupt symbolication before sample writes the stack trace.
+    pub(super) fn activity(&self, name: &'static str) {
+        #[cfg(target_os = "macos")]
+        if let Ok(mut state) = self.state.lock() {
+            state.activity = name;
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = name;
+    }
+
     /// Call from both the periodic UI timer and the end of a message batch.
     pub(super) fn beat(&self, depth: usize, batch: Option<Duration>) {
         #[cfg(target_os = "macos")]
@@ -49,6 +60,7 @@ mod mac {
         depth: usize,
         batch: Option<Duration>,
         reported: bool,
+        pub(super) activity: &'static str,
     }
 
     impl Pulse {
@@ -58,6 +70,7 @@ mod mac {
                 depth: 0,
                 batch: None,
                 reported: false,
+                activity: "startup",
             }
         }
 
@@ -66,6 +79,7 @@ mod mac {
             self.depth = depth;
             self.batch = batch.or(self.batch);
             self.reported = false;
+            self.activity = "event_loop";
         }
 
         fn stalled(&mut self, now: Instant, awake_since: Instant) -> Option<Self> {
@@ -103,8 +117,9 @@ mod mac {
                     drop(state);
                     if let Some(pulse) = stalled
                         && let Ok(dir) = crate::storage_root()
+                        && let Err(error) = capture(&dir, pulse, &weak)
                     {
-                        let _ = capture(&dir, pulse, &weak);
+                        eprintln!("UI watchdog failed to save diagnostics: {error}");
                     }
                 }
             });
@@ -136,6 +151,7 @@ mod mac {
             pulse.depth,
             pulse.batch.map(|d| d.as_micros())
         )?;
+        writeln!(file, "activity={}", pulse.activity)?;
         // SAFETY: the buffer matches RUSAGE_INFO_V2 and is read only on success.
         let mut info = std::mem::MaybeUninit::<libc::rusage_info_v2>::uninit();
         unsafe {
@@ -154,6 +170,13 @@ mod mac {
 
     fn capture(dir: &Path, pulse: Pulse, state: &Weak<Mutex<Pulse>>) -> io::Result<()> {
         let mut file = report(dir, pulse)?;
+        if let Err(error) = sample(dir, &mut file, state) {
+            writeln!(file, "sample failed: {error}")?;
+        }
+        Ok(())
+    }
+
+    fn sample(dir: &Path, file: &mut File, state: &Weak<Mutex<Pulse>>) -> io::Result<()> {
         // Keep the metrics even if macOS denies sampling. An anonymous output
         // file cannot leave orphaned samples behind after a force quit.
         let mut sample = tempfile::tempfile_in(dir)?;
@@ -169,7 +192,7 @@ mod mac {
             if let Ok(Some(status)) = child.try_wait() {
                 writeln!(file, "sample: {status}")?;
                 sample.rewind()?;
-                io::copy(&mut sample.take(MAX_SAMPLE), &mut file)?;
+                io::copy(&mut sample.take(MAX_SAMPLE), file)?;
                 return Ok(());
             }
             if state.strong_count() == 0 || start.elapsed() >= Duration::from_secs(15) {
@@ -203,6 +226,7 @@ mod mac {
                 dir.path(),
                 Pulse {
                     depth,
+                    activity: "trim_inactive",
                     ..Pulse::new()
                 },
             )
@@ -211,6 +235,7 @@ mod mac {
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
         let read = |name| fs::read_to_string(dir.path().join(name)).unwrap();
         assert!(read("ui-hang.txt").contains("queue_depth=3"));
+        assert!(read("ui-hang.txt").contains("activity=trim_inactive"));
         assert!(read("ui-hang.previous.txt").contains("queue_depth=2"));
     }
 }

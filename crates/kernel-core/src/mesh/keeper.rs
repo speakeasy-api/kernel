@@ -8,12 +8,8 @@ use super::{
 use serde::{de::DeserializeOwned, Deserialize};
 use std::{
     fs,
-    os::unix::{
-        fs::{DirBuilderExt, FileTypeExt, MetadataExt},
-        process::CommandExt,
-    },
+    os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt},
     path::{Path, PathBuf},
-    process::Stdio,
     sync::Weak,
 };
 use tokio::{
@@ -68,7 +64,8 @@ const PREFIX: &str = if cfg!(debug_assertions) { "dev-" } else { "" };
 // any v2 agent.
 // Through v10 a host uses the data folder of the old app identifier.
 // From v12 a host says which guest sent a message or answered.
-pub(super) const HOST_PROTOCOL: u32 = 12;
+// Drain existing child hosts rather than binding new turns to the UI coalition.
+pub(super) const HOST_PROTOCOL: u32 = if cfg!(target_os = "macos") { 13 } else { 12 };
 
 fn endpoint() -> io::Result<PathBuf> {
     Ok(socket_dir()?.join(format!("{PREFIX}v{HOST_PROTOCOL}.sock")))
@@ -125,7 +122,12 @@ pub(crate) fn uses_old_data() -> bool {
     })
 }
 
+#[cfg(target_os = "macos")]
+mod launchd;
+
+#[cfg(not(target_os = "macos"))]
 fn host_command() -> io::Result<std::process::Command> {
+    use std::{os::unix::process::CommandExt, process::Stdio};
     let mut command = std::process::Command::new(std::env::current_exe()?);
     command
         .arg("--session-host")
@@ -152,10 +154,15 @@ async fn connect(path: &Path, legacy: bool) -> io::Result<UnixStream> {
     if let Ok(stream) = UnixStream::connect(path).await {
         return Ok(stream);
     }
-    let mut child = host_command()?.spawn()?;
-    std::thread::spawn(move || {
-        let _ = child.wait();
-    });
+    #[cfg(target_os = "macos")]
+    tokio::task::spawn_blocking(launchd::start).await??;
+    #[cfg(not(target_os = "macos"))]
+    {
+        let mut child = host_command()?.spawn()?;
+        std::thread::spawn(move || {
+            let _ = child.wait();
+        });
+    }
     for _ in 0..100 {
         tokio::time::sleep(Duration::from_millis(30)).await;
         if let Ok(stream) = UnixStream::connect(path).await {
@@ -591,6 +598,12 @@ impl Channel {
                     Err(e) => {
                         use io::ErrorKind::{ConnectionRefused, NotFound};
                         let gone = legacy && matches!(e.kind(), ConnectionRefused | NotFound);
+                        if !gone {
+                            let mut event =
+                                crate::lifecycle::io_event("host_connect_failed", Some(&e));
+                            event["desktopPid"] = std::process::id().into();
+                            crate::lifecycle::record(event);
+                        }
                         let _ = first.1.send(Err(if gone {
                             Lost::Gone
                         } else {
@@ -606,6 +619,7 @@ impl Channel {
                     )));
                     continue;
                 }
+                let host_pid = stream.peer_cred().ok().and_then(|cred| cred.pid());
                 let (reader, mut writer) = stream.into_split();
                 let mut lines = BufReader::new(reader).lines();
                 let mut next = Some(first);
@@ -711,11 +725,18 @@ impl Channel {
                         }
                     }
                 }
+                if !retired {
+                    crate::lifecycle::record(serde_json::json!({
+                        "event": "host_connection_lost", "hostPid": host_pid,
+                        "desktopPid": std::process::id(), "protocol": protocol,
+                        "viewers": attached.len(), "pending": pending.len(),
+                    }));
+                }
                 // Never retry a possibly delivered prompt.
                 pending.clear();
                 for (client, alias) in attached {
                     let events = vec![serde_json::json!({"kind":"exit", "connectionId":alias,
-                        "data":{"message":"Kernel session host disconnected"}})];
+                        "data":{"hostDisconnected":true,"message":"Kernel session host disconnected"}})];
                     if client == LOCAL {
                         emit(events);
                     } else if let Some(registry) = sessions.upgrade() {
@@ -822,13 +843,19 @@ async fn serve_at(path: PathBuf) -> io::Result<()> {
     lock.try_lock()?;
     let _ = fs::remove_file(&path);
     let listener = UnixListener::bind(&path)?;
+    crate::lifecycle::record(serde_json::json!({"event":"host_ready", "protocol":HOST_PROTOCOL}));
     let relay = Relay::default();
     let sessions = Sessions::keeper(relay.clone());
     loop {
         match timeout(Duration::from_secs(30), listener.accept()).await {
             Ok(result) => {
                 let (stream, _) = result?;
-                let _ = attached(stream, &sessions, &relay).await;
+                crate::lifecycle::record(serde_json::json!({"event":"desktop_attached"}));
+                let result = attached(stream, &sessions, &relay).await;
+                crate::lifecycle::record(crate::lifecycle::io_event(
+                    "desktop_disconnected",
+                    result.as_ref().err(),
+                ));
                 relay.0.lock().unwrap().take();
                 // Losing the desktop socket is not an explicit mesh leave.
                 // Give remote viewers the same reconnect window as a lost route.
@@ -847,6 +874,7 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    #[cfg(not(target_os = "macos"))]
     #[test]
     fn detached_host_receives_the_harness_search_path() {
         let command = host_command().unwrap();

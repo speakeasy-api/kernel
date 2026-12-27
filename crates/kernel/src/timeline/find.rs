@@ -31,6 +31,7 @@ struct Hit {
 
 #[derive(Clone, Default)]
 struct Indexed {
+    bytes: usize,
     revision: Option<u64>,
     leaves: Arc<Vec<Leaf>>,
     // The query these hits answer.
@@ -117,10 +118,17 @@ impl Job {
                     nth: nth as u32,
                 })
             })
-            .collect();
+            .collect::<Vec<_>>();
+        let bytes = hits.capacity() * size_of::<Hit>()
+            + leaves.capacity() * size_of::<Leaf>()
+            + leaves
+                .iter()
+                .map(|leaf| leaf.text.capacity())
+                .sum::<usize>();
         (
             self.turn,
             Indexed {
+                bytes,
                 revision: Some(self.revision),
                 leaves,
                 query,
@@ -133,6 +141,7 @@ impl Job {
 /// Matches by turn, and the one the reader is on.
 #[derive(Default)]
 struct Results {
+    bytes: usize,
     turns: Vec<Indexed>,
     total: usize,
     current: Option<(usize, usize)>,
@@ -249,19 +258,7 @@ pub(super) struct Find {
 
 impl Find {
     pub(super) fn index_bytes(&self) -> usize {
-        self.results
-            .turns
-            .iter()
-            .map(|turn| {
-                turn.hits.capacity() * size_of::<Hit>()
-                    + turn.leaves.capacity() * size_of::<Leaf>()
-                    + turn
-                        .leaves
-                        .iter()
-                        .map(|leaf| leaf.text.capacity())
-                        .sum::<usize>()
-            })
-            .sum()
+        self.results.bytes
     }
 
     pub(super) fn release_index(&mut self) {
@@ -269,6 +266,7 @@ impl Find {
         // Preserve the query and current match. refind rebuilds the index
         // when the timeline returns, including any changes made meanwhile.
         self.results.turns = Vec::new();
+        self.results.bytes = 0;
     }
 
     fn count(&self) -> SharedString {
@@ -391,7 +389,6 @@ impl Timeline {
         let Some(find) = self.find.take() else {
             return;
         };
-        self.cached_bytes.take();
         if !self.list.is_following_tail() {
             self.list.scroll_by(px(-find_height(window)));
         }
@@ -426,6 +423,11 @@ impl Timeline {
             return;
         };
         let indexed = &mut find.results.turns;
+        if indexed.len() > self.turns.len() {
+            for turn in indexed.drain(self.turns.len()..) {
+                find.results.bytes -= turn.bytes;
+            }
+        }
         indexed.resize_with(self.turns.len(), Default::default);
         let query = find.query;
         let jobs: Vec<_> = self
@@ -462,9 +464,10 @@ impl Timeline {
                 if let Some(find) = &mut this.find {
                     find.task = None;
                     // The index can arrive after the last transcript revision.
-                    this.cached_bytes.take();
                     for (turn, indexed) in done {
                         if let Some(slot) = find.results.turns.get_mut(turn) {
+                            find.results.bytes -= slot.bytes;
+                            find.results.bytes += indexed.bytes;
                             *slot = indexed;
                         }
                     }

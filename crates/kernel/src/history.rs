@@ -48,6 +48,10 @@ pub struct Entry {
     pub viewed: BTreeMap<String, String>,
     #[serde(skip)]
     pub running: bool,
+    // A successful local attachment, never inferred from selection or history.
+    // Cleared on orderly shutdown, connection failure or agent exit.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resume_after_crash: Option<String>,
     // session/list only enriches known references; never sync these fields back.
     #[serde(skip)]
     pub listed_at: Option<String>,

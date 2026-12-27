@@ -441,6 +441,7 @@ impl Kernel {
         next.branch = Some(branch);
         next.saved_at = chrono::Utc::now().to_rfc3339();
         next.running = false;
+        next.resume_after_crash = None;
         next.workspace_draft = false;
         let target = next.key.clone();
         self.catalog.sessions.insert(0, next);

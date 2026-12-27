@@ -131,6 +131,134 @@ fn inline_image_loads_once_from_the_session_host(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn host_loss_resumes_without_replaying_queued_work(cx: &mut TestAppContext) {
+    let (app, cx) = open(cx);
+    app.update_in(cx, |app, w, cx| {
+        let mut jobs = serve(app);
+        let key = open_session(app, "a", w, cx);
+        app.catalog.get_mut(&key).unwrap().resume_after_crash = Some("a".into());
+        work_on(app, &key);
+        app.sessions
+            .get_mut(&key)
+            .unwrap()
+            .queued
+            .push_back(message("next"));
+        event(app, "a", "exit", json!({"hostDisconnected":true}), w, cx);
+        let (args, done) = take(&mut jobs, "acp_connect").remove(0);
+        assert_eq!(args["attach"], "resume");
+        assert_eq!(args["sessionId"], "a");
+        assert_eq!(args["reattachOnly"], false);
+        done(
+            app,
+            Ok(json!({"sessionId":"a", "capabilities":{"session":{"resume":{}}}})),
+            w,
+            cx,
+        );
+        assert!(app.sessions[&key].connected());
+        assert_eq!(
+            app.catalog.get(&key).unwrap().resume_after_crash.as_deref(),
+            Some("a")
+        );
+        assert_eq!(held(app, &key), ["next"]);
+        assert!(take(&mut jobs, "session/prompt").is_empty());
+        app.drop_session(&key, cx);
+        assert!(app.catalog.get(&key).unwrap().resume_after_crash.is_none());
+    });
+}
+
+#[gpui_kit::test]
+fn host_loss_does_not_include_an_agent_that_exited_or_was_closing(cx: &mut TestAppContext) {
+    let (app, cx) = open(cx);
+    app.update_in(cx, |app, w, cx| {
+        let mut jobs = serve(app);
+        for id in ["a", "b"] {
+            let key = open_session(app, id, w, cx);
+            app.catalog.get_mut(&key).unwrap().resume_after_crash = Some(id.into());
+            app.sessions.get_mut(&key).unwrap().closing = id == "b";
+            event(
+                app,
+                id,
+                "exit",
+                json!({"message":"Kernel session host disconnected", "hostDisconnected":id == "b"}),
+                w,
+                cx,
+            );
+            assert!(app.catalog.get(&key).unwrap().resume_after_crash.is_none());
+            assert!(take(&mut jobs, "acp_connect").is_empty());
+        }
+    });
+}
+
+#[cfg(desktop)]
+#[gpui_kit::test]
+fn host_loss_at_startup_resumes_only_previously_attached_local_sessions(cx: &mut TestAppContext) {
+    let (app, cx) = open(cx);
+    app.update_in(cx, |app, w, cx| {
+        let mut jobs = serve(app);
+        for id in [
+            "old",
+            "remote",
+            "archived",
+            "draft",
+            "other",
+            "unsupported",
+            "live",
+            "lost",
+        ] {
+            let key = add(app, id, id != "unsupported", w, cx);
+            let e = app.catalog.get_mut(&key).unwrap();
+            e.resume_after_crash = match id {
+                "old" => None,
+                "other" => Some("unrelated".into()),
+                _ => Some(id.into()),
+            };
+            e.archived = id == "archived";
+            e.workspace_draft = id == "draft";
+            if id == "remote" {
+                e.host = "peer".into();
+            }
+            if id == "lost" {
+                app.catalog.active = Some(key);
+            }
+        }
+        app.catalog = serde_json::from_value(json!(app.catalog)).unwrap();
+        app.sessions.clear();
+        app.aliases.clear();
+        app.recover();
+        let (_, running) = take(&mut jobs, "acp_running").remove(0);
+        running(
+            app,
+            Ok(json!([{"sessionId":"live", "cwd":"/work/live","executable":"agent","args":[]}])),
+            w,
+            cx,
+        );
+        let mut tries = take(&mut jobs, "acp_connect");
+        assert_eq!(tries.len(), 1);
+        let (args, done) = tries.remove(0);
+        assert_eq!(args["sessionId"], "lost");
+        assert_eq!(args["reattachOnly"], false);
+        done(app, Err("not found".into()), w, cx);
+        let (args, done) = take(&mut jobs, "acp_connect").remove(0);
+        assert_eq!(args["sessionId"], "live");
+        assert_eq!(args["reattachOnly"], true);
+        done(
+            app,
+            Ok(json!({"sessionId":"live", "capabilities":{"session":{"resume":{}}}})),
+            w,
+            cx,
+        );
+        assert!(take(&mut jobs, "acp_connect").is_empty());
+        assert!(app.may_quit(w, cx));
+        assert!(
+            app.catalog
+                .sessions
+                .iter()
+                .all(|e| e.resume_after_crash.is_none())
+        );
+    });
+}
+
+#[gpui_kit::test]
 fn stopped_host_resumes_the_same_conversation_and_retries_twice(cx: &mut TestAppContext) {
     let (app, cx) = open(cx);
     app.update_in(cx, |app, w, cx| {
